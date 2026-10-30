@@ -168,6 +168,10 @@ func (c *Ctrl) SettleFeesWithTEE(ctx context.Context) error {
 		c.logger.Errorf("Settlement skipped this round: %s", why)
 		return nil
 	}
+	// Once per round, on every exit path below (empty round, error, success): for spml
+	// this is the invoice retry, and it must not depend on the round having settled
+	// anything or on the round having succeeded.
+	defer c.providerHooks().afterSettlement(ctx)
 
 	// Clear expired skipUntil flags for both requests and users
 	if err := c.db.ClearExpiredSkipUntil(); err != nil {
@@ -233,9 +237,8 @@ func (c *Ctrl) SettleFeesWithTEE(ctx context.Context) error {
 			// Don't return immediately — always process outcomes for completed batches
 		}
 
-		c.providerHooks().afterSettlement(ctx, batch.Outcomes)
-
-		// Process outcomes (delete/skip requests) — runs even if execution had partial errors
+		// Process outcomes (delete/skip requests) — runs even if execution had partial errors.
+		// For SPML the delete also accrues the payout, in one transaction (db.deleteSettledTx).
 		c.processOutcomes(batch.Outcomes)
 
 		// Sync user balances from contract AFTER settlement execution.
@@ -763,6 +766,10 @@ func (c *Ctrl) deleteRequests(tx *db.DB, requests []*model.Request) error {
 	if len(requests) == 0 {
 		return nil
 	}
+	var payout *db.AssayPayoutOptions
+	if settled {
+		payout = c.assayPayoutOptions()
+	}
 
 	// Atomically accumulate stats and delete requests in a single transaction
 	// to prevent double-counting if deletion fails after accumulation.
@@ -779,6 +786,7 @@ func (c *Ctrl) deleteRequests(tx *db.DB, requests []*model.Request) error {
 		ServiceType:     c.Service.Type,
 		RecordPerWallet: c.userUsageStats.Enabled,
 		FallbackModel:   c.Service.ModelType,
+		AssayPayout:     payout,
 	}); err != nil {
 		c.logger.Errorf("CRITICAL: failed to accumulate stats and delete settled requests: %v", err)
 		return err
