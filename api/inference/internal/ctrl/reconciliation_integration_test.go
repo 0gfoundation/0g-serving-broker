@@ -60,6 +60,7 @@ func setupReconcileCtrl(t *testing.T) *Ctrl {
 	if err := gdb.AutoMigrate(&model.HourlyUsageStat{}); err != nil {
 		t.Fatalf("auto-migrate: %v", err)
 	}
+	testGorm = gdb
 	return &Ctrl{db: db.NewTestDB(gdb)}
 }
 
