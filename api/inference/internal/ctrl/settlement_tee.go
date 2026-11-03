@@ -77,6 +77,7 @@ type SettlementOutcome struct {
 	AdjustedRequest *contract.TEESettlementData // nil if failed completely
 	SettledRequests []*model.Request            // requests that were actually settled
 	UnsettledAmount *big.Int                    // amount that couldn't be settled (for partial)
+	PendingID       uint64                      // pending_settlement row for this user's tx (0 = none)
 }
 
 // SettlementBatch represents a complete settlement operation
@@ -624,6 +625,15 @@ func (c *Ctrl) processOutcomes(outcomes []*SettlementOutcome) {
 				c.logger.Infof("User %s: deleted %d settled requests",
 					outcome.User.Hex(), len(outcome.SettledRequests))
 			}
+			// Done with this tx: a still-"pending" row would make the event
+			// process reconcile (and for a PARTIAL, accrue) it a second time.
+			// Dying before this line leaves the row pending for Layer 2 —
+			// that is the recovery path, by design.
+			if outcome.PendingID != 0 {
+				if err := c.db.UpdatePendingSettlementStatus(outcome.PendingID, "confirmed"); err != nil {
+					c.logger.Warnf("User %s: failed to confirm pending settlement %d: %v", outcome.User.Hex(), outcome.PendingID, err)
+				}
+			}
 
 		case SettlementNoSigner:
 			// Permanent failure - delete all requests for this user
@@ -645,6 +655,21 @@ func (c *Ctrl) processOutcomes(outcomes []*SettlementOutcome) {
 			c.logger.Infof("User %s: temporary failure %s", outcome.User.Hex(), outcome.Status.String())
 		}
 	}
+}
+
+// diffRequests returns the requests in all that are not in sub (by hash).
+func diffRequests(all, sub []*model.Request) []*model.Request {
+	in := make(map[string]bool, len(sub))
+	for _, r := range sub {
+		in[r.RequestHash] = true
+	}
+	var out []*model.Request
+	for _, r := range all {
+		if !in[r.RequestHash] {
+			out = append(out, r)
+		}
+	}
+	return out
 }
 
 // Helper functions (simplified and consolidated)
