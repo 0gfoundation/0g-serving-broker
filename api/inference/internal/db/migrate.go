@@ -452,9 +452,9 @@ func (d *DB) Migrate() error {
 			},
 		},
 		{
-			ID: "create-assay-payout",
+			ID: "create-spml-payout",
 			Migrate: func(tx *gorm.DB) error {
-				type AssayPayout struct {
+				type SpmlPayout struct {
 					Node           string     `gorm:"type:varchar(64);primaryKey"`
 					Cumulative     string     `gorm:"type:varchar(255);not null;default:'0'"`
 					Epoch          int64      `gorm:"type:bigint;not null;default:0"`
@@ -462,7 +462,7 @@ func (d *DB) Migrate() error {
 					Invoiced       bool       `gorm:"type:tinyint(1);not null;default:0"`
 					UpdatedAt      *time.Time `gorm:"type:datetime"`
 				}
-				return tx.AutoMigrate(&AssayPayout{})
+				return tx.AutoMigrate(&SpmlPayout{})
 			},
 		},
 		{

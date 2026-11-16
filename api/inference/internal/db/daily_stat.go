@@ -36,10 +36,10 @@ type AccumulateOptions struct {
 	// RecordPerWallet enables the per-wallet, per-model upsert into
 	// user_daily_stat (in the same transaction, before request deletion).
 	RecordPerWallet bool
-	// AssayPayout, when set, accrues each settled row's fee onto its node's
+	// SpmlPayout, when set, accrues each settled row's fee onto its node's
 	// SPML payout cumulative in the same transaction as the delete. Only for
 	// rows that were settled on-chain — never for a permanent-failure purge.
-	AssayPayout *AssayPayoutOptions
+	SpmlPayout *SpmlPayoutOptions
 	// FallbackModel labels per-wallet rows whose request ModelName is empty
 	// (rows predating the model_name column). When it is itself empty, such
 	// rows fall back to the unknownModelLabel sentinel.

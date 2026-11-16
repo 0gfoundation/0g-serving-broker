@@ -44,15 +44,15 @@ type ReconciliationProcessor struct {
 	interval           time.Duration
 	confirmationBlocks uint64 // blocks to wait for finality
 	expiryBlocks       uint64 // blocks after which a pending settlement is expired
-	// assayPayout, for an SPML provider, accrues a confirmed settlement's
+	// spmlPayout, for an SPML provider, accrues a confirmed settlement's
 	// fees onto the serving nodes' payout cumulatives in the same transaction
 	// that deletes the rows. This path runs when the broker died between the
 	// receipt and its own accrual, so without it those fees were lost.
-	assayPayout *db.AssayPayoutOptions
+	spmlPayout *db.SpmlPayoutOptions
 }
 
 // NewReconciliationProcessor creates a processor that periodically scans on-chain settlement
-// events and reconciles them against local pending_settlement records. assayPayout is nil
+// events and reconciles them against local pending_settlement records. spmlPayout is nil
 // for providers without SPML payout.
 func NewReconciliationProcessor(
 	db *db.DB,
