@@ -311,6 +311,13 @@ func (c *Ctrl) SyncServicePrices(ctx context.Context, inputWei, outputWei *big.I
 	if firstTime {
 		c.logger.Infof("SyncServicePrices: service not yet registered on-chain — first-time registration")
 	} else {
+		// The provider moved to another CVM while this broker still runs: writing prices would also write this
+		// broker's URL and signer back over the new CVM's record (one write replaces every field) and reset
+		// the owner's acknowledgement. Leave the record alone; the processor keeps billing at the current rate.
+		if why := providercontract.SupersededBy(*onChain, c.Service.ServingURL, c.contract.TeeSignerAddress); why != "" {
+			return nil, nil, errors.Wrapf(providercontract.ErrServiceSuperseded,
+				"not writing prices: the on-chain record has %s", why)
+		}
 		c.logger.Infof("SyncServicePrices: drift exceeds threshold — syncing")
 	}
 

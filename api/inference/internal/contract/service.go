@@ -20,6 +20,26 @@ import (
 
 var ErrServiceNotFound = errors.New("service not found")
 
+// ErrServiceSuperseded: the on-chain record carries another broker's URL or TEE signer. The contract has one
+// write (addOrUpdateService) that replaces every field, so a price-only push from this broker would also put its
+// own URL and signer back, reset the owner's TEE acknowledgement and take the provider out of routing.
+var ErrServiceSuperseded = errors.New("on-chain service belongs to another broker")
+
+// SupersededBy returns why the on-chain record is not this broker's ("" when it is): a different URL or TEE
+// signer. That happens when the provider moved to a new CVM (same address, new URL and signer) while this
+// broker still runs. A broker that changed its own URL or signer has restarted, and its startup sync wrote
+// them before any price tick runs.
+func SupersededBy(onChain contract.Service, servingURL string, teeSignerAddress common.Address) string {
+	var why []string
+	if onChain.Url != servingURL {
+		why = append(why, fmt.Sprintf("url %s (this broker: %s)", onChain.Url, servingURL))
+	}
+	if onChain.TeeSignerAddress != teeSignerAddress {
+		why = append(why, fmt.Sprintf("TEE signer %s (this broker: %s)", onChain.TeeSignerAddress.Hex(), teeSignerAddress.Hex()))
+	}
+	return strings.Join(why, ", ")
+}
+
 // isServiceNotFoundMessage reports whether an error message came from the
 // RPC's "service not found" response.  The RPC can surface the sentinel
 // text bare ("service not found") or prefixed by wrapping layers
