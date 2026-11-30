@@ -5,7 +5,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ethereum/go-ethereum/common"
+
 	"github.com/0glabs/0g-serving-broker/inference/config"
+	"github.com/0glabs/0g-serving-broker/inference/contract"
 )
 
 // TestBuildAdditionalInfo_ProviderTypeGating verifies the on-chain additionalInfo
@@ -147,5 +150,40 @@ func TestBuildAdditionalInfo_NoPriceShapes(t *testing.T) {
 	b, _ := buildAdditionalInfo(config.Service{ProviderType: "decentralized", InputPrice: "5", OutputPrice: "9"}, "img", "sha256:00")
 	if a != b {
 		t.Errorf("a price change changed additionalInfo: %s vs %s", a, b)
+	}
+}
+
+// TestSupersededBy: a price tick may only write over its own record. After a provider moves to a new CVM (same
+// address, new URL and TEE signer) the old broker's tick must see that the record is no longer its own.
+func TestSupersededBy(t *testing.T) {
+	own := common.HexToAddress("0x1111111111111111111111111111111111111111")
+	other := common.HexToAddress("0x2222222222222222222222222222222222222222")
+	url := "https://compute-network-19e.integratenetwork.work"
+	cases := []struct {
+		name    string
+		onChain contract.Service
+		want    []string // substrings; none = not superseded
+	}{
+		{"own record", contract.Service{Url: url, TeeSignerAddress: own}, nil},
+		{"new CVM: url and signer", contract.Service{Url: "https://compute-network-19f.integratenetwork.work", TeeSignerAddress: other},
+			[]string{"url https://compute-network-19f", "TEE signer " + other.Hex()}},
+		{"same url, other signer", contract.Service{Url: url, TeeSignerAddress: other}, []string{"TEE signer"}},
+		{"other url, same signer", contract.Service{Url: url + "/", TeeSignerAddress: own}, []string{"url "}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := SupersededBy(tc.onChain, url, own)
+			if len(tc.want) == 0 && got != "" {
+				t.Fatalf("own record reported superseded: %q", got)
+			}
+			if len(tc.want) > 0 && got == "" {
+				t.Fatalf("superseded record not reported")
+			}
+			for _, w := range tc.want {
+				if !strings.Contains(got, w) {
+					t.Fatalf("%q lacks %q", got, w)
+				}
+			}
+		})
 	}
 }
