@@ -1,6 +1,7 @@
 package db
 
 import (
+	"encoding/json"
 	"fmt"
 	"time"
 
@@ -8,6 +9,33 @@ import (
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
 )
+
+// ReserveSettlementBatch commits all the request reservations and their signed
+// transaction hash together. Nothing in the batch may be broadcast on error.
+func (d *DB) ReserveSettlementBatch(records []model.PendingSettlement) error {
+	return d.db.Transaction(func(tx *gorm.DB) error {
+		for i := range records {
+			ps := &records[i]
+			var hashes []string
+			if err := json.Unmarshal([]byte(ps.RequestHashes), &hashes); err != nil {
+				return err
+			}
+			claim := tx.Model(&model.Request{}).
+				Where("request_hash IN ? AND settling = ? AND processed = ?", hashes, false, false).
+				Update("settling", true)
+			if claim.Error != nil {
+				return claim.Error
+			}
+			if len(hashes) == 0 || claim.RowsAffected != int64(len(hashes)) {
+				return fmt.Errorf("cannot reserve all settlement requests for %s", ps.UserAddress)
+			}
+			if err := tx.Create(ps).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
 
 // CreatePendingSettlement creates a new pending settlement record
 func (d *DB) CreatePendingSettlement(ps *model.PendingSettlement) error {

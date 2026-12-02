@@ -27,15 +27,28 @@ type SettlementResult struct {
 	UnsettledAmount *big.Int
 }
 
-func (c *ProviderContract) SettleFeesWithTEE(ctx context.Context, settlements []contract.TEESettlementData) (common.Hash, []SettlementResult, error) {
-	// Execute the actual transaction
-	tx, err := c.Contract.Transact(ctx, nil, "settleFeesWithTEE", settlements)
+func (c *ProviderContract) SettleFeesWithTEE(ctx context.Context, settlements []contract.TEESettlementData, record func(common.Hash) error) (common.Hash, []SettlementResult, error) {
+	opts, err := c.Contract.CreateTransactOpts()
+	if err != nil {
+		return common.Hash{}, nil, err
+	}
+	opts.Context = ctx
+	opts.GasLimit = 0 // estimate gas for this batch
+	opts.NoSend = true
+	tx, err := c.Contract.InferenceServing.SettleFeesWithTEE(opts, settlements)
 	if err != nil {
 		wrappedErr := WrapContractError(err)
 		c.logger.Errorf("[SettleFeesWithTEE] Contract error calling settleFeesWithTEE: %v", wrappedErr)
 		return common.Hash{}, nil, errors.Wrap(wrappedErr, "call settleFeesWithTEE")
 	}
 
+	if err := record(tx.Hash()); err != nil {
+		return common.Hash{}, nil, errors.Wrap(err, "record signed settlement before broadcast")
+	}
+	if err := c.Contract.Client.Client.SendTransaction(ctx, tx); err != nil {
+		// An RPC error does not establish that the node rejected the tx.
+		return tx.Hash(), nil, errors.Wrap(err, "broadcast recorded settlement")
+	}
 	// Wait for transaction receipt
 	c.logger.Infof("Settlement transaction submitted with hash: %s", tx.Hash().Hex())
 	receipt, err := c.Contract.WaitForReceipt(ctx, tx.Hash())
@@ -79,4 +92,3 @@ func (c *ProviderContract) SettleFeesWithTEE(ctx context.Context, settlements []
 
 	return tx.Hash(), results, nil
 }
-
