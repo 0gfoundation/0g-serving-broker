@@ -771,8 +771,8 @@ func (c *Ctrl) executeBatches(ctx context.Context, settlements []contract.TEESet
 		batch := settlements[i:end]
 		c.logger.Infof("Executing settlement batch %d-%d", i+1, end)
 
-		_, batchResults, err := c.contract.SettleFeesWithTEE(ctx, batch, func(hash common.Hash) error {
-			return c.recordSignedBatch(ctx, batch, outcomes, hash)
+		_, batchResults, err := c.contract.SettleFeesWithTEE(ctx, batch, func(submitCtx context.Context, hash common.Hash) error {
+			return c.recordSignedBatch(submitCtx, batch, outcomes, hash)
 		})
 		if err != nil {
 			// Mark all users in this and remaining batches as failed

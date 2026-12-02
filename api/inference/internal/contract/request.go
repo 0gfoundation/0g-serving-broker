@@ -27,12 +27,16 @@ type SettlementResult struct {
 	UnsettledAmount *big.Int
 }
 
-func (c *ProviderContract) SettleFeesWithTEE(ctx context.Context, settlements []contract.TEESettlementData, record func(common.Hash) error) (common.Hash, []SettlementResult, error) {
+func (c *ProviderContract) SettleFeesWithTEE(ctx context.Context, settlements []contract.TEESettlementData, record func(context.Context, common.Hash) error) (common.Hash, []SettlementResult, error) {
+	// Limit submission RPCs independently of the manager's lifetime and the
+	// longer receipt wait that follows.
+	submitCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
 	opts, err := c.Contract.CreateTransactOpts()
 	if err != nil {
 		return common.Hash{}, nil, err
 	}
-	opts.Context = ctx
+	opts.Context = submitCtx
 	opts.GasLimit = 0 // estimate gas for this batch
 	opts.NoSend = true
 	tx, err := c.Contract.InferenceServing.SettleFeesWithTEE(opts, settlements)
@@ -42,10 +46,10 @@ func (c *ProviderContract) SettleFeesWithTEE(ctx context.Context, settlements []
 		return common.Hash{}, nil, errors.Wrap(wrappedErr, "call settleFeesWithTEE")
 	}
 
-	if err := record(tx.Hash()); err != nil {
+	if err := record(submitCtx, tx.Hash()); err != nil {
 		return common.Hash{}, nil, errors.Wrap(err, "record signed settlement before broadcast")
 	}
-	if err := c.Contract.Client.Client.SendTransaction(ctx, tx); err != nil {
+	if err := c.Contract.Client.Client.SendTransaction(submitCtx, tx); err != nil {
 		// An RPC error does not establish that the node rejected the tx.
 		return tx.Hash(), nil, errors.Wrap(err, "broadcast recorded settlement")
 	}
