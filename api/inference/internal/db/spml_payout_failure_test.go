@@ -104,9 +104,16 @@ func TestSpmlFinalizationRollsBackWhenRemainderCannotBeReleased(t *testing.T) {
 	if err := d.db.Exec("ALTER TABLE request ADD CONSTRAINT fail_release CHECK (request_hash <> 'unpaid' OR settling = 1)").Error; err != nil {
 		t.Fatal(err)
 	}
-	finalization := SpmlSettlementFinalization{PendingID: pending.ID, Remainder: []string{"unpaid"}}
+	resolve := func(opt *SpmlPayoutOptions) error {
+		return d.ResolvePendingSettlement(pending.ID, "confirmed", func(tx *DB) error {
+			if err := tx.DeleteSettledRequestsByHashes([]string{"paid"}, opt); err != nil {
+				return err
+			}
+			return tx.MarkRequestsSettling([]string{"unpaid"}, false)
+		})
+	}
 	opt := &SpmlPayoutOptions{}
-	if err := d.ResolveSpmlSettlement(finalization, "confirmed", []string{"paid"}, opt); err == nil {
+	if err := resolve(opt); err == nil {
 		t.Fatal("expected release failure")
 	}
 	if got, err := d.FindPendingSettlementByTxHash(pending.TxHash, pending.UserAddress); err != nil || got == nil {
@@ -121,7 +128,7 @@ func TestSpmlFinalizationRollsBackWhenRemainderCannotBeReleased(t *testing.T) {
 	if err := d.db.Exec("ALTER TABLE request DROP CHECK fail_release").Error; err != nil {
 		t.Fatal(err)
 	}
-	if err := d.ResolveSpmlSettlement(finalization, "confirmed", []string{"paid"}, opt); err != nil {
+	if err := resolve(opt); err != nil {
 		t.Fatal(err)
 	}
 	if got, err := d.GetRequestsByHashes([]string{"paid", "unpaid"}); err != nil || len(got) != 1 || got[0].RequestHash != "unpaid" || got[0].Settling {

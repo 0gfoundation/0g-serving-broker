@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"math/big"
+	"os"
 	"testing"
 	"time"
 
@@ -63,6 +64,8 @@ func setupReconcileCtrl(t *testing.T) *Ctrl {
 	testGorm = gdb
 	return &Ctrl{db: db.NewTestDB(gdb)}
 }
+
+var testGorm *gorm.DB
 
 // A receipt already applied by the primary worker must not pay for another row on replay.
 func TestPrimaryPartialCannotReapplyPaidAmount(t *testing.T) {

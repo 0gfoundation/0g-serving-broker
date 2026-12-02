@@ -166,46 +166,12 @@ func (d *DB) MarkRequestsSettling(requestHashes []string, settling bool) error {
 	return nil
 }
 
-// DeleteRequestsByHashesIfExist deletes requests, ignoring already-deleted rows.
+// DeleteRequestsByHashesIfExist deletes requests by hashes, ignoring already-deleted ones (idempotent)
 func (d *DB) DeleteRequestsByHashesIfExist(requestHashes []string) error {
 	if len(requestHashes) == 0 {
 		return nil
 	}
 	return d.db.Where("request_hash IN ?", requestHashes).Delete(&model.Request{}).Error
-}
-
-// SpmlSettlementFinalization identifies an SPML settlement and its unpaid rows.
-type SpmlSettlementFinalization struct {
-	PendingID uint64
-	Remainder []string
-}
-
-// ResolveSpmlSettlement atomically resolves a pending settlement, optionally
-// deleting and accruing its paid rows, and releases its unpaid rows.
-func (d *DB) ResolveSpmlSettlement(finalization SpmlSettlementFinalization, status string, paid []string, payout *SpmlPayoutOptions) error {
-	return d.db.Transaction(func(tx *gorm.DB) error {
-		return finalizeSpmlSettlement(tx, finalization, status, func() error {
-			if len(paid) == 0 {
-				return nil
-			}
-			return deleteSettledTx(tx, paid, payout)
-		})
-	})
-}
-
-func finalizeSpmlSettlement(tx *gorm.DB, finalization SpmlSettlementFinalization, status string, settle func() error) error {
-	// Lock and claim the pending row first so the broker and reconciliation
-	// cannot both finalize it. A failure below rolls the status back as well.
-	result := tx.Model(&model.PendingSettlement{}).
-		Where("id = ? AND status = ?", finalization.PendingID, "pending").
-		Updates(map[string]interface{}{"status": status, "resolved_at": time.Now()})
-	if result.Error != nil || result.RowsAffected == 0 {
-		return result.Error
-	}
-	if err := settle(); err != nil {
-		return err
-	}
-	return (&DB{db: tx}).MarkRequestsSettling(finalization.Remainder, false)
 }
 
 // GetReconciliationCursor returns the current reconciliation cursor
