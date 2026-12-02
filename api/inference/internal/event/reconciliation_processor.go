@@ -39,6 +39,7 @@ type ReconciliationProcessor struct {
 	contract *providercontract.ProviderContract
 	logger   log.Logger
 
+	receiptOnly        bool
 	interval           time.Duration
 	confirmationBlocks uint64 // blocks to wait for finality
 	expiryBlocks       uint64 // blocks after which a pending settlement is expired
@@ -52,14 +53,15 @@ func NewReconciliationProcessor(
 	interval time.Duration,
 	logger log.Logger,
 ) *ReconciliationProcessor {
-	if interval <= 0 {
+	receiptOnly := interval <= 0
+	if receiptOnly {
 		interval = 60 * time.Second
 	}
 	return &ReconciliationProcessor{
-		db:                 db,
-		contract:           contract,
-		logger:             logger,
-		interval:           interval,
+		db:       db,
+		contract: contract,
+		logger:   logger,
+		interval: interval, receiptOnly: receiptOnly,
 		confirmationBlocks: DefaultConfirmationBlocks,
 		expiryBlocks:       DefaultExpiryBlocks,
 	}
@@ -81,13 +83,6 @@ func (r *ReconciliationProcessor) Start(ctx context.Context) error {
 }
 
 func (r *ReconciliationProcessor) reconcile(ctx context.Context) {
-	// 1. Get cursor
-	cursor, err := r.db.GetReconciliationCursor()
-	if err != nil {
-		r.logger.Errorf("Reconciliation: failed to get cursor: %v", err)
-		return
-	}
-
 	// 2. Get current block
 	currentBlock, err := r.contract.Contract.Client.Client.BlockNumber(ctx)
 	if err != nil {
@@ -100,6 +95,17 @@ func (r *ReconciliationProcessor) reconcile(ctx context.Context) {
 		return
 	}
 	safeBlock := currentBlock - r.confirmationBlocks
+	r.recoverBroadcasts(ctx, safeBlock)
+	if r.receiptOnly {
+		return
+	}
+	// 1. Get cursor
+	cursor, err := r.db.GetReconciliationCursor()
+	if err != nil {
+		r.logger.Errorf("Reconciliation: failed to get cursor: %v", err)
+		return
+	}
+
 	if safeBlock <= cursor.LastBlockNumber {
 		return // Nothing new to process
 	}

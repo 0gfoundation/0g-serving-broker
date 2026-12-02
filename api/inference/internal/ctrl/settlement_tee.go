@@ -9,6 +9,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/accounts/abi/bind"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 
 	"github.com/0glabs/0g-serving-broker/common/errors"
@@ -561,7 +562,12 @@ func (c *Ctrl) filterByGasProfitability(batch *SettlementBatch) bool {
 }
 
 // recordSignedBatch runs after signing but before sending the transaction.
-func (c *Ctrl) recordSignedBatch(ctx context.Context, items []contract.TEESettlementData, outcomes map[common.Address]*SettlementOutcome, hash common.Hash) error {
+func (c *Ctrl) recordSignedBatch(ctx context.Context, items []contract.TEESettlementData, outcomes map[common.Address]*SettlementOutcome, signed *types.Transaction) error {
+	raw, err := signed.MarshalBinary()
+	if err != nil {
+		return err
+	}
+	hash := signed.Hash()
 	block, err := c.contract.Contract.Client.Client.BlockNumber(ctx)
 	if err != nil {
 		return err
@@ -581,7 +587,7 @@ func (c *Ctrl) recordSignedBatch(ctx context.Context, items []contract.TEESettle
 			RequestHashes: string(hashes), Status: "pending", SubmittedBlock: block, TxHash: hash.Hex(),
 		})
 	}
-	return c.db.ReserveSettlementBatch(records)
+	return c.db.ReserveSettlementBatch(records, model.SettlementBroadcast{TxHash: hash.Hex(), Signed: raw, SubmittedBlock: block})
 }
 
 // processOutcomes handles the final outcome processing
@@ -753,7 +759,7 @@ func (c *Ctrl) deleteRequests(requests []*model.Request) error {
 
 // executeBatchesResult holds the results of executing settlement batches
 type executeBatchesResult struct {
-	Results  map[common.Address]*providercontract.SettlementResult
+	Results map[common.Address]*providercontract.SettlementResult
 }
 
 func (c *Ctrl) executeBatches(ctx context.Context, settlements []contract.TEESettlementData, outcomes map[common.Address]*SettlementOutcome) (*executeBatchesResult, error) {
@@ -771,8 +777,8 @@ func (c *Ctrl) executeBatches(ctx context.Context, settlements []contract.TEESet
 		batch := settlements[i:end]
 		c.logger.Infof("Executing settlement batch %d-%d", i+1, end)
 
-		_, batchResults, err := c.contract.SettleFeesWithTEE(ctx, batch, func(submitCtx context.Context, hash common.Hash) error {
-			return c.recordSignedBatch(submitCtx, batch, outcomes, hash)
+		_, batchResults, err := c.contract.SettleFeesWithTEE(ctx, batch, func(submitCtx context.Context, signed *types.Transaction) error {
+			return c.recordSignedBatch(submitCtx, batch, outcomes, signed)
 		})
 		if err != nil {
 			// Mark all users in this and remaining batches as failed

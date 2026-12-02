@@ -481,6 +481,7 @@ func (d *DB) Migrate() error {
 				return tx.AutoMigrate(&AsyncJob{})
 			},
 		},
+		{ID: "journal-signed-settlement-broadcasts", Migrate: func(tx *gorm.DB) error { return tx.AutoMigrate(&model.SettlementBroadcast{}) }},
 	})
 
 	return errors.Wrap(m.Migrate(), "migrate database")

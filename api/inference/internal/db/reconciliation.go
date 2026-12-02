@@ -12,8 +12,11 @@ import (
 
 // ReserveSettlementBatch commits all the request reservations and their signed
 // transaction hash together. Nothing in the batch may be broadcast on error.
-func (d *DB) ReserveSettlementBatch(records []model.PendingSettlement) error {
+func (d *DB) ReserveSettlementBatch(records []model.PendingSettlement, broadcast model.SettlementBroadcast) error {
 	return d.db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Create(&broadcast).Error; err != nil {
+			return err
+		}
 		for i := range records {
 			ps := &records[i]
 			var hashes []string
@@ -70,6 +73,7 @@ func (d *DB) FindPendingSettlementByTxHash(txHash string, userAddress string) (*
 func (d *DB) FindStalePendingSettlements(beforeBlock uint64) ([]model.PendingSettlement, error) {
 	var results []model.PendingSettlement
 	err := d.db.Where("status = ? AND submitted_block <= ?", "pending", beforeBlock).
+		Where("NOT EXISTS (SELECT 1 FROM settlement_broadcast b WHERE b.tx_hash = pending_settlement.tx_hash)").
 		Find(&results).Error
 	if err != nil {
 		return nil, fmt.Errorf("find stale pending settlements before block %d: %w", beforeBlock, err)
@@ -181,4 +185,18 @@ func (d *DB) GetRequestsByHashes(requestHashes []string) ([]model.Request, error
 		return nil, fmt.Errorf("get requests by hashes: %w", err)
 	}
 	return requests, nil
+}
+
+func (d *DB) StaleBroadcasts(before uint64) ([]model.SettlementBroadcast, error) {
+	var result []model.SettlementBroadcast
+	err := d.db.Where("submitted_block <= ?", before).Find(&result).Error
+	return result, err
+}
+func (d *DB) PendingForBroadcast(hash string) ([]model.PendingSettlement, error) {
+	var rows []model.PendingSettlement
+	err := d.db.Where("status = 'pending' AND tx_hash = ?", hash).Find(&rows).Error
+	return rows, err
+}
+func (d *DB) DeleteFinishedBroadcast(hash string) error {
+	return d.db.Where("tx_hash = ? AND NOT EXISTS (SELECT 1 FROM pending_settlement p WHERE p.tx_hash = ? AND p.status = 'pending')", hash, hash).Delete(&model.SettlementBroadcast{}).Error
 }

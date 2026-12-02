@@ -151,11 +151,15 @@ func (c *Contract) CreateTransactOpts() (*bind.TransactOpts, error) {
 }
 
 func (c *Contract) CreateTransactOptsWithValue(value *big.Int) (*bind.TransactOpts, error) {
+	return c.CreateTransactOptsContext(context.Background(), value)
+}
+
+func (c *Contract) CreateTransactOptsContext(ctx context.Context, value *big.Int) (*bind.TransactOpts, error) {
 	wallets, err := c.Client.Network.Wallets()
 	if err != nil {
 		return nil, err
 	}
-	opt, err := c.Client.TransactionOpts(wallets.Default(), c.address, value, nil)
+	opt, err := c.Client.TransactionOptsContext(ctx, wallets.Default(), c.address, value, nil)
 	if err != nil {
 		return nil, err
 	}

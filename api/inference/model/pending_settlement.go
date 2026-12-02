@@ -23,3 +23,10 @@ type ReconciliationCursor struct {
 	LastBlockNumber uint64     `gorm:"type:bigint unsigned;not null;default:0" json:"lastBlockNumber"`
 	UpdatedAt       *time.Time `json:"updatedAt,omitempty"`
 }
+
+// SettlementBroadcast retains the exact signed bytes for crash-safe retransmission.
+type SettlementBroadcast struct {
+	TxHash         string `gorm:"type:varchar(66);primaryKey"`
+	Signed         []byte `gorm:"type:mediumblob;not null"`
+	SubmittedBlock uint64 `gorm:"not null;index"`
+}
