@@ -561,13 +561,13 @@ func (c *Ctrl) executeAndProcessResults(ctx context.Context, batch *SettlementBa
 // closes its pending_settlement row with status (nothing was settled, so
 // there is nothing for processOutcomes to delete or confirm).
 func (c *Ctrl) releasePending(outcome *SettlementOutcome, status string) {
-	if err := c.db.MarkRequestsSettling(c.getRequestHashes(outcome.SettledRequests), false); err != nil {
-		c.logger.Warnf("Failed to clear settling flag for user %s: %v", outcome.User.Hex(), err)
-	}
+	hashes := c.getRequestHashes(outcome.SettledRequests)
 	if outcome.PendingID != 0 {
-		if err := c.db.UpdatePendingSettlementStatus(outcome.PendingID, status); err != nil {
-			c.logger.Warnf("Failed to mark pending settlement %d %s: %v", outcome.PendingID, status, err)
+		if err := c.db.ResolveSpmlSettlement(db.SpmlSettlementFinalization{PendingID: outcome.PendingID, Remainder: hashes}, status, nil, nil); err != nil {
+			c.logger.Warnf("Failed to resolve pending settlement %d as %s: %v", outcome.PendingID, status, err)
 		}
+	} else if err := c.db.MarkRequestsSettling(hashes, false); err != nil {
+		c.logger.Warnf("Failed to clear settling flag for user %s: %v", outcome.User.Hex(), err)
 	}
 	outcome.AdjustedRequest = nil
 	outcome.SettledRequests = nil
@@ -667,29 +667,13 @@ func (c *Ctrl) processOutcomes(outcomes []*SettlementOutcome) {
 				c.logger.Infof("User %s: deleted %d settled requests",
 					outcome.User.Hex(), len(outcome.SettledRequests))
 			}
-			if err := c.deleteRequests(outcome.SettledRequests, true); err != nil {
+			if err := c.deleteRequests(outcome.SettledRequests, outcome); err != nil {
 				c.logger.Errorf("User %s: failed to delete %d settled requests: %v",
 					outcome.User.Hex(), len(outcome.SettledRequests), err)
 				continue
 			}
 			c.logger.Infof("User %s: deleted %d settled requests",
 				outcome.User.Hex(), len(outcome.SettledRequests))
-			// Done with this tx: a still-"pending" row would make the event
-			// process reconcile (and for a PARTIAL, accrue) it a second time.
-			// Dying before this line leaves the row pending for Layer 2 —
-			// that is the recovery path, by design. Confirmed ONLY here, after
-			// the delete: a confirmed row with rows still settling is lost.
-			if outcome.PendingID != 0 {
-				if err := c.db.UpdatePendingSettlementStatus(outcome.PendingID, "confirmed"); err != nil {
-					c.logger.Warnf("User %s: failed to confirm pending settlement %d: %v", outcome.User.Hex(), outcome.PendingID, err)
-				}
-			}
-			if len(outcome.Remainder) > 0 {
-				if err := c.db.MarkRequestsSettling(c.getRequestHashes(outcome.Remainder), false); err != nil {
-					c.logger.Warnf("Failed to release unsettled remainder for user %s: %v", outcome.User.Hex(), err)
-				}
-			}
-
 		case SettlementNoSigner:
 			// Permanent failure - delete all requests for this user
 			userReqs, err := c.getUserRequestsForAddress(outcome.User.Hex())
@@ -847,8 +831,15 @@ func (c *Ctrl) deleteRequests(tx *db.DB, requests []*model.Request) error {
 		return nil
 	}
 	var payout *db.SpmlPayoutOptions
-	if settled {
+	var finalization *db.SpmlSettlementFinalization
+	if outcome != nil && c.Service.IsSPML() {
 		payout = c.spmlPayoutOptions()
+		if outcome.PendingID != 0 {
+			finalization = &db.SpmlSettlementFinalization{
+				PendingID: outcome.PendingID,
+				Remainder: c.getRequestHashes(outcome.Remainder),
+			}
+		}
 	}
 
 	// Atomically accumulate stats and delete requests in a single transaction
@@ -903,7 +894,7 @@ func (c *Ctrl) executeBatches(ctx context.Context, settlements []contract.TEESet
 			// A tx hash with a non-revert error is a receipt timeout: this
 			// batch's fate is unknown and is left to Layer 2 (Unresolved).
 			// A reverted receipt or a send failure is final.
-			inFlight := txHash != (common.Hash{}) && !errors.Is(err, providercontract.ErrTxReverted)
+			inFlight := c.Service.IsSPML() && txHash != (common.Hash{}) && !errors.Is(err, providercontract.ErrTxReverted)
 			for j := i; j < len(settlements); j++ {
 				result.Results[settlements[j].User] = &providercontract.SettlementResult{
 					User:            settlements[j].User,

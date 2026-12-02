@@ -44,6 +44,9 @@ func setupReconcileDB(t *testing.T) *db.DB {
 	if err := d.Migrate(); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
+	if err := d.MigrateSPML(); err != nil {
+		t.Fatalf("migrate SPML: %v", err)
+	}
 	return d
 }
 
@@ -68,7 +71,7 @@ func node0Cumulative(t *testing.T, d *db.DB) string {
 func TestPartialSettlementAccruesOnce(t *testing.T) {
 	d := setupReconcileDB(t)
 	opt := &db.SpmlPayoutOptions{CutBps: 1000}
-	r := &ReconciliationProcessor{db: d, logger: nopLogger{}, spmlPayout: opt}
+	r := &ReconciliationProcessor{db: d, logger: nopLogger{}, spml: true, spmlPayout: opt}
 	user := common.HexToAddress("0x1234").Hex()
 	tx1, tx2 := common.HexToHash("0x01"), common.HexToHash("0x02")
 	now := time.Now()

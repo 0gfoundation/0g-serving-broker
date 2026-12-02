@@ -221,7 +221,7 @@ func (c *Ctrl) handleChatbotResponse(ctx *gin.Context, resp *http.Response, acco
 	// "data: {...}") — the client got 200 and zero bytes while the raw body was
 	// still read and BILLED. Fall back to the non-stream path so the user gets
 	// what they paid for; it is not SSE, but it is the answer.
-	if isStream && !isEventStream(resp.Header.Get("Content-Type")) {
+	if isStream && spmlJSONFallback(c.Service.IsSPML(), resp.Header.Get("Content-Type")) {
 		c.logger.Warnf("request %s asked for stream but upstream replied Content-Type %q; forwarding non-streamed",
 			reqModel.RequestHash, resp.Header.Get("Content-Type"))
 		isStream = false
@@ -234,17 +234,14 @@ func (c *Ctrl) handleChatbotResponse(ctx *gin.Context, resp *http.Response, acco
 	}
 }
 
-// isEventStream reports whether a Content-Type names SSE. Media types are
-// case-insensitive (RFC 2045 §5.1) and may carry parameters, so a plain prefix
-// match would send a `Text/Event-Stream` body down the JSON path.
-func isEventStream(contentType string) bool {
-	mt, _, err := mime.ParseMediaType(contentType)
-	// A malformed parameter list ("text/event-stream; charset") still names
-	// the type; the old prefix match accepted it, so keep doing so.
-	if err != nil && err != mime.ErrInvalidMediaParameter { // returned unwrapped by ParseMediaType
+// spmlJSONFallback preserves the existing stream behavior for other providers
+// and for upstream responses that do not explicitly advertise JSON.
+func spmlJSONFallback(spml bool, contentType string) bool {
+	if !spml {
 		return false
 	}
-	return mt == "text/event-stream"
+	mt, _, err := mime.ParseMediaType(contentType)
+	return err == nil && mt == "application/json"
 }
 
 // responseIDRewrite is the id the client-facing chat body gets in place of the

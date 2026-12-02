@@ -49,6 +49,7 @@ type ReconciliationProcessor struct {
 	// that deletes the rows. This path runs when the broker died between the
 	// receipt and its own accrual, so without it those fees were lost.
 	spmlPayout *db.SpmlPayoutOptions
+	spml       bool
 }
 
 // NewReconciliationProcessor creates a processor that periodically scans on-chain settlement

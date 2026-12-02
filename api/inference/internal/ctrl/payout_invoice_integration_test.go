@@ -35,6 +35,9 @@ func TestInvoiceFailureKeepsStateAndRetryResendsSameInvoice(t *testing.T) {
 	if err := c.db.Migrate(); err != nil {
 		t.Fatal(err)
 	}
+	if err := c.db.MigrateSPML(); err != nil {
+		t.Fatal(err)
+	}
 	priv, err := crypto.GenerateKey()
 	if err != nil {
 		t.Fatal(err)
@@ -168,6 +171,9 @@ func TestInvoiceAnswerDoesNotOverwriteConcurrentAccrual(t *testing.T) {
 	if err := c.db.Migrate(); err != nil {
 		t.Fatal(err)
 	}
+	if err := c.db.MigrateSPML(); err != nil {
+		t.Fatal(err)
+	}
 	priv, err := crypto.GenerateKey()
 	if err != nil {
 		t.Fatal(err)
@@ -276,6 +282,9 @@ func TestInvoiceAnswerDoesNotOverwriteConcurrentAccrual(t *testing.T) {
 func TestInvoiceUnaccruesCutOfRefusedHash(t *testing.T) {
 	c := setupReconcileCtrl(t)
 	if err := c.db.Migrate(); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.db.MigrateSPML(); err != nil {
 		t.Fatal(err)
 	}
 	priv, err := crypto.GenerateKey()
