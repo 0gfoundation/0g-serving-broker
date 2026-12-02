@@ -101,7 +101,7 @@ func TestSpmlFinalizationRollsBackWhenRemainderCannotBeReleased(t *testing.T) {
 	if err := d.CreatePendingSettlement(pending); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.db.Exec("CREATE TRIGGER fail_release BEFORE UPDATE ON request FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'cannot release'").Error; err != nil {
+	if err := d.db.Exec("ALTER TABLE request ADD CONSTRAINT fail_release CHECK (request_hash <> 'unpaid' OR settling = 1)").Error; err != nil {
 		t.Fatal(err)
 	}
 	finalization := SpmlSettlementFinalization{PendingID: pending.ID, Remainder: []string{"unpaid"}}
@@ -118,7 +118,7 @@ func TestSpmlFinalizationRollsBackWhenRemainderCannotBeReleased(t *testing.T) {
 	if got, err := d.ListSpmlPayouts(); err != nil || len(got) != 0 {
 		t.Fatalf("payout accrued despite failure: %v, %v", got, err)
 	}
-	if err := d.db.Exec("DROP TRIGGER fail_release").Error; err != nil {
+	if err := d.db.Exec("ALTER TABLE request DROP CHECK fail_release").Error; err != nil {
 		t.Fatal(err)
 	}
 	if err := d.ResolveSpmlSettlement(finalization, "confirmed", []string{"paid"}, opt); err != nil {
