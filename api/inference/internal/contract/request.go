@@ -89,8 +89,8 @@ func (c *ProviderContract) SettleFeesWithTEE(ctx context.Context, settlements []
 			tx.Hash().Hex(), receipt.BlockNumber.Uint64())
 	}
 
-	if receipt.Status != types.ReceiptStatusSuccessful {
-		return tx.Hash(), nil, fmt.Errorf("settlement transaction reverted: %s", tx.Hash())
+	if err := receiptError(receipt); err != nil {
+		return tx.Hash(), nil, err
 	}
 	// Parse TEESettlementResult events from logs to determine per-user results
 	var results []SettlementResult

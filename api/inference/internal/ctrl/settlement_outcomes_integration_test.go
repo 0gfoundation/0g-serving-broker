@@ -4,7 +4,7 @@ package ctrl
 
 import (
 	"encoding/json"
-	"errors"
+
 	"math/big"
 	"testing"
 
@@ -32,7 +32,7 @@ func TestApplyExecutionResults_PendingRowPerOutcome(t *testing.T) {
 
 	// seed creates settling requests + a pending row for user, returning the
 	// outcome executeAndProcessResults would hold right after sending.
-	seed := func(user string, batchIdx int, fees ...string) (*SettlementOutcome, pendingSettlementRecord) {
+	seed := func(user string, fees ...string) (*SettlementOutcome, *model.PendingSettlement) {
 		t.Helper()
 		var reqs []*model.Request
 		var hashes []string
@@ -58,8 +58,8 @@ func TestApplyExecutionResults_PendingRowPerOutcome(t *testing.T) {
 			t.Fatal(err)
 		}
 		adj := &contract.TEESettlementData{User: common.HexToAddress(user), TotalFee: total}
-		return &SettlementOutcome{User: common.HexToAddress(user), Status: SettlementSuccess, AdjustedRequest: adj, SettledRequests: reqs, PendingID: ps.ID},
-			pendingSettlementRecord{ID: ps.ID, BatchIndex: batchIdx}
+		return &SettlementOutcome{User: common.HexToAddress(user), Status: SettlementSuccess, AdjustedRequest: adj, SettledRequests: reqs, pendingID: ps.ID},
+			ps
 	}
 	rowStatus := func(id uint64) string {
 		t.Helper()
@@ -91,35 +91,33 @@ func TestApplyExecutionResults_PendingRowPerOutcome(t *testing.T) {
 		return &providercontract.SettlementResult{User: o.User, Status: uint8(SettlementPartial), UnsettledAmount: big.NewInt(unsettled)}
 	}
 
-	okUser, okRec := seed("0x0000000000000000000000000000000000000001", 0, "10", "20")
-	fitUser, fitRec := seed("0x0000000000000000000000000000000000000002", 0, "10", "20")
-	noneUser, noneRec := seed("0x0000000000000000000000000000000000000003", 0, "10", "20")
-	chainFail, chainFailRec := seed("0x0000000000000000000000000000000000000004", 0, "10")
-	timeoutUser, timeoutRec := seed("0x0000000000000000000000000000000000000005", 1, "10", "20")
-	unsentUser, unsentRec := seed("0x0000000000000000000000000000000000000006", 2, "10")
+	okUser, okRec := seed("0x0000000000000000000000000000000000000001", "10", "20")
+	fitUser, fitRec := seed("0x0000000000000000000000000000000000000002", "10", "20")
+	noneUser, noneRec := seed("0x0000000000000000000000000000000000000003", "10", "20")
+	chainFail, chainFailRec := seed("0x0000000000000000000000000000000000000004", "10")
+	timeoutUser, timeoutRec := seed("0x0000000000000000000000000000000000000005", "10", "20")
 	keep := map[*SettlementOutcome][]*model.Request{}
-	for _, o := range []*SettlementOutcome{okUser, fitUser, noneUser, chainFail, timeoutUser, unsentUser} {
+	for _, o := range []*SettlementOutcome{okUser, fitUser, noneUser, chainFail, timeoutUser} {
 		keep[o] = o.SettledRequests
 	}
 
-	batch := &SettlementBatch{Outcomes: []*SettlementOutcome{okUser, fitUser, noneUser, chainFail, timeoutUser, unsentUser}}
+	batch := &SettlementBatch{Outcomes: []*SettlementOutcome{okUser, fitUser, noneUser, chainFail, timeoutUser}}
 	// Batch 0 mined (receipt parsed), batch 1 timed out waiting for its
 	// receipt, batch 2 was never sent.
 	exec := &executeBatchesResult{
-		TxHashes: []common.Hash{{1}, {2}},
+
 		Results: map[common.Address]*providercontract.SettlementResult{
 			fitUser.User:     partial(fitUser, 20), // 10 fits, 20 does not
 			noneUser.User:    partial(noneUser, 30),
 			chainFail.User:   {User: chainFail.User, Status: uint8(SettlementInvalidNonce)},
 			timeoutUser.User: partial(timeoutUser, 30),
-			unsentUser.User:  partial(unsentUser, 10),
 		},
-		Unresolved: map[common.Address]bool{timeoutUser.User: true},
+		unknown: map[common.Address]bool{timeoutUser.User: true},
 	}
-	c.applyExecutionResults(batch, []pendingSettlementRecord{okRec, fitRec, noneRec, chainFailRec, timeoutRec, unsentRec}, exec, errors.New("settlement batch 2-3 failed: wait for receipt"))
+	c.applyExecutionResults(batch, exec)
 	c.processOutcomes(batch.Outcomes)
 
-	check := func(name string, o *SettlementOutcome, rec pendingSettlementRecord, wantStatus string, wantRows, wantSettling int) {
+	check := func(name string, o *SettlementOutcome, rec *model.PendingSettlement, wantStatus string, wantRows, wantSettling int) {
 		t.Helper()
 		o.SettledRequests = keep[o]
 		n, s := rows(o)
@@ -132,5 +130,4 @@ func TestApplyExecutionResults_PendingRowPerOutcome(t *testing.T) {
 	check("PARTIAL with nothing fit", noneUser, noneRec, "failed", 2, 0)
 	check("on-chain failure", chainFail, chainFailRec, "failed", 1, 0)
 	check("receipt timeout", timeoutUser, timeoutRec, "pending", 2, 2)
-	check("batch never sent", unsentUser, unsentRec, "expired", 1, 0)
 }

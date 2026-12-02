@@ -77,8 +77,6 @@ type SettlementOutcome struct {
 	AdjustedRequest *contract.TEESettlementData // nil if failed completely
 	SettledRequests []*model.Request            // requests that were actually settled
 	UnsettledAmount *big.Int                    // amount that couldn't be settled (for partial)
-	PendingID       uint64                      // pending_settlement row for this user's tx (0 = none)
-	Remainder       []*model.Request            // PARTIAL: rows the chain did not pay for; released after the settled ones are deleted
 }
 
 // SettlementBatch represents a complete settlement operation
@@ -170,9 +168,7 @@ func (c *Ctrl) SettleFeesWithTEE(ctx context.Context) error {
 		c.logger.Errorf("Settlement skipped this round: %s", why)
 		return nil
 	}
-	// Once per round, on every exit path below (empty round, error, success): for spml
-	// this is the invoice retry, and it must not depend on the round having settled
-	// anything or on the round having succeeded.
+
 	defer c.providerHooks().afterSettlement(ctx)
 
 	// Clear expired skipUntil flags for both requests and users
@@ -239,8 +235,7 @@ func (c *Ctrl) SettleFeesWithTEE(ctx context.Context) error {
 			// Don't return immediately — always process outcomes for completed batches
 		}
 
-		// Process outcomes (delete/skip requests) — runs even if execution had partial errors.
-		// For SPML the delete also accrues the payout, in one transaction (db.deleteSettledTx).
+		// Process outcomes (delete/skip requests) — runs even if execution had partial errors
 		c.processOutcomes(batch.Outcomes)
 
 		// Sync user balances from contract AFTER settlement execution.
@@ -490,23 +485,14 @@ func (c *Ctrl) executeAndProcessResults(ctx context.Context, batch *SettlementBa
 	}
 	execResult, execErr := c.executeBatches(ctx, batch.ExecutableItems, outcomes)
 
+	c.applyExecutionResults(batch, execResult)
+	return execErr
+}
+
+func (c *Ctrl) applyExecutionResults(batch *SettlementBatch, execResult *executeBatchesResult) {
 	for _, outcome := range batch.Outcomes {
 		if outcome.AdjustedRequest == nil {
 			continue // Already marked as failed
-		}
-		if outcome.PendingID != 0 && unsent[outcome.PendingID] {
-			c.logger.Warnf("User %s: settlement never submitted, releasing for the next round", outcome.User.Hex())
-			c.releasePending(outcome, "expired")
-			continue
-		}
-		if execResult.Unresolved[outcome.User] {
-			// The tx is out and its receipt did not come back: leave the row
-			// pending and the requests settling. Layer 2 settles it from the
-			// on-chain event, or expiry releases it.
-			outcome.AdjustedRequest = nil
-			outcome.SettledRequests = nil
-			outcome.PendingID = 0
-			continue
 		}
 
 		result, hasResult := execResult.Results[outcome.User]
@@ -514,11 +500,22 @@ func (c *Ctrl) executeAndProcessResults(ctx context.Context, batch *SettlementBa
 			continue // No failure event — settlement fully succeeded
 		}
 
+		// An SPML receipt proving that nothing was debited can release the
+		// reservation immediately. Unknown broadcasts stay journaled for recovery.
+		if c.Service.IsSPML() && !execResult.unknown[outcome.User] && outcome.pendingID != 0 && (result.Status > 1 || (result.Status == 1 && result.UnsettledAmount.Cmp(outcome.AdjustedRequest.TotalFee) == 0)) {
+			hashes := c.getRequestHashes(outcome.SettledRequests)
+			if err := c.db.ResolvePendingSettlement(outcome.pendingID, "failed", func(tx *db.DB) error { return tx.MarkRequestsSettling(hashes, false) }); err != nil {
+				c.logger.Errorf("release SPML settlement: %v", err)
+			}
+			outcome.Status = SettlementPartial
+			outcome.AdjustedRequest = nil
+			outcome.SettledRequests = nil
+			continue
+		}
 		switch result.Status {
 		case uint8(SettlementPartial):
 			// PARTIAL: some funds were deducted on-chain
 			settledAmount := new(big.Int).Sub(outcome.AdjustedRequest.TotalFee, result.UnsettledAmount)
-			var settledReqs []*model.Request
 			if settledAmount.Cmp(big.NewInt(0)) > 0 && len(outcome.SettledRequests) > 0 {
 				payment, err := model.AllocateSettlement(outcome.SettledRequests, settledAmount)
 				if err != nil {
@@ -536,42 +533,14 @@ func (c *Ctrl) executeAndProcessResults(ctx context.Context, batch *SettlementBa
 				outcome.SettledRequests = nil
 				outcome.Status = SettlementPartial
 			}
-			outcome.Status = SettlementPartial
-			outcome.UnsettledAmount = result.UnsettledAmount
-			if len(settledReqs) == 0 {
-				c.releasePending(outcome, "failed")
-				continue
-			}
-			// The remainder was not paid for. It is released by
-			// processOutcomes AFTER the settled rows are deleted: released
-			// earlier, a failed delete would leave the settled rows behind
-			// while the remainder re-settles under a new tx, and Layer 2
-			// (seeing rows gone) would then release the charged ones too.
-			outcome.Remainder = diffRequests(outcome.SettledRequests, settledReqs)
-			outcome.SettledRequests = settledReqs
 		default:
-			// Complete failure, known from the receipt: nothing to wait for.
+			// Complete failure
 			outcome.Status = SettlementStatus(result.Status)
-			c.releasePending(outcome, "failed")
+			outcome.AdjustedRequest = nil
+			outcome.SettledRequests = nil
 		}
 	}
-}
 
-// releasePending puts an outcome's requests back for the next round and
-// closes its pending_settlement row with status (nothing was settled, so
-// there is nothing for processOutcomes to delete or confirm).
-func (c *Ctrl) releasePending(outcome *SettlementOutcome, status string) {
-	hashes := c.getRequestHashes(outcome.SettledRequests)
-	if outcome.PendingID != 0 {
-		if err := c.db.ResolveSpmlSettlement(db.SpmlSettlementFinalization{PendingID: outcome.PendingID, Remainder: hashes}, status, nil, nil); err != nil {
-			c.logger.Warnf("Failed to resolve pending settlement %d as %s: %v", outcome.PendingID, status, err)
-		}
-	} else if err := c.db.MarkRequestsSettling(hashes, false); err != nil {
-		c.logger.Warnf("Failed to clear settling flag for user %s: %v", outcome.User.Hex(), err)
-	}
-	outcome.AdjustedRequest = nil
-	outcome.SettledRequests = nil
-	outcome.PendingID = 0
 }
 
 // filterByGasProfitability removes users whose accumulated fee is below
@@ -667,20 +636,14 @@ func (c *Ctrl) processOutcomes(outcomes []*SettlementOutcome) {
 				c.logger.Infof("User %s: deleted %d settled requests",
 					outcome.User.Hex(), len(outcome.SettledRequests))
 			}
-			if err := c.deleteRequests(outcome.SettledRequests, outcome); err != nil {
-				c.logger.Errorf("User %s: failed to delete %d settled requests: %v",
-					outcome.User.Hex(), len(outcome.SettledRequests), err)
-				continue
-			}
-			c.logger.Infof("User %s: deleted %d settled requests",
-				outcome.User.Hex(), len(outcome.SettledRequests))
+
 		case SettlementNoSigner:
 			// Permanent failure - delete all requests for this user
 			userReqs, err := c.getUserRequestsForAddress(outcome.User.Hex())
 			if err != nil {
 				c.logger.Infof("Error getting requests for permanent failure user %s: %v", outcome.User.Hex(), err)
 			} else if userReqs != nil {
-				if err := c.deleteRequests(c.db, userReqs.Requests); err != nil {
+				if err := c.deleteRequests(c.db, userReqs.Requests, nil); err != nil {
 					c.logger.Errorf("User %s: failed to delete requests for permanent failure: %v",
 						outcome.User.Hex(), err)
 				} else {
@@ -694,21 +657,6 @@ func (c *Ctrl) processOutcomes(outcomes []*SettlementOutcome) {
 			c.logger.Infof("User %s: temporary failure %s", outcome.User.Hex(), outcome.Status.String())
 		}
 	}
-}
-
-// diffRequests returns the requests in all that are not in sub (by hash).
-func diffRequests(all, sub []*model.Request) []*model.Request {
-	in := make(map[string]bool, len(sub))
-	for _, r := range sub {
-		in[r.RequestHash] = true
-	}
-	var out []*model.Request
-	for _, r := range all {
-		if !in[r.RequestHash] {
-			out = append(out, r)
-		}
-	}
-	return out
 }
 
 // Helper functions (simplified and consolidated)
@@ -816,30 +764,19 @@ func (c *Ctrl) getRequestHashes(requests []*model.Request) []string {
 
 func (c *Ctrl) finalizePaidRequests(outcome *SettlementOutcome) error {
 	if outcome.pendingID == 0 {
-		return c.deleteRequests(c.db, outcome.SettledRequests)
+		return c.deleteRequests(c.db, outcome.SettledRequests, c.spmlPayoutOptions())
 	}
 	return c.db.ResolvePendingSettlement(outcome.pendingID, "confirmed", func(tx *db.DB) error {
-		if err := c.deleteRequests(tx, outcome.SettledRequests); err != nil {
+		if err := c.deleteRequests(tx, outcome.SettledRequests, c.spmlPayoutOptions()); err != nil {
 			return err
 		}
 		return tx.ReleaseSettlementRemainder(outcome.payment)
 	})
 }
 
-func (c *Ctrl) deleteRequests(tx *db.DB, requests []*model.Request) error {
+func (c *Ctrl) deleteRequests(tx *db.DB, requests []*model.Request, payout *db.SpmlPayoutOptions) error {
 	if len(requests) == 0 {
 		return nil
-	}
-	var payout *db.SpmlPayoutOptions
-	var finalization *db.SpmlSettlementFinalization
-	if outcome != nil && c.Service.IsSPML() {
-		payout = c.spmlPayoutOptions()
-		if outcome.PendingID != 0 {
-			finalization = &db.SpmlSettlementFinalization{
-				PendingID: outcome.PendingID,
-				Remainder: c.getRequestHashes(outcome.Remainder),
-			}
-		}
 	}
 
 	// Atomically accumulate stats and delete requests in a single transaction
@@ -854,10 +791,9 @@ func (c *Ctrl) deleteRequests(tx *db.DB, requests []*model.Request) error {
 	// skip is safe. If we ever multiplex services in one broker, this needs
 	// to partition `requests` by per-row service type instead — track in #530.
 	if err := tx.AccumulateAndDeleteRequests(requests, db.AccumulateOptions{
-		ServiceType:     c.Service.Type,
+		SpmlPayout: payout, ServiceType: c.Service.Type,
 		RecordPerWallet: c.userUsageStats.Enabled,
 		FallbackModel:   c.Service.ModelType,
-		SpmlPayout:     payout,
 	}); err != nil {
 		c.logger.Errorf("CRITICAL: failed to accumulate stats and delete settled requests: %v", err)
 		return err
@@ -867,13 +803,14 @@ func (c *Ctrl) deleteRequests(tx *db.DB, requests []*model.Request) error {
 
 // executeBatchesResult holds the results of executing settlement batches
 type executeBatchesResult struct {
+	unknown map[common.Address]bool
 	Results map[common.Address]*providercontract.SettlementResult
 }
 
 func (c *Ctrl) executeBatches(ctx context.Context, settlements []contract.TEESettlementData, outcomes map[common.Address]*SettlementOutcome) (*executeBatchesResult, error) {
 	result := &executeBatchesResult{
-		Results:    make(map[common.Address]*providercontract.SettlementResult),
-		Unresolved: make(map[common.Address]bool),
+		Results: make(map[common.Address]*providercontract.SettlementResult),
+		unknown: make(map[common.Address]bool),
 	}
 	var batchErr error
 
@@ -890,19 +827,13 @@ func (c *Ctrl) executeBatches(ctx context.Context, settlements []contract.TEESet
 			return c.recordSignedBatch(submitCtx, batch, outcomes, signed)
 		})
 		if err != nil {
-			// Mark all users in this and remaining batches as unsettled.
-			// A tx hash with a non-revert error is a receipt timeout: this
-			// batch's fate is unknown and is left to Layer 2 (Unresolved).
-			// A reverted receipt or a send failure is final.
-			inFlight := c.Service.IsSPML() && txHash != (common.Hash{}) && !errors.Is(err, providercontract.ErrTxReverted)
+			// Mark all users in this and remaining batches as failed
 			for j := i; j < len(settlements); j++ {
+				result.unknown[settlements[j].User] = !errors.Is(err, providercontract.ErrTxReverted)
 				result.Results[settlements[j].User] = &providercontract.SettlementResult{
 					User:            settlements[j].User,
 					Status:          uint8(SettlementPartial),
 					UnsettledAmount: settlements[j].TotalFee,
-				}
-				if inFlight && j < end {
-					result.Unresolved[settlements[j].User] = true
 				}
 			}
 			batchErr = errors.Wrapf(err, "settlement batch %d-%d failed", i, end-1)

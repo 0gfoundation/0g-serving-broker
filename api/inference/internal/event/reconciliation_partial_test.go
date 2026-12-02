@@ -64,6 +64,44 @@ func node0Cumulative(t *testing.T, d *db.DB) string {
 	return "0"
 }
 
+// The customer owes only the residual after a fractional debit, but node
+// payout uses the original fee exactly once when that request is fully paid.
+func TestSpmlRecoveredFractionalDebit(t *testing.T) {
+	d := setupReconcileDB(t)
+	r := &ReconciliationProcessor{db: d, logger: nopLogger{}, usage: db.AccumulateOptions{SpmlPayout: &db.SpmlPayoutOptions{}}}
+	user := common.HexToAddress("0x1234")
+	for _, h := range []string{"a", "b"} {
+		if err := d.CreateRequest(model.Request{RequestHash: h, Nonce: h, UserAddress: user.Hex(), Fee: "6", Node: "node_0", Verdict: constant.SpmlVerdictPass, Settling: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	resolve := func(hash string, hashes string, total string, status uint8, unsettled int64) {
+		t.Helper()
+		tx := common.HexToHash(hash)
+		if err := d.CreatePendingSettlement(&model.PendingSettlement{TxHash: tx.Hex(), UserAddress: user.Hex(), TotalFee: total, Nonce: hash, RequestHashes: hashes, Status: "pending"}); err != nil {
+			t.Fatal(err)
+		}
+		evt := settlementEvent{User: user, Status: status, UnsettledAmount: big.NewInt(unsettled), TxHash: tx}
+		for range 2 {
+			if err := r.processEvent(evt); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	resolve("0x01", `["a","b"]`, "12", 1, 2)
+	row, err := d.GetRequest("b")
+	if err != nil || row.SettlementRemaining == nil || *row.SettlementRemaining != "2" || row.Fee != "6" || node0Cumulative(t, d) != "6" {
+		t.Fatalf("wrong partial balance/payout: %+v err=%v", row, err)
+	}
+	if err := d.MarkRequestsSettling([]string{"b"}, true); err != nil {
+		t.Fatal(err)
+	}
+	resolve("0x02", `["b"]`, "2", 0, 0)
+	if got := node0Cumulative(t, d); got != "12" {
+		t.Fatalf("cumulative after final debit and replay: %s", got)
+	}
+}
+
 // A PARTIAL settlement accrues exactly once (R1-1). h1 fits the settled
 // amount, h2 does not. Layer 1 deletes+accrues h1 and releases h2; whether
 // it then lives to confirm the row or not, the event process must not fit
@@ -71,7 +109,7 @@ func node0Cumulative(t *testing.T, d *db.DB) string {
 func TestPartialSettlementAccruesOnce(t *testing.T) {
 	d := setupReconcileDB(t)
 	opt := &db.SpmlPayoutOptions{CutBps: 1000}
-	r := &ReconciliationProcessor{db: d, logger: nopLogger{}, spml: true, spmlPayout: opt}
+	r := &ReconciliationProcessor{db: d, logger: nopLogger{}, usage: db.AccumulateOptions{SpmlPayout: opt}}
 	user := common.HexToAddress("0x1234").Hex()
 	tx1, tx2 := common.HexToHash("0x01"), common.HexToHash("0x02")
 	now := time.Now()

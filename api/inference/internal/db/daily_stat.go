@@ -28,6 +28,7 @@ const usageUpsertChunk = 4096
 // FallbackModel would otherwise flip the STT token-skip and corrupt analytics
 // with no compile error.
 type AccumulateOptions struct {
+	SpmlPayout *SpmlPayoutOptions
 	// ServiceType is the broker's configured service type ("chatbot",
 	// "speech-to-text", etc.). For "speech-to-text", input_count/output_count
 	// carry seconds (whisper) rather than tokens, so the token-named columns
@@ -36,12 +37,6 @@ type AccumulateOptions struct {
 	// RecordPerWallet enables the per-wallet, per-model upsert into
 	// user_daily_stat (in the same transaction, before request deletion).
 	RecordPerWallet bool
-	// SpmlPayout, when set, accrues each settled row's fee onto its node's
-	// SPML payout cumulative in the same transaction as the delete. Only for
-	// rows that were settled on-chain — never for a permanent-failure purge.
-	SpmlPayout *SpmlPayoutOptions
-	// SpmlFinalization also resolves the pending row and releases its remainder.
-	SpmlFinalization *SpmlSettlementFinalization
 	// FallbackModel labels per-wallet rows whose request ModelName is empty
 	// (rows predating the model_name column). When it is itself empty, such
 	// rows fall back to the unknownModelLabel sentinel.
@@ -177,7 +172,7 @@ func (d *DB) AccumulateAndDeleteRequests(requests []*model.Request, opts Accumul
 		}
 	}
 
-	persist := func(tx *gorm.DB) error {
+	return d.db.Transaction(func(tx *gorm.DB) error {
 		// Resolve the UTC calendar day once for the whole transaction so the
 		// daily_stat row and every user_daily_stat row land on the same date
 		// even if settlement straddles UTC midnight. Reading it from the DB
@@ -241,7 +236,7 @@ func (d *DB) AccumulateAndDeleteRequests(requests []*model.Request, opts Accumul
 		}
 
 		for chunk := range slices.Chunk(hashes, settlementSQLChunk) {
-			if err := tx.Where("request_hash IN ?", chunk).Delete(&model.Request{}).Error; err != nil {
+			if err := deleteSettledTx(tx, chunk, opts.SpmlPayout); err != nil {
 				return fmt.Errorf("failed to delete requests: %w", err)
 			}
 		}
