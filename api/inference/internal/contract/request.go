@@ -42,7 +42,7 @@ type SettlementResult struct {
 	UnsettledAmount *big.Int
 }
 
-func (c *ProviderContract) SettleFeesWithTEE(ctx context.Context, settlements []contract.TEESettlementData) (common.Hash, []SettlementResult, error) {
+func (c *ProviderContract) SettleFeesWithTEE(ctx context.Context, settlements []contract.TEESettlementData, spml bool) (common.Hash, []SettlementResult, error) {
 	// Execute the actual transaction
 	tx, err := c.Contract.Transact(ctx, nil, "settleFeesWithTEE", settlements)
 	if err != nil {
@@ -70,9 +70,11 @@ func (c *ProviderContract) SettleFeesWithTEE(ctx context.Context, settlements []
 		c.logger.Warnf("Transaction %s was mined despite WaitForReceipt timeout (block %d)",
 			tx.Hash().Hex(), receipt.BlockNumber.Uint64())
 	}
-	if err := receiptError(receipt); err != nil {
-		c.logger.Errorf("[SettleFeesWithTEE] %v", err)
-		return tx.Hash(), nil, err
+	if spml {
+		if err := receiptError(receipt); err != nil {
+			c.logger.Errorf("[SettleFeesWithTEE] %v", err)
+			return tx.Hash(), nil, err
+		}
 	}
 
 	// Parse TEESettlementResult events from logs to determine per-user results

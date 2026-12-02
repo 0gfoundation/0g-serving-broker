@@ -487,8 +487,54 @@ func (c *Ctrl) executeAndProcessResults(ctx context.Context, batch *SettlementBa
 	// Update pending_settlement records with tx hashes
 	c.updatePendingTxHashes(pendingIDs, execResult.TxHashes)
 
-	c.applyExecutionResults(batch, pendingIDs, execResult, execErr)
+	if c.Service.IsSPML() {
+		c.applyExecutionResults(batch, pendingIDs, execResult, execErr)
+	} else {
+		c.applyLegacyExecutionResults(batch, pendingIDs, execResult, execErr)
+	}
 	return execErr
+}
+
+// applyLegacyExecutionResults keeps non-SPML providers on the existing
+// reconciliation state machine; a change to that behavior needs its own rollout.
+func (c *Ctrl) applyLegacyExecutionResults(batch *SettlementBatch, pendingIDs []pendingSettlementRecord, exec *executeBatchesResult, execErr error) {
+	if len(exec.TxHashes) == 0 && execErr != nil {
+		c.logger.Warnf("No transactions submitted, clearing settling state for immediate retry")
+		for _, outcome := range batch.Outcomes {
+			if outcome.AdjustedRequest == nil {
+				continue
+			}
+			if err := c.db.MarkRequestsSettling(c.getRequestHashes(outcome.SettledRequests), false); err != nil {
+				c.logger.Warnf("Failed to clear settling flag for user %s: %v", outcome.User.Hex(), err)
+			}
+		}
+		for _, rec := range pendingIDs {
+			if err := c.db.UpdatePendingSettlementStatus(rec.ID, "expired"); err != nil {
+				c.logger.Warnf("Failed to expire pending settlement %d: %v", rec.ID, err)
+			}
+		}
+	}
+
+	for _, outcome := range batch.Outcomes {
+		if outcome.AdjustedRequest == nil {
+			continue
+		}
+		result, ok := exec.Results[outcome.User]
+		if !ok {
+			continue
+		}
+		outcome.Status = SettlementStatus(result.Status)
+		if outcome.Status == SettlementPartial {
+			settledAmount := new(big.Int).Sub(outcome.AdjustedRequest.TotalFee, result.UnsettledAmount)
+			if settledAmount.Sign() > 0 && len(outcome.SettledRequests) > 0 {
+				outcome.SettledRequests, _ = c.getRequestsWithinBudget(outcome.SettledRequests, settledAmount)
+				outcome.UnsettledAmount = result.UnsettledAmount
+				continue
+			}
+		}
+		outcome.AdjustedRequest = nil
+		outcome.SettledRequests = nil
+	}
 }
 
 // applyExecutionResults folds what the chain said into the outcomes. What
@@ -572,13 +618,13 @@ func (c *Ctrl) applyExecutionResults(batch *SettlementBatch, pendingIDs []pendin
 // closes its pending_settlement row with status (nothing was settled, so
 // there is nothing for processOutcomes to delete or confirm).
 func (c *Ctrl) releasePending(outcome *SettlementOutcome, status string) {
-	if err := c.db.MarkRequestsSettling(c.getRequestHashes(outcome.SettledRequests), false); err != nil {
-		c.logger.Warnf("Failed to clear settling flag for user %s: %v", outcome.User.Hex(), err)
-	}
+	hashes := c.getRequestHashes(outcome.SettledRequests)
 	if outcome.PendingID != 0 {
-		if err := c.db.UpdatePendingSettlementStatus(outcome.PendingID, status); err != nil {
-			c.logger.Warnf("Failed to mark pending settlement %d %s: %v", outcome.PendingID, status, err)
+		if err := c.db.ResolveSpmlSettlement(db.SpmlSettlementFinalization{PendingID: outcome.PendingID, Remainder: hashes}, status, nil, nil); err != nil {
+			c.logger.Warnf("Failed to resolve pending settlement %d as %s: %v", outcome.PendingID, status, err)
 		}
+	} else if err := c.db.MarkRequestsSettling(hashes, false); err != nil {
+		c.logger.Warnf("Failed to clear settling flag for user %s: %v", outcome.User.Hex(), err)
 	}
 	outcome.AdjustedRequest = nil
 	outcome.SettledRequests = nil
@@ -678,7 +724,9 @@ func (c *Ctrl) recordPendingSettlements(ctx context.Context, batch *SettlementBa
 
 		batchIdx := executableUserBatch[outcome.User]
 		records = append(records, pendingSettlementRecord{ID: ps.ID, BatchIndex: batchIdx})
-		outcome.PendingID = ps.ID
+		if c.Service.IsSPML() {
+			outcome.PendingID = ps.ID
+		}
 
 		// Mark requests as settling so they won't be picked up by the next settlement cycle
 		if err := c.db.MarkRequestsSettling(requestHashes, true); err != nil {
@@ -715,36 +763,20 @@ func (c *Ctrl) processOutcomes(outcomes []*SettlementOutcome) {
 			if len(outcome.SettledRequests) == 0 {
 				continue // nothing settled for this user (see applyExecutionResults)
 			}
-			if err := c.deleteRequests(outcome.SettledRequests, true); err != nil {
+			if err := c.deleteRequests(outcome.SettledRequests, outcome); err != nil {
 				c.logger.Errorf("User %s: failed to delete %d settled requests: %v",
 					outcome.User.Hex(), len(outcome.SettledRequests), err)
 				continue
 			}
 			c.logger.Infof("User %s: deleted %d settled requests",
 				outcome.User.Hex(), len(outcome.SettledRequests))
-			// Done with this tx: a still-"pending" row would make the event
-			// process reconcile (and for a PARTIAL, accrue) it a second time.
-			// Dying before this line leaves the row pending for Layer 2 —
-			// that is the recovery path, by design. Confirmed ONLY here, after
-			// the delete: a confirmed row with rows still settling is lost.
-			if outcome.PendingID != 0 {
-				if err := c.db.UpdatePendingSettlementStatus(outcome.PendingID, "confirmed"); err != nil {
-					c.logger.Warnf("User %s: failed to confirm pending settlement %d: %v", outcome.User.Hex(), outcome.PendingID, err)
-				}
-			}
-			if len(outcome.Remainder) > 0 {
-				if err := c.db.MarkRequestsSettling(c.getRequestHashes(outcome.Remainder), false); err != nil {
-					c.logger.Warnf("Failed to release unsettled remainder for user %s: %v", outcome.User.Hex(), err)
-				}
-			}
-
 		case SettlementNoSigner:
 			// Permanent failure - delete all requests for this user
 			userReqs, err := c.getUserRequestsForAddress(outcome.User.Hex())
 			if err != nil {
 				c.logger.Infof("Error getting requests for permanent failure user %s: %v", outcome.User.Hex(), err)
 			} else if userReqs != nil {
-				if err := c.deleteRequests(userReqs.Requests, false); err != nil {
+				if err := c.deleteRequests(userReqs.Requests, nil); err != nil {
 					c.logger.Errorf("User %s: failed to delete requests for permanent failure: %v",
 						outcome.User.Hex(), err)
 				} else {
@@ -878,17 +910,24 @@ func (c *Ctrl) getRequestHashes(requests []*model.Request) []string {
 	return hashes
 }
 
-// deleteRequests removes request rows. settled says the rows were paid for
-// on-chain: for an SPML provider their fees then accrue to the serving nodes'
+// deleteRequests removes request rows. A non-nil outcome means the rows were
+// paid on-chain: for SPML their fees then accrue to the serving nodes'
 // payout cumulatives in the same transaction. A permanent-failure purge is not
 // settled and must not accrue.
-func (c *Ctrl) deleteRequests(requests []*model.Request, settled bool) error {
+func (c *Ctrl) deleteRequests(requests []*model.Request, outcome *SettlementOutcome) error {
 	if len(requests) == 0 {
 		return nil
 	}
 	var payout *db.SpmlPayoutOptions
-	if settled {
+	var finalization *db.SpmlSettlementFinalization
+	if outcome != nil && c.Service.IsSPML() {
 		payout = c.spmlPayoutOptions()
+		if outcome.PendingID != 0 {
+			finalization = &db.SpmlSettlementFinalization{
+				PendingID: outcome.PendingID,
+				Remainder: c.getRequestHashes(outcome.Remainder),
+			}
+		}
 	}
 
 	// Atomically accumulate stats and delete requests in a single transaction
@@ -903,10 +942,11 @@ func (c *Ctrl) deleteRequests(requests []*model.Request, settled bool) error {
 	// skip is safe. If we ever multiplex services in one broker, this needs
 	// to partition `requests` by per-row service type instead — track in #530.
 	if err := c.db.AccumulateAndDeleteRequests(requests, db.AccumulateOptions{
-		ServiceType:     c.Service.Type,
-		RecordPerWallet: c.userUsageStats.Enabled,
-		FallbackModel:   c.Service.ModelType,
-		SpmlPayout:     payout,
+		ServiceType:      c.Service.Type,
+		RecordPerWallet:  c.userUsageStats.Enabled,
+		FallbackModel:    c.Service.ModelType,
+		SpmlPayout:       payout,
+		SpmlFinalization: finalization,
 	}); err != nil {
 		c.logger.Errorf("CRITICAL: failed to accumulate stats and delete settled requests: %v", err)
 		return err
@@ -939,7 +979,7 @@ func (c *Ctrl) executeBatches(ctx context.Context, settlements []contract.TEESet
 		batch := settlements[i:end]
 		c.logger.Infof("Executing settlement batch %d-%d", i+1, end)
 
-		txHash, batchResults, err := c.contract.SettleFeesWithTEE(ctx, batch)
+		txHash, batchResults, err := c.contract.SettleFeesWithTEE(ctx, batch, c.Service.IsSPML())
 		if txHash != (common.Hash{}) {
 			result.TxHashes = append(result.TxHashes, txHash)
 		}
@@ -948,7 +988,7 @@ func (c *Ctrl) executeBatches(ctx context.Context, settlements []contract.TEESet
 			// A tx hash with a non-revert error is a receipt timeout: this
 			// batch's fate is unknown and is left to Layer 2 (Unresolved).
 			// A reverted receipt or a send failure is final.
-			inFlight := txHash != (common.Hash{}) && !errors.Is(err, providercontract.ErrTxReverted)
+			inFlight := c.Service.IsSPML() && txHash != (common.Hash{}) && !errors.Is(err, providercontract.ErrTxReverted)
 			for j := i; j < len(settlements); j++ {
 				result.Results[settlements[j].User] = &providercontract.SettlementResult{
 					User:            settlements[j].User,

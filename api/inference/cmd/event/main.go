@@ -138,7 +138,7 @@ func addInstance(mgr manager.Manager, name string, conf *config.Config, teeServi
 		if conf.Service.IsSPML() && conf.Spml.Payout.Enabled {
 			spmlPayout = &database.SpmlPayoutOptions{CutBps: conf.Spml.Payout.VerifierCutBps, Logf: logger.Warnf}
 		}
-		reconciliationProcessor := event.NewReconciliationProcessor(db, contract, conf.Interval.ReconciliationProcessor, spmlPayout, logger)
+		reconciliationProcessor := event.NewReconciliationProcessor(db, contract, conf.Interval.ReconciliationProcessor, conf.Service.IsSPML(), spmlPayout, logger)
 		if err := mgr.Add(reconciliationProcessor); err != nil {
 			panic(err)
 		}

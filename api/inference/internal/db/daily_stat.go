@@ -34,6 +34,8 @@ type AccumulateOptions struct {
 	// SPML payout cumulative in the same transaction as the delete. Only for
 	// rows that were settled on-chain — never for a permanent-failure purge.
 	SpmlPayout *SpmlPayoutOptions
+	// SpmlFinalization also resolves the pending row and releases its remainder.
+	SpmlFinalization *SpmlSettlementFinalization
 	// FallbackModel labels per-wallet rows whose request ModelName is empty
 	// (rows predating the model_name column). When it is itself empty, such
 	// rows fall back to the unknownModelLabel sentinel.
@@ -169,7 +171,7 @@ func (d *DB) AccumulateAndDeleteRequests(requests []*model.Request, opts Accumul
 		}
 	}
 
-	return d.db.Transaction(func(tx *gorm.DB) error {
+	persist := func(tx *gorm.DB) error {
 		// Resolve the UTC calendar day once for the whole transaction so the
 		// daily_stat row and every user_daily_stat row land on the same date
 		// even if settlement straddles UTC midnight. Reading it from the DB
@@ -234,6 +236,14 @@ func (d *DB) AccumulateAndDeleteRequests(requests []*model.Request, opts Accumul
 		// Settled rows leave the table only together with their payout
 		// accrual (spml_payout.go); nil SpmlPayout = plain delete.
 		return deleteSettledTx(tx, hashes, opts.SpmlPayout)
+	}
+	return d.db.Transaction(func(tx *gorm.DB) error {
+		if opts.SpmlFinalization != nil {
+			return finalizeSpmlSettlement(tx, *opts.SpmlFinalization, "confirmed", func() error {
+				return persist(tx)
+			})
+		}
+		return persist(tx)
 	})
 }
 

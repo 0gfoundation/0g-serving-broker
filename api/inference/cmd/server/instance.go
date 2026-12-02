@@ -78,6 +78,11 @@ func startInstance(ctx context.Context, name string, config *cfg.Config, teeServ
 	if err := db.Migrate(); err != nil {
 		panic(err)
 	}
+	if config.Service.IsSPML() {
+		if err := db.MigrateSPML(); err != nil {
+			panic(err)
+		}
+	}
 
 	engine := gin.New()
 	inst.engine = engine

@@ -47,6 +47,7 @@ type ReconciliationProcessor struct {
 	// that deletes the rows. This path runs when the broker died between the
 	// receipt and its own accrual, so without it those fees were lost.
 	spmlPayout *db.SpmlPayoutOptions
+	spml       bool
 }
 
 // NewReconciliationProcessor creates a processor that periodically scans on-chain settlement
@@ -56,6 +57,7 @@ func NewReconciliationProcessor(
 	db *db.DB,
 	contract *providercontract.ProviderContract,
 	interval time.Duration,
+	spml bool,
 	spmlPayout *db.SpmlPayoutOptions,
 	logger log.Logger,
 ) *ReconciliationProcessor {
@@ -66,7 +68,8 @@ func NewReconciliationProcessor(
 		db:                 db,
 		contract:           contract,
 		logger:             logger,
-		spmlPayout:        spmlPayout,
+		spmlPayout:         spmlPayout,
+		spml:               spml,
 		interval:           interval,
 		confirmationBlocks: DefaultConfirmationBlocks,
 		expiryBlocks:       DefaultExpiryBlocks,
@@ -122,7 +125,9 @@ func (r *ReconciliationProcessor) reconcile(ctx context.Context) {
 				r.logger.Infof("Reconciliation: processing %d events from block %d to %d", len(events), fromBlock, toBlock)
 			}
 			for _, evt := range events {
-				r.processEvent(evt)
+				if err := r.processEvent(evt); err != nil {
+					return err
+				}
 			}
 			if err := r.db.UpdateReconciliationCursor(toBlock); err != nil {
 				return fmt.Errorf("update cursor to block %d: %w", toBlock, err)
@@ -210,7 +215,7 @@ type settlementEvent struct {
 	TxHash          common.Hash
 }
 
-func (r *ReconciliationProcessor) processEvent(evt settlementEvent) {
+func (r *ReconciliationProcessor) processEvent(evt settlementEvent) error {
 	txHash := evt.TxHash.Hex()
 	userAddr := evt.User.Hex()
 
@@ -218,24 +223,35 @@ func (r *ReconciliationProcessor) processEvent(evt settlementEvent) {
 	pending, err := r.db.FindPendingSettlementByTxHash(txHash, userAddr)
 	if err != nil {
 		r.logger.Errorf("Reconciliation: error finding pending settlement for tx %s user %s: %v", txHash, userAddr, err)
-		return
+		if r.spml {
+			return err
+		}
+		return nil
 	}
 	if pending == nil {
-		return // No matching record -- already handled by Layer 1 or not our tx
+		return nil // No matching record -- already handled by Layer 1 or not our tx
 	}
 
 	var requestHashes []string
 	if err := json.Unmarshal([]byte(pending.RequestHashes), &requestHashes); err != nil {
 		r.logger.Errorf("Reconciliation: failed to unmarshal request hashes for pending %d: %v", pending.ID, err)
-		return
+		return nil
+	}
+
+	if r.spml {
+		if err := r.resolveSpmlEvent(evt, pending, requestHashes); err != nil {
+			return fmt.Errorf("resolve SPML settlement %d: %w", pending.ID, err)
+		}
+		r.logger.Infof("Reconciliation: resolved SPML settlement for user %s (tx %s, status %d)", userAddr, txHash, evt.Status)
+		return nil
 	}
 
 	switch evt.Status {
 	case 0: // SUCCESS
-		// Delete requests, accruing payout first (idempotent -- Layer 1 may have already done both)
-		if err := r.db.DeleteSettledRequestsByHashes(requestHashes, r.spmlPayout); err != nil {
+		// Layer 1 may already have deleted these requests.
+		if err := r.db.DeleteRequestsByHashesIfExist(requestHashes); err != nil {
 			r.logger.Errorf("Reconciliation: failed to delete requests for tx %s: %v", txHash, err)
-			return
+			return nil
 		}
 		if err := r.db.UpdatePendingSettlementStatus(pending.ID, "confirmed"); err != nil {
 			r.logger.Errorf("Reconciliation: failed to update status for pending %d: %v", pending.ID, err)
@@ -254,13 +270,53 @@ func (r *ReconciliationProcessor) processEvent(evt settlementEvent) {
 		// Clear settling state so requests become available again
 		if err := r.db.MarkRequestsSettling(requestHashes, false); err != nil {
 			r.logger.Errorf("Reconciliation: failed to clear settling state for tx %s: %v", txHash, err)
-			return
+			return nil
 		}
 		if err := r.db.UpdatePendingSettlementStatus(pending.ID, "failed"); err != nil {
 			r.logger.Errorf("Reconciliation: failed to update status for pending %d: %v", pending.ID, err)
 		}
 		r.logger.Infof("Reconciliation: settlement failed for user %s (tx %s, status %d)",
 			userAddr, txHash, evt.Status)
+	}
+	return nil
+}
+
+func (r *ReconciliationProcessor) resolveSpmlEvent(evt settlementEvent, pending *model.PendingSettlement, hashes []string) error {
+	finalization := db.SpmlSettlementFinalization{PendingID: pending.ID}
+	switch evt.Status {
+	case 0:
+		return r.db.ResolveSpmlSettlement(finalization, "confirmed", hashes, r.spmlPayout)
+	case 1:
+		totalFee, ok := new(big.Int).SetString(pending.TotalFee, 10)
+		if !ok {
+			return fmt.Errorf("invalid pending total fee")
+		}
+		requests, err := r.db.GetRequestsByHashes(hashes)
+		if err != nil {
+			return err
+		}
+		var paid, unpaid []string
+		if len(requests) != len(hashes) {
+			// A round from the previous binary may have deleted the paid rows
+			// before confirming. Only release the remaining requests.
+			unpaid = hashes
+		} else {
+			// Match Layer 1's selection order, rather than the database's
+			// unspecified order for a WHERE ... IN query.
+			byHash := make(map[string]model.Request, len(requests))
+			for _, req := range requests {
+				byHash[req.RequestHash] = req
+			}
+			for i, hash := range hashes {
+				requests[i] = byHash[hash]
+			}
+			paid, unpaid = splitPartialRequests(requests, new(big.Int).Sub(totalFee, evt.UnsettledAmount))
+		}
+		finalization.Remainder = unpaid
+		return r.db.ResolveSpmlSettlement(finalization, "confirmed", paid, r.spmlPayout)
+	default:
+		finalization.Remainder = hashes
+		return r.db.ResolveSpmlSettlement(finalization, "failed", nil, nil)
 	}
 }
 
@@ -281,24 +337,17 @@ func (r *ReconciliationProcessor) handlePartialEvent(
 	if err != nil || len(requests) == 0 {
 		return // Already handled
 	}
-	if len(requests) != len(requestHashes) {
-		// Some rows are gone: Layer 1 already deleted (and accrued) the
-		// settled part of this tx and died before confirming. What is left
-		// is the unpaid remainder — fitting it into settledAmount again
-		// would accrue the same money twice. Just release it.
-		var left []string
-		for _, req := range requests {
-			left = append(left, req.RequestHash)
-		}
-		if err := r.db.MarkRequestsSettling(left, false); err != nil {
-			r.logger.Errorf("Reconciliation: failed to clear settling for remainder of pending %d: %v", pending.ID, err)
-		}
-		return
+	settledHashes, unsettledHashes := splitPartialRequests(requests, settledAmount)
+	if err := r.db.DeleteRequestsByHashesIfExist(settledHashes); err != nil {
+		r.logger.Errorf("Reconciliation: failed to delete settled requests for pending %d: %v", pending.ID, err)
 	}
+	if err := r.db.MarkRequestsSettling(unsettledHashes, false); err != nil {
+		r.logger.Errorf("Reconciliation: failed to clear settling for unsettled requests for pending %d: %v", pending.ID, err)
+	}
+}
 
-	// Determine which requests fit within the settled amount
+func splitPartialRequests(requests []model.Request, settledAmount *big.Int) (settledHashes, unsettledHashes []string) {
 	accumulated := big.NewInt(0)
-	var settledHashes, unsettledHashes []string
 
 	for _, req := range requests {
 		fee, feeErr := util.ConvertToBigInt(req.Fee)
@@ -314,17 +363,7 @@ func (r *ReconciliationProcessor) handlePartialEvent(
 		}
 	}
 
-	// Delete settled requests, clear settling flag for unsettled ones
-	if len(settledHashes) > 0 {
-		if err := r.db.DeleteSettledRequestsByHashes(settledHashes, r.spmlPayout); err != nil {
-			r.logger.Errorf("Reconciliation: failed to delete settled requests for pending %d: %v", pending.ID, err)
-		}
-	}
-	if len(unsettledHashes) > 0 {
-		if err := r.db.MarkRequestsSettling(unsettledHashes, false); err != nil {
-			r.logger.Errorf("Reconciliation: failed to clear settling for unsettled requests for pending %d: %v", pending.ID, err)
-		}
-	}
+	return settledHashes, unsettledHashes
 }
 
 func (r *ReconciliationProcessor) expireStaleSettlements(beforeBlock uint64) {

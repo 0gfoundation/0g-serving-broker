@@ -452,9 +452,9 @@ func (d *DB) Migrate() error {
 			},
 		},
 		{
-			ID: "create-spml-payout",
+			ID: "create-assay-payout",
 			Migrate: func(tx *gorm.DB) error {
-				type SpmlPayout struct {
+				type AssayPayout struct {
 					Node           string     `gorm:"type:varchar(64);primaryKey"`
 					Cumulative     string     `gorm:"type:varchar(255);not null;default:'0'"`
 					Epoch          int64      `gorm:"type:bigint;not null;default:0"`
@@ -462,7 +462,7 @@ func (d *DB) Migrate() error {
 					Invoiced       bool       `gorm:"type:tinyint(1);not null;default:0"`
 					UpdatedAt      *time.Time `gorm:"type:datetime"`
 				}
-				return tx.AutoMigrate(&SpmlPayout{})
+				return tx.AutoMigrate(&AssayPayout{})
 			},
 		},
 		{
@@ -481,6 +481,20 @@ func (d *DB) Migrate() error {
 				return tx.AutoMigrate(&AsyncJob{})
 			},
 		},
+	})
+
+	return errors.Wrap(m.Migrate(), "migrate database")
+}
+
+// MigrateSPML applies payout migrations only for an SPML instance.
+func (d *DB) MigrateSPML() error {
+	m := gormigrate.New(d.db, &gormigrate.Options{UseTransaction: false}, []*gormigrate.Migration{
+		{
+			ID: "create-spml-payout",
+			Migrate: func(tx *gorm.DB) error {
+				return tx.AutoMigrate(&model.SpmlPayout{})
+			},
+		},
 		{
 			// pending_covered grows one entry per settled request while the
 			// spml is unreachable; TEXT (64 KB, ~950 hashes) overflowed in a
@@ -492,5 +506,5 @@ func (d *DB) Migrate() error {
 		},
 	})
 
-	return errors.Wrap(m.Migrate(), "migrate database")
+	return errors.Wrap(m.Migrate(), "migrate SPML payout database")
 }

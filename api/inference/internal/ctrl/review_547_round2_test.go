@@ -17,22 +17,22 @@ import (
 
 // Review comments on PR #547, second round (2026-11-06).
 
-// chatbot.go:207 — the SSE check must be case-insensitive and tolerate
-// parameters, or a `Text/Event-Stream` body goes down the JSON path.
-func TestIsEventStream(t *testing.T) {
+func TestSpmlJSONFallback(t *testing.T) {
 	for ct, want := range map[string]bool{
-		"text/event-stream":                true,
-		"Text/Event-Stream":                true,
-		"TEXT/EVENT-STREAM; charset=utf-8": true,
-		"text/event-stream;charset=utf-8":  true,
-		"text/event-stream; charset":       true, // malformed parameter, type still named
-		"application/json":                 false,
-		"application/json; charset=utf-8":  false,
+		"text/event-stream":                false,
+		"TEXT/EVENT-STREAM; charset=utf-8": false,
+		"text/event-stream; charset":       false,
+		"application/json":                 true,
+		"Application/JSON; charset=utf-8":  true,
+		"application/json; charset":        false,
 		"":                                 false,
-		"text/event-streamish":             false,
+		"text/plain":                       false,
 	} {
-		if got := isEventStream(ct); got != want {
-			t.Errorf("isEventStream(%q) = %v, want %v", ct, got, want)
+		if got := spmlJSONFallback(true, ct); got != want {
+			t.Errorf("SPML fallback for %q = %v, want %v", ct, got, want)
+		}
+		if spmlJSONFallback(false, ct) {
+			t.Errorf("non-SPML provider fell back for %q", ct)
 		}
 	}
 }

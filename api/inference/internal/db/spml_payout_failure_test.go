@@ -82,6 +82,53 @@ func TestSettledDeleteRollsBackWhenAccrualFails(t *testing.T) {
 	}
 }
 
+func TestSpmlFinalizationRollsBackWhenRemainderCannotBeReleased(t *testing.T) {
+	d := setupTestDB(t)
+	if err := d.db.AutoMigrate(&model.Request{}, &model.PendingSettlement{}, &model.SpmlPayout{}); err != nil {
+		t.Fatal(err)
+	}
+	rows := []model.Request{
+		{UserAddress: "0xU", Nonce: "1", RequestHash: "paid", Fee: "1000", Node: "node_0", Verdict: constant.SpmlVerdictPass, Settling: true},
+		{UserAddress: "0xU", Nonce: "2", RequestHash: "unpaid", Fee: "500", Settling: true},
+	}
+	if err := d.db.Create(&rows).Error; err != nil {
+		t.Fatal(err)
+	}
+	pending := &model.PendingSettlement{
+		UserAddress: "0xU", Nonce: "1", TotalFee: "1500", Status: "pending",
+		TxHash: "0x123", RequestHashes: `["paid","unpaid"]`,
+	}
+	if err := d.CreatePendingSettlement(pending); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.db.Exec("CREATE TRIGGER fail_release BEFORE UPDATE ON request FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'cannot release'").Error; err != nil {
+		t.Fatal(err)
+	}
+	finalization := SpmlSettlementFinalization{PendingID: pending.ID, Remainder: []string{"unpaid"}}
+	opt := &SpmlPayoutOptions{}
+	if err := d.ResolveSpmlSettlement(finalization, "confirmed", []string{"paid"}, opt); err == nil {
+		t.Fatal("expected release failure")
+	}
+	if got, err := d.FindPendingSettlementByTxHash(pending.TxHash, pending.UserAddress); err != nil || got == nil {
+		t.Fatalf("settlement no longer pending after failure: %v, %v", got, err)
+	}
+	if got, err := d.GetRequestsByHashes([]string{"paid", "unpaid"}); err != nil || len(got) != 2 {
+		t.Fatalf("requests lost after failure: %v, %v", got, err)
+	}
+	if got, err := d.ListSpmlPayouts(); err != nil || len(got) != 0 {
+		t.Fatalf("payout accrued despite failure: %v, %v", got, err)
+	}
+	if err := d.db.Exec("DROP TRIGGER fail_release").Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := d.ResolveSpmlSettlement(finalization, "confirmed", []string{"paid"}, opt); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := d.GetRequestsByHashes([]string{"paid", "unpaid"}); err != nil || len(got) != 1 || got[0].RequestHash != "unpaid" || got[0].Settling {
+		t.Fatalf("retry did not release only unpaid request: %v, %v", got, err)
+	}
+}
+
 // Review comment 5: pending_covered must hold far more than TEXT's 64 KiB,
 // through the real migration set (create-spml-payout + the LONGTEXT ALTER).
 func TestPendingCoveredBeyondTextLimit(t *testing.T) {
@@ -93,6 +140,12 @@ func TestPendingCoveredBeyondTextLimit(t *testing.T) {
 	}
 	if err := d.Migrate(); err != nil {
 		t.Fatalf("migrate: %v", err)
+	}
+	if d.db.Migrator().HasTable(&model.SpmlPayout{}) {
+		t.Fatal("non-SPML migration created the SPML payout table")
+	}
+	if err := d.MigrateSPML(); err != nil {
+		t.Fatalf("migrate SPML: %v", err)
 	}
 	var dataType string
 	if err := d.db.Raw("SELECT DATA_TYPE FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'spml_payout' AND column_name = 'pending_covered'").Scan(&dataType).Error; err != nil {
