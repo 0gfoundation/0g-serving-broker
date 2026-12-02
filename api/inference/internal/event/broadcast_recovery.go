@@ -8,7 +8,9 @@ import (
 	"math/big"
 	"time"
 
+	"github.com/0glabs/0g-serving-broker/inference/contract"
 	"github.com/ethereum/go-ethereum"
+	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 
@@ -56,33 +58,53 @@ func (r *ReconciliationProcessor) recoverBroadcast(ctx context.Context, row mode
 	}
 	client := r.contract.Contract.Client.Client
 	receipt, err := client.TransactionReceipt(ctx, signed.Hash())
-	switch {
-	case err == nil:
-		if receipt.BlockNumber == nil || receipt.BlockNumber.Cmp(new(big.Int).SetUint64(safe)) > 0 {
-			return nil // not confirmed yet
-		}
-		if receipt.Status == types.ReceiptStatusSuccessful {
-			for _, log := range receipt.Logs {
-				if log.Address != common.HexToAddress(r.contract.ContractAddress) {
-					continue
-				}
-				result, err := r.contract.Contract.ParseTEESettlementResult(*log)
-				if err != nil {
-					continue
-				}
-				if err := r.processEvent(settlementEvent{result.User, result.Status, result.UnsettledAmount, signed.Hash()}); err != nil {
-					return err
-				}
-			}
-			return r.db.DeleteFinishedBroadcast(row.TxHash)
-		}
-	case errors.Is(err, ethereum.NotFound):
-		replaced, err := recoverMissingReceipt(ctx, client, &signed, safe)
-		if err != nil || !replaced {
+	mined := &signed
+	if errors.Is(err, ethereum.NotFound) {
+		mined, err = recoverMissingReceipt(ctx, client, &signed, row.SubmittedBlock, safe, r.contract.Contract.ResubmitSettlement)
+		if err != nil || mined == nil {
 			return err
 		}
-	default:
+		receipt, err = client.TransactionReceipt(ctx, mined.Hash())
+	}
+	if err != nil {
 		return err
+	}
+	if receipt.TxHash != mined.Hash() || receipt.BlockNumber == nil || receipt.BlockNumber.Cmp(new(big.Int).SetUint64(safe)) > 0 {
+		return nil
+	}
+	if receipt.Status == types.ReceiptStatusSuccessful {
+		results := map[common.Address]settlementEvent{}
+		for _, log := range receipt.Logs {
+			if log.Address != common.HexToAddress(r.contract.ContractAddress) {
+				continue
+			}
+			result, err := r.contract.Contract.ParseTEESettlementResult(*log)
+			if err != nil {
+				continue
+			}
+			if _, ok := results[result.User]; ok {
+				return fmt.Errorf("multiple settlement results for %s", result.User)
+			}
+			results[result.User] = settlementEvent{result.User, result.Status, result.UnsettledAmount, signed.Hash()}
+		}
+		for _, ps := range pending {
+			user := common.HexToAddress(ps.UserAddress)
+			evt, ok := results[user]
+			if ok {
+				if !sameSettlementForUser(&signed, mined, user) {
+					return fmt.Errorf("cannot attribute replacement debit for %s", user)
+				}
+			} else {
+				if sameSettlementForUser(&signed, mined, user) {
+					return fmt.Errorf("missing expected settlement event for %s", user)
+				}
+				evt = settlementEvent{User: user, Status: 2, TxHash: signed.Hash()}
+			}
+			if err := r.processEvent(evt); err != nil {
+				return err
+			}
+		}
+		return r.db.DeleteFinishedBroadcast(row.TxHash)
 	}
 	// A confirmed revert or a confirmed replacement cannot later debit the
 	// user with this signed transaction.
@@ -97,31 +119,47 @@ func (r *ReconciliationProcessor) recoverBroadcast(ctx context.Context, row mode
 type recoveryChain interface {
 	NonceAt(context.Context, common.Address, *big.Int) (uint64, error)
 	BlockByNumber(context.Context, *big.Int) (*types.Block, error)
-	SendTransaction(context.Context, *types.Transaction) error
 }
 
-func recoverMissingReceipt(ctx context.Context, client recoveryChain, signed *types.Transaction, safe uint64) (bool, error) {
+func recoverMissingReceipt(ctx context.Context, client recoveryChain, signed *types.Transaction, submitted, safe uint64, resend func(context.Context, *types.Transaction) error) (*types.Transaction, error) {
 	sender, err := types.Sender(types.LatestSignerForChainID(signed.ChainId()), signed)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	nonce, err := client.NonceAt(ctx, sender, new(big.Int).SetUint64(safe))
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	if nonce <= signed.Nonce() {
 		// A lost reply, dropped mempool entry or crash before the first
-		// send are indistinguishable. Resend identical signed bytes.
-		return false, client.SendTransaction(ctx, signed)
+		// send are indistinguishable. Preserve the nonce and payment intent.
+		return nil, resend(ctx, signed)
 	}
 	// Find the canonical tx which consumed this nonce. A missing receipt
 	// alone is insufficient proof of replacement (e.g. indexing lag).
-	lo, hi := uint64(0), safe
+	lo, hi := submitted, safe
+	// Usually the consumer of this nonce was mined after preparation. If a
+	// competing transaction won earlier, expand backwards from that point.
+	for step := uint64(1); lo > 0; step *= 2 {
+		n, err := client.NonceAt(ctx, sender, new(big.Int).SetUint64(lo))
+		if err != nil {
+			return nil, err
+		}
+		if n <= signed.Nonce() {
+			break
+		}
+		hi = lo
+		if step >= lo {
+			lo = 0
+		} else {
+			lo -= step
+		}
+	}
 	for lo < hi {
 		mid := lo + (hi-lo)/2
 		n, err := client.NonceAt(ctx, sender, new(big.Int).SetUint64(mid))
 		if err != nil {
-			return false, err
+			return nil, err
 		}
 		if n <= signed.Nonce() {
 			lo = mid + 1
@@ -131,27 +169,54 @@ func recoverMissingReceipt(ctx context.Context, client recoveryChain, signed *ty
 	}
 	block, err := client.BlockByNumber(ctx, new(big.Int).SetUint64(lo))
 	if err != nil {
-		return false, err
+		return nil, err
 	}
-	if !hasReplacement(block.Transactions(), sender, signed) {
-		return false, fmt.Errorf("no confirmed replacement found; retaining reservation")
-	}
-	return true, nil
-}
-
-func hasReplacement(txs types.Transactions, sender common.Address, signed *types.Transaction) bool {
-	for _, tx := range txs {
-		if tx.Nonce() != signed.Nonce() || tx.Hash() == signed.Hash() {
+	for _, tx := range block.Transactions() {
+		if tx.Nonce() != signed.Nonce() {
 			continue
 		}
 		from, err := types.Sender(types.LatestSignerForChainID(signed.ChainId()), tx)
 		if err == nil && from == sender {
-			// A manually repriced copy can execute the same debit.
-			if tx.To() != nil && signed.To() != nil && *tx.To() == *signed.To() && bytes.Equal(tx.Data(), signed.Data()) {
-				return false
-			}
-			return true
+			return tx, nil
 		}
 	}
-	return false
+	return nil, fmt.Errorf("confirmed nonce consumed but transaction unavailable")
+}
+
+func sameSettlementForUser(original, mined *types.Transaction, user common.Address) bool {
+	if original.Hash() == mined.Hash() {
+		return true
+	}
+	if original.To() == nil || mined.To() == nil || *original.To() != *mined.To() {
+		return false
+	}
+	if bytes.Equal(original.Data(), mined.Data()) {
+		return true
+	}
+	a := settlementItem(original, user)
+	b := settlementItem(mined, user)
+	return a != nil && b != nil && a.Nonce.Cmp(b.Nonce) == 0 && a.TotalFee.Cmp(b.TotalFee) == 0 && a.RequestsHash == b.RequestsHash && a.Provider == b.Provider
+}
+
+func settlementItem(tx *types.Transaction, user common.Address) *contract.TEESettlementData {
+	parsed, err := contract.InferenceServingMetaData.GetAbi()
+	if err != nil {
+		return nil
+	}
+	method := parsed.Methods["settleFeesWithTEE"]
+	data := tx.Data()
+	if !bytes.HasPrefix(data, method.ID) {
+		return nil
+	}
+	args, err := method.Inputs.Unpack(data[len(method.ID):])
+	if err != nil {
+		return nil
+	}
+	items := *abi.ConvertType(args[0], new([]contract.TEESettlementData)).(*[]contract.TEESettlementData)
+	for i := range items {
+		if items[i].User == user {
+			return &items[i]
+		}
+	}
+	return nil
 }

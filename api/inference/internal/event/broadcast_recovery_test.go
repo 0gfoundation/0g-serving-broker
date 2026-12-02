@@ -6,6 +6,7 @@ import (
 	"math/big"
 	"testing"
 
+	"github.com/0glabs/0g-serving-broker/inference/contract"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
@@ -15,6 +16,32 @@ type missingReceiptChain struct {
 	minedAt uint64
 	mined   *types.Transaction
 	sent    *types.Transaction
+}
+
+func TestReplacementSubsetMatchesOnlyItsSignedItems(t *testing.T) {
+	parsed, err := contract.InferenceServingMetaData.GetAbi()
+	if err != nil {
+		t.Fatal(err)
+	}
+	alice := contract.TEESettlementData{User: common.Address{1}, TotalFee: big.NewInt(5), Nonce: big.NewInt(1)}
+	bob := alice
+	bob.User = common.Address{2}
+	to := common.Address{3}
+	batch := func(items ...contract.TEESettlementData) *types.Transaction {
+		data, err := parsed.Pack("settleFeesWithTEE", items)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return types.NewTx(&types.LegacyTx{To: &to, Data: data})
+	}
+	original, replacement := batch(alice, bob), batch(alice)
+	if !sameSettlementForUser(original, replacement, alice.User) || sameSettlementForUser(original, replacement, bob.User) {
+		t.Fatal("replacement must match Alice only")
+	}
+	alice.Nonce = big.NewInt(2)
+	if sameSettlementForUser(original, batch(alice), alice.User) {
+		t.Fatal("different signed nonce matched")
+	}
 }
 
 func (c *missingReceiptChain) NonceAt(_ context.Context, _ common.Address, height *big.Int) (uint64, error) {
@@ -58,14 +85,14 @@ func TestMissingReceiptRecovery(t *testing.T) {
 	}{
 		{"lost send response", nil, 300, false, true, false},
 		{"mined beyond safe height", original, 200, false, true, false},
-		{"receipt index lag", original, 300, false, false, true},
-		{"repriced same debit", sign(2, 1), 300, false, false, true},
+		{"receipt index lag", original, 300, true, false, false},
+		{"repriced same debit", sign(2, 1), 300, true, false, false},
 		{"different transaction consumed nonce", sign(2, 2), 300, true, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			chain := &missingReceiptChain{minedAt: 201, mined: tc.mined}
-			replaced, err := recoverMissingReceipt(context.Background(), chain, original, tc.safe)
-			if replaced != tc.wantReplacement || (err != nil) != tc.wantErr || (chain.sent != nil) != tc.wantSend {
+			replaced, err := recoverMissingReceipt(context.Background(), chain, original, 198, tc.safe, chain.SendTransaction)
+			if (replaced != nil) != tc.wantReplacement || (err != nil) != tc.wantErr || (chain.sent != nil) != tc.wantSend {
 				t.Fatalf("replaced=%v err=%v sent=%v", replaced, err, chain.sent)
 			}
 			if chain.sent != nil && chain.sent.Hash() != original.Hash() {

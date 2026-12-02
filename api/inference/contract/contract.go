@@ -77,6 +77,37 @@ func (s *ServingContract) Transact(ctx context.Context, retryOpts *RetryOption, 
 	return s.TransactWithValue(ctx, retryOpts, nil, method, params...)
 }
 
+// ResubmitSettlement keeps the Ethereum nonce, value, destination and calldata
+// fixed. If the current submission price has risen, a repriced copy can land
+// instead of the original; the two cannot both consume the same nonce.
+func (s *ServingContract) ResubmitSettlement(ctx context.Context, original *types.Transaction) error {
+	opts, err := s.CreateTransactOptsContext(ctx, nil)
+	if err != nil {
+		return err
+	}
+	from, err := types.Sender(types.LatestSignerForChainID(s.Client.Network.ChainID()), original)
+	if err != nil || from != opts.From || original.To() == nil || *original.To() != s.address {
+		return fmt.Errorf("signed settlement does not belong to this provider and contract")
+	}
+	if original.Type() != types.LegacyTxType || opts.GasPrice.Cmp(original.GasPrice()) <= 0 {
+		return s.Client.Client.SendTransaction(ctx, original)
+	}
+	price := new(big.Int).Set(opts.GasPrice)
+	// Do not exceed the provider's configured ceiling on a replacement.
+	if s.maxGasPrice != nil && price.Cmp(s.maxGasPrice) > 0 {
+		price.Set(s.maxGasPrice)
+	}
+	if price.Cmp(original.GasPrice()) <= 0 {
+		return s.Client.Client.SendTransaction(ctx, original)
+	}
+	repriced := types.NewTransaction(original.Nonce(), *original.To(), original.Value(), original.Gas(), price, original.Data())
+	signed, err := opts.Signer(from, repriced)
+	if err != nil {
+		return err
+	}
+	return s.Client.Client.SendTransaction(ctx, signed)
+}
+
 func (s *ServingContract) TransactWithValue(ctx context.Context, retryOpts *RetryOption, value *big.Int, method string, params ...interface{}) (*types.Transaction, error) {
 	// Set timeout and max non-gas retries from retryOpts if provided.
 	if retryOpts == nil {

@@ -69,6 +69,8 @@ type PreviewResult struct {
 
 // SettlementOutcome represents the result for a single user's settlement
 type SettlementOutcome struct {
+	pendingID       uint64
+	unpaid          []string
 	User            common.Address
 	Status          SettlementStatus
 	OriginalRequest contract.TEESettlementData
@@ -498,6 +500,15 @@ func (c *Ctrl) executeAndProcessResults(ctx context.Context, batch *SettlementBa
 			settledAmount := new(big.Int).Sub(outcome.AdjustedRequest.TotalFee, result.UnsettledAmount)
 			if settledAmount.Cmp(big.NewInt(0)) > 0 && len(outcome.SettledRequests) > 0 {
 				settledReqs, _ := c.getRequestsWithinBudget(outcome.SettledRequests, settledAmount)
+				paid := make(map[string]bool, len(settledReqs))
+				for _, req := range settledReqs {
+					paid[req.RequestHash] = true
+				}
+				for _, req := range outcome.SettledRequests {
+					if !paid[req.RequestHash] {
+						outcome.unpaid = append(outcome.unpaid, req.RequestHash)
+					}
+				}
 				outcome.SettledRequests = settledReqs
 				outcome.Status = SettlementPartial
 				outcome.UnsettledAmount = result.UnsettledAmount
@@ -587,7 +598,13 @@ func (c *Ctrl) recordSignedBatch(ctx context.Context, items []contract.TEESettle
 			RequestHashes: string(hashes), Status: "pending", SubmittedBlock: block, TxHash: hash.Hex(),
 		})
 	}
-	return c.db.ReserveSettlementBatch(records, model.SettlementBroadcast{TxHash: hash.Hex(), Signed: raw, SubmittedBlock: block})
+	if err := c.db.ReserveSettlementBatch(records, model.SettlementBroadcast{TxHash: hash.Hex(), Signed: raw, SubmittedBlock: block}); err != nil {
+		return err
+	}
+	for i, item := range items {
+		outcomes[item.User].pendingID = records[i].ID
+	}
+	return nil
 }
 
 // processOutcomes handles the final outcome processing
@@ -596,7 +613,7 @@ func (c *Ctrl) processOutcomes(outcomes []*SettlementOutcome) {
 		switch outcome.Status {
 		case SettlementSuccess, SettlementPartial:
 			if len(outcome.SettledRequests) > 0 {
-				if err := c.deleteRequests(outcome.SettledRequests); err != nil {
+				if err := c.finalizePaidRequests(outcome); err != nil {
 					c.logger.Errorf("User %s: failed to delete %d settled requests: %v",
 						outcome.User.Hex(), len(outcome.SettledRequests), err)
 					continue
@@ -611,7 +628,7 @@ func (c *Ctrl) processOutcomes(outcomes []*SettlementOutcome) {
 			if err != nil {
 				c.logger.Infof("Error getting requests for permanent failure user %s: %v", outcome.User.Hex(), err)
 			} else if userReqs != nil {
-				if err := c.deleteRequests(userReqs.Requests); err != nil {
+				if err := c.deleteRequests(c.db, userReqs.Requests); err != nil {
 					c.logger.Errorf("User %s: failed to delete requests for permanent failure: %v",
 						outcome.User.Hex(), err)
 				} else {
@@ -730,7 +747,19 @@ func (c *Ctrl) getRequestHashes(requests []*model.Request) []string {
 	return hashes
 }
 
-func (c *Ctrl) deleteRequests(requests []*model.Request) error {
+func (c *Ctrl) finalizePaidRequests(outcome *SettlementOutcome) error {
+	if outcome.pendingID == 0 {
+		return c.deleteRequests(c.db, outcome.SettledRequests)
+	}
+	return c.db.ResolvePendingSettlement(outcome.pendingID, "confirmed", func(tx *db.DB) error {
+		if err := c.deleteRequests(tx, outcome.SettledRequests); err != nil {
+			return err
+		}
+		return tx.MarkRequestsSettling(outcome.unpaid, false)
+	})
+}
+
+func (c *Ctrl) deleteRequests(tx *db.DB, requests []*model.Request) error {
 	if len(requests) == 0 {
 		return nil
 	}
@@ -746,7 +775,7 @@ func (c *Ctrl) deleteRequests(requests []*model.Request) error {
 	// at settlement time therefore shares c.Service.Type, so a function-wide
 	// skip is safe. If we ever multiplex services in one broker, this needs
 	// to partition `requests` by per-row service type instead — track in #530.
-	if err := c.db.AccumulateAndDeleteRequests(requests, db.AccumulateOptions{
+	if err := tx.AccumulateAndDeleteRequests(requests, db.AccumulateOptions{
 		ServiceType:     c.Service.Type,
 		RecordPerWallet: c.userUsageStats.Enabled,
 		FallbackModel:   c.Service.ModelType,

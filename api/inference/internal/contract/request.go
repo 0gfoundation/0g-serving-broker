@@ -80,7 +80,14 @@ func (c *ProviderContract) SettleFeesWithTEE(ctx context.Context, settlements []
 	}
 	// Parse TEESettlementResult events from logs to determine per-user results
 	var results []SettlementResult
+	expected := make(map[common.Address]bool, len(settlements))
+	for _, item := range settlements {
+		expected[item.User] = true
+	}
 	for _, vLog := range receipt.Logs {
+		if vLog.Address != common.HexToAddress(c.ContractAddress) {
+			continue
+		}
 		// Try to parse the log as a TEESettlementResult event
 		event, err := c.Contract.InferenceServing.ParseTEESettlementResult(*vLog)
 		if err != nil {
@@ -88,6 +95,10 @@ func (c *ProviderContract) SettleFeesWithTEE(ctx context.Context, settlements []
 			continue
 		}
 
+		if !expected[event.User] {
+			return tx.Hash(), nil, fmt.Errorf("unexpected or duplicate settlement result for %s", event.User)
+		}
+		delete(expected, event.User)
 		if event.Status != 0 {
 			results = append(results, SettlementResult{
 				User:            event.User,
@@ -98,6 +109,8 @@ func (c *ProviderContract) SettleFeesWithTEE(ctx context.Context, settlements []
 				event.User.Hex(), event.Status, event.UnsettledAmount.String())
 		}
 	}
-
+	if len(expected) != 0 {
+		return tx.Hash(), nil, fmt.Errorf("missing %d settlement results", len(expected))
+	}
 	return tx.Hash(), results, nil
 }
