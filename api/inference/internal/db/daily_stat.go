@@ -2,6 +2,7 @@ package db
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -15,6 +16,10 @@ import (
 // model id and for which no fallback was configured, so the model primary-key
 // component is never blank.
 const unknownModelLabel = "unknown"
+
+// The widest rollup uses twelve parameters per row. Keep every upsert
+// under MySQL's 65,535-parameter limit, inside the settlement transaction.
+const usageUpsertChunk = 4096
 
 // AccumulateOptions configures the optional per-wallet recording in
 // AccumulateAndDeleteRequests. Using a struct with named fields (rather than
@@ -195,18 +200,17 @@ func (d *DB) AccumulateAndDeleteRequests(requests []*model.Request, opts Accumul
 			return fmt.Errorf("failed to accumulate daily stats: %w", err)
 		}
 
-		if len(perWallet) > 0 {
+		for keys := range slices.Chunk(slices.Collect(maps.Keys(perWallet)), usageUpsertChunk) {
 			var b strings.Builder
 			b.WriteString("INSERT INTO user_daily_stat (date, user_address, model, request_count, input_tokens, output_tokens) VALUES ")
-			args := make([]any, 0, len(perWallet)*6)
-			i := 0
-			for key, agg := range perWallet {
+			args := make([]any, 0, len(keys)*6)
+			for i, key := range keys {
+				agg := perWallet[key]
 				if i > 0 {
 					b.WriteByte(',')
 				}
 				b.WriteString("(?, ?, ?, ?, ?, ?)")
 				args = append(args, date, key.user, key.model, agg.requestCount, agg.inputTokens, agg.outputTokens)
-				i++
 			}
 			b.WriteString(` AS new_vals
 			 ON DUPLICATE KEY UPDATE
@@ -223,8 +227,10 @@ func (d *DB) AccumulateAndDeleteRequests(requests []*model.Request, opts Accumul
 			for _, agg := range hourly {
 				rows = append(rows, *agg)
 			}
-			if err := upsertHourlyUsage(tx, rows); err != nil {
-				return err
+			for chunk := range slices.Chunk(rows, usageUpsertChunk) {
+				if err := upsertHourlyUsage(tx, chunk); err != nil {
+					return err
+				}
 			}
 		}
 
