@@ -11,7 +11,6 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 
 	"github.com/0glabs/0g-serving-broker/common/log"
-	"github.com/0glabs/0g-serving-broker/common/util"
 	providercontract "github.com/0glabs/0g-serving-broker/inference/internal/contract"
 	"github.com/0glabs/0g-serving-broker/inference/internal/db"
 	"github.com/0glabs/0g-serving-broker/inference/model"
@@ -35,10 +34,13 @@ const (
 // them against pending_settlement records. This acts as a safety net behind the
 // primary receipt-based settlement flow.
 type ReconciliationProcessor struct {
-	db       *db.DB
-	contract *providercontract.ProviderContract
-	logger   log.Logger
+	settlementBlocked func() (bool, string)
+	usage             db.AccumulateOptions
+	db                *db.DB
+	contract          *providercontract.ProviderContract
+	logger            log.Logger
 
+	receiptOnly        bool
 	interval           time.Duration
 	confirmationBlocks uint64 // blocks to wait for finality
 	expiryBlocks       uint64 // blocks after which a pending settlement is expired
@@ -50,16 +52,19 @@ func NewReconciliationProcessor(
 	db *db.DB,
 	contract *providercontract.ProviderContract,
 	interval time.Duration,
+	usage db.AccumulateOptions,
+	blocked func() (bool, string),
 	logger log.Logger,
 ) *ReconciliationProcessor {
-	if interval <= 0 {
+	receiptOnly := interval <= 0
+	if receiptOnly {
 		interval = 60 * time.Second
 	}
-	return &ReconciliationProcessor{
-		db:                 db,
-		contract:           contract,
-		logger:             logger,
-		interval:           interval,
+	return &ReconciliationProcessor{usage: usage, settlementBlocked: blocked,
+		db:       db,
+		contract: contract,
+		logger:   logger,
+		interval: interval, receiptOnly: receiptOnly,
 		confirmationBlocks: DefaultConfirmationBlocks,
 		expiryBlocks:       DefaultExpiryBlocks,
 	}
@@ -81,13 +86,6 @@ func (r *ReconciliationProcessor) Start(ctx context.Context) error {
 }
 
 func (r *ReconciliationProcessor) reconcile(ctx context.Context) {
-	// 1. Get cursor
-	cursor, err := r.db.GetReconciliationCursor()
-	if err != nil {
-		r.logger.Errorf("Reconciliation: failed to get cursor: %v", err)
-		return
-	}
-
 	// 2. Get current block
 	currentBlock, err := r.contract.Contract.Client.Client.BlockNumber(ctx)
 	if err != nil {
@@ -100,6 +98,17 @@ func (r *ReconciliationProcessor) reconcile(ctx context.Context) {
 		return
 	}
 	safeBlock := currentBlock - r.confirmationBlocks
+	r.recoverBroadcasts(ctx, safeBlock)
+	if r.receiptOnly {
+		return
+	}
+	// 1. Get cursor
+	cursor, err := r.db.GetReconciliationCursor()
+	if err != nil {
+		r.logger.Errorf("Reconciliation: failed to get cursor: %v", err)
+		return
+	}
+
 	if safeBlock <= cursor.LastBlockNumber {
 		return // Nothing new to process
 	}
@@ -114,7 +123,9 @@ func (r *ReconciliationProcessor) reconcile(ctx context.Context) {
 				r.logger.Infof("Reconciliation: processing %d events from block %d to %d", len(events), fromBlock, toBlock)
 			}
 			for _, evt := range events {
-				r.processEvent(evt)
+				if err := r.processEvent(evt); err != nil {
+					return fmt.Errorf("reconcile tx %s for %s: %w", evt.TxHash, evt.User, err)
+				}
 			}
 			if err := r.db.UpdateReconciliationCursor(toBlock); err != nil {
 				return fmt.Errorf("update cursor to block %d: %w", toBlock, err)
@@ -202,107 +213,69 @@ type settlementEvent struct {
 	TxHash          common.Hash
 }
 
-func (r *ReconciliationProcessor) processEvent(evt settlementEvent) {
-	txHash := evt.TxHash.Hex()
-	userAddr := evt.User.Hex()
-
-	// Find matching pending settlement
-	pending, err := r.db.FindPendingSettlementByTxHash(txHash, userAddr)
-	if err != nil {
-		r.logger.Errorf("Reconciliation: error finding pending settlement for tx %s user %s: %v", txHash, userAddr, err)
-		return
+func (r *ReconciliationProcessor) processEvent(evt settlementEvent) error {
+	pending, err := r.db.FindPendingSettlementByTxHash(evt.TxHash.Hex(), evt.User.Hex())
+	if err != nil || pending == nil {
+		return err
 	}
-	if pending == nil {
-		return // No matching record -- already handled by Layer 1 or not our tx
+	var hashes []string
+	if err := json.Unmarshal([]byte(pending.RequestHashes), &hashes); err != nil {
+		return err
 	}
-
-	var requestHashes []string
-	if err := json.Unmarshal([]byte(pending.RequestHashes), &requestHashes); err != nil {
-		r.logger.Errorf("Reconciliation: failed to unmarshal request hashes for pending %d: %v", pending.ID, err)
-		return
+	status := "confirmed"
+	if evt.Status > 1 {
+		status = "failed"
 	}
-
-	switch evt.Status {
-	case 0: // SUCCESS
-		// Delete requests (idempotent -- Layer 1 may have already done this)
-		if err := r.db.DeleteRequestsByHashesIfExist(requestHashes); err != nil {
-			r.logger.Errorf("Reconciliation: failed to delete requests for tx %s: %v", txHash, err)
-			return
+	return r.db.ResolvePendingSettlement(pending.ID, status, func(tx *db.DB) error {
+		if evt.Status > 1 {
+			return tx.MarkRequestsSettling(hashes, false)
 		}
-		if err := r.db.UpdatePendingSettlementStatus(pending.ID, "confirmed"); err != nil {
-			r.logger.Errorf("Reconciliation: failed to update status for pending %d: %v", pending.ID, err)
+		rows, err := tx.GetRequestsByHashes(hashes)
+		if err != nil {
+			return err
 		}
-		r.logger.Infof("Reconciliation: confirmed settlement for user %s (tx %s), %d requests",
-			userAddr, txHash, len(requestHashes))
-
-	case 1: // PARTIAL
-		r.handlePartialEvent(pending, requestHashes, evt.UnsettledAmount)
-		if err := r.db.UpdatePendingSettlementStatus(pending.ID, "confirmed"); err != nil {
-			r.logger.Errorf("Reconciliation: failed to update status for pending %d: %v", pending.ID, err)
+		byHash := make(map[string]*model.Request, len(rows))
+		for i := range rows {
+			byHash[rows[i].RequestHash] = &rows[i]
 		}
-		r.logger.Infof("Reconciliation: confirmed partial settlement for user %s (tx %s)", userAddr, txHash)
-
-	default: // FAILURE (status 2-5)
-		// Clear settling state so requests become available again
-		if err := r.db.MarkRequestsSettling(requestHashes, false); err != nil {
-			r.logger.Errorf("Reconciliation: failed to clear settling state for tx %s: %v", txHash, err)
-			return
+		ordered := make([]*model.Request, 0, len(rows))
+		for _, h := range hashes {
+			if row := byHash[h]; row != nil {
+				ordered = append(ordered, row)
+			}
 		}
-		if err := r.db.UpdatePendingSettlementStatus(pending.ID, "failed"); err != nil {
-			r.logger.Errorf("Reconciliation: failed to update status for pending %d: %v", pending.ID, err)
+		paid := ordered
+		var payment model.SettlementPayment
+		if evt.Status == 1 {
+			payment, err = allocateSurvivingRequests(ordered, evt.UnsettledAmount)
+			if err != nil {
+				return err
+			}
+			paid = payment.Paid
 		}
-		r.logger.Infof("Reconciliation: settlement failed for user %s (tx %s, status %d)",
-			userAddr, txHash, evt.Status)
-	}
+		if err := tx.AccumulateAndDeleteRequests(paid, r.usage); err != nil {
+			return err
+		}
+		return tx.ReleaseSettlementRemainder(payment)
+	})
 }
 
-func (r *ReconciliationProcessor) handlePartialEvent(
-	pending *model.PendingSettlement,
-	requestHashes []string,
-	unsettledAmount *big.Int,
-) {
-	totalFee, ok := new(big.Int).SetString(pending.TotalFee, 10)
-	if !ok {
-		r.logger.Errorf("Reconciliation: invalid totalFee %s for pending %d", pending.TotalFee, pending.ID)
-		return
-	}
-	settledAmount := new(big.Int).Sub(totalFee, unsettledAmount)
-
-	// Load requests that still exist in DB
-	requests, err := r.db.GetRequestsByHashes(requestHashes)
-	if err != nil || len(requests) == 0 {
-		return // Already handled
-	}
-
-	// Determine which requests fit within the settled amount
-	accumulated := big.NewInt(0)
-	var settledHashes, unsettledHashes []string
-
-	for _, req := range requests {
-		fee, feeErr := util.ConvertToBigInt(req.Fee)
-		if feeErr != nil {
-			unsettledHashes = append(unsettledHashes, req.RequestHash)
-			continue
+// The receipt states the amount still owed, even if an older primary has
+// already deleted fully paid rows. Allocate only the debit not yet reflected
+// by the surviving rows. A negative debit indicates inconsistent evidence.
+func allocateSurvivingRequests(rows []*model.Request, unsettled *big.Int) (model.SettlementPayment, error) {
+	total := new(big.Int)
+	for _, row := range rows {
+		fee, err := row.OutstandingFee()
+		if err != nil {
+			return model.SettlementPayment{}, err
 		}
-		if new(big.Int).Add(accumulated, fee).Cmp(settledAmount) <= 0 {
-			accumulated.Add(accumulated, fee)
-			settledHashes = append(settledHashes, req.RequestHash)
-		} else {
-			unsettledHashes = append(unsettledHashes, req.RequestHash)
-		}
+		total.Add(total, fee)
 	}
-
-	// Delete settled requests, clear settling flag for unsettled ones
-	if len(settledHashes) > 0 {
-		if err := r.db.DeleteRequestsByHashesIfExist(settledHashes); err != nil {
-			r.logger.Errorf("Reconciliation: failed to delete settled requests for pending %d: %v", pending.ID, err)
-		}
+	if unsettled == nil || unsettled.Sign() < 0 {
+		return model.SettlementPayment{}, fmt.Errorf("invalid unsettled amount")
 	}
-	if len(unsettledHashes) > 0 {
-		if err := r.db.MarkRequestsSettling(unsettledHashes, false); err != nil {
-			r.logger.Errorf("Reconciliation: failed to clear settling for unsettled requests for pending %d: %v", pending.ID, err)
-		}
-	}
+	return model.AllocateSettlement(rows, total.Sub(total, unsettled))
 }
 
 func (r *ReconciliationProcessor) expireStaleSettlements(beforeBlock uint64) {
@@ -319,12 +292,9 @@ func (r *ReconciliationProcessor) expireStaleSettlements(beforeBlock uint64) {
 			continue
 		}
 
-		if err := r.db.MarkRequestsSettling(requestHashes, false); err != nil {
-			r.logger.Errorf("Reconciliation: failed to clear settling for stale pending %d: %v", ps.ID, err)
-			continue
-		}
-
-		if err := r.db.UpdatePendingSettlementStatus(ps.ID, "expired"); err != nil {
+		if err := r.db.ResolvePendingSettlement(ps.ID, "expired", func(tx *db.DB) error {
+			return tx.MarkRequestsSettling(requestHashes, false)
+		}); err != nil {
 			r.logger.Errorf("Reconciliation: failed to update status for stale pending %d: %v", ps.ID, err)
 			continue
 		}

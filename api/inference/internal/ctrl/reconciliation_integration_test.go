@@ -5,6 +5,7 @@ package ctrl
 import (
 	"context"
 	"fmt"
+	"math/big"
 	"testing"
 	"time"
 
@@ -56,6 +57,48 @@ func setupReconcileCtrl(t *testing.T) *Ctrl {
 		t.Fatalf("auto-migrate: %v", err)
 	}
 	return &Ctrl{db: db.NewTestDB(gdb)}
+}
+
+// A receipt already applied by the primary worker must not pay for another row on replay.
+func TestPrimaryPartialCannotReapplyPaidAmount(t *testing.T) {
+	c := setupReconcileCtrl(t)
+	if err := c.db.Migrate(); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	first := model.Request{Model: model.Model{CreatedAt: &now}, UserAddress: "alice", Fee: "6", Nonce: "1", RequestHash: "paid"}
+	second := first
+	second.RequestHash = "unpaid"
+	second.Nonce = "2"
+	for _, row := range []model.Request{first, second} {
+		if err := c.db.CreateRequest(row); err != nil {
+			t.Fatal(err)
+		}
+	}
+	records := []model.PendingSettlement{{TxHash: "batch", UserAddress: "alice", Nonce: "3", TotalFee: "12", Status: "pending", RequestHashes: `["paid","unpaid"]`}}
+	if err := c.db.ReserveSettlementBatch(records, model.SettlementBroadcast{TxHash: "batch", Signed: []byte{1}}); err != nil {
+		t.Fatal(err)
+	}
+	payment, err := model.AllocateSettlement([]*model.Request{&first, &second}, big.NewInt(10))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.finalizePaidRequests(&SettlementOutcome{pendingID: records[0].ID, SettledRequests: payment.Paid, payment: payment}); err != nil {
+		t.Fatal(err)
+	}
+	if pending, err := c.db.FindPendingSettlementByTxHash("batch", "alice"); err != nil || pending != nil {
+		t.Fatalf("receipt can be replayed: %v, %v", pending, err)
+	}
+	rows, err := c.db.GetRequestsByHashes([]string{"paid", "unpaid"})
+	if err != nil || len(rows) != 1 || rows[0].RequestHash != "unpaid" || rows[0].Settling {
+		t.Fatalf("wrong outstanding rows: %v, %v", rows, err)
+	}
+	if rows[0].Fee != "6" || c.groupRequestsByUser(rows)["alice"].TotalFee.String() != "2" {
+		t.Fatalf("retry did not distinguish original fee from outstanding balance: %+v", rows[0])
+	}
+	if remaining, err := c.db.CalculateUnsettledFee("alice"); err != nil || remaining.String() != "2" {
+		t.Fatalf("remaining=%v err=%v", remaining, err)
+	}
 }
 
 // TestReconcile_Integration seeds the hourly rollup and runs the full Reconcile() against a

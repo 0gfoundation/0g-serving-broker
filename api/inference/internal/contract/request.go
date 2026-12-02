@@ -2,10 +2,12 @@ package providercontract
 
 import (
 	"context"
+	"fmt"
 	"math/big"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/types"
 
 	"github.com/0glabs/0g-serving-broker/common/errors"
 	"github.com/0glabs/0g-serving-broker/inference/contract"
@@ -27,15 +29,32 @@ type SettlementResult struct {
 	UnsettledAmount *big.Int
 }
 
-func (c *ProviderContract) SettleFeesWithTEE(ctx context.Context, settlements []contract.TEESettlementData) (common.Hash, []SettlementResult, error) {
-	// Execute the actual transaction
-	tx, err := c.Contract.Transact(ctx, nil, "settleFeesWithTEE", settlements)
+func (c *ProviderContract) SettleFeesWithTEE(ctx context.Context, settlements []contract.TEESettlementData, record func(context.Context, *types.Transaction) error) (common.Hash, []SettlementResult, error) {
+	// Limit submission RPCs independently of the manager's lifetime and the
+	// longer receipt wait that follows.
+	submitCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	opts, err := c.Contract.CreateTransactOptsContext(submitCtx, nil)
+	if err != nil {
+		return common.Hash{}, nil, err
+	}
+	opts.Context = submitCtx
+	opts.GasLimit = 0 // estimate gas for this batch
+	opts.NoSend = true
+	tx, err := c.Contract.InferenceServing.SettleFeesWithTEE(opts, settlements)
 	if err != nil {
 		wrappedErr := WrapContractError(err)
 		c.logger.Errorf("[SettleFeesWithTEE] Contract error calling settleFeesWithTEE: %v", wrappedErr)
 		return common.Hash{}, nil, errors.Wrap(wrappedErr, "call settleFeesWithTEE")
 	}
 
+	if err := record(submitCtx, tx); err != nil {
+		return common.Hash{}, nil, errors.Wrap(err, "record signed settlement before broadcast")
+	}
+	if err := c.Contract.Client.Client.SendTransaction(submitCtx, tx); err != nil {
+		// An RPC error does not establish that the node rejected the tx.
+		return tx.Hash(), nil, errors.Wrap(err, "broadcast recorded settlement")
+	}
 	// Wait for transaction receipt
 	c.logger.Infof("Settlement transaction submitted with hash: %s", tx.Hash().Hex())
 	receipt, err := c.Contract.WaitForReceipt(ctx, tx.Hash())
@@ -55,10 +74,20 @@ func (c *ProviderContract) SettleFeesWithTEE(ctx context.Context, settlements []
 		c.logger.Warnf("Transaction %s was mined despite WaitForReceipt timeout (block %d)",
 			tx.Hash().Hex(), receipt.BlockNumber.Uint64())
 	}
-	
+
+	if receipt.Status != types.ReceiptStatusSuccessful {
+		return tx.Hash(), nil, fmt.Errorf("settlement transaction reverted: %s", tx.Hash())
+	}
 	// Parse TEESettlementResult events from logs to determine per-user results
 	var results []SettlementResult
+	expected := make(map[common.Address]bool, len(settlements))
+	for _, item := range settlements {
+		expected[item.User] = true
+	}
 	for _, vLog := range receipt.Logs {
+		if vLog.Address != common.HexToAddress(c.ContractAddress) {
+			continue
+		}
 		// Try to parse the log as a TEESettlementResult event
 		event, err := c.Contract.InferenceServing.ParseTEESettlementResult(*vLog)
 		if err != nil {
@@ -66,6 +95,10 @@ func (c *ProviderContract) SettleFeesWithTEE(ctx context.Context, settlements []
 			continue
 		}
 
+		if !expected[event.User] {
+			return tx.Hash(), nil, fmt.Errorf("unexpected or duplicate settlement result for %s", event.User)
+		}
+		delete(expected, event.User)
 		if event.Status != 0 {
 			results = append(results, SettlementResult{
 				User:            event.User,
@@ -76,7 +109,8 @@ func (c *ProviderContract) SettleFeesWithTEE(ctx context.Context, settlements []
 				event.User.Hex(), event.Status, event.UnsettledAmount.String())
 		}
 	}
-
+	if len(expected) != 0 {
+		return tx.Hash(), nil, fmt.Errorf("missing %d settlement results", len(expected))
+	}
 	return tx.Hash(), results, nil
 }
-

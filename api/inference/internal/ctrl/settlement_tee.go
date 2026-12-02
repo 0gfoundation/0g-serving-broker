@@ -3,11 +3,13 @@ package ctrl
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"math/big"
 	"time"
 
 	"github.com/ethereum/go-ethereum/accounts/abi/bind"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 
 	"github.com/0glabs/0g-serving-broker/common/errors"
@@ -67,6 +69,8 @@ type PreviewResult struct {
 
 // SettlementOutcome represents the result for a single user's settlement
 type SettlementOutcome struct {
+	pendingID       uint64
+	payment         model.SettlementPayment
 	User            common.Address
 	Status          SettlementStatus
 	OriginalRequest contract.TEESettlementData
@@ -146,6 +150,8 @@ func (c *Ctrl) ResetSettlementState() error {
 
 // IsTeeSignerAcknowledged checks whether the TEE signer is acknowledged
 // on-chain for this provider's service.
+func (c *Ctrl) SettlementBlocked() (bool, string) { return c.providerHooks().settlementBlocked() }
+
 func (c *Ctrl) IsTeeSignerAcknowledged(ctx context.Context) bool {
 	svc, err := c.contract.GetService(ctx)
 	if err != nil {
@@ -158,7 +164,7 @@ func (c *Ctrl) IsTeeSignerAcknowledged(ctx context.Context) bool {
 // SettleFeesWithTEE implements the optimized settlement logic.
 func (c *Ctrl) SettleFeesWithTEE(ctx context.Context) error {
 	// First, before any pruning or listing: a blocked round must leave every row as it is.
-	if blocked, why := c.providerHooks().settlementBlocked(); blocked {
+	if blocked, why := c.SettlementBlocked(); blocked {
 		c.logger.Errorf("Settlement skipped this round: %s", why)
 		return nil
 	}
@@ -473,36 +479,11 @@ func (c *Ctrl) executeAndProcessResults(ctx context.Context, batch *SettlementBa
 		return nil // All users filtered — requests stay unprocessed for next round
 	}
 
-	// Record pending settlements and mark requests as settling BEFORE sending tx
-	pendingIDs := c.recordPendingSettlements(ctx, batch)
-
-	// Execute settlements in contract batches
-	execResult, execErr := c.executeBatches(ctx, batch.ExecutableItems)
-
-	// Update pending_settlement records with tx hashes
-	c.updatePendingTxHashes(pendingIDs, execResult.TxHashes)
-
-	// If no tx was submitted at all (e.g., gas price error), the requests are
-	// stuck with settling=true until reconciliation expires them. Clear immediately
-	// so they're available for the next settlement round.
-	if len(execResult.TxHashes) == 0 && execErr != nil {
-		c.logger.Warnf("No transactions submitted, clearing settling state for immediate retry")
-		for _, outcome := range batch.Outcomes {
-			if outcome.AdjustedRequest == nil {
-				continue
-			}
-			hashes := c.getRequestHashes(outcome.SettledRequests)
-			if err := c.db.MarkRequestsSettling(hashes, false); err != nil {
-				c.logger.Warnf("Failed to clear settling flag for user %s: %v", outcome.User.Hex(), err)
-			}
-		}
-		// Also mark pending settlement records as expired since no tx exists
-		for _, rec := range pendingIDs {
-			if err := c.db.UpdatePendingSettlementStatus(rec.ID, "expired"); err != nil {
-				c.logger.Warnf("Failed to expire pending settlement %d: %v", rec.ID, err)
-			}
-		}
+	outcomes := make(map[common.Address]*SettlementOutcome, len(batch.Outcomes))
+	for _, outcome := range batch.Outcomes {
+		outcomes[outcome.User] = outcome
 	}
+	execResult, execErr := c.executeBatches(ctx, batch.ExecutableItems, outcomes)
 
 	// Update outcomes with execution results
 	for _, outcome := range batch.Outcomes {
@@ -520,8 +501,15 @@ func (c *Ctrl) executeAndProcessResults(ctx context.Context, batch *SettlementBa
 			// PARTIAL: some funds were deducted on-chain
 			settledAmount := new(big.Int).Sub(outcome.AdjustedRequest.TotalFee, result.UnsettledAmount)
 			if settledAmount.Cmp(big.NewInt(0)) > 0 && len(outcome.SettledRequests) > 0 {
-				settledReqs, _ := c.getRequestsWithinBudget(outcome.SettledRequests, settledAmount)
-				outcome.SettledRequests = settledReqs
+				payment, err := model.AllocateSettlement(outcome.SettledRequests, settledAmount)
+				if err != nil {
+					outcome.SettledRequests = nil
+					outcome.AdjustedRequest = nil
+					c.logger.Errorf("invalid settlement amount: %v", err)
+					continue
+				}
+				outcome.payment = payment
+				outcome.SettledRequests = payment.Paid
 				outcome.Status = SettlementPartial
 				outcome.UnsettledAmount = result.UnsettledAmount
 			} else {
@@ -584,77 +572,39 @@ func (c *Ctrl) filterByGasProfitability(batch *SettlementBatch) bool {
 	return false
 }
 
-// pendingSettlementRecord tracks a pending settlement ID and which batch index it belongs to
-type pendingSettlementRecord struct {
-	ID         uint64
-	BatchIndex int // which TEESettlementBatchSize chunk this belongs to
-}
-
-// recordPendingSettlements creates pending_settlement records and marks requests as settling
-func (c *Ctrl) recordPendingSettlements(ctx context.Context, batch *SettlementBatch) []pendingSettlementRecord {
-	currentBlock, err := c.contract.Contract.Client.Client.BlockNumber(ctx)
+// recordSignedBatch runs after signing but before sending the transaction.
+func (c *Ctrl) recordSignedBatch(ctx context.Context, items []contract.TEESettlementData, outcomes map[common.Address]*SettlementOutcome, signed *types.Transaction) error {
+	raw, err := signed.MarshalBinary()
 	if err != nil {
-		c.logger.Warnf("Failed to get block number for pending settlement, using 1 as fallback: %v", err)
-		currentBlock = 1 // Use 1 instead of 0 so expiry logic still works
+		return err
 	}
-
-	// Map each executable item to its batch index
-	executableUserBatch := make(map[common.Address]int)
-	for i, item := range batch.ExecutableItems {
-		batchIdx := i / constant.TEESettlementBatchSize
-		executableUserBatch[item.User] = batchIdx
+	hash := signed.Hash()
+	block, err := c.contract.Contract.Client.Client.BlockNumber(ctx)
+	if err != nil {
+		return err
 	}
-
-	var records []pendingSettlementRecord
-	for _, outcome := range batch.Outcomes {
-		if outcome.AdjustedRequest == nil {
-			continue
+	records := make([]model.PendingSettlement, 0, len(items))
+	for _, item := range items {
+		outcome := outcomes[item.User]
+		if outcome == nil || len(outcome.SettledRequests) == 0 {
+			return fmt.Errorf("signed settlement for %s has no matching request rows", item.User.Hex())
 		}
-
-		requestHashes := c.getRequestHashes(outcome.SettledRequests)
-		hashesJSON, err := json.Marshal(requestHashes)
+		hashes, err := json.Marshal(c.getRequestHashes(outcome.SettledRequests))
 		if err != nil {
-			c.logger.Errorf("Failed to marshal request hashes for user %s: %v", outcome.User.Hex(), err)
-			continue
+			return err
 		}
-
-		ps := &model.PendingSettlement{
-			UserAddress:    outcome.User.Hex(),
-			TotalFee:       outcome.AdjustedRequest.TotalFee.String(),
-			Nonce:          outcome.AdjustedRequest.Nonce.String(),
-			RequestHashes:  string(hashesJSON),
-			Status:         "pending",
-			SubmittedBlock: currentBlock,
-		}
-		if err := c.db.CreatePendingSettlement(ps); err != nil {
-			c.logger.Warnf("Failed to record pending settlement for user %s: %v", outcome.User.Hex(), err)
-			continue
-		}
-
-		batchIdx := executableUserBatch[outcome.User]
-		records = append(records, pendingSettlementRecord{ID: ps.ID, BatchIndex: batchIdx})
-
-		// Mark requests as settling so they won't be picked up by the next settlement cycle
-		if err := c.db.MarkRequestsSettling(requestHashes, true); err != nil {
-			c.logger.Warnf("Failed to mark requests as settling for user %s: %v", outcome.User.Hex(), err)
-		}
+		records = append(records, model.PendingSettlement{
+			UserAddress: item.User.Hex(), TotalFee: item.TotalFee.String(), Nonce: item.Nonce.String(),
+			RequestHashes: string(hashes), Status: "pending", SubmittedBlock: block, TxHash: hash.Hex(),
+		})
 	}
-	return records
-}
-
-// updatePendingTxHashes updates pending_settlement records with the correct tx hash per batch
-func (c *Ctrl) updatePendingTxHashes(records []pendingSettlementRecord, txHashes []common.Hash) {
-	if len(records) == 0 || len(txHashes) == 0 {
-		return
+	if err := c.db.ReserveSettlementBatch(records, model.SettlementBroadcast{TxHash: hash.Hex(), Signed: raw, SubmittedBlock: block}); err != nil {
+		return err
 	}
-	for _, rec := range records {
-		if rec.BatchIndex < len(txHashes) {
-			txHash := txHashes[rec.BatchIndex].Hex()
-			if err := c.db.UpdatePendingSettlementTxHash(rec.ID, txHash); err != nil {
-				c.logger.Warnf("Failed to update tx hash for pending settlement %d: %v", rec.ID, err)
-			}
-		}
+	for i, item := range items {
+		outcomes[item.User].pendingID = records[i].ID
 	}
+	return nil
 }
 
 // processOutcomes handles the final outcome processing
@@ -662,8 +612,8 @@ func (c *Ctrl) processOutcomes(outcomes []*SettlementOutcome) {
 	for _, outcome := range outcomes {
 		switch outcome.Status {
 		case SettlementSuccess, SettlementPartial:
-			if len(outcome.SettledRequests) > 0 {
-				if err := c.deleteRequests(outcome.SettledRequests); err != nil {
+			if len(outcome.SettledRequests) > 0 || len(outcome.payment.Unpaid) > 0 {
+				if err := c.finalizePaidRequests(outcome); err != nil {
 					c.logger.Errorf("User %s: failed to delete %d settled requests: %v",
 						outcome.User.Hex(), len(outcome.SettledRequests), err)
 					continue
@@ -678,7 +628,7 @@ func (c *Ctrl) processOutcomes(outcomes []*SettlementOutcome) {
 			if err != nil {
 				c.logger.Infof("Error getting requests for permanent failure user %s: %v", outcome.User.Hex(), err)
 			} else if userReqs != nil {
-				if err := c.deleteRequests(userReqs.Requests); err != nil {
+				if err := c.deleteRequests(c.db, userReqs.Requests); err != nil {
 					c.logger.Errorf("User %s: failed to delete requests for permanent failure: %v",
 						outcome.User.Hex(), err)
 				} else {
@@ -700,7 +650,7 @@ func (c *Ctrl) groupRequestsByUser(reqs []model.Request) map[string]*UserRequest
 	userRequestsMap := make(map[string]*UserRequests)
 
 	for _, req := range reqs {
-		fee, err := util.ConvertToBigInt(req.Fee)
+		fee, err := req.OutstandingFee()
 		if err != nil {
 			c.logger.Infof("Error parsing fee for request %s: %v", req.RequestHash, err)
 			continue
@@ -756,7 +706,7 @@ func (c *Ctrl) getRequestsWithinBudget(requests []*model.Request, budget *big.In
 	actualTotalFee := big.NewInt(0)
 
 	for _, req := range requests {
-		fee, err := util.ConvertToBigInt(req.Fee)
+		fee, err := req.OutstandingFee()
 		if err != nil {
 			continue
 		}
@@ -797,7 +747,19 @@ func (c *Ctrl) getRequestHashes(requests []*model.Request) []string {
 	return hashes
 }
 
-func (c *Ctrl) deleteRequests(requests []*model.Request) error {
+func (c *Ctrl) finalizePaidRequests(outcome *SettlementOutcome) error {
+	if outcome.pendingID == 0 {
+		return c.deleteRequests(c.db, outcome.SettledRequests)
+	}
+	return c.db.ResolvePendingSettlement(outcome.pendingID, "confirmed", func(tx *db.DB) error {
+		if err := c.deleteRequests(tx, outcome.SettledRequests); err != nil {
+			return err
+		}
+		return tx.ReleaseSettlementRemainder(outcome.payment)
+	})
+}
+
+func (c *Ctrl) deleteRequests(tx *db.DB, requests []*model.Request) error {
 	if len(requests) == 0 {
 		return nil
 	}
@@ -813,7 +775,7 @@ func (c *Ctrl) deleteRequests(requests []*model.Request) error {
 	// at settlement time therefore shares c.Service.Type, so a function-wide
 	// skip is safe. If we ever multiplex services in one broker, this needs
 	// to partition `requests` by per-row service type instead — track in #530.
-	if err := c.db.AccumulateAndDeleteRequests(requests, db.AccumulateOptions{
+	if err := tx.AccumulateAndDeleteRequests(requests, db.AccumulateOptions{
 		ServiceType:     c.Service.Type,
 		RecordPerWallet: c.userUsageStats.Enabled,
 		FallbackModel:   c.Service.ModelType,
@@ -826,11 +788,10 @@ func (c *Ctrl) deleteRequests(requests []*model.Request) error {
 
 // executeBatchesResult holds the results of executing settlement batches
 type executeBatchesResult struct {
-	Results  map[common.Address]*providercontract.SettlementResult
-	TxHashes []common.Hash
+	Results map[common.Address]*providercontract.SettlementResult
 }
 
-func (c *Ctrl) executeBatches(ctx context.Context, settlements []contract.TEESettlementData) (*executeBatchesResult, error) {
+func (c *Ctrl) executeBatches(ctx context.Context, settlements []contract.TEESettlementData, outcomes map[common.Address]*SettlementOutcome) (*executeBatchesResult, error) {
 	result := &executeBatchesResult{
 		Results: make(map[common.Address]*providercontract.SettlementResult),
 	}
@@ -845,10 +806,9 @@ func (c *Ctrl) executeBatches(ctx context.Context, settlements []contract.TEESet
 		batch := settlements[i:end]
 		c.logger.Infof("Executing settlement batch %d-%d", i+1, end)
 
-		txHash, batchResults, err := c.contract.SettleFeesWithTEE(ctx, batch)
-		if txHash != (common.Hash{}) {
-			result.TxHashes = append(result.TxHashes, txHash)
-		}
+		_, batchResults, err := c.contract.SettleFeesWithTEE(ctx, batch, func(submitCtx context.Context, signed *types.Transaction) error {
+			return c.recordSignedBatch(submitCtx, batch, outcomes, signed)
+		})
 		if err != nil {
 			// Mark all users in this and remaining batches as failed
 			for j := i; j < len(settlements); j++ {
@@ -892,7 +852,7 @@ func (c *Ctrl) getUserRequestsForAddress(userAddress string) (*UserRequests, err
 			reqCopy := req
 			userRequests = append(userRequests, &reqCopy)
 
-			fee, err := util.ConvertToBigInt(req.Fee)
+			fee, err := req.OutstandingFee()
 			if err != nil {
 				c.logger.Infof("Error parsing fee for request %s: %v", req.RequestHash, err)
 				continue
