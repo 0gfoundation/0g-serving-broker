@@ -28,6 +28,7 @@ func TestApplyExecutionResults_PendingRowPerOutcome(t *testing.T) {
 	}
 	c.logger = testLogger()
 	c.Service.Type = "chatbot"
+	c.Service.ProviderType = "spml"
 
 	// seed creates settling requests + a pending row for user, returning the
 	// outcome executeAndProcessResults would hold right after sending.
