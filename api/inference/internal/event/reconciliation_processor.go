@@ -247,14 +247,7 @@ func (r *ReconciliationProcessor) processEvent(evt settlementEvent) error {
 		paid := ordered
 		var payment model.SettlementPayment
 		if evt.Status == 1 {
-			if len(ordered) != len(hashes) { // An old primary may already have removed the paid rows before upgrade.
-				return tx.MarkRequestsSettling(hashes, false)
-			}
-			total, ok := new(big.Int).SetString(pending.TotalFee, 10)
-			if !ok {
-				return fmt.Errorf("invalid pending total fee")
-			}
-			payment, err = model.AllocateSettlement(ordered, new(big.Int).Sub(total, evt.UnsettledAmount))
+			payment, err = allocateSurvivingRequests(ordered, evt.UnsettledAmount)
 			if err != nil {
 				return err
 			}
@@ -265,6 +258,24 @@ func (r *ReconciliationProcessor) processEvent(evt settlementEvent) error {
 		}
 		return tx.ReleaseSettlementRemainder(payment)
 	})
+}
+
+// The receipt states the amount still owed, even if an older primary has
+// already deleted fully paid rows. Allocate only the debit not yet reflected
+// by the surviving rows. A negative debit indicates inconsistent evidence.
+func allocateSurvivingRequests(rows []*model.Request, unsettled *big.Int) (model.SettlementPayment, error) {
+	total := new(big.Int)
+	for _, row := range rows {
+		fee, err := row.OutstandingFee()
+		if err != nil {
+			return model.SettlementPayment{}, err
+		}
+		total.Add(total, fee)
+	}
+	if unsettled == nil || unsettled.Sign() < 0 {
+		return model.SettlementPayment{}, fmt.Errorf("invalid unsettled amount")
+	}
+	return model.AllocateSettlement(rows, total.Sub(total, unsettled))
 }
 
 func (r *ReconciliationProcessor) expireStaleSettlements(beforeBlock uint64) {

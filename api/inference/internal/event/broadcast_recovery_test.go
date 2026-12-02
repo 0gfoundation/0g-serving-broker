@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/0glabs/0g-serving-broker/inference/contract"
+	"github.com/0glabs/0g-serving-broker/inference/model"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
@@ -16,6 +17,15 @@ type missingReceiptChain struct {
 	minedAt uint64
 	mined   *types.Transaction
 	sent    *types.Transaction
+}
+
+func TestUpgradePartialWithPreviouslyDeletedPaidRow(t *testing.T) {
+	// Old primary collected 10 for [6, 6] and deleted the first row.
+	survivors := []*model.Request{{RequestHash: "second", Fee: "6"}}
+	payment, err := allocateSurvivingRequests(survivors, big.NewInt(2))
+	if err != nil || len(payment.Paid) != 0 || payment.PartialHash != "second" || payment.Remaining != "2" {
+		t.Fatalf("wrong recovered payment: %+v, err=%v", payment, err)
+	}
 }
 
 func TestReplacementSubsetMatchesOnlyItsSignedItems(t *testing.T) {

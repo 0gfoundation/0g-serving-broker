@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/big"
+	"slices"
 	"time"
 
 	"github.com/0glabs/0g-serving-broker/inference/model"
@@ -11,6 +12,9 @@ import (
 	"gorm.io/gorm/clause"
 	"gorm.io/gorm/logger"
 )
+
+// Chunk SQL parameters, not the wallet balance used for gas eligibility.
+const settlementSQLChunk = 8192
 
 // ReserveSettlementBatch commits all the request reservations and their signed
 // transaction hash together. Nothing in the batch may be broadcast on error.
@@ -25,27 +29,33 @@ func (d *DB) ReserveSettlementBatch(records []model.PendingSettlement, broadcast
 			if err := json.Unmarshal([]byte(ps.RequestHashes), &hashes); err != nil {
 				return err
 			}
-			claim := tx.Model(&model.Request{}).
-				Where("request_hash IN ? AND settling = ? AND processed = ?", hashes, false, false).
-				Update("settling", true)
-			if claim.Error != nil {
-				return claim.Error
-			}
-			if len(hashes) == 0 || claim.RowsAffected != int64(len(hashes)) {
-				return fmt.Errorf("cannot reserve all settlement requests for %s", ps.UserAddress)
-			}
-			// A competing round may have partially paid and released these rows since preview.
-			var rows []model.Request
-			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("fee", "settlement_remaining").Where("request_hash IN ?", hashes).Find(&rows).Error; err != nil {
-				return err
+			if len(hashes) == 0 {
+				return fmt.Errorf("no requests to reserve for %s", ps.UserAddress)
 			}
 			total := new(big.Int)
-			for i := range rows {
-				fee, err := rows[i].OutstandingFee()
-				if err != nil {
+			for hashes := range slices.Chunk(hashes, settlementSQLChunk) {
+				claim := tx.Model(&model.Request{}).
+					Where("request_hash IN ? AND settling = ? AND processed = ?", hashes, false, false).
+					Update("settling", true)
+				if claim.Error != nil {
+					return claim.Error
+				}
+				if claim.RowsAffected != int64(len(hashes)) {
+					return fmt.Errorf("cannot reserve all settlement requests for %s", ps.UserAddress)
+				}
+				// A competing round may have partially paid and released these rows since preview.
+				var rows []model.Request
+				if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("fee", "settlement_remaining").Where("request_hash IN ?", hashes).Find(&rows).Error; err != nil {
 					return err
 				}
-				total.Add(total, fee)
+
+				for i := range rows {
+					fee, err := rows[i].OutstandingFee()
+					if err != nil {
+						return err
+					}
+					total.Add(total, fee)
+				}
 			}
 			if total.String() != ps.TotalFee {
 				return fmt.Errorf("settlement balance changed for %s", ps.UserAddress)
@@ -148,12 +158,12 @@ func (d *DB) ResetSettlementState() error {
 
 // MarkRequestsSettling sets or clears the settling flag for requests
 func (d *DB) MarkRequestsSettling(requestHashes []string, settling bool) error {
-	if len(requestHashes) == 0 {
-		return nil
+	for chunk := range slices.Chunk(requestHashes, settlementSQLChunk) {
+		if err := d.db.Model(&model.Request{}).Where("request_hash IN ?", chunk).Update("settling", settling).Error; err != nil {
+			return err
+		}
 	}
-	return d.db.Model(&model.Request{}).
-		Where("request_hash IN ?", requestHashes).
-		Update("settling", settling).Error
+	return nil
 }
 
 // DeleteRequestsByHashesIfExist deletes requests by hashes, ignoring already-deleted ones (idempotent)
@@ -199,8 +209,12 @@ func (d *DB) GetRequestsByHashes(requestHashes []string) ([]model.Request, error
 		return nil, nil
 	}
 	var requests []model.Request
-	if err := d.db.Where("request_hash IN ?", requestHashes).Find(&requests).Error; err != nil {
-		return nil, fmt.Errorf("get requests by hashes: %w", err)
+	for chunk := range slices.Chunk(requestHashes, settlementSQLChunk) {
+		var batch []model.Request
+		if err := d.db.Where("request_hash IN ?", chunk).Find(&batch).Error; err != nil {
+			return nil, fmt.Errorf("get settlement requests: %w", err)
+		}
+		requests = append(requests, batch...)
 	}
 	return requests, nil
 }

@@ -658,11 +658,6 @@ func (c *Ctrl) groupRequestsByUser(reqs []model.Request) map[string]*UserRequest
 
 		reqCopy := req
 		if userReqs, exists := userRequestsMap[req.UserAddress]; exists {
-			// Keep per-user IN queries below MySQL's prepared-statement
-			// placeholder limit. Rows are oldest-first; the tail stays eligible.
-			if len(userReqs.Requests) >= 8192 {
-				continue
-			}
 			userReqs.Requests = append(userReqs.Requests, &reqCopy)
 			userReqs.TotalFee = new(big.Int).Add(userReqs.TotalFee, fee)
 		} else {

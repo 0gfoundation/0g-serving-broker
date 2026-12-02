@@ -2,6 +2,7 @@ package db
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -227,8 +228,10 @@ func (d *DB) AccumulateAndDeleteRequests(requests []*model.Request, opts Accumul
 			}
 		}
 
-		if err := tx.Where("request_hash IN ?", hashes).Delete(&model.Request{}).Error; err != nil {
-			return fmt.Errorf("failed to delete requests: %w", err)
+		for chunk := range slices.Chunk(hashes, settlementSQLChunk) {
+			if err := tx.Where("request_hash IN ?", chunk).Delete(&model.Request{}).Error; err != nil {
+				return fmt.Errorf("failed to delete requests: %w", err)
+			}
 		}
 
 		return nil
