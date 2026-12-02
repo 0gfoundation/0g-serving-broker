@@ -53,7 +53,7 @@ func (d *DB) ListRequest(q model.RequestListOptions) ([]model.Request, *big.Int,
 		}
 
 		// Note: Use DECIMAL(65,0) to avoid BIGINT overflow when summing large fee values
-		if err := ret.Select("CAST(SUM(CAST(fee AS DECIMAL(65,0))) AS CHAR)").Scan(&totalFeeStr).Error; err != nil {
+		if err := ret.Select("CAST(SUM(CAST(COALESCE(settlement_remaining,fee) AS DECIMAL(65,0))) AS CHAR)").Scan(&totalFeeStr).Error; err != nil {
 			return err
 		}
 		return nil
@@ -264,7 +264,7 @@ func (d *DB) PruneRequest(pruneThreshold time.Duration) error {
 func (d *DB) CalculateUnsettledFee(userAddress string) (*big.Int, error) {
 	var totalFeeStr sql.NullString
 	err := d.db.Model(&model.Request{}).
-		Select("CAST(COALESCE(SUM(CAST(fee AS DECIMAL(65,0))), 0) AS CHAR)").
+		Select("CAST(COALESCE(SUM(CAST(COALESCE(settlement_remaining,fee) AS DECIMAL(65,0))), 0) AS CHAR)").
 		Where("user_address = ? AND processed = ?", userAddress, false).
 		Scan(&totalFeeStr).Error
 

@@ -89,23 +89,42 @@ func (s *ServingContract) ResubmitSettlement(ctx context.Context, original *type
 	if err != nil || from != opts.From || original.To() == nil || *original.To() != s.address {
 		return fmt.Errorf("signed settlement does not belong to this provider and contract")
 	}
-	if original.Type() != types.LegacyTxType || opts.GasPrice.Cmp(original.GasPrice()) <= 0 {
+	if original.Type() != types.LegacyTxType {
 		return s.Client.Client.SendTransaction(ctx, original)
 	}
 	price := new(big.Int).Set(opts.GasPrice)
-	// Do not exceed the provider's configured ceiling on a replacement.
 	if s.maxGasPrice != nil && price.Cmp(s.maxGasPrice) > 0 {
 		price.Set(s.maxGasPrice)
 	}
-	if price.Cmp(original.GasPrice()) <= 0 {
-		return s.Client.Client.SendTransaction(ctx, original)
+	if price.Cmp(original.GasPrice()) < 0 {
+		price.Set(original.GasPrice())
 	}
-	repriced := types.NewTransaction(original.Nonce(), *original.To(), original.Value(), original.Gas(), price, original.Data())
-	signed, err := opts.Signer(from, repriced)
-	if err != nil {
-		return err
+	for {
+		candidate := original
+		if price.Cmp(original.GasPrice()) > 0 {
+			repriced := types.NewTransaction(original.Nonce(), *original.To(), original.Value(), original.Gas(), price, original.Data())
+			candidate, err = opts.Signer(from, repriced)
+			if err != nil {
+				return err
+			}
+		}
+		err = s.Client.Client.SendTransaction(ctx, candidate)
+		if err == nil || s.maxGasPrice == nil || price.Cmp(s.maxGasPrice) >= 0 || ctx.Err() != nil {
+			return err
+		}
+		message := strings.ToLower(err.Error())
+		if !strings.Contains(message, "mempool") && !strings.Contains(message, "underpriced") && !strings.Contains(message, "fee too low") {
+			return err
+		}
+		// Round the 10% bump upward, including increments below one wei.
+		price.Add(price, new(big.Int).Div(new(big.Int).Add(price, big.NewInt(9)), big.NewInt(10)))
+		if price.Sign() == 0 {
+			price.SetInt64(1)
+		}
+		if price.Cmp(s.maxGasPrice) > 0 {
+			price.Set(s.maxGasPrice)
+		}
 	}
-	return s.Client.Client.SendTransaction(ctx, signed)
 }
 
 func (s *ServingContract) TransactWithValue(ctx context.Context, retryOpts *RetryOption, value *big.Int, method string, params ...interface{}) (*types.Transaction, error) {

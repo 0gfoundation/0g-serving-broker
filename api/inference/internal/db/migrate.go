@@ -481,6 +481,15 @@ func (d *DB) Migrate() error {
 				return tx.AutoMigrate(&AsyncJob{})
 			},
 		},
+		{ID: "settlement-remaining-fee", Migrate: func(tx *gorm.DB) error {
+			if tx.Migrator().HasColumn(&model.Request{}, "SettlementRemaining") {
+				return nil
+			}
+			return tx.Migrator().AddColumn(&model.Request{}, "SettlementRemaining")
+		}},
+		{ID: "widen-settlement-request-hashes", Migrate: func(tx *gorm.DB) error {
+			return tx.Exec("ALTER TABLE pending_settlement MODIFY request_hashes LONGTEXT NOT NULL").Error
+		}},
 		{ID: "journal-signed-settlement-broadcasts", Migrate: func(tx *gorm.DB) error { return tx.AutoMigrate(&model.SettlementBroadcast{}) }},
 	})
 

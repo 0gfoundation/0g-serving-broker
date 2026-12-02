@@ -11,7 +11,6 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 
 	"github.com/0glabs/0g-serving-broker/common/log"
-	"github.com/0glabs/0g-serving-broker/common/util"
 	providercontract "github.com/0glabs/0g-serving-broker/inference/internal/contract"
 	"github.com/0glabs/0g-serving-broker/inference/internal/db"
 	"github.com/0glabs/0g-serving-broker/inference/model"
@@ -35,9 +34,11 @@ const (
 // them against pending_settlement records. This acts as a safety net behind the
 // primary receipt-based settlement flow.
 type ReconciliationProcessor struct {
-	db       *db.DB
-	contract *providercontract.ProviderContract
-	logger   log.Logger
+	settlementBlocked func() (bool, string)
+	usage             db.AccumulateOptions
+	db                *db.DB
+	contract          *providercontract.ProviderContract
+	logger            log.Logger
 
 	receiptOnly        bool
 	interval           time.Duration
@@ -51,13 +52,15 @@ func NewReconciliationProcessor(
 	db *db.DB,
 	contract *providercontract.ProviderContract,
 	interval time.Duration,
+	usage db.AccumulateOptions,
+	blocked func() (bool, string),
 	logger log.Logger,
 ) *ReconciliationProcessor {
 	receiptOnly := interval <= 0
 	if receiptOnly {
 		interval = 60 * time.Second
 	}
-	return &ReconciliationProcessor{
+	return &ReconciliationProcessor{usage: usage, settlementBlocked: blocked,
 		db:       db,
 		contract: contract,
 		logger:   logger,
@@ -224,52 +227,44 @@ func (r *ReconciliationProcessor) processEvent(evt settlementEvent) error {
 		status = "failed"
 	}
 	return r.db.ResolvePendingSettlement(pending.ID, status, func(tx *db.DB) error {
-		switch evt.Status {
-		case 0:
-			return tx.DeleteRequestsByHashesIfExist(hashes)
-		case 1:
-			return handlePartialEvent(tx, pending, hashes, evt.UnsettledAmount)
-		default:
+		if evt.Status > 1 {
 			return tx.MarkRequestsSettling(hashes, false)
 		}
+		rows, err := tx.GetRequestsByHashes(hashes)
+		if err != nil {
+			return err
+		}
+		byHash := make(map[string]*model.Request, len(rows))
+		for i := range rows {
+			byHash[rows[i].RequestHash] = &rows[i]
+		}
+		ordered := make([]*model.Request, 0, len(rows))
+		for _, h := range hashes {
+			if row := byHash[h]; row != nil {
+				ordered = append(ordered, row)
+			}
+		}
+		paid := ordered
+		var payment model.SettlementPayment
+		if evt.Status == 1 {
+			if len(ordered) != len(hashes) { // An old primary may already have removed the paid rows before upgrade.
+				return tx.MarkRequestsSettling(hashes, false)
+			}
+			total, ok := new(big.Int).SetString(pending.TotalFee, 10)
+			if !ok {
+				return fmt.Errorf("invalid pending total fee")
+			}
+			payment, err = model.AllocateSettlement(ordered, new(big.Int).Sub(total, evt.UnsettledAmount))
+			if err != nil {
+				return err
+			}
+			paid = payment.Paid
+		}
+		if err := tx.AccumulateAndDeleteRequests(paid, r.usage); err != nil {
+			return err
+		}
+		return tx.ReleaseSettlementRemainder(payment)
 	})
-}
-
-func handlePartialEvent(tx *db.DB, pending *model.PendingSettlement, requestHashes []string, unsettledAmount *big.Int) error {
-	totalFee, ok := new(big.Int).SetString(pending.TotalFee, 10)
-	if !ok {
-		return fmt.Errorf("invalid totalFee %s for pending %d", pending.TotalFee, pending.ID)
-	}
-	settledAmount := new(big.Int).Sub(totalFee, unsettledAmount)
-
-	// Load requests that still exist in DB
-	requests, err := tx.GetRequestsByHashes(requestHashes)
-	if err != nil || len(requests) == 0 {
-		return err
-	}
-
-	// Determine which requests fit within the settled amount
-	accumulated := big.NewInt(0)
-	var settledHashes, unsettledHashes []string
-
-	for _, req := range requests {
-		fee, feeErr := util.ConvertToBigInt(req.Fee)
-		if feeErr != nil {
-			unsettledHashes = append(unsettledHashes, req.RequestHash)
-			continue
-		}
-		if new(big.Int).Add(accumulated, fee).Cmp(settledAmount) <= 0 {
-			accumulated.Add(accumulated, fee)
-			settledHashes = append(settledHashes, req.RequestHash)
-		} else {
-			unsettledHashes = append(unsettledHashes, req.RequestHash)
-		}
-	}
-
-	if err := tx.DeleteRequestsByHashesIfExist(settledHashes); err != nil {
-		return err
-	}
-	return tx.MarkRequestsSettling(unsettledHashes, false)
 }
 
 func (r *ReconciliationProcessor) expireStaleSettlements(beforeBlock uint64) {

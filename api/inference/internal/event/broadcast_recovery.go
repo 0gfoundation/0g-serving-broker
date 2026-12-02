@@ -60,7 +60,12 @@ func (r *ReconciliationProcessor) recoverBroadcast(ctx context.Context, row mode
 	receipt, err := client.TransactionReceipt(ctx, signed.Hash())
 	mined := &signed
 	if errors.Is(err, ethereum.NotFound) {
-		mined, err = recoverMissingReceipt(ctx, client, &signed, row.SubmittedBlock, safe, r.contract.Contract.ResubmitSettlement)
+		mined, err = recoverMissingReceipt(ctx, client, &signed, row.SubmittedBlock, safe, func(ctx context.Context, tx *types.Transaction) error {
+			if blocked, why := r.settlementBlocked(); blocked {
+				return fmt.Errorf("settlement broadcast blocked: %s", why)
+			}
+			return r.contract.Contract.ResubmitSettlement(ctx, tx)
+		})
 		if err != nil || mined == nil {
 			return err
 		}
@@ -92,11 +97,20 @@ func (r *ReconciliationProcessor) recoverBroadcast(ctx context.Context, row mode
 			evt, ok := results[user]
 			if ok {
 				if !sameSettlementForUser(&signed, mined, user) {
-					return fmt.Errorf("cannot attribute replacement debit for %s", user)
+					disjoint, err := r.db.DisjointSettlementRequests(mined.Hash().Hex(), ps)
+					if err != nil {
+						return err
+					}
+					if !disjoint {
+						r.logger.Errorf("retaining ambiguous replacement for %s, pending %d", user, ps.ID)
+						continue
+					}
+					evt = settlementEvent{User: user, Status: 2, TxHash: signed.Hash()}
 				}
 			} else {
 				if sameSettlementForUser(&signed, mined, user) {
-					return fmt.Errorf("missing expected settlement event for %s", user)
+					r.logger.Errorf("missing expected settlement event for %s, pending %d", user, ps.ID)
+					continue
 				}
 				evt = settlementEvent{User: user, Status: 2, TxHash: signed.Hash()}
 			}

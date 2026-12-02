@@ -70,7 +70,7 @@ type PreviewResult struct {
 // SettlementOutcome represents the result for a single user's settlement
 type SettlementOutcome struct {
 	pendingID       uint64
-	unpaid          []string
+	payment         model.SettlementPayment
 	User            common.Address
 	Status          SettlementStatus
 	OriginalRequest contract.TEESettlementData
@@ -150,6 +150,8 @@ func (c *Ctrl) ResetSettlementState() error {
 
 // IsTeeSignerAcknowledged checks whether the TEE signer is acknowledged
 // on-chain for this provider's service.
+func (c *Ctrl) SettlementBlocked() (bool, string) { return c.providerHooks().settlementBlocked() }
+
 func (c *Ctrl) IsTeeSignerAcknowledged(ctx context.Context) bool {
 	svc, err := c.contract.GetService(ctx)
 	if err != nil {
@@ -162,7 +164,7 @@ func (c *Ctrl) IsTeeSignerAcknowledged(ctx context.Context) bool {
 // SettleFeesWithTEE implements the optimized settlement logic.
 func (c *Ctrl) SettleFeesWithTEE(ctx context.Context) error {
 	// First, before any pruning or listing: a blocked round must leave every row as it is.
-	if blocked, why := c.providerHooks().settlementBlocked(); blocked {
+	if blocked, why := c.SettlementBlocked(); blocked {
 		c.logger.Errorf("Settlement skipped this round: %s", why)
 		return nil
 	}
@@ -499,17 +501,15 @@ func (c *Ctrl) executeAndProcessResults(ctx context.Context, batch *SettlementBa
 			// PARTIAL: some funds were deducted on-chain
 			settledAmount := new(big.Int).Sub(outcome.AdjustedRequest.TotalFee, result.UnsettledAmount)
 			if settledAmount.Cmp(big.NewInt(0)) > 0 && len(outcome.SettledRequests) > 0 {
-				settledReqs, _ := c.getRequestsWithinBudget(outcome.SettledRequests, settledAmount)
-				paid := make(map[string]bool, len(settledReqs))
-				for _, req := range settledReqs {
-					paid[req.RequestHash] = true
+				payment, err := model.AllocateSettlement(outcome.SettledRequests, settledAmount)
+				if err != nil {
+					outcome.SettledRequests = nil
+					outcome.AdjustedRequest = nil
+					c.logger.Errorf("invalid settlement amount: %v", err)
+					continue
 				}
-				for _, req := range outcome.SettledRequests {
-					if !paid[req.RequestHash] {
-						outcome.unpaid = append(outcome.unpaid, req.RequestHash)
-					}
-				}
-				outcome.SettledRequests = settledReqs
+				outcome.payment = payment
+				outcome.SettledRequests = payment.Paid
 				outcome.Status = SettlementPartial
 				outcome.UnsettledAmount = result.UnsettledAmount
 			} else {
@@ -612,7 +612,7 @@ func (c *Ctrl) processOutcomes(outcomes []*SettlementOutcome) {
 	for _, outcome := range outcomes {
 		switch outcome.Status {
 		case SettlementSuccess, SettlementPartial:
-			if len(outcome.SettledRequests) > 0 {
+			if len(outcome.SettledRequests) > 0 || len(outcome.payment.Unpaid) > 0 {
 				if err := c.finalizePaidRequests(outcome); err != nil {
 					c.logger.Errorf("User %s: failed to delete %d settled requests: %v",
 						outcome.User.Hex(), len(outcome.SettledRequests), err)
@@ -650,7 +650,7 @@ func (c *Ctrl) groupRequestsByUser(reqs []model.Request) map[string]*UserRequest
 	userRequestsMap := make(map[string]*UserRequests)
 
 	for _, req := range reqs {
-		fee, err := util.ConvertToBigInt(req.Fee)
+		fee, err := req.OutstandingFee()
 		if err != nil {
 			c.logger.Infof("Error parsing fee for request %s: %v", req.RequestHash, err)
 			continue
@@ -658,6 +658,11 @@ func (c *Ctrl) groupRequestsByUser(reqs []model.Request) map[string]*UserRequest
 
 		reqCopy := req
 		if userReqs, exists := userRequestsMap[req.UserAddress]; exists {
+			// Keep per-user IN queries below MySQL's prepared-statement
+			// placeholder limit. Rows are oldest-first; the tail stays eligible.
+			if len(userReqs.Requests) >= 8192 {
+				continue
+			}
 			userReqs.Requests = append(userReqs.Requests, &reqCopy)
 			userReqs.TotalFee = new(big.Int).Add(userReqs.TotalFee, fee)
 		} else {
@@ -706,7 +711,7 @@ func (c *Ctrl) getRequestsWithinBudget(requests []*model.Request, budget *big.In
 	actualTotalFee := big.NewInt(0)
 
 	for _, req := range requests {
-		fee, err := util.ConvertToBigInt(req.Fee)
+		fee, err := req.OutstandingFee()
 		if err != nil {
 			continue
 		}
@@ -755,7 +760,7 @@ func (c *Ctrl) finalizePaidRequests(outcome *SettlementOutcome) error {
 		if err := c.deleteRequests(tx, outcome.SettledRequests); err != nil {
 			return err
 		}
-		return tx.MarkRequestsSettling(outcome.unpaid, false)
+		return tx.ReleaseSettlementRemainder(outcome.payment)
 	})
 }
 
@@ -852,7 +857,7 @@ func (c *Ctrl) getUserRequestsForAddress(userAddress string) (*UserRequests, err
 			reqCopy := req
 			userRequests = append(userRequests, &reqCopy)
 
-			fee, err := util.ConvertToBigInt(req.Fee)
+			fee, err := req.OutstandingFee()
 			if err != nil {
 				c.logger.Infof("Error parsing fee for request %s: %v", req.RequestHash, err)
 				continue

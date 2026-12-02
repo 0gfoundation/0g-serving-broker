@@ -3,10 +3,12 @@ package db
 import (
 	"encoding/json"
 	"fmt"
+	"math/big"
 	"time"
 
 	"github.com/0glabs/0g-serving-broker/inference/model"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 	"gorm.io/gorm/logger"
 )
 
@@ -31,6 +33,22 @@ func (d *DB) ReserveSettlementBatch(records []model.PendingSettlement, broadcast
 			}
 			if len(hashes) == 0 || claim.RowsAffected != int64(len(hashes)) {
 				return fmt.Errorf("cannot reserve all settlement requests for %s", ps.UserAddress)
+			}
+			// A competing round may have partially paid and released these rows since preview.
+			var rows []model.Request
+			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("fee", "settlement_remaining").Where("request_hash IN ?", hashes).Find(&rows).Error; err != nil {
+				return err
+			}
+			total := new(big.Int)
+			for i := range rows {
+				fee, err := rows[i].OutstandingFee()
+				if err != nil {
+					return err
+				}
+				total.Add(total, fee)
+			}
+			if total.String() != ps.TotalFee {
+				return fmt.Errorf("settlement balance changed for %s", ps.UserAddress)
 			}
 			if err := tx.Create(ps).Error; err != nil {
 				return err
@@ -199,4 +217,47 @@ func (d *DB) PendingForBroadcast(hash string) ([]model.PendingSettlement, error)
 }
 func (d *DB) DeleteFinishedBroadcast(hash string) error {
 	return d.db.Where("tx_hash = ? AND NOT EXISTS (SELECT 1 FROM pending_settlement p WHERE p.tx_hash = ? AND p.status = 'pending')", hash, hash).Delete(&model.SettlementBroadcast{}).Error
+}
+
+func (d *DB) ReleaseSettlementRemainder(payment model.SettlementPayment) error {
+	if payment.PartialHash != "" {
+		res := d.db.Model(&model.Request{}).Where("request_hash = ? AND settling = ?", payment.PartialHash, true).Update("settlement_remaining", payment.Remaining)
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected != 1 {
+			return fmt.Errorf("missing partially paid request %s", payment.PartialHash)
+		}
+	}
+	return d.MarkRequestsSettling(payment.Unpaid, false)
+}
+
+// DisjointSettlementRequests uses the replacement's own immutable reservation,
+// including resolved rows. A different nonce alone does not prove disjoint fees.
+func (d *DB) DisjointSettlementRequests(replacement string, original model.PendingSettlement) (bool, error) {
+	var other model.PendingSettlement
+	res := d.db.Where("tx_hash = ? AND user_address = ?", replacement, original.UserAddress).Limit(1).Find(&other)
+	if res.Error != nil || res.RowsAffected != 1 {
+		return false, res.Error
+	}
+	var a, b []string
+	if err := json.Unmarshal([]byte(original.RequestHashes), &a); err != nil {
+		return false, err
+	}
+	if err := json.Unmarshal([]byte(other.RequestHashes), &b); err != nil {
+		return false, err
+	}
+	if len(a) == 0 || len(b) == 0 {
+		return false, nil
+	}
+	seen := make(map[string]bool, len(a))
+	for _, h := range a {
+		seen[h] = true
+	}
+	for _, h := range b {
+		if seen[h] {
+			return false, nil
+		}
+	}
+	return true, nil
 }
