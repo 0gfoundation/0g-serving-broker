@@ -114,7 +114,9 @@ func (r *ReconciliationProcessor) reconcile(ctx context.Context) {
 				r.logger.Infof("Reconciliation: processing %d events from block %d to %d", len(events), fromBlock, toBlock)
 			}
 			for _, evt := range events {
-				r.processEvent(evt)
+				if err := r.processEvent(evt); err != nil {
+					return fmt.Errorf("reconcile tx %s for %s: %w", evt.TxHash, evt.User, err)
+				}
 			}
 			if err := r.db.UpdateReconciliationCursor(toBlock); err != nil {
 				return fmt.Errorf("update cursor to block %d: %w", toBlock, err)
@@ -202,76 +204,42 @@ type settlementEvent struct {
 	TxHash          common.Hash
 }
 
-func (r *ReconciliationProcessor) processEvent(evt settlementEvent) {
-	txHash := evt.TxHash.Hex()
-	userAddr := evt.User.Hex()
-
-	// Find matching pending settlement
-	pending, err := r.db.FindPendingSettlementByTxHash(txHash, userAddr)
-	if err != nil {
-		r.logger.Errorf("Reconciliation: error finding pending settlement for tx %s user %s: %v", txHash, userAddr, err)
-		return
+func (r *ReconciliationProcessor) processEvent(evt settlementEvent) error {
+	pending, err := r.db.FindPendingSettlementByTxHash(evt.TxHash.Hex(), evt.User.Hex())
+	if err != nil || pending == nil {
+		return err
 	}
-	if pending == nil {
-		return // No matching record -- already handled by Layer 1 or not our tx
+	var hashes []string
+	if err := json.Unmarshal([]byte(pending.RequestHashes), &hashes); err != nil {
+		return err
 	}
-
-	var requestHashes []string
-	if err := json.Unmarshal([]byte(pending.RequestHashes), &requestHashes); err != nil {
-		r.logger.Errorf("Reconciliation: failed to unmarshal request hashes for pending %d: %v", pending.ID, err)
-		return
+	status := "confirmed"
+	if evt.Status > 1 {
+		status = "failed"
 	}
-
-	switch evt.Status {
-	case 0: // SUCCESS
-		// Delete requests (idempotent -- Layer 1 may have already done this)
-		if err := r.db.DeleteRequestsByHashesIfExist(requestHashes); err != nil {
-			r.logger.Errorf("Reconciliation: failed to delete requests for tx %s: %v", txHash, err)
-			return
+	return r.db.ResolvePendingSettlement(pending.ID, status, func(tx *db.DB) error {
+		switch evt.Status {
+		case 0:
+			return tx.DeleteRequestsByHashesIfExist(hashes)
+		case 1:
+			return handlePartialEvent(tx, pending, hashes, evt.UnsettledAmount)
+		default:
+			return tx.MarkRequestsSettling(hashes, false)
 		}
-		if err := r.db.UpdatePendingSettlementStatus(pending.ID, "confirmed"); err != nil {
-			r.logger.Errorf("Reconciliation: failed to update status for pending %d: %v", pending.ID, err)
-		}
-		r.logger.Infof("Reconciliation: confirmed settlement for user %s (tx %s), %d requests",
-			userAddr, txHash, len(requestHashes))
-
-	case 1: // PARTIAL
-		r.handlePartialEvent(pending, requestHashes, evt.UnsettledAmount)
-		if err := r.db.UpdatePendingSettlementStatus(pending.ID, "confirmed"); err != nil {
-			r.logger.Errorf("Reconciliation: failed to update status for pending %d: %v", pending.ID, err)
-		}
-		r.logger.Infof("Reconciliation: confirmed partial settlement for user %s (tx %s)", userAddr, txHash)
-
-	default: // FAILURE (status 2-5)
-		// Clear settling state so requests become available again
-		if err := r.db.MarkRequestsSettling(requestHashes, false); err != nil {
-			r.logger.Errorf("Reconciliation: failed to clear settling state for tx %s: %v", txHash, err)
-			return
-		}
-		if err := r.db.UpdatePendingSettlementStatus(pending.ID, "failed"); err != nil {
-			r.logger.Errorf("Reconciliation: failed to update status for pending %d: %v", pending.ID, err)
-		}
-		r.logger.Infof("Reconciliation: settlement failed for user %s (tx %s, status %d)",
-			userAddr, txHash, evt.Status)
-	}
+	})
 }
 
-func (r *ReconciliationProcessor) handlePartialEvent(
-	pending *model.PendingSettlement,
-	requestHashes []string,
-	unsettledAmount *big.Int,
-) {
+func handlePartialEvent(tx *db.DB, pending *model.PendingSettlement, requestHashes []string, unsettledAmount *big.Int) error {
 	totalFee, ok := new(big.Int).SetString(pending.TotalFee, 10)
 	if !ok {
-		r.logger.Errorf("Reconciliation: invalid totalFee %s for pending %d", pending.TotalFee, pending.ID)
-		return
+		return fmt.Errorf("invalid totalFee %s for pending %d", pending.TotalFee, pending.ID)
 	}
 	settledAmount := new(big.Int).Sub(totalFee, unsettledAmount)
 
 	// Load requests that still exist in DB
-	requests, err := r.db.GetRequestsByHashes(requestHashes)
+	requests, err := tx.GetRequestsByHashes(requestHashes)
 	if err != nil || len(requests) == 0 {
-		return // Already handled
+		return err
 	}
 
 	// Determine which requests fit within the settled amount
@@ -292,17 +260,10 @@ func (r *ReconciliationProcessor) handlePartialEvent(
 		}
 	}
 
-	// Delete settled requests, clear settling flag for unsettled ones
-	if len(settledHashes) > 0 {
-		if err := r.db.DeleteRequestsByHashesIfExist(settledHashes); err != nil {
-			r.logger.Errorf("Reconciliation: failed to delete settled requests for pending %d: %v", pending.ID, err)
-		}
+	if err := tx.DeleteRequestsByHashesIfExist(settledHashes); err != nil {
+		return err
 	}
-	if len(unsettledHashes) > 0 {
-		if err := r.db.MarkRequestsSettling(unsettledHashes, false); err != nil {
-			r.logger.Errorf("Reconciliation: failed to clear settling for unsettled requests for pending %d: %v", pending.ID, err)
-		}
-	}
+	return tx.MarkRequestsSettling(unsettledHashes, false)
 }
 
 func (r *ReconciliationProcessor) expireStaleSettlements(beforeBlock uint64) {
@@ -319,12 +280,9 @@ func (r *ReconciliationProcessor) expireStaleSettlements(beforeBlock uint64) {
 			continue
 		}
 
-		if err := r.db.MarkRequestsSettling(requestHashes, false); err != nil {
-			r.logger.Errorf("Reconciliation: failed to clear settling for stale pending %d: %v", ps.ID, err)
-			continue
-		}
-
-		if err := r.db.UpdatePendingSettlementStatus(ps.ID, "expired"); err != nil {
+		if err := r.db.ResolvePendingSettlement(ps.ID, "expired", func(tx *db.DB) error {
+			return tx.MarkRequestsSettling(requestHashes, false)
+		}); err != nil {
 			r.logger.Errorf("Reconciliation: failed to update status for stale pending %d: %v", ps.ID, err)
 			continue
 		}

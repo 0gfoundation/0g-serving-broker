@@ -3,6 +3,7 @@
 package db
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/0glabs/0g-serving-broker/inference/model"
@@ -35,5 +36,36 @@ func TestReserveSignedSettlementBatch(t *testing.T) {
 	first.TxHash = "second"
 	if err := d.ReserveSettlementBatch([]model.PendingSettlement{first}); err == nil {
 		t.Fatal("another transaction claimed the same request")
+	}
+	rec, err := d.FindPendingSettlementByTxHash("signed", "alice")
+	if err != nil || rec == nil {
+		t.Fatalf("missing pending record: %v", err)
+	}
+	release := func(tx *DB) error {
+		return tx.MarkRequestsSettling([]string{"first"}, false)
+	}
+	failure := errors.New("interrupted resolution")
+	if err := d.ResolvePendingSettlement(rec.ID, "expired", func(tx *DB) error {
+		if err := release(tx); err != nil {
+			return err
+		}
+		return failure
+	}); !errors.Is(err, failure) {
+		t.Fatalf("unexpected resolution error: %v", err)
+	}
+	if err := d.ReserveSettlementBatch([]model.PendingSettlement{first}); err == nil {
+		t.Fatal("failed resolution released the original reservation")
+	}
+	if err := d.ResolvePendingSettlement(rec.ID, "expired", release); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.ReserveSettlementBatch([]model.PendingSettlement{first}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.ResolvePendingSettlement(rec.ID, "expired", func(*DB) error {
+		t.Fatal("replayed expiry can touch a later reservation")
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 }

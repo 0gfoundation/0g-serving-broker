@@ -77,7 +77,21 @@ func (d *DB) FindStalePendingSettlements(beforeBlock uint64) ([]model.PendingSet
 	return results, nil
 }
 
-// UpdatePendingSettlementStatus updates the status of a pending settlement
+// ResolvePendingSettlement applies request changes only for the worker that
+// transitions the pending row. Both changes roll back if either fails.
+func (d *DB) ResolvePendingSettlement(id uint64, status string, apply func(*DB) error) error {
+	return d.db.Transaction(func(tx *gorm.DB) error {
+		update := tx.Model(&model.PendingSettlement{}).
+			Where("id = ? AND status = ?", id, "pending").
+			Updates(map[string]interface{}{"status": status, "resolved_at": time.Now()})
+		if update.Error != nil || update.RowsAffected == 0 {
+			return update.Error
+		}
+		return apply(&DB{db: tx})
+	})
+}
+
+// UpdatePendingSettlementStatus updates the status of a pending settlement.
 func (d *DB) UpdatePendingSettlementStatus(id uint64, status string) error {
 	now := time.Now()
 	return d.db.Model(&model.PendingSettlement{}).
