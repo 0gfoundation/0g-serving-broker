@@ -5,10 +5,17 @@ import (
 	"encoding/json"
 	"errors"
 	"math/big"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/crypto"
+
+	"github.com/0glabs/0g-serving-broker/common/tee"
+	providercontract "github.com/0glabs/0g-serving-broker/inference/internal/contract"
 
 	constant "github.com/0glabs/0g-serving-broker/inference/const"
 	"github.com/0glabs/0g-serving-broker/inference/internal/db"
@@ -284,12 +291,13 @@ func TestSplitFeeSumsToFee(t *testing.T) {
 }
 
 // A payee is listed once per address, never without a usable address, and a
-// failed listing is retried on the next invoice.
+// failed listing marks the payees for a sweep.
 func TestListSpmlPayee(t *testing.T) {
 	const payee = "0x00000000000000000000000000000000000000aa"
 	var calls []common.Address
 	fail := true
 	c := &Ctrl{logger: testLogger()}
+	c.spmlPayeesSwept.Store(true)
 	c.ensureSpmlNode = func(_ context.Context, node common.Address) (bool, error) {
 		calls = append(calls, node)
 		if fail {
@@ -297,20 +305,148 @@ func TestListSpmlPayee(t *testing.T) {
 		}
 		return true, nil
 	}
-	var ok invoiceResult
-	if err := json.Unmarshal([]byte(`{"node_id":"node_0","ok":true,"voucher":{"node":"`+payee+`","signature":"0x"}}`), &ok); err != nil {
-		t.Fatal(err)
+	ctx := context.Background()
+	c.listSpmlPayee(ctx, "node_2", nil)                       // no voucher
+	c.listSpmlPayee(ctx, "node_1", &voucherRef{Node: "nope"}) // unusable
+	c.listSpmlPayee(ctx, "node_0", &voucherRef{Node: payee})  // fails
+	if c.spmlPayeesSwept.Load() {
+		t.Fatal("a failed listing must schedule a sweep")
 	}
-	var bad invoiceResult
-	_ = json.Unmarshal([]byte(`{"node_id":"node_1","ok":true,"voucher":{"node":"nope"}}`), &bad)
-
-	c.listSpmlPayee(context.Background(), invoiceResult{NodeID: "node_2", OK: true}) // no voucher
-	c.listSpmlPayee(context.Background(), bad)
-	c.listSpmlPayee(context.Background(), ok) // fails
 	fail = false
-	c.listSpmlPayee(context.Background(), ok) // retried
-	c.listSpmlPayee(context.Background(), ok) // cached
+	c.listSpmlPayee(ctx, "node_0", &voucherRef{Node: payee}) // retried
+	c.listSpmlPayee(ctx, "node_0", &voucherRef{Node: payee}) // cached
 	if len(calls) != 2 || calls[0] != common.HexToAddress(payee) {
 		t.Fatalf("chain asked %v, want the payee twice (one failure, one success)", calls)
+	}
+}
+
+// Review item 1 (PR #547, 2026-12-02): a payee whose listing failed after its
+// voucher was issued is retried on the next round even if the node never gets
+// another request — and after a restart, which forgets the failure. The sweep
+// lists only this provider's payees, skips the cut, and stops once all are listed.
+func TestSweepSpmlPayeesRetriesWithoutTraffic(t *testing.T) {
+	const (
+		provider = "0x00000000000000000000000000000000000000f1"
+		payee    = "0x00000000000000000000000000000000000000aa"
+		other    = "0x00000000000000000000000000000000000000bb"
+	)
+	var fetches int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fetches++
+		if r.Header.Get("ZG-Body-Sig") == "" {
+			http.Error(w, "unsigned", http.StatusUnauthorized)
+			return
+		}
+		_, _ = w.Write([]byte(`{"signer":"0x1","nodes":{
+			"node_0":{"cumulative":10,"voucher":{"node":"` + payee + `","provider":"` + provider + `"}},
+			"node_x":{"cumulative":10,"voucher":{"node":"` + other + `","provider":"0x00000000000000000000000000000000000000f2"}},
+			"__verifier__":{"cumulative":1,"voucher":{"node":"` + other + `","provider":"` + provider + `"}},
+			"node_9":{"cumulative":0,"voucher":null}}}`))
+	}))
+	defer srv.Close()
+	priv, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &Ctrl{logger: testLogger(), httpClient: srv.Client(), spmlVerifierURL: srv.URL,
+		teeService: &tee.TeeService{ProviderSigner: priv},
+		contract:   &providercontract.ProviderContract{ProviderAddress: provider}}
+	var calls []common.Address
+	fail := true
+	c.ensureSpmlNode = func(_ context.Context, node common.Address) (bool, error) {
+		calls = append(calls, node)
+		if fail {
+			return false, errors.New("rpc down")
+		}
+		return true, nil
+	}
+	ctx := context.Background()
+	round := func() { // what invoiceSpml does first every round
+		if !c.spmlPayeesSwept.Load() {
+			c.sweepSpmlPayees(ctx)
+		}
+	}
+	round() // fresh process: sweep, listing fails
+	fail = false
+	round() // next round, no traffic: swept again, listed
+	round() // all listed: no more fetches
+	if fetches != 2 || !c.spmlPayeesSwept.Load() {
+		t.Fatalf("fetches=%d swept=%v, want 2 / true", fetches, c.spmlPayeesSwept.Load())
+	}
+	if len(calls) != 2 || calls[0] != common.HexToAddress(payee) || calls[1] != common.HexToAddress(payee) {
+		t.Fatalf("chain asked %v, want only this provider's node payee, twice", calls)
+	}
+}
+
+// Review items 3 and 4 (PR #547, 2026-12-02): entries are invoiced at the rate
+// they were accrued at, and a request never holds more than
+// spmlInvoiceMaxHashes hashes; a node's chunk carries the cumulative of just
+// the hashes it covers.
+func TestBuildInvoiceBatches(t *testing.T) {
+	defer func(n int) { spmlInvoiceMaxHashes = n }(spmlInvoiceMaxHashes)
+	spmlInvoiceMaxHashes = 2
+	c := &Ctrl{logger: testLogger(), spmlVerifierCutBps: 0,
+		contract: &providercontract.ProviderContract{ProviderAddress: "0xp"}}
+	e := func(h, fee, bps string) db.CoveredEntry {
+		return db.CoveredEntry{Hash: h, Fee: fee, Cut: "0", Bps: bps}
+	}
+	states := map[string]model.SpmlPayout{
+		// earned at 10%, then the rate went to 0 with these still pending
+		"a":                   {Node: "a", Cumulative: "1000", Epoch: 3, PendingCovered: db.EncodeCovered([]db.CoveredEntry{e("a1", "90", "1000"), e("a2", "90", "1000"), e("a3", "90", "1000"), e("a4", "100", "")})},
+		"b":                   {Node: "b", Cumulative: "500", Epoch: 5, PendingCovered: db.EncodeCovered([]db.CoveredEntry{e("b1", "100", "0")})},
+		"c":                   {Node: "c", Cumulative: "70", Epoch: 9, PendingCovered: db.EncodeCovered([]db.CoveredEntry{e("c1", "70", "0")})},
+		"d":                   {Node: "d", Cumulative: "5", Invoiced: true, PendingCovered: "[]"},
+		model.VerifierCutNode: {Node: model.VerifierCutNode, Cumulative: "30", PendingCovered: "[]"},
+	}
+	got := c.buildInvoiceBatches(states)
+	type flat struct {
+		bps   int64
+		epoch int64
+		items []invoiceItem
+	}
+	var have []flat
+	for _, r := range got {
+		have = append(have, flat{r.CutBps, r.Epoch, r.Invoices})
+	}
+	want := []flat{
+		// a: first two 10% entries; cumulative = 1000 - 90 - 100
+		{1000, 3, []invoiceItem{{NodeID: "a", Cumulative: "810", Covered: []string{"a1", "a2"}, Fees: []string{"90", "90"}}}},
+		{0, 9, []invoiceItem{
+			{NodeID: "b", Cumulative: "500", Covered: []string{"b1"}, Fees: []string{"100"}},
+			{NodeID: "c", Cumulative: "70", Covered: []string{"c1"}, Fees: []string{"70"}},
+		}},
+	}
+	if !reflect.DeepEqual(have, want) {
+		t.Fatalf("batches\n got %+v\nwant %+v", have, want)
+	}
+
+	// After a's first chunk is acknowledged, the rest goes at its own rates.
+	states["a"] = model.SpmlPayout{Node: "a", Cumulative: "1000", PendingCovered: db.EncodeCovered([]db.CoveredEntry{e("a3", "90", "1000"), e("a4", "100", "")})}
+	item, bps, err := nodeChunk(states["a"], decodeCovered(states["a"].PendingCovered), 0, 2)
+	if err != nil || bps != 1000 || item.Cumulative != "900" || !reflect.DeepEqual(item.Covered, []string{"a3"}) {
+		t.Fatalf("a's second chunk = %+v bps %d err %v, want a3 at 1000 bps, cumulative 900", item, bps, err)
+	}
+	item, bps, err = nodeChunk(states["a"], decodeCovered(states["a"].PendingCovered)[1:], 0, 2)
+	if err != nil || bps != 0 || item.Cumulative != "1000" {
+		t.Fatalf("a's legacy entry = %+v bps %d err %v, want the configured rate", item, bps, err)
+	}
+}
+
+// Review item 2 (PR #547, 2026-12-02): the cut voucher only covers requests the
+// spml has accepted — the cut of every hash still pending on any node is held
+// back — and an entry whose cut is unknown holds back everything.
+func TestAcceptedCut(t *testing.T) {
+	states := map[string]model.SpmlPayout{
+		model.VerifierCutNode: {Node: model.VerifierCutNode, Cumulative: "150"},
+		"n0":                  {Node: "n0", PendingCovered: db.EncodeCovered([]db.CoveredEntry{{Hash: "h1", Fee: "900", Cut: "100"}})},
+		"n1":                  {Node: "n1", PendingCovered: "[]", Invoiced: true},
+	}
+	accepted, held, err := acceptedCut(states)
+	if err != nil || accepted.String() != "50" || held.String() != "100" {
+		t.Fatalf("accepted %v held %v err %v, want 50 / 100", accepted, held, err)
+	}
+	states["n1"] = model.SpmlPayout{Node: "n1", PendingCovered: db.EncodeCovered([]db.CoveredEntry{{Hash: "h2", Fee: "1"}})}
+	if _, _, err := acceptedCut(states); err == nil {
+		t.Fatal("an entry without a stored cut must hold the cut back")
 	}
 }

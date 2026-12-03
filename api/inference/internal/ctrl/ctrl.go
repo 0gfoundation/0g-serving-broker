@@ -194,6 +194,10 @@ type Ctrl struct {
 	// spmlPayees remembers the payout addresses already listed on-chain
 	// (allowSpmlNode is permanent), so each costs one lookup per process.
 	spmlPayees sync.Map
+	// spmlPayeesSwept is set once every payee the spml has vouched for is
+	// known to be listed; false (a fresh process, or a listing that failed)
+	// makes the next round sweep the spml's voucher list (sweepSpmlPayees).
+	spmlPayeesSwept atomic.Bool
 	// ensureSpmlNode lists a payee on-chain if missing; nil means the
 	// contract's own EnsureSpmlNode. A field so tests can stand in for the chain.
 	ensureSpmlNode func(ctx context.Context, node common.Address) (bool, error)

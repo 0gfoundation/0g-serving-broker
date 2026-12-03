@@ -142,6 +142,49 @@ func (c *Ctrl) RelaySpmlVoucher(ctx context.Context, node common.Address) (*Spml
 	if !c.SpmlPayoutEnabled() {
 		return nil, fmt.Errorf("spml payout is not enabled on this broker")
 	}
+	parsed, err := c.fetchSpmlVouchers(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	for nodeID, state := range parsed.Nodes {
+		payee, ok := voucherPayee(state.Voucher)
+		if !ok {
+			if len(state.Voucher) != 0 && string(state.Voucher) != "null" {
+				c.logger.Warnf("Payout relay: spml voucher for node %q names no payee; skipped", nodeID)
+			}
+			continue
+		}
+		if payee != node {
+			continue
+		}
+		return &SpmlVoucherEntry{
+			NodeID:     nodeID,
+			Cumulative: state.Cumulative,
+			Epoch:      state.Epoch,
+			UpdatedAt:  state.UpdatedAt,
+			Voucher:    state.Voucher,
+			Signer:     parsed.Signer,
+			Contract:   parsed.Contract,
+		}, nil
+	}
+	return nil, ErrNoVoucher
+}
+
+// voucherPayee is the address a relayed voucher pays, if it names a usable one.
+func voucherPayee(voucher json.RawMessage) (common.Address, bool) {
+	var v struct {
+		Node string `json:"node"`
+	}
+	if len(voucher) == 0 || json.Unmarshal(voucher, &v) != nil || !common.IsHexAddress(v.Node) {
+		return common.Address{}, false
+	}
+	return common.HexToAddress(v.Node), true
+}
+
+// fetchSpmlVouchers reads the spml's whole voucher ledger (GET
+// /v1/payout/vouchers), signed as this broker.
+func (c *Ctrl) fetchSpmlVouchers(ctx context.Context) (*spmlVouchersResponse, error) {
 	url := c.spmlVerifierURL + constant.SpmlVouchersPath
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
@@ -173,30 +216,5 @@ func (c *Ctrl) RelaySpmlVoucher(ctx context.Context, node common.Address) (*Spml
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		return nil, fmt.Errorf("cannot parse spml voucher list: %w", err)
 	}
-
-	for nodeID, state := range parsed.Nodes {
-		if len(state.Voucher) == 0 || string(state.Voucher) == "null" {
-			continue
-		}
-		var v struct {
-			Node string `json:"node"`
-		}
-		if err := json.Unmarshal(state.Voucher, &v); err != nil || v.Node == "" {
-			c.logger.Warnf("Payout relay: spml voucher for node %q names no payee; skipped", nodeID)
-			continue
-		}
-		if !common.IsHexAddress(v.Node) || common.HexToAddress(v.Node) != node {
-			continue
-		}
-		return &SpmlVoucherEntry{
-			NodeID:     nodeID,
-			Cumulative: state.Cumulative,
-			Epoch:      state.Epoch,
-			UpdatedAt:  state.UpdatedAt,
-			Voucher:    state.Voucher,
-			Signer:     parsed.Signer,
-			Contract:   parsed.Contract,
-		}, nil
-	}
-	return nil, ErrNoVoucher
+	return &parsed, nil
 }

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/big"
+	"strconv"
 	"time"
 
 	"gorm.io/gorm"
@@ -29,10 +30,19 @@ import (
 // are kept so an entry the spml says it will never vouch for can be
 // un-accrued exactly — from the node's row and from the cut row — and the
 // whole fee stays in the pool.
+//
+// Bps is the cut rate the split was made at. The invoice declares it to the
+// spml, which recomputes the node share from its own token counts at that
+// rate, so it has to be the rate of the accrual, not whatever the config says
+// when the invoice is (re)sent: after a rate change a retry at the new rate
+// reads as an amount mismatch and would un-accrue the node's earned share.
+// Empty on entries stored before the rate was kept (invoiced at the
+// configured rate, as they always were).
 type CoveredEntry struct {
 	Hash string `json:"h"`
 	Fee  string `json:"f,omitempty"`
 	Cut  string `json:"c,omitempty"`
+	Bps  string `json:"b,omitempty"`
 }
 
 // EncodeCovered serialises pending covered entries for SpmlPayout.PendingCovered.
@@ -268,7 +278,7 @@ func accrueSpmlPayoutTx(tx *gorm.DB, rows []model.Request, opt *SpmlPayoutOption
 			sums[req.Node] = big.NewInt(0)
 		}
 		sums[req.Node].Add(sums[req.Node], share)
-		covered[req.Node] = append(covered[req.Node], CoveredEntry{Hash: req.RequestHash, Fee: share.String(), Cut: cut.String()})
+		covered[req.Node] = append(covered[req.Node], CoveredEntry{Hash: req.RequestHash, Fee: share.String(), Cut: cut.String(), Bps: strconv.FormatInt(opt.CutBps, 10)})
 		cutTotal.Add(cutTotal, cut)
 	}
 	if cutTotal.Sign() > 0 {
