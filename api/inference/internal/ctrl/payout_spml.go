@@ -10,6 +10,8 @@ import (
 	"io"
 	"math/big"
 	"net/http"
+	"sort"
+	"strconv"
 	"strings"
 
 	constant "github.com/0glabs/0g-serving-broker/inference/const"
@@ -59,9 +61,12 @@ type invoiceResult struct {
 	Failures []string `json:"failures"`
 	// Voucher: only the payee is read here (to list it on-chain); the voucher
 	// itself reaches the node from the spml or through the relay.
-	Voucher *struct {
-		Node string `json:"node"`
-	} `json:"voucher,omitempty"`
+	Voucher *voucherRef `json:"voucher,omitempty"`
+}
+
+// voucherRef is the part of an issued voucher the broker reads: its payee.
+type voucherRef struct {
+	Node string `json:"node"`
 }
 
 type invoiceResponse struct {
@@ -87,8 +92,17 @@ func (c *Ctrl) settleSpmlPayout(ctx context.Context) {
 	c.invoiceSpml(ctx, states)
 }
 
-// invoiceSpml sends every un-acknowledged cumulative to the verifier and
-// marks the acknowledged ones. Also called standalone to retry.
+// spmlInvoiceMaxHashes caps the covered hashes of one invoice request. The
+// spml answers with up to one failure line per hash — and a chain-check
+// refusal repeats its list for every node in the request — so an unbounded
+// batch could outgrow invoiceResponseLimit, and then every node in it would
+// be re-sent and re-refused forever. Bounded batches keep one node's backlog
+// from holding up anyone else's payout. A var so tests can shrink it.
+var spmlInvoiceMaxHashes = 2000
+
+// invoiceSpml sends every un-acknowledged node cumulative to the verifier,
+// marks the acknowledged ones, then invoices the verifier's own cut for the
+// requests that are now acknowledged. Also called standalone to retry.
 func (c *Ctrl) invoiceSpml(ctx context.Context, states map[string]model.SpmlPayout) {
 	if c.spmlVerifierURL == "" {
 		c.logger.Warnf("Payout: spml.verifierUrl not set; vouchers cannot be requested")
@@ -103,73 +117,154 @@ func (c *Ctrl) invoiceSpml(ctx context.Context, states map[string]model.SpmlPayo
 			return
 		}
 	}
+	if !c.spmlPayeesSwept.Load() {
+		c.sweepSpmlPayees(ctx)
+	}
 
-	req := invoiceRequest{Provider: c.ProviderAddress(), CutBps: c.spmlVerifierCutBps}
-	var cutState model.SpmlPayout
-	for node, st := range states {
-		if st.Invoiced {
-			continue
-		}
-		if node == model.VerifierCutNode {
-			cut := st.Cumulative
-			req.Cut = &cut
-			cutState = st
-			if st.Epoch > req.Epoch {
-				req.Epoch = st.Epoch
+	for _, req := range c.buildInvoiceBatches(states) {
+		resp, err := c.postInvoice(ctx, req)
+		if err != nil {
+			nodes := make([]string, len(req.Invoices))
+			for i, it := range req.Invoices {
+				nodes[i] = it.NodeID
 			}
+			c.logger.Warnf("Payout: invoice for %v to %s failed (will retry next settlement): %v", nodes, c.spmlVerifierURL, err)
 			continue
 		}
-		covered, err := db.DecodeCovered(st.PendingCovered)
+		c.applyInvoiceResults(ctx, req, resp, states)
+	}
+	c.invoiceSpmlCut(ctx)
+}
+
+// buildInvoiceBatches turns the un-acknowledged node rows into invoice
+// requests. Each node contributes one chunk per round: the longest prefix of
+// its pending entries that were accrued at one cut rate, at most
+// spmlInvoiceMaxHashes long, with the cumulative that prefix brings it to (the
+// row's cumulative less the fees of the entries left for later). A request
+// declares a single cut_bps, so chunks are grouped by rate, and a request
+// holds at most spmlInvoiceMaxHashes hashes. Rows whose entries predate the
+// stored fee cannot be split and go whole, at the configured rate, as before.
+//
+// ponytail: one chunk per node per round, so a backlog drains at
+// spmlInvoiceMaxHashes per settlement interval; loop within the round if a
+// spml outage ever leaves a backlog that has to clear faster.
+func (c *Ctrl) buildInvoiceBatches(states map[string]model.SpmlPayout) []invoiceRequest {
+	nodes := make([]string, 0, len(states))
+	for node := range states {
+		nodes = append(nodes, node)
+	}
+	sort.Strings(nodes)
+
+	var batches []invoiceRequest
+	open := map[int64]int{} // cut rate -> index of the batch still taking chunks
+	hashes := map[int]int{} // batch index -> covered hashes in it
+	for _, node := range nodes {
+		st := states[node]
+		if st.Invoiced || node == model.VerifierCutNode {
+			continue
+		}
+		entries, err := db.DecodeCovered(st.PendingCovered)
 		if err != nil {
 			c.logger.Errorf("Payout: node %s NOT invoiced, its pending set is unreadable (operator action needed): %v", node, err)
 			continue
 		}
-		req.Invoices = append(req.Invoices, invoiceItem{
-			NodeID:     node,
-			Cumulative: st.Cumulative,
-			Covered:    coveredHashes(covered),
-			Fees:       coveredFees(covered),
-		})
-		if st.Epoch > req.Epoch {
-			req.Epoch = st.Epoch
+		item, bps, err := nodeChunk(st, entries, c.spmlVerifierCutBps, spmlInvoiceMaxHashes)
+		if err != nil {
+			c.logger.Errorf("Payout: node %s NOT invoiced (operator action needed): %v", node, err)
+			continue
+		}
+		b, ok := open[bps]
+		if !ok || hashes[b]+len(item.Covered) > spmlInvoiceMaxHashes {
+			batches = append(batches, invoiceRequest{Provider: c.ProviderAddress(), CutBps: bps})
+			b = len(batches) - 1
+			open[bps] = b
+		}
+		batches[b].Invoices = append(batches[b].Invoices, item)
+		hashes[b] += len(item.Covered)
+		if st.Epoch > batches[b].Epoch {
+			batches[b].Epoch = st.Epoch
 		}
 	}
-	if len(req.Invoices) == 0 && req.Cut == nil {
-		return
-	}
+	return batches
+}
 
-	resp, err := c.postInvoice(ctx, req)
+// nodeChunk is one node's invoice item for this round and the cut rate its
+// entries were accrued at (see buildInvoiceBatches).
+func nodeChunk(st model.SpmlPayout, entries []db.CoveredEntry, configBps int64, max int) (invoiceItem, int64, error) {
+	if len(entries) == 0 || coveredFees(entries) == nil {
+		return invoiceItem{NodeID: st.Node, Cumulative: st.Cumulative, Covered: coveredHashes(entries), Fees: coveredFees(entries)}, configBps, nil
+	}
+	bps, err := entryBps(entries[0], configBps)
 	if err != nil {
-		c.logger.Warnf("Payout: invoice to %s failed (will retry next settlement): %v", c.spmlVerifierURL, err)
-		return
+		return invoiceItem{}, 0, err
 	}
-
-	// The cut mark first: a refusal below lowers the cut row, and an already-
-	// vouched cut must be marked before that so it is not re-sent below its
-	// issued cumulative every round. The results never name the cut node.
-	if resp.Cut != nil && cutState.Node != "" {
-		if resp.Cut.OK {
-			next := cutState
-			next.Invoiced = true
-			c.markPayout(cutState.Node, cutState, next, nil)
-		} else {
-			c.logger.Warnf("Payout: spml refused the verifier cut invoice (cumulative=%s): %v", cutState.Cumulative, resp.Cut.Failures)
+	n := 1
+	for n < len(entries) && n < max {
+		b, err := entryBps(entries[n], configBps)
+		if err != nil {
+			return invoiceItem{}, 0, err
 		}
+		if b != bps {
+			break
+		}
+		n++
+	}
+	cum, ok := new(big.Int).SetString(st.Cumulative, 10)
+	if !ok {
+		return invoiceItem{}, 0, fmt.Errorf("cumulative %q is not a number", st.Cumulative)
+	}
+	for _, e := range entries[n:] {
+		fee, _ := new(big.Int).SetString(e.Fee, 10) // coveredFees checked every entry has one
+		if fee == nil {
+			return invoiceItem{}, 0, fmt.Errorf("pending fee %q of %s is not a number", e.Fee, e.Hash)
+		}
+		cum.Sub(cum, fee)
+	}
+	if cum.Sign() < 0 {
+		return invoiceItem{}, 0, fmt.Errorf("cumulative %s is below its pending fees", st.Cumulative)
+	}
+	chunk := entries[:n]
+	return invoiceItem{NodeID: st.Node, Cumulative: cum.String(), Covered: coveredHashes(chunk), Fees: coveredFees(chunk)}, bps, nil
+}
+
+// entryBps is the cut rate an entry was accrued at; entries stored before the
+// rate was kept carry none and use the configured one.
+func entryBps(e db.CoveredEntry, configBps int64) (int64, error) {
+	if e.Bps == "" {
+		return configBps, nil
+	}
+	b, err := strconv.ParseInt(e.Bps, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("pending entry %s has cut rate %q: %w", e.Hash, e.Bps, err)
+	}
+	return b, nil
+}
+
+// applyInvoiceResults records the spml's answer to one invoice request.
+func (c *Ctrl) applyInvoiceResults(ctx context.Context, req invoiceRequest, resp *invoiceResponse, states map[string]model.SpmlPayout) {
+	sent := make(map[string]int, len(req.Invoices))
+	for _, it := range req.Invoices {
+		sent[it.NodeID] = len(it.Covered)
 	}
 	for _, r := range resp.Results {
 		st, ok := states[r.NodeID]
-		if !ok {
+		n, inReq := sent[r.NodeID]
+		if !ok || !inReq {
 			continue
 		}
 		if r.OK {
-			c.listSpmlPayee(ctx, r)
+			c.listSpmlPayee(ctx, r.NodeID, r.Voucher)
+			entries, err := db.DecodeCovered(st.PendingCovered)
+			if err != nil || n > len(entries) {
+				continue // the batch was built from this same snapshot; cannot happen
+			}
 			next := st
-			next.PendingCovered = db.EncodeCovered(nil)
-			next.Invoiced = true
+			next.PendingCovered = db.EncodeCovered(entries[n:])
+			next.Invoiced = len(entries) == n
 			if !c.markPayout(r.NodeID, st, next, nil) {
 				continue
 			}
-			c.logger.Infof("Payout: voucher issued for node %s cumulative=%s epoch=%d", r.NodeID, st.Cumulative, req.Epoch)
+			c.logger.Infof("Payout: voucher issued for node %s (%d hash(es), %d left for the next invoice) epoch=%d", r.NodeID, n, len(entries)-n, req.Epoch)
 			continue
 		}
 		next, cutDrop, note := reconcileRefusal(st, r.Failures)
@@ -187,40 +282,165 @@ func (c *Ctrl) invoiceSpml(ctx context.Context, states map[string]model.SpmlPayo
 	}
 }
 
+// invoiceSpmlCut asks for the verifier's cut voucher, after the node results
+// are recorded. The cut row accrues with every settled request, but a cut
+// voucher is final — the spml's ledger only goes up, and a refusal can only
+// lower the row, never the voucher — so the cut invoiced is only what belongs
+// to requests the spml has accepted: the row less the cut of every hash still
+// pending on any node. A hash refused later leaves the pending set and the
+// cut row together, so it never reaches a cut voucher.
+func (c *Ctrl) invoiceSpmlCut(ctx context.Context) {
+	states, err := c.loadPayoutStates()
+	if err != nil {
+		c.logger.Errorf("Payout: cannot reload payout state, verifier cut not invoiced this round: %v", err)
+		return
+	}
+	cutState, ok := states[model.VerifierCutNode]
+	if !ok || cutState.Invoiced {
+		return
+	}
+	accepted, held, err := acceptedCut(states)
+	if err != nil {
+		c.logger.Errorf("Payout: verifier cut NOT invoiced (operator action needed): %v", err)
+		return
+	}
+	if accepted.Sign() <= 0 {
+		return
+	}
+	cut := accepted.String()
+	// cut_bps 0: no node shares to recompute here, and the rate the cut was
+	// earned at may sit above a cap lowered since.
+	req := invoiceRequest{Epoch: cutState.Epoch, Provider: c.ProviderAddress(), Invoices: []invoiceItem{}, Cut: &cut}
+	resp, err := c.postInvoice(ctx, req)
+	if err != nil {
+		c.logger.Warnf("Payout: verifier cut invoice to %s failed (will retry next settlement): %v", c.spmlVerifierURL, err)
+		return
+	}
+	if resp.Cut == nil || !resp.Cut.OK {
+		var why []string
+		if resp.Cut != nil {
+			why = resp.Cut.Failures
+		}
+		c.logger.Warnf("Payout: spml refused the verifier cut invoice (cumulative=%s): %v", cut, why)
+		return
+	}
+	if held.Sign() > 0 {
+		return // the rest is invoiced once the pending hashes are settled either way
+	}
+	next := cutState
+	next.Invoiced = true
+	c.markPayout(cutState.Node, cutState, next, nil)
+}
+
+// acceptedCut splits the cut row into the part the spml may vouch for and the
+// part held back for hashes still pending. Pure, so the rule is testable
+// without a database. An entry without a stored cut (stored before cuts were
+// kept) or an unreadable pending set holds the whole cut back: what it owes is
+// unknown.
+func acceptedCut(states map[string]model.SpmlPayout) (accepted, held *big.Int, err error) {
+	total, ok := new(big.Int).SetString(states[model.VerifierCutNode].Cumulative, 10)
+	if !ok {
+		return nil, nil, fmt.Errorf("verifier cut cumulative %q is not a number", states[model.VerifierCutNode].Cumulative)
+	}
+	held = big.NewInt(0)
+	for node, st := range states {
+		if node == model.VerifierCutNode {
+			continue
+		}
+		entries, err := db.DecodeCovered(st.PendingCovered)
+		if err != nil {
+			return nil, nil, fmt.Errorf("node %s pending set unreadable: %w", node, err)
+		}
+		for _, e := range entries {
+			cut, ok := new(big.Int).SetString(e.Cut, 10)
+			if !ok {
+				return nil, nil, fmt.Errorf("node %s pending hash %s has no stored cut", node, e.Hash)
+			}
+			held.Add(held, cut)
+		}
+	}
+	return new(big.Int).Sub(total, held), held, nil
+}
+
 // listSpmlPayee puts the address a voucher pays on the provider's on-chain
 // payee list the first time the spml names it: claim() pays only listed
 // addresses. The broker takes the address from the spml as is, so the list is
 // a record of who this provider was asked to pay, not a second check on the
 // spml; what guards the pool is the voucher signature. Never fails the round:
-// a node whose listing failed cannot claim until a later invoice retries it
-// (or the operator lists it by hand), and the error says so.
-func (c *Ctrl) listSpmlPayee(ctx context.Context, r invoiceResult) {
-	if r.Voucher == nil {
+// a failed listing clears spmlPayeesSwept, so every following round sweeps
+// the spml's voucher list and retries it — with or without new traffic for
+// that node, whose last voucher would otherwise stay unclaimable.
+func (c *Ctrl) listSpmlPayee(ctx context.Context, nodeID string, voucher *voucherRef) {
+	if voucher == nil {
 		return
 	}
-	if !common.IsHexAddress(r.Voucher.Node) {
-		c.logger.Errorf("Payout: node %s: voucher names no usable payee address (%q), not listed", r.NodeID, r.Voucher.Node)
+	if !common.IsHexAddress(voucher.Node) {
+		c.logger.Errorf("Payout: node %s: voucher names no usable payee address (%q), not listed", nodeID, voucher.Node)
 		return
 	}
-	node := common.HexToAddress(r.Voucher.Node)
+	c.ensurePayee(ctx, nodeID, common.HexToAddress(voucher.Node))
+}
+
+// ensurePayee lists node unless this process already knows it is listed.
+// Reports whether it is listed now.
+func (c *Ctrl) ensurePayee(ctx context.Context, nodeID string, node common.Address) bool {
 	if _, done := c.spmlPayees.Load(node); done {
-		return
+		return true
 	}
 	ensure := c.ensureSpmlNode
 	if ensure == nil {
 		if c.contract == nil || c.contract.Contract == nil {
-			return
+			return true // no chain to list on (tests, local stacks)
 		}
 		ensure = c.contract.EnsureSpmlNode
 	}
 	sent, err := ensure(ctx, node)
 	if err != nil {
-		c.logger.Errorf("Payout: node %s: payee %s NOT listed on-chain, its claims revert until it is (retried on its next invoice): %v", r.NodeID, node.Hex(), err)
-		return
+		c.spmlPayeesSwept.Store(false)
+		c.logger.Errorf("Payout: node %s: payee %s NOT listed on-chain, its claims revert until it is (retried next round): %v", nodeID, node.Hex(), err)
+		return false
 	}
 	c.spmlPayees.Store(node, struct{}{})
 	if sent {
-		c.logger.Infof("Payout: node %s: payee %s listed on-chain (allowSpmlNode)", r.NodeID, node.Hex())
+		c.logger.Infof("Payout: node %s: payee %s listed on-chain (allowSpmlNode)", nodeID, node.Hex())
+	}
+	return true
+}
+
+// sweepSpmlPayees lists every payee the spml has issued this provider a
+// voucher for. It runs on a fresh process (the in-memory record of listed
+// payees is gone, and a listing that failed before the restart is otherwise
+// never retried) and after any failed listing, until one sweep finds them all
+// listed: one isSpmlNode read per payee per process, a transaction only for
+// the missing ones.
+func (c *Ctrl) sweepSpmlPayees(ctx context.Context) {
+	parsed, err := c.fetchSpmlVouchers(ctx)
+	if err != nil {
+		c.logger.Warnf("Payout: cannot read the spml's vouchers to check payee listings (retried next round): %v", err)
+		return
+	}
+	provider := common.HexToAddress(c.ProviderAddress())
+	all := true
+	for nodeID, state := range parsed.Nodes {
+		if nodeID == model.VerifierCutNode {
+			continue // the cut pays the spml signer, which claim() does not list
+		}
+		var v struct {
+			Provider string `json:"provider"`
+		}
+		if json.Unmarshal(state.Voucher, &v) != nil || common.HexToAddress(v.Provider) != provider {
+			continue // no voucher, or one out of another provider's pool
+		}
+		payee, ok := voucherPayee(state.Voucher)
+		if !ok {
+			continue
+		}
+		if !c.ensurePayee(ctx, nodeID, payee) {
+			all = false
+		}
+	}
+	if all {
+		c.spmlPayeesSwept.Store(true)
 	}
 }
 
@@ -462,9 +682,8 @@ func (c *Ctrl) postInvoice(ctx context.Context, req invoiceRequest) (*invoiceRes
 	// re-sent — and re-truncated — forever. ~130 bytes per line gives ~130k
 	// hashes under 16 MiB. Hitting it is reported as such, not as a JSON
 	// parse error on a truncated body.
-	// ponytail: a hard ceiling; chunk the covered list per invoice (fees are
-	// stored per hash, so a partial cumulative is computable) if a deployment
-	// ever approaches it.
+	// buildInvoiceBatches keeps a request to spmlInvoiceMaxHashes hashes, far
+	// below this.
 	raw, err := io.ReadAll(io.LimitReader(httpResp.Body, invoiceResponseLimit+1))
 	if err != nil {
 		return nil, err
