@@ -100,6 +100,12 @@ func (c *Ctrl) settleSpmlPayout(ctx context.Context) {
 // from holding up anyone else's payout. A var so tests can shrink it.
 var spmlInvoiceMaxHashes = 2000
 
+// spmlInvoiceMaxNodes caps the nodes of one invoice request: a chain-check
+// refusal repeats its failure list (up to one line per hash) in every node's
+// result, so the answer grows with nodes x hashes. 50 x 2000 lines of ~130 B
+// stays under invoiceResponseLimit.
+var spmlInvoiceMaxNodes = 50
+
 // invoiceSpml sends every un-acknowledged node cumulative to the verifier,
 // marks the acknowledged ones, then invoices the verifier's own cut for the
 // requests that are now acknowledged. Also called standalone to retry.
@@ -174,7 +180,7 @@ func (c *Ctrl) buildInvoiceBatches(states map[string]model.SpmlPayout) []invoice
 			continue
 		}
 		b, ok := open[bps]
-		if !ok || hashes[b]+len(item.Covered) > spmlInvoiceMaxHashes {
+		if !ok || hashes[b]+len(item.Covered) > spmlInvoiceMaxHashes || len(batches[b].Invoices) >= spmlInvoiceMaxNodes {
 			batches = append(batches, invoiceRequest{Provider: c.ProviderAddress(), CutBps: bps})
 			b = len(batches) - 1
 			open[bps] = b
@@ -268,6 +274,9 @@ func (c *Ctrl) applyInvoiceResults(ctx context.Context, req invoiceRequest, resp
 			continue
 		}
 		next, cutDrop, note := reconcileRefusal(st, r.Failures)
+		if note == "" {
+			next, cutDrop, note = resplitAboveCap(st, r.Failures, c.spmlVerifierCutBps)
+		}
 		if note == "" {
 			// A disagreement we cannot explain: leave everything pending so
 			// nothing is lost, and let an operator look.
@@ -548,6 +557,59 @@ func reconcileRefusal(st model.SpmlPayout, failures []string) (next model.SpmlPa
 		len(landed), unaccrued, len(remaining))
 	if unknownFee > 0 {
 		note += fmt.Sprintf(" (%d lost hash(es) stored without a fee cannot be un-accrued — operator action needed)", unknownFee)
+	}
+	return st, cutDrop, note
+}
+
+// resplitAboveCap answers the spml's "cut_bps N exceeds on-chain cut cap M":
+// the owner lowered the cap below the rate pending entries were accrued at, so
+// they would be refused at that rate forever and hold up the node's later
+// entries behind them. Their cut was never vouched (acceptedCut holds it back
+// while they are pending), so each such entry is split again at the cap and
+// the difference moves from the cut row to the node's cumulative — the fee
+// still sums to the same, and the node keeps its whole earned share. Entries
+// stored without a fee and cut cannot be re-split and stay for an operator.
+func resplitAboveCap(st model.SpmlPayout, failures []string, configBps int64) (next model.SpmlPayout, cutDrop *big.Int, note string) {
+	cutDrop = big.NewInt(0)
+	capBps := int64(-1)
+	for _, f := range failures {
+		var n, m int64
+		if _, err := fmt.Sscanf(f, "cut_bps %d exceeds on-chain cut cap %d", &n, &m); err == nil {
+			capBps = m
+		}
+	}
+	cum, ok := new(big.Int).SetString(st.Cumulative, 10)
+	entries, err := db.DecodeCovered(st.PendingCovered)
+	if capBps < 0 || !ok || err != nil {
+		return st, cutDrop, ""
+	}
+	var moved, stuck int
+	for i, e := range entries {
+		b, err := entryBps(e, configBps)
+		if err != nil || b <= capBps {
+			continue
+		}
+		fee, okF := new(big.Int).SetString(e.Fee, 10)
+		cut, okC := new(big.Int).SetString(e.Cut, 10)
+		if !okF || !okC {
+			stuck++
+			continue
+		}
+		node, newCut := db.SplitFee(new(big.Int).Add(fee, cut), capBps)
+		delta := new(big.Int).Sub(node, fee)
+		cum.Add(cum, delta)
+		cutDrop.Add(cutDrop, delta)
+		entries[i] = db.CoveredEntry{Hash: e.Hash, Fee: node.String(), Cut: newCut.String(), Bps: strconv.FormatInt(capBps, 10)}
+		moved++
+	}
+	if moved == 0 {
+		return st, cutDrop, ""
+	}
+	st.Cumulative = cum.String()
+	st.PendingCovered = db.EncodeCovered(entries)
+	note = fmt.Sprintf("on-chain cut cap is %d bps: %d pending hash(es) re-split at the cap, their cut moved to the node; lower spml.payout.verifierCutBps to match", capBps, moved)
+	if stuck > 0 {
+		note += fmt.Sprintf(" (%d stored without fee/cut cannot be re-split — operator action needed)", stuck)
 	}
 	return st, cutDrop, note
 }
