@@ -450,3 +450,41 @@ func TestAcceptedCut(t *testing.T) {
 		t.Fatal("an entry without a stored cut must hold the cut back")
 	}
 }
+
+// Owner lowered the on-chain cut cap below the rate pending entries were
+// earned at: the spml refuses them at that rate forever, so they are re-split
+// at the cap and the cut difference moves to the node (independent review of
+// 9e9c3f66, 2026-12-04).
+func TestResplitAboveCap(t *testing.T) {
+	st := model.SpmlPayout{Node: "n", Cumulative: "1000", PendingCovered: db.EncodeCovered([]db.CoveredEntry{
+		{Hash: "h1", Fee: "950", Cut: "50", Bps: "500"}, // gross 1000 at 5%
+		{Hash: "h2", Fee: "50", Cut: "0", Bps: "0"},     // already at the cap
+		{Hash: "h3", Bps: "500"},                        // no fee stored: operator
+	})}
+	refusal := []string{"cut_bps 500 exceeds on-chain cut cap 100"}
+	got, cutDrop, note := resplitAboveCap(st, refusal, 0)
+	// gross 1000 at 1%: node 990, cut 10 -> 40 moves from the cut row to the node
+	if note == "" || got.Cumulative != "1040" || cutDrop.String() != "40" {
+		t.Fatalf("got cumulative %s cutDrop %s note %q; want 1040 / 40", got.Cumulative, cutDrop, note)
+	}
+	want := []db.CoveredEntry{{Hash: "h1", Fee: "990", Cut: "10", Bps: "100"}, {Hash: "h2", Fee: "50", Cut: "0", Bps: "0"}, {Hash: "h3", Bps: "500"}}
+	if e := decodeCovered(got.PendingCovered); !reflect.DeepEqual(e, want) {
+		t.Fatalf("entries %+v, want %+v", e, want)
+	}
+	if _, _, note := resplitAboveCap(st, []string{"h1: audit still pending"}, 0); note != "" {
+		t.Fatalf("not a cap refusal, got note %q", note)
+	}
+}
+
+func TestBuildInvoiceBatchesCapsNodes(t *testing.T) {
+	defer func(n int) { spmlInvoiceMaxNodes = n }(spmlInvoiceMaxNodes)
+	spmlInvoiceMaxNodes = 2
+	c := &Ctrl{logger: testLogger(), contract: &providercontract.ProviderContract{ProviderAddress: "0xp"}}
+	states := map[string]model.SpmlPayout{}
+	for _, n := range []string{"a", "b", "c"} {
+		states[n] = model.SpmlPayout{Node: n, Cumulative: "1", PendingCovered: db.EncodeCovered([]db.CoveredEntry{{Hash: n + "1", Fee: "1", Cut: "0", Bps: "0"}})}
+	}
+	if got := c.buildInvoiceBatches(states); len(got) != 2 || len(got[0].Invoices) != 2 || len(got[1].Invoices) != 1 {
+		t.Fatalf("batches %+v, want 2 nodes then 1", got)
+	}
+}
