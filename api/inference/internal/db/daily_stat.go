@@ -28,6 +28,7 @@ const usageUpsertChunk = 4096
 // FallbackModel would otherwise flip the STT token-skip and corrupt analytics
 // with no compile error.
 type AccumulateOptions struct {
+	SpmlPayout *SpmlPayoutOptions
 	// ServiceType is the broker's configured service type ("chatbot",
 	// "speech-to-text", etc.). For "speech-to-text", input_count/output_count
 	// carry seconds (whisper) rather than tokens, so the token-named columns
@@ -235,7 +236,7 @@ func (d *DB) AccumulateAndDeleteRequests(requests []*model.Request, opts Accumul
 		}
 
 		for chunk := range slices.Chunk(hashes, settlementSQLChunk) {
-			if err := tx.Where("request_hash IN ?", chunk).Delete(&model.Request{}).Error; err != nil {
+			if err := deleteSettledTx(tx, chunk, opts.SpmlPayout); err != nil {
 				return fmt.Errorf("failed to delete requests: %w", err)
 			}
 		}

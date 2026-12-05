@@ -495,3 +495,26 @@ func (d *DB) Migrate() error {
 
 	return errors.Wrap(m.Migrate(), "migrate database")
 }
+
+// MigrateSPML applies payout migrations only for an SPML instance.
+func (d *DB) MigrateSPML() error {
+	m := gormigrate.New(d.db, &gormigrate.Options{UseTransaction: false}, []*gormigrate.Migration{
+		{
+			ID: "create-spml-payout",
+			Migrate: func(tx *gorm.DB) error {
+				return tx.AutoMigrate(&model.SpmlPayout{})
+			},
+		},
+		{
+			// pending_covered grows one entry per settled request while the
+			// spml is unreachable; TEXT (64 KB, ~950 hashes) overflowed in a
+			// busy hour and the failed upsert then lost that round's accrual.
+			ID: "spml-payout-pending-covered-longtext",
+			Migrate: func(tx *gorm.DB) error {
+				return tx.Exec("ALTER TABLE spml_payout MODIFY pending_covered LONGTEXT NOT NULL").Error
+			},
+		},
+	})
+
+	return errors.Wrap(m.Migrate(), "migrate SPML payout database")
+}
