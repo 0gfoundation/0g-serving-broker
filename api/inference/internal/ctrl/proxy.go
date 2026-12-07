@@ -33,6 +33,10 @@ func (c *Ctrl) PrepareHTTPRequest(ctx *gin.Context, targetURL string, reqBody []
 	// For chatbot requests with body (e.g., /chat/completions), ensure stream_options is set for stream requests
 	// Skip for requests without body (e.g., GET /models)
 	if svcType == "chatbot" && len(reqBody) > 0 {
+		// The request as the client sent it, for the parameter rules dry run
+		// below: the rewrites that follow build new bodies and leave this one
+		// as it is.
+		clientBody := reqBody
 		modifiedBody, err := c.EnsureStreamOptions(reqBody)
 		if err != nil {
 			return nil, errors.Wrap(err, "ensure stream options")
@@ -130,6 +134,11 @@ func (c *Ctrl) PrepareHTTPRequest(ctx *gin.Context, targetURL string, reqBody []
 		// Keyed on resolvedModelStr (the canonical id), NOT the body's "model" —
 		// ValidateModelAllowlist may have rewritten the body to the upstream id,
 		// but per-model supportedParameters are keyed by canonical id.
+		//
+		// First, log only: what the shared library's parameter rules would do
+		// with the request on this row (param_plan_dryrun.go). It reads the
+		// client's body and changes nothing.
+		c.paramPlanDryRun(ctx, clientBody, resolvedModelStr)
 		modifiedBody, err = c.normalizeParams(reqBody, resolvedModelStr, resolvedIdentity(ctx), apiFormatForPath(ctx.Request.URL.Path))
 		if err != nil {
 			return nil, err
