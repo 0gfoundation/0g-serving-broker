@@ -41,8 +41,9 @@ says which kind it was.
   model cannot name a row (on a wildcard entry, a client's model string with a
   space, `*` or non-ASCII) is skipped silently.
 - **Rules**: the ones compiled into the library (`paramnorm.BuiltinRules`).
-  They hold the public 0G Foundation broker rows, keyed by address, for chat.
-  A broker they do not name, and every broker on `/messages`, has no rules. It
+  They hold the public 0G Foundation broker rows, keyed by address: five for
+  chat, and two of them (`0GM-1.0-35B-A3B`, `glm-5.3-flash`) for `/messages`.
+  A broker they do not name, and the other rows on `/messages`, has no rules. It
   logs a line with `servable=false` and `avoid:no_rule` for each request
   carrying a value of a kind that needs a rule (`tools`, `response_format`, a
   reasoning level, ...), besides `avoid:unreadable` values and unknown fields.
@@ -59,7 +60,7 @@ the body carries a field the library's table does not know (in the last two
 cases `would=[]` may be empty).
 
 ```
-param plan dry run: endpoint=chat model="glm-5.3-flash" sealed=true rules=v2 servable=false values=3 unknown_fields=0 would=[reasoning_effort(medium)=rewrite:level:low tool_choice(function)=avoid:ignored]
+param plan dry run: endpoint=chat model="glm-5.3-flash" sealed=true rules=v3 servable=false values=3 unknown_fields=0 would=[reasoning_effort(medium)=rewrite:level:low tool_choice(function)=avoid:ignored]
 ```
 
 | Field | Meaning |

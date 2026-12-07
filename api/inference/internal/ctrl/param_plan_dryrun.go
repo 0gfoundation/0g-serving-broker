@@ -40,8 +40,9 @@ import (
 // whether its output cap is above the row's (truncate_to).
 //
 // The rules are the ones compiled into the library (paramnorm.BuiltinRules):
-// they hold the public 0G Foundation broker rows, keyed by address, for chat.
-// A broker they do not name, and every broker on /messages, has no rules: it
+// they hold the public 0G Foundation broker rows, keyed by address: five for
+// chat, and two of them (0GM-1.0-35B-A3B, glm-5.3-flash) for /messages. A
+// broker they do not name, and the other rows on /messages, has no rules: it
 // logs a line (servable=false, avoid:no_rule) for each request carrying a
 // value of a kind that needs a rule (tools, response_format, a reasoning
 // level, ...). That is the rules' coverage, not a fault of the broker.
@@ -243,7 +244,7 @@ func paramPlanLine(rs *paramnorm.Ruleset, body []byte, ep paramnorm.Endpoint, ke
 // letters, digits and . _ : ? -), and "?" otherwise. It bounds shape and
 // length only; it does not prove the string came from the tables. What keeps
 // request content out of the line is that the library takes these strings
-// from its fixed tables (checked for v0.3.0: revisit on a library upgrade);
+// from its fixed tables (checked for v0.3.1: revisit on a library upgrade);
 // this only stops free text, quotes and line breaks should that ever change.
 func logWord(s string) string {
 	if s == "" || len(s) > 64 {

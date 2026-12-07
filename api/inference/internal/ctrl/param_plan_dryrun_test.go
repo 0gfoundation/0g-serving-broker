@@ -410,6 +410,23 @@ func TestParamPlanDryRun_MessagesSurface(t *testing.T) {
 	}
 }
 
+// The built-in rules cover this row on /messages too (library v0.3.1): a named
+// tool is judged by its rule there, not reported as having none.
+func TestParamPlanDryRun_MessagesBuiltinRules(t *testing.T) {
+	body := []byte(`{"model":"glm-5.3-flash","max_tokens":10,"messages":[{"role":"user","content":"hi"}],` +
+		`"tools":[{"name":"f","input_schema":{"type":"object"}}],"tool_choice":{"type":"tool","name":"f"}}`)
+	c, logs, ctx := planTestCtrl(t, false, "/v1/messages", body)
+	c.paramPlanDryRun(ctx, body, "")
+	lines := logs.planLines()
+	if len(lines) != 1 {
+		t.Fatalf("want one line, got %q", lines)
+	}
+	if !strings.Contains(lines[0], "endpoint=messages") || !strings.Contains(lines[0], "tool_choice(function)=avoid:ignored") ||
+		strings.Contains(lines[0], "tool_choice(function)=avoid:no_rule") || strings.Contains(lines[0], "tools(function)=avoid") {
+		t.Fatalf("want the named tool avoided by its messages rule and tools served, got %q", lines[0])
+	}
+}
+
 // On a wildcard deployment the resolved model is the client's own string. It
 // names the row for the lookup, and must not be what the line prints.
 func TestParamPlanDryRun_WildcardModelIsNotLogged(t *testing.T) {
