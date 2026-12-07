@@ -488,3 +488,66 @@ func TestBuildInvoiceBatchesCapsNodes(t *testing.T) {
 		t.Fatalf("batches %+v, want 2 nodes then 1", got)
 	}
 }
+
+// Re-review of 54092714 (PR #547, 2026-12-07), finding 2: an entry stored
+// without its cut rate is invoiced at the rate its fee/cut split was made at,
+// not at whatever is configured now.
+func TestEntryBpsRecoversStoredSplit(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		e              db.CoveredEntry
+		config, prefer int64
+		want           int64
+		wantErr        bool
+	}{
+		{"stored rate wins", db.CoveredEntry{Hash: "h", Fee: "90", Cut: "10", Bps: "500"}, 0, 0, 500, false},
+		{"old 90/10 split, rate now 0", db.CoveredEntry{Hash: "h", Fee: "90", Cut: "10"}, 0, 0, 1000, false},
+		{"old 100/0 split, rate now 10%", db.CoveredEntry{Hash: "h", Fee: "100", Cut: "0"}, 1000, 1000, 0, false},
+		{"configured rate still fits", db.CoveredEntry{Hash: "h", Fee: "90", Cut: "10"}, 1000, 1000, 1000, false},
+		{"small fee: several rates fit, the chunk's is kept", db.CoveredEntry{Hash: "h", Fee: "14", Cut: "1"}, 0, 1000, 1000, false},
+		{"small fee, no hint: smallest fitting rate", db.CoveredEntry{Hash: "h", Fee: "14", Cut: "1"}, 0, 0, 667, false},
+		{"zero fee fits any rate", db.CoveredEntry{Hash: "h", Fee: "0", Cut: "0"}, 300, 300, 300, false},
+		{"no cut stored: configured rate, as before", db.CoveredEntry{Hash: "h", Fee: "90"}, 250, 1000, 250, false},
+		{"a split no whole rate gives: left for an operator", db.CoveredEntry{Hash: "h", Fee: "999999", Cut: "1"}, 0, 0, 0, true},
+	} {
+		got, err := entryBps(tc.e, tc.config, tc.prefer)
+		if (err != nil) != tc.wantErr || got != tc.want {
+			t.Errorf("%s: got %d, %v; want %d (error %v)", tc.name, got, err, tc.want, tc.wantErr)
+		}
+		if err == nil && tc.e.Cut != "" && tc.e.Bps == "" {
+			fee, cut, _ := storedSplit(tc.e)
+			if _, c := db.SplitFee(new(big.Int).Add(fee, cut), got); c.Cmp(cut) != 0 {
+				t.Errorf("%s: rate %d does not reproduce the stored split", tc.name, got)
+			}
+		}
+	}
+
+	// A node whose entries all predate the stored rate goes out as one chunk
+	// at their own rate, with the fees it earned.
+	st := model.SpmlPayout{Node: "n", Cumulative: "914"}
+	item, bps, err := nodeChunk(st, []db.CoveredEntry{{Hash: "h1", Fee: "900", Cut: "100"}, {Hash: "h2", Fee: "14", Cut: "1"}}, 0, 10)
+	if err != nil || bps != 1000 || item.Cumulative != "914" || !reflect.DeepEqual(item.Fees, []string{"900", "14"}) {
+		t.Fatalf("chunk %+v at %d bps, %v; want both entries at 1000 bps", item, bps, err)
+	}
+}
+
+// An amount mismatch on an entry stored with neither rate nor cut may come
+// from the rate the broker guessed, so the earned fee is not written off.
+func TestReconcileRefusalKeepsMismatchOfUnknownRate(t *testing.T) {
+	st := model.SpmlPayout{Node: "n", Cumulative: "290", PendingCovered: db.EncodeCovered([]db.CoveredEntry{
+		{Hash: "h1", Fee: "90"},                      // rate unknown
+		{Hash: "h2", Fee: "100", Cut: "0", Bps: "0"}, // rate known: a real disagreement
+		{Hash: "h3", Fee: "100"},                     // rate unknown, but lost for good
+	})}
+	got, cutDrop, note := reconcileRefusal(st, []string{
+		"h1: amount mismatch (got 90, expected 100)",
+		"h2: amount mismatch (got 100, expected 80)",
+		"h3: not in my ledger",
+	})
+	if got.Cumulative != "90" || cutDrop.Sign() != 0 || got.Invoiced || !strings.Contains(note, "operator action needed") {
+		t.Fatalf("got cumulative %s cutDrop %s invoiced %v note %q; want 90 with h1 kept", got.Cumulative, cutDrop, got.Invoiced, note)
+	}
+	if e := decodeCovered(got.PendingCovered); !reflect.DeepEqual(e, []db.CoveredEntry{{Hash: "h1", Fee: "90"}}) {
+		t.Fatalf("pending %+v, want only h1", e)
+	}
+}
