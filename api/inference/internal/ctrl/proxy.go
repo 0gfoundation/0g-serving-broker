@@ -135,9 +135,9 @@ func (c *Ctrl) PrepareHTTPRequest(ctx *gin.Context, targetURL string, reqBody []
 		// ValidateModelAllowlist may have rewritten the body to the upstream id,
 		// but per-model supportedParameters are keyed by canonical id.
 		//
-		// First, log only: what the shared library's parameter rules would do
-		// with the request on this row (param_plan_dryrun.go). It reads the
-		// client's body and changes nothing.
+		// First, count only: what the shared library's parameter rules would
+		// do with the request on this row (param_plan_dryrun.go). It reads
+		// the client's body and changes nothing.
 		c.paramPlanDryRun(ctx, clientBody, resolvedModelStr)
 		modifiedBody, err = c.normalizeParams(reqBody, resolvedModelStr, resolvedIdentity(ctx), apiFormatForPath(ctx.Request.URL.Path))
 		if err != nil {

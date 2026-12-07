@@ -16,10 +16,10 @@ import (
 // not something a user can verify; making it impossible is what can be verified, by
 // reading the code for the image digest they accepted.
 //
-// One line is derived from a request's parameters without reproducing any of them:
-// the parameter rules dry run (param_plan_dryrun.go) logs which known parameters a
-// request set and each value's class, from fixed tables. What that tells the provider
-// about a sealed request is listed in docs/design/param-rules-dry-run.md.
+// The parameter rules dry run (param_plan_dryrun.go) derives counts from a request's
+// parameters and logs nothing per request: a line per request, however well scrubbed,
+// can be joined by time to the request it is about. What its counters say about sealed
+// requests is listed in docs/design/param-rules-dry-run.md.
 //
 // The fingerprint keeps what the removed dumps were actually used for. Length separates
 // "empty" from "unparseable", and the digest prefix makes a failure that repeats

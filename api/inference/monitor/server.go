@@ -176,6 +176,9 @@ type Metrics struct {
 
 	constLabels prometheus.Labels
 	reg         prometheus.Registerer
+
+	// paramPlan holds the parameter rules dry run's counters (param_plan.go).
+	paramPlan *paramPlanMetrics
 }
 
 // Default is the instance PrometheusInit builds: the only one in a process that
@@ -513,6 +516,7 @@ func NewMetrics(serverName, providerAddress string, reg prometheus.Registerer) *
 	reg.MustRegister(m.RoutingProofSkippedTotal)
 	reg.MustRegister(m.RequestRejectedTotal)
 	reg.MustRegister(m.FailureCount)
+	m.paramPlan = newParamPlanMetrics(constLabels, reg)
 	return m
 }
 
