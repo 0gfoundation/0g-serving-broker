@@ -36,8 +36,8 @@ import (
 // rate, so it has to be the rate of the accrual, not whatever the config says
 // when the invoice is (re)sent: after a rate change a retry at the new rate
 // reads as an amount mismatch and would un-accrue the node's earned share.
-// Empty on entries stored before the rate was kept (invoiced at the
-// configured rate, as they always were).
+// Empty on entries stored before the rate was kept: the invoice recovers it
+// from the stored fee and cut (ctrl entryBps).
 type CoveredEntry struct {
 	Hash string `json:"h"`
 	Fee  string `json:"f,omitempty"`

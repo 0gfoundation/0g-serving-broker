@@ -200,13 +200,13 @@ func nodeChunk(st model.SpmlPayout, entries []db.CoveredEntry, configBps int64, 
 	if len(entries) == 0 || coveredFees(entries) == nil {
 		return invoiceItem{NodeID: st.Node, Cumulative: st.Cumulative, Covered: coveredHashes(entries), Fees: coveredFees(entries)}, configBps, nil
 	}
-	bps, err := entryBps(entries[0], configBps)
+	bps, err := entryBps(entries[0], configBps, configBps)
 	if err != nil {
 		return invoiceItem{}, 0, err
 	}
 	n := 1
 	for n < len(entries) && n < max {
-		b, err := entryBps(entries[n], configBps)
+		b, err := entryBps(entries[n], configBps, bps)
 		if err != nil {
 			return invoiceItem{}, 0, err
 		}
@@ -233,17 +233,59 @@ func nodeChunk(st model.SpmlPayout, entries []db.CoveredEntry, configBps int64, 
 	return invoiceItem{NodeID: st.Node, Cumulative: cum.String(), Covered: coveredHashes(chunk), Fees: coveredFees(chunk)}, bps, nil
 }
 
-// entryBps is the cut rate an entry was accrued at; entries stored before the
-// rate was kept carry none and use the configured one.
-func entryBps(e db.CoveredEntry, configBps int64) (int64, error) {
-	if e.Bps == "" {
+// entryBps is the cut rate an entry was accrued at. Entries stored before the
+// rate was kept carry their node fee and cut but no rate, and the configured
+// rate may have changed since: invoiced at today's rate they would be refused
+// as an amount mismatch and the node's earned fee un-accrued. Their rate is
+// recovered from the split itself instead. Integer division lets several
+// rates give the same split, and any of them makes the spml compute the same
+// node share, so prefer (the configured rate, or the rate of the chunk being
+// built, so such entries stay in one chunk) is taken when it fits and the
+// smallest fitting rate otherwise. An entry with no cut stored has nothing to
+// recover the rate from and goes at the configured rate, as it always did;
+// reconcileRefusal never writes such an entry off on an amount mismatch.
+func entryBps(e db.CoveredEntry, configBps, prefer int64) (int64, error) {
+	if e.Bps != "" {
+		b, err := strconv.ParseInt(e.Bps, 10, 64)
+		if err != nil {
+			return 0, fmt.Errorf("pending entry %s has cut rate %q: %w", e.Hash, e.Bps, err)
+		}
+		return b, nil
+	}
+	fee, cut, ok := storedSplit(e)
+	if !ok {
 		return configBps, nil
 	}
-	b, err := strconv.ParseInt(e.Bps, 10, 64)
-	if err != nil {
-		return 0, fmt.Errorf("pending entry %s has cut rate %q: %w", e.Hash, e.Bps, err)
+	total := new(big.Int).Add(fee, cut)
+	fits := func(b int64) bool {
+		if b < 0 || b > 10000 {
+			return false
+		}
+		_, c := db.SplitFee(total, b)
+		return c.Cmp(cut) == 0
 	}
-	return b, nil
+	if fits(prefer) {
+		return prefer, nil
+	}
+	if total.Sign() > 0 {
+		// smallest b with floor(total*b/10000) == cut is ceil(cut*10000/total)
+		b := new(big.Int).Mul(cut, big.NewInt(10000))
+		b.Add(b, new(big.Int).Sub(total, big.NewInt(1))).Div(b, total)
+		if b.IsInt64() && fits(b.Int64()) {
+			return b.Int64(), nil
+		}
+	}
+	return 0, fmt.Errorf("pending entry %s (fee %s, cut %s) matches no cut rate", e.Hash, e.Fee, e.Cut)
+}
+
+// storedSplit is an entry's node fee and cut, when both were stored.
+func storedSplit(e db.CoveredEntry) (fee, cut *big.Int, ok bool) {
+	fee, okF := new(big.Int).SetString(e.Fee, 10)
+	cut, okC := new(big.Int).SetString(e.Cut, 10)
+	if !okF || !okC || fee.Sign() < 0 || cut.Sign() < 0 {
+		return nil, nil, false
+	}
+	return fee, cut, true
 }
 
 // applyInvoiceResults records the spml's answer to one invoice request.
@@ -272,6 +314,12 @@ func (c *Ctrl) applyInvoiceResults(ctx context.Context, req invoiceRequest, resp
 			}
 			c.logger.Infof("Payout: voucher issued for node %s (%d hash(es), %d left for the next invoice) epoch=%d", r.NodeID, n, len(entries)-n, req.Epoch)
 			continue
+		}
+		if len(failedHashes(r.Failures, "already covered")) > 0 {
+			// The spml issued a voucher whose response never reached us, so
+			// listSpmlPayee above never ran for it. Sweep again next round
+			// (every settlement round, traffic or not) so its payee is listed.
+			c.spmlPayeesSwept.Store(false)
 		}
 		next, cutDrop, note := reconcileRefusal(st, r.Failures)
 		if note == "" {
@@ -497,7 +545,9 @@ func (c *Ctrl) markPayout(node string, prev, next model.SpmlPayout, cutDrop *big
 //     share from its own token counts and the price in effect and disagrees
 //     with ours. It will never agree on that hash, so un-accrue it the same
 //     way (the fee stays in the pool) instead of wedging every other hash
-//     and node behind it.
+//     and node behind it. The exception is an entry stored with neither its
+//     cut rate nor its cut: the rate it was invoiced at is a guess, so the
+//     mismatch may be the broker's and the entry stays for an operator.
 //
 // With nothing left pending the cumulative is fully acknowledged, so the
 // node is marked invoiced and asks for nothing until new work accrues.
@@ -523,7 +573,8 @@ func reconcileRefusal(st model.SpmlPayout, failures []string) (next model.SpmlPa
 	for _, h := range landed {
 		drop[h] = true
 	}
-	var unaccrued, unknownFee int
+	mismatch := failedHashes(failures, "amount mismatch")
+	var unaccrued, unknownFee, unknownRate int
 	for _, h := range lost {
 		drop[h] = true
 	}
@@ -542,6 +593,14 @@ func reconcileRefusal(st model.SpmlPayout, failures []string) (next model.SpmlPa
 			remaining = append(remaining, e) // cannot un-accrue exactly; keep for an operator
 			continue
 		}
+		if _, _, known := storedSplit(e); e.Bps == "" && !known && contains(mismatch, e.Hash) {
+			// Stored with neither rate nor cut, so it was invoiced at a rate
+			// that may not be the one it was earned at: the mismatch can be
+			// ours, and the fee is earned. Keep it for an operator.
+			unknownRate++
+			remaining = append(remaining, e)
+			continue
+		}
 		cum.Sub(cum, fee)
 		if c, ok := new(big.Int).SetString(e.Cut, 10); ok {
 			cutDrop.Add(cutDrop, c) // entries stored before the cut was kept have none to return
@@ -557,6 +616,9 @@ func reconcileRefusal(st model.SpmlPayout, failures []string) (next model.SpmlPa
 		len(landed), unaccrued, len(remaining))
 	if unknownFee > 0 {
 		note += fmt.Sprintf(" (%d lost hash(es) stored without a fee cannot be un-accrued — operator action needed)", unknownFee)
+	}
+	if unknownRate > 0 {
+		note += fmt.Sprintf(" (%d amount mismatch(es) on hash(es) stored without their cut rate kept pending — operator action needed)", unknownRate)
 	}
 	return st, cutDrop, note
 }
@@ -585,7 +647,7 @@ func resplitAboveCap(st model.SpmlPayout, failures []string, configBps int64) (n
 	}
 	var moved, stuck int
 	for i, e := range entries {
-		b, err := entryBps(e, configBps)
+		b, err := entryBps(e, configBps, configBps)
 		if err != nil || b <= capBps {
 			continue
 		}
