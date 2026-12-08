@@ -322,6 +322,24 @@ Migration: `add-verdict-to-request`
 ([migrate.go](../../api/inference/internal/db/migrate.go)). The column defaults to
 `''`, so existing rows and the disabled path are unaffected.
 
+### Upgrading with pending payout rows
+
+`spml_payout.pending_covered` holds, per node, the settled requests the spml has not
+acknowledged yet. Its entry format grew over time, and an upgrade keeps whatever is
+pending, so a newer broker can meet all three:
+
+| Entry | Written by | How it is invoiced now |
+|---|---|---|
+| hash, fee, cut, rate (`h`,`f`,`c`,`b`) | 9e9c3f66 and later | At its stored rate, at most 2,000 hashes per request. |
+| hash, fee, cut | before 9e9c3f66, once fee and cut were stored | At the rate recovered from the fee/cut split, so a later change of `spml.payout.verifierCutBps` does not re-price it. Same 2,000-hash limit. |
+| hash only, or hash and fee | earlier still | Hash only: the node's whole pending list goes out in one request at the configured rate, **outside the 2,000-hash limit**. Hash and fee: at the configured rate, and an `amount mismatch` on it is kept pending for an operator, not written off. |
+
+Before upgrading a broker that may still hold rows of the last kind, let its payout
+drain: keep the old broker running with the spml reachable until every node row reads
+`invoiced = 1` with an empty `pending_covered`, and do not change
+`spml.payout.verifierCutBps` in between. A broker whose pending entries all carry a fee
+and a cut needs no such step.
+
 ---
 
 ## 7. Configuration & usage
