@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -61,14 +62,19 @@ type SpmlVoucherEntry struct {
 // spmlVouchersResponse mirrors the verifier's GET /v1/payout/vouchers
 // (pipeline/verifier_node/serve_verifier.py, payout_vouchers()).
 type spmlVouchersResponse struct {
-	Signer   string `json:"signer"`
-	Contract string `json:"contract"`
-	Nodes    map[string]struct {
-		Cumulative json.RawMessage `json:"cumulative"`
-		Epoch      json.RawMessage `json:"epoch"`
-		UpdatedAt  json.RawMessage `json:"updated_at"`
-		Voucher    json.RawMessage `json:"voucher"`
-	} `json:"nodes"`
+	Signer   string                      `json:"signer"`
+	Contract string                      `json:"contract"`
+	Nodes    map[string]spmlVoucherState `json:"nodes"`
+	// Next is set on a page that was cut short: the node id to pass back as
+	// "after" for the following page.
+	Next *string `json:"next"`
+}
+
+type spmlVoucherState struct {
+	Cumulative json.RawMessage `json:"cumulative"`
+	Epoch      json.RawMessage `json:"epoch"`
+	UpdatedAt  json.RawMessage `json:"updated_at"`
+	Voucher    json.RawMessage `json:"voucher"`
 }
 
 // ErrNoVoucher is returned when the spml holds no voucher for the caller.
@@ -142,7 +148,7 @@ func (c *Ctrl) RelaySpmlVoucher(ctx context.Context, node common.Address) (*Spml
 	if !c.SpmlPayoutEnabled() {
 		return nil, fmt.Errorf("spml payout is not enabled on this broker")
 	}
-	parsed, err := c.fetchSpmlVouchers(ctx)
+	parsed, err := c.fetchSpmlVouchers(ctx, &node)
 	if err != nil {
 		return nil, err
 	}
@@ -182,39 +188,94 @@ func voucherPayee(voucher json.RawMessage) (common.Address, bool) {
 	return common.HexToAddress(v.Node), true
 }
 
-// fetchSpmlVouchers reads the spml's whole voucher ledger (GET
-// /v1/payout/vouchers), signed as this broker.
-func (c *Ctrl) fetchSpmlVouchers(ctx context.Context) (*spmlVouchersResponse, error) {
-	url := c.spmlVerifierURL + constant.SpmlVouchersPath
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+// spmlVouchersPageSize is how many rows of the spml's voucher list one
+// request asks for. A row is well under 1 KiB, so a page stays far below the
+// read limit however many nodes the ledger holds. A var so tests can shrink it.
+var spmlVouchersPageSize = 500
+
+// spmlVouchersMaxPages and spmlVouchersMaxBytes bound one read of the list,
+// so a spml that keeps answering "there is more" cannot keep this process
+// asking, or growing, without limit.
+// ponytail: 64 MiB holds a ledger of roughly 100,000 nodes; past that the
+// sweep needs to work a page at a time instead of merging the list.
+const (
+	spmlVouchersMaxPages = 2000
+	spmlVouchersMaxBytes = 64 << 20
+)
+
+// fetchSpmlVouchers reads the spml's voucher ledger (GET /v1/payout/vouchers),
+// signed as this broker: every row, or with payee set only the row(s) whose
+// voucher pays that address. It reads in pages, so the size of one response
+// does not grow with the ledger. A spml that predates paging ignores the
+// query and answers with everything and no "next", which reads as one page.
+func (c *Ctrl) fetchSpmlVouchers(ctx context.Context, payee *common.Address) (*spmlVouchersResponse, error) {
+	all := &spmlVouchersResponse{}
+	query := url.Values{"limit": {strconv.Itoa(spmlVouchersPageSize)}}
+	if payee != nil {
+		query.Set("payee", payee.Hex())
+	}
+	total := 0
+	for page := 0; page < spmlVouchersMaxPages; page++ {
+		parsed, size, err := c.fetchSpmlVoucherPage(ctx, query)
+		if err != nil {
+			return nil, err
+		}
+		if total += size; total > spmlVouchersMaxBytes {
+			return nil, fmt.Errorf("spml voucher list is larger than %d bytes", spmlVouchersMaxBytes)
+		}
+		if page == 0 {
+			all.Signer, all.Contract, all.Nodes = parsed.Signer, parsed.Contract, parsed.Nodes
+		} else {
+			for id, state := range parsed.Nodes {
+				all.Nodes[id] = state
+			}
+		}
+		if parsed.Next == nil {
+			return all, nil
+		}
+		if page > 0 && *parsed.Next <= query.Get("after") {
+			return nil, fmt.Errorf("spml voucher list did not advance past %q", query.Get("after"))
+		}
+		if all.Nodes == nil {
+			all.Nodes = map[string]spmlVoucherState{}
+		}
+		query.Set("after", *parsed.Next)
+	}
+	return nil, fmt.Errorf("spml voucher list has more than %d pages", spmlVouchersMaxPages)
+}
+
+// fetchSpmlVoucherPage is one signed GET of the voucher list, and its size.
+func (c *Ctrl) fetchSpmlVoucherPage(ctx context.Context, query url.Values) (*spmlVouchersResponse, int, error) {
+	endpoint := c.spmlVerifierURL + constant.SpmlVouchersPath + "?" + query.Encode()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	// Authenticated like the money POSTs: the spml's voucher ledger is a
 	// per-node earnings report, and it answers only this broker. Fail closed —
 	// an unsigned fetch is refused there anyway, and sending one would only
 	// hide the real problem behind a 401.
 	if err := c.signSpmlFetch(req); err != nil {
-		return nil, fmt.Errorf("refusing to send an unsigned voucher fetch: %w", err)
+		return nil, 0, fmt.Errorf("refusing to send an unsigned voucher fetch: %w", err)
 	}
 	// spmlDo: the pinned client (a KMS-derived self-signed cert, no CA will
 	// ever validate it) with redirects refused — a 30x would otherwise
 	// forward the signed fetch headers to an unpinned host.
 	resp, err := c.spmlDo(req)
 	if err != nil {
-		return nil, fmt.Errorf("spml unreachable: %w", err)
+		return nil, 0, fmt.Errorf("spml unreachable: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("%s -> %d: %s", url, resp.StatusCode, raw)
+		return nil, 0, fmt.Errorf("%s -> %d: %s", endpoint, resp.StatusCode, raw)
 	}
 	var parsed spmlVouchersResponse
 	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return nil, fmt.Errorf("cannot parse spml voucher list: %w", err)
+		return nil, 0, fmt.Errorf("cannot parse spml voucher list: %w", err)
 	}
-	return &parsed, nil
+	return &parsed, len(raw), nil
 }

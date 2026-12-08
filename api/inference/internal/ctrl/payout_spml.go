@@ -137,7 +137,40 @@ func (c *Ctrl) invoiceSpml(ctx context.Context, states map[string]model.SpmlPayo
 			c.logger.Warnf("Payout: invoice for %v to %s failed (will retry next settlement): %v", nodes, c.spmlVerifierURL, err)
 			continue
 		}
-		c.applyInvoiceResults(ctx, req, resp, states)
+		unexplained := c.applyInvoiceResults(ctx, req, resp, states)
+		if len(req.Invoices) < 2 {
+			continue
+		}
+		// The spml's chain check refuses a request as a whole and repeats
+		// its failures for every node in it, and the batches are the same
+		// every round: one node the broker cannot reconcile would hold up
+		// everyone batched with it. Send each node that got such a shared
+		// refusal again alone, so only the node it is about stays refused.
+		// (A refusal only one node got is about that node; alone it would
+		// get the same answer.)
+		shared := map[string]int{}
+		for _, r := range resp.Results {
+			if unexplained[r.NodeID] {
+				shared[strings.Join(r.Failures, "\n")]++
+			}
+		}
+		for _, r := range resp.Results {
+			if unexplained[r.NodeID] && shared[strings.Join(r.Failures, "\n")] < 2 {
+				delete(unexplained, r.NodeID)
+			}
+		}
+		for _, it := range req.Invoices {
+			if !unexplained[it.NodeID] {
+				continue
+			}
+			alone := invoiceRequest{Epoch: req.Epoch, Provider: req.Provider, CutBps: req.CutBps, Invoices: []invoiceItem{it}}
+			resp, err := c.postInvoice(ctx, alone)
+			if err != nil {
+				c.logger.Warnf("Payout: invoice for %s alone to %s failed (will retry next settlement): %v", it.NodeID, c.spmlVerifierURL, err)
+				continue
+			}
+			c.applyInvoiceResults(ctx, alone, resp, states)
+		}
 	}
 	c.invoiceSpmlCut(ctx)
 }
@@ -288,8 +321,11 @@ func storedSplit(e db.CoveredEntry) (fee, cut *big.Int, ok bool) {
 	return fee, cut, true
 }
 
-// applyInvoiceResults records the spml's answer to one invoice request.
-func (c *Ctrl) applyInvoiceResults(ctx context.Context, req invoiceRequest, resp *invoiceResponse, states map[string]model.SpmlPayout) {
+// applyInvoiceResults records the spml's answer to one invoice request. It
+// returns the nodes whose refusal it could not act on and that are worth
+// asking about again alone; their rows are untouched.
+func (c *Ctrl) applyInvoiceResults(ctx context.Context, req invoiceRequest, resp *invoiceResponse, states map[string]model.SpmlPayout) map[string]bool {
+	unexplained := map[string]bool{}
 	sent := make(map[string]int, len(req.Invoices))
 	for _, it := range req.Invoices {
 		sent[it.NodeID] = len(it.Covered)
@@ -329,6 +365,19 @@ func (c *Ctrl) applyInvoiceResults(ctx context.Context, req invoiceRequest, resp
 			// A disagreement we cannot explain: leave everything pending so
 			// nothing is lost, and let an operator look.
 			c.logger.Errorf("Payout: spml REFUSED invoice for node %s: %v", r.NodeID, r.Failures)
+			// "unavailable" is the spml failing closed on its chain RPC:
+			// asking again for each node alone would get the same answer.
+			if !strings.Contains(strings.Join(r.Failures, "\n"), "unavailable") {
+				unexplained[r.NodeID] = true
+			}
+			continue
+		}
+		if next.Cumulative == st.Cumulative && next.PendingCovered == st.PendingCovered && next.Invoiced == st.Invoiced && cutDrop.Sign() == 0 {
+			// Nothing of this node's changed: the failures name another
+			// node's hashes (a chain-check refusal is repeated for every
+			// node), or entries kept for an operator.
+			c.logger.Warnf("Payout: spml refused invoice for node %s over nothing the broker can settle for it: %s", r.NodeID, note)
+			unexplained[r.NodeID] = true
 			continue
 		}
 		c.logger.Warnf("Payout: node %s: %s (cut %s off the verifier row)", r.NodeID, note, cutDrop)
@@ -337,6 +386,7 @@ func (c *Ctrl) applyInvoiceResults(ctx context.Context, req invoiceRequest, resp
 		// spml keeping a cut of a request it refused for good.
 		c.markPayout(r.NodeID, st, next, cutDrop)
 	}
+	return unexplained
 }
 
 // invoiceSpmlCut asks for the verifier's cut voucher, after the node results
@@ -471,7 +521,7 @@ func (c *Ctrl) ensurePayee(ctx context.Context, nodeID string, node common.Addre
 // listed: one isSpmlNode read per payee per process, a transaction only for
 // the missing ones.
 func (c *Ctrl) sweepSpmlPayees(ctx context.Context) {
-	parsed, err := c.fetchSpmlVouchers(ctx)
+	parsed, err := c.fetchSpmlVouchers(ctx, nil)
 	if err != nil {
 		c.logger.Warnf("Payout: cannot read the spml's vouchers to check payee listings (retried next round): %v", err)
 		return

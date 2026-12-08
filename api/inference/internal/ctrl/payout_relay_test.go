@@ -352,3 +352,86 @@ func TestRelaySpmlVoucherRefusesRedirects(t *testing.T) {
 		t.Fatalf("redirect must be refused, got %v", err)
 	}
 }
+
+// The voucher list is read in pages (re-review of PR #547, 2026-12-08): one
+// response used to carry the whole ledger under a fixed read limit, so a
+// ledger past that size could never be read again. The stub pages the way the
+// spml's _voucher_page does.
+func TestFetchSpmlVouchersPages(t *testing.T) {
+	defer func(n int) { spmlVouchersPageSize = n }(spmlVouchersPageSize)
+	spmlVouchersPageSize = 2
+	ids := []string{"node_0", "node_1", "node_2", "node_3", "node_4"}
+	payee := func(i int) string { return fmt.Sprintf("0x%040x", i+1) }
+	var requests []string
+	stuck := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		checkFetchAuth(t, r) // every page is a signed fetch
+		q := r.URL.Query()
+		requests = append(requests, r.URL.RawQuery)
+		limit, _ := strconv.Atoi(q.Get("limit"))
+		var rows []string
+		next := ""
+		for i, id := range ids {
+			if (q.Has("after") && id <= q.Get("after")) || (q.Has("payee") && !strings.EqualFold(q.Get("payee"), payee(i))) {
+				continue
+			}
+			if len(rows) == limit {
+				next = strings.Split(rows[len(rows)-1], `"`)[1]
+				break
+			}
+			rows = append(rows, fmt.Sprintf(`%q:{"cumulative":%d,"voucher":{"node":%q}}`, id, i, payee(i)))
+		}
+		if stuck {
+			next = "node_0"
+		}
+		out := `{"signer":"0x1","contract":"0x2","nodes":{` + strings.Join(rows, ",") + `}`
+		if next != "" {
+			out += fmt.Sprintf(`,"next":%q`, next)
+		}
+		_, _ = w.Write([]byte(out + "}"))
+	}))
+	defer srv.Close()
+	c := relayTestCtrl(srv.URL)
+
+	all, err := c.fetchSpmlVouchers(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(all.Nodes) != len(ids) || all.Signer != "0x1" || len(requests) != 3 {
+		t.Fatalf("got %d node(s) in %d request(s) (%v), want all %d in 3 pages", len(all.Nodes), len(requests), requests, len(ids))
+	}
+
+	// The relay asks for its own payee's row only.
+	requests = nil
+	entry, err := c.RelaySpmlVoucher(context.Background(), addr(payee(3)))
+	if err != nil || entry.NodeID != "node_3" {
+		t.Fatalf("relay: %+v, %v (want node_3)", entry, err)
+	}
+	if len(requests) != 1 || !strings.Contains(strings.ToLower(requests[0]), "payee="+payee(3)) {
+		t.Fatalf("relay requests %v, want one fetch naming the payee", requests)
+	}
+
+	// A list that does not advance is an error, not a loop.
+	stuck = true
+	if _, err := c.fetchSpmlVouchers(context.Background(), nil); err == nil || !strings.Contains(err.Error(), "did not advance") {
+		t.Fatalf("a list that never advances: err = %v", err)
+	}
+}
+
+// A spml that never stops answering "there is more" is cut off by size.
+func TestFetchSpmlVouchersIsBoundedInSize(t *testing.T) {
+	pad := strings.Repeat("x", 3<<20)
+	n := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		n++
+		_, _ = fmt.Fprintf(w, `{"nodes":{"n%06d":{"voucher":{"node":"0x1","pad":%q}}},"next":"n%06d"}`, n, pad, n)
+	}))
+	defer srv.Close()
+	c := relayTestCtrl(srv.URL)
+	if _, err := c.fetchSpmlVouchers(context.Background(), nil); err == nil || !strings.Contains(err.Error(), "larger than") {
+		t.Fatalf("err = %v, want the size bound", err)
+	}
+	if n > spmlVouchersMaxBytes/(3<<20)+1 {
+		t.Fatalf("%d pages were read before the bound applied", n)
+	}
+}

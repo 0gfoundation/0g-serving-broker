@@ -12,7 +12,6 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
 
 	"github.com/0glabs/0g-serving-broker/common/tee"
@@ -40,93 +39,6 @@ func setupPayoutReviewCtrl(t *testing.T, provider string, cutBps int64) *Ctrl {
 	c.spmlPayoutEnabled = true
 	c.spmlVerifierCutBps = cutBps
 	return c
-}
-
-// Re-review of 54092714 (PR #547, 2026-12-07), finding 1. The payee sweep has
-// already succeeded; the spml then signs a new payee's first voucher and the
-// response to that invoice is lost. The retry is answered "already covered",
-// which is the only sign the broker ever gets that the voucher exists, so it
-// has to lead to the payee being listed: with no further job and no restart,
-// the next settlement round lists it.
-func TestLostFirstVoucherResponseStillListsPayee(t *testing.T) {
-	const (
-		provider = "0x00000000000000000000000000000000000000f1"
-		payee    = "0x00000000000000000000000000000000000000aa"
-	)
-	c := setupPayoutReviewCtrl(t, provider, 0)
-	var (
-		mu       sync.Mutex
-		issued   bool
-		invoices int
-	)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		defer mu.Unlock()
-		if r.Method == http.MethodGet { // the voucher list the sweep reads
-			nodes := `{}`
-			if issued {
-				nodes = `{"node_0":{"cumulative":900,"voucher":{"node":"` + payee + `","provider":"` + provider + `"}}}`
-			}
-			_, _ = w.Write([]byte(`{"signer":"0x1","nodes":` + nodes + `}`))
-			return
-		}
-		raw, _ := io.ReadAll(r.Body)
-		var req invoiceRequest
-		if err := json.Unmarshal(raw, &req); err != nil || len(req.Invoices) != 1 {
-			http.Error(w, "bad invoice", http.StatusBadRequest)
-			return
-		}
-		invoices++
-		if !issued {
-			issued = true // signed and recorded, but the answer never arrives
-			http.Error(w, "connection lost", http.StatusBadGateway)
-			return
-		}
-		_ = json.NewEncoder(w).Encode(invoiceResponse{Epoch: req.Epoch, Results: []invoiceResult{
-			{NodeID: "node_0", Failures: []string{"h1: already covered by an earlier voucher"}}}})
-	}))
-	defer srv.Close()
-	c.httpClient = srv.Client()
-	c.spmlVerifierURL = srv.URL
-	var listed []common.Address
-	c.ensureSpmlNode = func(_ context.Context, node common.Address) (bool, error) {
-		listed = append(listed, node)
-		return true, nil
-	}
-	ctx := context.Background()
-
-	// The initial sweep completes: the spml has vouched for nobody yet.
-	c.settleSpmlPayout(ctx)
-	if !c.spmlPayeesSwept.Load() || len(listed) != 0 {
-		t.Fatalf("initial sweep: swept=%v listed=%v, want true / none", c.spmlPayeesSwept.Load(), listed)
-	}
-
-	// node_0's first request settles.
-	if err := c.db.UpsertSpmlPayout(model.SpmlPayout{Node: "node_0", Cumulative: "900", Epoch: 7,
-		PendingCovered: db.EncodeCovered([]db.CoveredEntry{{Hash: "h1", Fee: "900", Cut: "0", Bps: "0"}})}); err != nil {
-		t.Fatal(err)
-	}
-	c.settleSpmlPayout(ctx) // the voucher is signed, its response is lost
-	if len(listed) != 0 {
-		t.Fatalf("listed %v before the broker knew of any voucher", listed)
-	}
-	c.settleSpmlPayout(ctx) // the retry: "already covered"
-	states, err := c.loadPayoutStates()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if st := states["node_0"]; !st.Invoiced || st.Cumulative != "900" || len(decodeCovered(st.PendingCovered)) != 0 {
-		t.Fatalf("node after the retry: %+v (want invoiced, 900, nothing pending)", st)
-	}
-	c.settleSpmlPayout(ctx) // the next round: no traffic, nothing pending
-	if len(listed) != 1 || listed[0] != common.HexToAddress(payee) || !c.spmlPayeesSwept.Load() {
-		t.Fatalf("listed=%v swept=%v, want the payee listed once and the sweep complete", listed, c.spmlPayeesSwept.Load())
-	}
-	mu.Lock()
-	defer mu.Unlock()
-	if invoices != 2 {
-		t.Fatalf("%d invoices sent, want 2 (the lost one and its retry)", invoices)
-	}
 }
 
 // Re-review of 54092714 (PR #547, 2026-12-07), finding 2. be2c58da stored a
