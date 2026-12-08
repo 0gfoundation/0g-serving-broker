@@ -340,6 +340,23 @@ drain: keep the old broker running with the spml reachable until every node row 
 `spml.payout.verifierCutBps` in between. A broker whose pending entries all carry a fee
 and a cut needs no such step.
 
+### Lost invoice responses need a matching spml
+
+When the response to an invoice is lost, the spml has already signed the voucher and the
+broker re-sends the invoice. The spml has to answer that replay from its ledger: the same
+voucher again for the same cumulative, or `already covered` for the hashes it paid when new
+work was appended. The spml does so from 0g-spml `c49196f` on. An older spml refuses
+both forms with `delta N is not the sum of fees M`, which the broker cannot act on: the
+node stays pending and its payee is not listed until the spml is upgraded.
+
+Upgrade the spml before the broker, and do not lower `spmlVerifierCutCapBps` while an
+older spml is still answering: a replay that an older spml refuses for the cap is
+re-split by the broker although its voucher was already signed.
+
+The broker reads the spml's voucher list in pages (`limit`, `after`) and one payee's row
+for the relay (`payee`). An spml that predates those parameters ignores them and answers
+with the whole list, which the broker reads as a single page of at most 4 MiB.
+
 ---
 
 ## 7. Configuration & usage
