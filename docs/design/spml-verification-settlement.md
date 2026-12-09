@@ -345,7 +345,7 @@ and a cut needs no such step.
 When the response to an invoice is lost, the spml has already recorded the invoice (and
 signed its voucher, if it carried one) and the broker re-sends it. The spml has to answer that replay from its ledger: the same
 voucher again for the same cumulative, or `already covered` for the hashes its ledger
-already covers when new work was appended. The spml does so from 0g-spml `c49196f` on. An
+already covers (when new work was appended, or when the node has no voucher to return). The spml does so from 0g-spml `c49196f` on. An
 older spml refuses
 both forms with `delta N is not the sum of fees M`, which the broker cannot act on: the
 node stays pending and its payee is not listed until the spml is upgraded.
@@ -363,19 +363,22 @@ With amounts enforced (`SPML_PAYOUT_ENFORCE_AMOUNT=1`), an spml older than `44bc
 hash it has no record of as `no token data recorded`, which the broker cannot act on, so the
 node's later hashes wait behind it. From `44bc6de` on the refusal reads `not in my ledger`, as
 it always did without enforcement, and the broker un-accrues the hash: its node share and
-cut come off the rows and the fee stays in the pool. (A hash whose record exists but lacks
+cut come off the rows and the fee stays in the pool. The rest of that node's invoice is
+sent again in the next round, not the same one. (A hash whose record exists but lacks
 token counts is still refused as `no token data recorded` and stays for an operator.)
 
 Two things follow for operating these spml versions:
 
-- **From `44bc6de` on, the spml must keep its state.** The payout ledger
-  (`SPML_PAYOUT_STORE`) and the verdict store (`SPML_VERDICT_STORE`) both live under
-  `/state`, and a move to another machine or a tapp reset has to carry both over. Without
-  the verdict store the spml knows none of the pending hashes, and each one it is invoiced
-  for is un-accrued, up to 2,000 per node per settlement round; letting payout drain first
-  (every node row `invoiced`) avoids that part only. Without the ledger, any spml version
-  refuses the later work of every node that already holds a voucher with
-  `delta N is not the sum of fees M`, which the broker cannot act on.
+- **The spml must keep its state.** The payout ledger (`SPML_PAYOUT_STORE`) and the verdict
+  store (`SPML_VERDICT_STORE`) both live under `/state`, and a move to another machine or a
+  tapp reset has to carry both over. Without the verdict store the spml has no record of
+  any hash it verified before the move and has not yet covered: the ones pending in the
+  broker's rows, and the ones served but not yet settled, which are in no row yet. From
+  `44bc6de` on each such hash is un-accrued when it is invoiced (up to 2,000 per node per
+  settlement round); an older spml holds its node on `no token data recorded` instead.
+  Node rows that all read `invoiced` do not show that no such hash is left. Without the
+  ledger, any spml version refuses the later work of every node that already holds a
+  voucher with `delta N is not the sum of fees M`, which the broker cannot act on.
 - **From `84f39d7` on, rolling back to `c49196f` or older can hold a node.** A node whose
   only work so far had a zero share has a ledger entry with no voucher. The older spml
   refuses that node's next all-zero invoice with `cumulative 0 not above already-issued 0`,
