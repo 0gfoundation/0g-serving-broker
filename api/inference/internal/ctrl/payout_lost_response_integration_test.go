@@ -398,8 +398,8 @@ func (f replayFixture) accrueCut(t *testing.T, cumulative string) {
 // the spml has not covered was answered as a replay when its node share was
 // zero and the node's cumulative unchanged: the old voucher came back as ok
 // before the hash, its amount or the cut rate were checked, the broker
-// cleared it, and its cut went out in a cut voucher. The three shapes of a
-// zero node share, against the spml's own route:
+// cleared it, and its cut went out in a cut voucher. The shapes of a zero
+// node share (against the spml's own route when SPML_VERIFIER_HARNESS is set):
 
 // Positive gross fee, 100% cut, and the owner lowered the on-chain cap to
 // 10% before the invoice. The spml must refuse the rate; the broker re-splits
