@@ -364,7 +364,9 @@ hash it has no record of as `no token data recorded`, which the broker cannot ac
 node's later hashes wait behind it. From `44bc6de` on the refusal reads `not in my ledger`, as
 it always did without enforcement, and the broker un-accrues the hash: its node share and
 cut come off the rows and the fee stays in the pool (an entry stored without a fee is kept
-for an operator instead). The rest of that node's invoice is
+for an operator instead). Deploy `3b461bc` or later for this: `44bc6de` up to it could
+also give that answer for a verified hash that left the spml's in-memory verdict store
+while the invoice was being checked. The rest of that node's invoice is
 sent again in the next round, not the same one. (A hash whose record exists but lacks
 token counts is still refused as `no token data recorded` and stays for an operator.)
 
