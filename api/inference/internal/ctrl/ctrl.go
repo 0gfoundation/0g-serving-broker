@@ -154,10 +154,10 @@ type Ctrl struct {
 	hooks providerHooks
 
 	// spmlVerdictFilter, when true, records the Spml verifier's ZG-Verdict
-	// per request and excludes REJECT'd requests from settlement. Set from
-	// providerType "spml"; inert for every other provider type.
+	// per request and gates settlement on it (gateSettlementWithSpml). Set
+	// from providerType "spml"; inert for every other provider type.
 	spmlVerdictFilter bool
-	// spmlAttestor is the Phase-2 verify-app loop (nil = attestation off);
+	// spmlAttestor is the Phase-2 attestation loop (nil = attestation off);
 	// it supplies the live TLS pin and the settlement/invoice gate.
 	spmlAttestor *spmlAttestor
 	// spmlAttCache memoises the relayed spml attestation (see attestation_relay.go).
@@ -174,8 +174,13 @@ type Ctrl struct {
 	spmlStrictVerdict bool
 	// spmlRejectGates decides whether a REJECT withholds settlement or is
 	// only recorded (see config.Spml.RejectGatesSettlement — off while the
-	// LDD thresholds are uncalibrated). INVALID_SIG withholds either way.
+	// LDD thresholds are uncalibrated). INVALID_SIG and VOID withhold either
+	// way.
 	spmlRejectGates bool
+	// spmlPendingMaxAge bounds how long strict mode keeps a request parked
+	// that the spml has no audit record of (config
+	// Spml.PendingMaxAgeSeconds); past it the request is voided. 0 = never.
+	spmlPendingMaxAge time.Duration
 	// spmlVerifierURL, when non-empty, is where settlement fetches the
 	// batch's final verdicts (POST {url}/v1/settlement/check) before
 	// deciding to settle — required to resolve PENDING verdicts from the

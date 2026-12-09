@@ -1322,7 +1322,7 @@ type LoRAConfig struct {
 	EciesPrivateKey        string `yaml:"-"`                      // Override ECIES private key for adapter decryption (2-CVM setup). Set via env var LORA_ECIES_PRIVATE_KEY.
 }
 
-// SpmlAttestation configures the Phase-2 verify-app loop. See the Spml
+// SpmlAttestation configures the Phase-2 attestation loop. See the Spml
 // struct's Attestation field for semantics.
 type SpmlAttestation struct {
 	Enabled bool `yaml:"enabled"`
@@ -1434,17 +1434,19 @@ type Config struct {
 	} `yaml:"settlement"`
 	// Spml configures the Immaculate/LDD verifiable-inference integration,
 	// which runs when providerType is "spml". The broker records the
-	// verifier's ZG-Verdict per request and
-	// gates settlement on the verdicts: any REJECT in a settlement batch voids
-	// the whole batch (nothing is charged). Fail-open: a missing or
-	// non-REJECT verdict is treated as settleable.
+	// verifier's ZG-Verdict per request and gates settlement on the verdicts,
+	// request by request — never the whole batch: a VOID or (strict mode)
+	// INVALID_SIG request is deleted unsettled, a PENDING one waits for its
+	// audit, and a REJECT is withheld only with rejectGatesSettlement on.
+	// Outside strict mode a missing verdict is treated as settleable
+	// (fail-open).
 	// There is no `enabled` flag here. Whether this integration runs is
 	// service.providerType == "spml" and nothing else: one switch, and the
 	// combination that cannot work (an external upstream whose logits we
 	// would have to FP32-recompute) becomes unrepresentable rather than
-	// merely rejected. Configs carrying the old key fail to load —
-	// UnmarshalStrict refuses unknown fields — which is the intended way to
-	// find them.
+	// merely rejected. A config still carrying the old key loads: the key
+	// is ignored and reported like any other unknown one (decodeConfig,
+	// IgnoredConfigKeys).
 	Spml struct {
 		// VerifierURL is the Spml verifier's base URL (e.g.
 		// "http://verifier:8200"). When set, settlement first asks the
@@ -1483,11 +1485,29 @@ type Config struct {
 		// gate penalties on uncalibrated thresholds"), and an honest node has
 		// already been observed false-REJECTing at tail_frac=0.0417 (1 token
 		// in 24) against a 0.04 budget. Until the ceremony is run against
-		// benign traffic, a false positive must not cost anyone money.
+		// benign traffic, a false positive must not void a request the user
+		// did receive. It still costs the node: while this is off a REJECT'd
+		// request settles — the user is charged for it — but its fee is not
+		// paid out to the node and stays in the pool (db.PayableFee; the
+		// spml refuses to vouch for a REJECT hash). On, the request is
+		// deleted unsettled instead: the user is not charged either.
 		//
-		// This does NOT cover INVALID_SIG: that is a signature failure, not a
-		// threshold judgement, so it withholds settlement regardless.
+		// This does NOT cover INVALID_SIG or VOID: a signature failure and a
+		// request that did not happen are not threshold judgements, so they
+		// withhold settlement regardless.
 		RejectGatesSettlement bool `yaml:"rejectGatesSettlement"`
+		// PendingMaxAgeSeconds bounds how long strictVerdict keeps a request
+		// parked that the verifier has no audit record of (its settlement
+		// check answers UNKNOWN: a restart, or its bounded verdict store
+		// evicted the entry). Strict mode will not settle such a request
+		// unaudited, and the record never comes back, so without a bound the
+		// fee counts against the user's balance forever. Once the request row
+		// is older than this (by its created_at) it is voided: deleted
+		// unsettled, the user not charged, nobody paid. A request whose audit
+		// is still running (the check answers PENDING) is never aged out.
+		// Default 86400 (24h); 0 disables the age-out. No effect without
+		// strictVerdict, where an UNKNOWN settles as UNVERIFIED_LOST.
+		PendingMaxAgeSeconds int `yaml:"pendingMaxAgeSeconds"`
 		// VerifierKeyPin authenticates the TLS connection to the verifier
 		// (docs/spml-design.md §5 (TLS layer)): 0x-hex sha256 of the
 		// verifier endpoint's SubjectPublicKeyInfo, whose authoritative
@@ -1509,11 +1529,13 @@ type Config struct {
 			VerifierCutBps int64 `yaml:"verifierCutBps"`
 		} `yaml:"payout"`
 		// Attestation (docs/spml-design.md §7 (attestation gate)): periodically
-		// re-attest the verifier by exec'ing `tapp-cli verify-app` and
-		// PARSING ITS OUTPUT (its exit code lies). While the latest verified
-		// snapshot is fresh, its attested "tls key" replaces VerifierKeyPin
-		// as the TLS pin; when it is not, settlement and invoicing are gated
-		// per OnFail. Requires the tapp-cli binary in the broker image.
+		// re-attest the verifier from tappscan's record for the app,
+		// cross-checking its signer against the TappRegistry and its TLS key
+		// against the verifier's live port (the `tapp-cli verify-app` exec
+		// this used to be is gone, and the broker image needs no tapp-cli).
+		// While the latest verified snapshot is fresh, its attested TLS key
+		// replaces VerifierKeyPin as the TLS pin; when it is not, settlement
+		// and invoicing are gated per OnFail.
 		Attestation SpmlAttestation `yaml:"attestation"`
 	} `yaml:"spml"`
 	RevenueTransfer struct {
@@ -2156,6 +2178,9 @@ func validateSPMLService(cfg *Config) error {
 		if at.Expected.Image == "" {
 			return fmt.Errorf("invalid config: spml.attestation.source=tappscan needs expected.image (the reference-values path the spml's boot chain must match, e.g. gcp/uki/v0.7.0/dev.json)")
 		}
+	}
+	if s := cfg.Spml.PendingMaxAgeSeconds; s < 0 {
+		return fmt.Errorf("invalid config: spml.pendingMaxAgeSeconds=%d must be 0 (never void a parked request) or a positive number of seconds", s)
 	}
 	if bps := cfg.Spml.Payout.VerifierCutBps; bps < 0 || bps > 10000 {
 		return fmt.Errorf("invalid config: spml.payout.verifierCutBps=%d must be within 0..10000 — above that the node share goes negative and the spml refuses every invoice", bps)
@@ -3835,6 +3860,14 @@ func ValidateConfigContent(data []byte) error {
 // configs the broker accepts, and one that started from different defaults would
 // accept configs the broker refuses — which is the whole failure this exists to stop.
 func defaultConfig() *Config {
+	cfg := defaultConfigBase()
+	// Set here rather than in the literal below: Spml is an anonymous struct,
+	// and a literal would have to repeat its whole type.
+	cfg.Spml.PendingMaxAgeSeconds = 86400
+	return cfg
+}
+
+func defaultConfigBase() *Config {
 	return &Config{
 		AllowOrigins:    []string{"*"},
 		ContractAddress: "0x47340d900bdFec2BD393c626E12ea0656F938d84",

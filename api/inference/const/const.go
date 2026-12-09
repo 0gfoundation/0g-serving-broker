@@ -122,8 +122,10 @@ const (
 	// per-request LDD audit result (one of the SpmlVerdict* values below).
 	HeaderZGVerdict = "ZG-Verdict"
 
-	// HeaderZGVerdictSig is the verifier's Ed25519 signature (base64) over
-	// SpmlVerdictDomain + "|" + verdict + "|" + requestHash. It binds the
+	// HeaderZGVerdictSig is the verifier's secp256k1 EIP-191 signature (0x-hex,
+	// 65 bytes) over SpmlVerdictDomain + "|" + verdict + "|" + requestHash,
+	// checked by recovering the signer and comparing it with
+	// spml.verifierAddress. It binds the
 	// verdict to this broker request so the settlement-affecting header can't
 	// be forged or replayed by whatever sits at targetUrl.
 	HeaderZGVerdictSig = "ZG-Verdict-Sig"
@@ -195,11 +197,20 @@ const (
 	HeaderZGNodeTs  = "ZG-Node-Ts"
 
 	// Spml verdict values reported via HeaderZGVerdict. UNVERIFIED means the
-	// request was sampled out of auditing; REJECT and INVALID_SIG are acted on
-	// at settlement.
+	// request was sampled out of auditing; REJECT, VOID and INVALID_SIG are
+	// acted on at settlement.
 	SpmlVerdictPass       = "PASS"
 	SpmlVerdictReject     = "REJECT"
 	SpmlVerdictUnverified = "UNVERIFIED"
+	// SpmlVerdictVoid is the verifier's signed final verdict for a request
+	// that failed for a reason that is not a threshold judgement: a streamed
+	// request whose commitment failed binding (wrong prompt, output not
+	// matching what was streamed, empty output), or a stream whose GPU call
+	// failed after the signed PENDING header had gone out. It means the
+	// request did not happen as far as money is concerned: the row is deleted
+	// unsettled — the user is not charged and the node is not paid — whatever
+	// spml.rejectGatesSettlement says, because no calibration is involved.
+	SpmlVerdictVoid = "VOID"
 	// SpmlVerdictPending is the verifier's non-blocking response verdict: the
 	// request was sampled for audit and the LDD recompute is still running in
 	// the background. The final verdict is fetched from the verifier's
@@ -208,7 +219,8 @@ const (
 	// SpmlVerdictUnknown is returned by the verifier's settlement check for a
 	// request hash it has no record of (e.g. verifier restart; the verdict
 	// store is in-memory). Treated as no-information: fail-open outside strict
-	// mode, kept pending in strict mode.
+	// mode; in strict mode the request stays parked until it is older than
+	// spml.pendingMaxAgeSeconds and is then voided.
 	SpmlVerdictUnknown = "UNKNOWN"
 	// SpmlVerdictUnverifiedLost is recorded locally (never sent by the
 	// verifier) when a PENDING audit comes back UNKNOWN outside strict mode:
@@ -218,8 +230,8 @@ const (
 	SpmlVerdictUnverifiedLost = "UNVERIFIED_LOST"
 	// SpmlVerdictInvalidSig is recorded locally (never sent by the verifier)
 	// when spml.strictVerdict is on and a response's verdict is missing or
-	// fails signature verification — such requests are excluded from
-	// settlement like REJECTs.
+	// fails signature verification — such requests are always excluded from
+	// settlement (deleted unsettled), whatever spml.rejectGatesSettlement says.
 	SpmlVerdictInvalidSig = "INVALID_SIG"
 )
 

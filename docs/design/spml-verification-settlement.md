@@ -8,7 +8,8 @@ it.
 
 > **Scope — read this first.** This document covers the **Tier-1** integration
 > only (landed 2026-08): the broker reads a per-request verdict the verifier
-> emits and excludes `REJECT`'d requests from the TEE-signed settlement batch.
+> emits and gates each request's settlement on it (§5): a voided request never
+> enters the TEE-signed settlement batch.
 > *That step* needed no smart-contract change and no GPU-node change — the
 > broker only consumes the `ZG-Verdict` response header the Spml pipeline
 > already produces.
@@ -70,10 +71,10 @@ flowchart LR
 - **Verifier (CPU-B, in TDX)** — the trust root and auditor. Recomputes the
   sampled subset in FP32, decides `PASS`/`REJECT`, and sets `ZG-Verdict`.
 - **Broker** — points its `targetUrl` at the verifier, records the verdict per
-  request, and filters `REJECT`'d requests out of settlement.
+  request, and gates each request's settlement on it (§5).
 - **Contract** — unchanged. It verifies the broker's TEE signature over
-  `(RequestsHash, TotalFee, …)`; because `REJECT`'d requests are removed *before*
-  signing, the fee and hash naturally cover only the verified subset.
+  `(RequestsHash, TotalFee, …)`; because voided requests are removed *before*
+  signing, the fee and hash naturally cover only the requests that settle.
 
 ### Known assumption: the provider audits itself (today)
 
@@ -88,7 +89,7 @@ TDX — that attestation is the *only* thing separating "independent audit" from
   which proves the verdict came from *that key holder* — it does not yet prove
   the key holder is an attested TDX verifier. Binding the verdict key to the
   verifier's TDX attestation (e.g. via the existing `TargetTeeAddress` /
-  attestation path) is the natural next step; until then, the pubkey pin is an
+  attestation path) is the natural next step; until then, the address pin is an
   operator-managed trust anchor.
 - The target end-state is a **neutral verifier tier**: verifiers operated
   independently of providers (shared/rotating, or network-operated), so the
@@ -119,20 +120,26 @@ sequenceDiagram
     V-->>B: 200 OK + headers ZG-Verdict (PENDING/UNVERIFIED), ZG-Verdict-Sig
     Note over V: sampled requests audit in the background (non-blocking)
     Note over B: handleChargingResponse / handleChargingStreamResponse
-    B->>B: verify Ed25519 sig over "spml-verdict-v1|verdict|hash"
+    B->>B: recover secp256k1 signer of "spml-verdict-v1|verdict|hash", compare with spml.verifierAddress
     B->>DB: recordSpmlVerdict → UpdateRequestVerdict(hash, verdict)
     B->>DB: bill: UpdateRequestWithAccurateTokens(hash, fees…)
     B-->>U: sanitized response
 ```
 
-`recordSpmlVerdict` is a no-op when the integration is disabled, for whitelisted
-(unbilled) traffic, or when no `ZG-Verdict` header is present (**fail-open**).
+`recordSpmlVerdict` is a no-op when the integration is disabled and for
+whitelisted (unbilled) traffic. A response with no `ZG-Verdict` header records
+nothing outside strict mode (**fail-open**) and `INVALID_SIG` in strict mode.
 
 **Non-blocking verdicts.** The verifier answers immediately: a sampled request
 carries `ZG-Verdict: PENDING` (its LDD recompute is queued in a background
-worker), an unsampled one `UNVERIFIED`. The final `PASS`/`REJECT` is fetched by
-the settlement gate from the verifier's `POST /v1/settlement/check` (§5), so
-clients never wait on the FP32 recompute. The verifier's legacy blocking mode
+worker), an unsampled one `UNVERIFIED`. Both are signed. The final
+`PASS`/`REJECT`/`VOID` is fetched by the settlement gate from the verifier's
+`POST /v1/settlement/check` (§5), so clients never wait on the FP32 recompute.
+`VOID` is the verifier's final verdict for a request that failed for a reason
+that is not a threshold judgement — a streamed request whose commitment failed
+binding (wrong prompt, output not matching what was streamed, empty output), or
+a stream whose GPU call failed after the signed `PENDING` header had gone out.
+It means the request did not happen as far as money is concerned. The verifier's legacy blocking mode
 (`--sync-verify`) still puts the final verdict in the response header, and
 `force_verify` traffic (dashboard samples, dataset-test overrides) always
 verifies inline.
@@ -142,8 +149,9 @@ verifies inline.
 The verdict decides settlement, so it must not remain an unauthenticated
 plaintext header — otherwise whatever sits at `targetUrl` (a misconfigured
 upstream, an interposed proxy, a non-TDX process posing as the verifier)
-controls who gets paid. When `spml.verifierPubkey` is configured, the broker
-only acts on a verdict whose `ZG-Verdict-Sig` (Ed25519, base64) verifies over
+controls who gets paid. The broker only acts on a verdict whose
+`ZG-Verdict-Sig` — a secp256k1 EIP-191 signature, 0x-hex, 65 bytes — recovers
+to `spml.verifierAddress` (required under `providerType: spml`) over
 
 ```
 "spml-verdict-v1" + "|" + verdict + "|" + RequestHash
@@ -156,21 +164,26 @@ a `REJECT` cannot be rewritten to `PASS` without breaking the signature. The
 domain prefix separates verdict signatures from the GPU node's commitment
 signatures (`spml-commitment-v1`).
 
-Two failure modes, chosen by `spml.strictVerdict`:
+In a response header every verdict is signed, `PENDING` included, and the
+header path checks whichever one arrives. Two failure modes, chosen by
+`spml.strictVerdict`:
 
 - **strict off (default)**: an unauthenticated verdict is *ignored* (logged;
   the request settles under fail-open). Protects revenue, but a
   header-stripping attacker can still launder a REJECT — acceptable only under
   Tier-1's detection-not-deterrence posture (§10).
-- **strict on**: a missing/unverifiable verdict is recorded as `INVALID_SIG`
-  and the request is **excluded from settlement** like a REJECT. Stripping the
-  header now costs the request's revenue instead of laundering it.
+- **strict on**: a missing/unverifiable verdict — an unsigned `PENDING` too —
+  is recorded as `INVALID_SIG`, and the request is **voided** at settlement
+  (deleted unsettled, §5) whatever `spml.rejectGatesSettlement` says, unless
+  the settlement check supplies a correctly signed final verdict for it first.
+  Stripping the header now costs the request's revenue instead of laundering
+  it.
 
-Relevant code: [`recordSpmlVerdict` / `verifySpmlVerdictSig`](../../api/inference/internal/ctrl/chatbot.go),
+Relevant code: [`recordSpmlVerdict` / `verifySpmlVerdictSig`](../../api/inference/internal/ctrl/spml_hooks.go),
 [`UpdateRequestVerdict`](../../api/inference/internal/db/request.go); verifier-side
 signer: `_sign_verdict` in `pipeline/verifier_node/serve_verifier.py` (0g-assay
-repo; key via `--verdict-key` / `$SPML_VERDICT_KEY`, pubkey surfaced on the
-verifier's `/health` as `verdict_pubkey`).
+repo; key via `--verdict-key` / `$SPML_VERDICT_KEY`, its address surfaced on the
+verifier's `/health` as `verdict_address`).
 
 ---
 
@@ -264,44 +277,71 @@ Settlement is already batch-based. The addition is a **gate** immediately after
 the unprocessed requests are listed and before they are grouped into a
 TEE-signed batch: the broker asks the verifier once for the batch's final
 verdicts (resolving the `PENDING` ones from the async audit path), then
-decides whether the batch settles at all.
+decides, request by request, which of them settle.
 
 ```mermaid
 flowchart TD
     A[SettleFeesWithTEE] --> B[db.ListRequest: unprocessed, not settling]
-    B --> C{spml.enabled?}
+    B --> C{providerType spml?}
     C -- no --> E[group by user]
     C -- yes --> D[gateSettlementWithSpml]
     D --> D0[POST verifier /v1/settlement/check with batch hashes]
     D0 --> D1[authenticate + merge verdicts, persist changes]
-    D1 --> X{any REJECT / INVALID_SIG?}
-    X -- yes --> V[VOID the whole batch: delete all rows, charge nothing]
-    X -- no --> P[park PENDING via skip_until, 5 min]
-    P --> E
+    D1 --> X[partition by verdict, per request]
+    X -- "VOID / INVALID_SIG / aged-out / REJECT with rejectGatesSettlement" --> V[delete those rows unsettled: not charged, not paid]
+    X -- PENDING --> P[park via skip_until, 5 min]
+    X -- "everything else, advisory REJECT included" --> E
     E --> F[createUserSettlement: RequestsHash + TotalFee + TEE EIP-712 signature]
     F --> G[PreviewSettlementResults]
     G --> H[contract.SettleFeesWithTEE batch]
     H --> I[processOutcomes: delete settled rows]
 ```
 
-Decision rule (per settlement batch):
+Decision rule (per request — a voided request never takes the rest of the
+batch with it; "voided" means the row is deleted unsettled, so the user is not
+charged and the node is not paid):
 
-- **cheating detected** (any `REJECT`, or strict-mode `INVALID_SIG`) → the
-  **entire batch is voided**: every request in it is deleted unsettled and
-  nothing is charged this cycle. The verifier retains the per-request /
-  per-node audit records; the broker logs the flagged hashes as evidence.
+- **`VOID`**, and strict-mode **`INVALID_SIG`** → voided, always. Neither is a
+  threshold judgement, so `spml.rejectGatesSettlement` does not apply. Logged
+  as `Spml: N request(s) the spml answered VOID for […] …; voiding those` and
+  `Spml: N request(s) with missing/bad verdict signature […]; voiding those`.
+- **`REJECT`** → depends on `spml.rejectGatesSettlement`. **Off (the
+  default)**, because the LDD thresholds are uncalibrated, it is advisory: the
+  request settles like any other — the user *is* charged — and only the payout
+  is withheld (its fee stays in the pool instead of accruing to the node,
+  since the spml will not vouch for a `REJECT` hash). Logged as `Spml: N
+  REJECT'd request(s) […] — ADVISORY ONLY, still settling: …`. **On**, the
+  request is voided: `Spml: CHEAT — voiding N REJECT'd request(s) […] (the
+  remaining M in this batch still settle)`. Either way the verifier retains
+  the per-request / per-node audit records and the broker logs the flagged
+  hashes.
 - **audits still pending** → those requests are parked with a short
   `skip_until` (`SpmlPendingRetryDelay`, 5 min) and re-gated on a later
-  cycle; the rest of the batch settles normally.
-- **otherwise** (`PASS` / `UNVERIFIED` / no verdict) → settle normally
-  (fail-open).
+  cycle; the rest of the batch settles normally. A request the check keeps
+  answering `PENDING` for is parked for as long as its audit runs.
+- **`UNKNOWN`** (the verifier has no record of the hash: a restart, or its
+  bounded store evicted it) → outside strict mode a request recorded `PENDING`
+  becomes `UNVERIFIED_LOST` and settles, not paid out to the node. In strict
+  mode nothing settles unaudited: the request stays `PENDING` and is parked
+  (one whose header verdict was never recorded becomes `PENDING` here too),
+  with a warning that names it, until it is older than
+  `spml.pendingMaxAgeSeconds` (default 24h, measured from the request row's
+  `created_at`; 0 = never). Then it is voided — the record will not come back,
+  and until the row goes its fee counts against the user's unsettled total:
+  `Spml: N request(s) […] older than spml.pendingMaxAgeSeconds (24h0m0s) and
+  still without an audit record at the spml (UNKNOWN); voiding those …`.
+- **otherwise** (`PASS` / `UNVERIFIED` / `UNVERIFIED_LOST` / no verdict
+  outside strict mode) → settle normally (fail-open).
 
-The settlement-check results are authenticated exactly like the header path:
-each final verdict carries an Ed25519 signature over
-`"spml-verdict-v1|verdict|hash"` and is only acted on if it verifies against
-`spml.verifierPubkey`. `PENDING`/`UNKNOWN` are transient, arrive unsigned,
-and can only defer — never decide — payment. If the verifier is unreachable
-the gate falls back to the header-recorded verdicts.
+The final verdicts in the settlement-check results are authenticated exactly
+like the header path: each (`PASS` / `REJECT` / `UNVERIFIED` / `VOID`) carries
+a secp256k1 signature over `"spml-verdict-v1|verdict|hash"` and is only acted
+on if it recovers to `spml.verifierAddress`; one that does not is ignored, or
+in strict mode recorded as `INVALID_SIG`. Unlike in a response header,
+`PENDING` and `UNKNOWN` arrive unsigned here: they are transient and can only
+defer — never decide — payment, and neither can replace a final verdict
+already recorded. If the verifier is unreachable the gate falls back to the
+header-recorded verdicts.
 
 Relevant code:
 [`gateSettlementWithSpml` / `resolveSpmlVerdicts` / `partitionSpmlRequests`](../../api/inference/internal/ctrl/settlement_spml.go);
@@ -316,7 +356,7 @@ A single nullable column is added to `request`:
 
 | Column   | Type           | Meaning                                              |
 |----------|----------------|------------------------------------------------------|
-| `verdict`| `varchar(16)`  | `PASS` / `REJECT` / `UNVERIFIED` / `PENDING` (async audit in flight) / `INVALID_SIG` (strict mode), or `''` if unrecorded |
+| `verdict`| `varchar(16)`  | `PASS` / `REJECT` / `UNVERIFIED` / `VOID` / `PENDING` (async audit in flight) / `INVALID_SIG` (strict mode) / `UNVERIFIED_LOST` (audit record lost, non-strict), or `''` if unrecorded |
 
 Migration: `add-verdict-to-request`
 ([migrate.go](../../api/inference/internal/db/migrate.go)). The column defaults to
@@ -408,78 +448,114 @@ with the whole list, which the broker reads as a single page of at most 4 MiB.
 
 ## 7. Configuration & usage
 
-The feature is **off by default**. Enable it in the inference broker config:
+The integration has no `enabled` flag: it runs when — and only when — the
+service's `providerType` is `spml`, and is inert for every other provider type.
+The keys under `spml:` (defaults shown, except the two a spml provider must
+set):
 
 ```yaml
 # config.yaml
+service:
+  providerType: "spml"   # the switch
+  targetUrl: "http://verifier:8200/v1"
 spml:
-  enabled: true          # record ZG-Verdict and gate settlement on the verdicts
   # Verifier base URL for the pre-settlement verdict check
-  # (POST {verifierUrl}/v1/settlement/check). Required to resolve PENDING
-  # verdicts from the verifier's non-blocking mode; empty = decide on
-  # header-recorded verdicts only (legacy synchronous verifier).
+  # (POST {verifierUrl}/v1/settlement/check), which resolves the PENDING
+  # verdicts of the verifier's non-blocking mode. Required.
   verifierUrl: "http://verifier:8200"
+  # The verifier's secp256k1 signing address (20-byte hex); read it off the
+  # verifier's /health ("verdict_address"). A verdict is only acted on if
+  # ZG-Verdict-Sig recovers to it (see §3, Verdict authentication). Required.
+  verifierAddress: "0x99ba…"
   # How long (ms) the verifier may hold the settlement check waiting for
   # in-flight audits before answering. 0 = answer immediately; pending
   # requests are then parked and retried next cycle.
-  settlementCheckWaitMs: 10000
-  # Ed25519 pubkey (64 hex chars) the verifier signs verdicts with; read it off
-  # the verifier's /health ("verdict_pubkey"). When set, a verdict is only
-  # acted on if ZG-Verdict-Sig verifies (see §3, Verdict authentication).
-  verifierPubkey: "c3e3…"
-  # strict mode: missing/unverifiable verdict -> INVALID_SIG, excluded from
-  # settlement (requires verifierPubkey). Default false (fail-open).
+  settlementCheckWaitMs: 0
+  # strict mode: a missing/unverifiable verdict -> INVALID_SIG, voided at
+  # settlement; an UNKNOWN never settles unaudited. false = fail-open.
   strictVerdict: false
+  # Whether a REJECT withholds settlement. false = advisory while the LDD
+  # thresholds are uncalibrated: the request settles (the user is charged) and
+  # only the node's payout is withheld. true = the request is voided.
+  # INVALID_SIG and VOID are voided either way.
+  rejectGatesSettlement: false
+  # strict mode only: a request the verifier has no audit record of (UNKNOWN)
+  # is parked, then voided once it is older than this. 0 = park it forever.
+  pendingMaxAgeSeconds: 86400
+  # 0x-hex sha256 of the verifier's TLS SubjectPublicKeyInfo. Required with an
+  # https verifierUrl unless attestation.enabled supplies the pin.
+  verifierKeyPin: ""
+  payout:
+    enabled: false       # accrue settled fees per node and invoice the verifier
+    verifierCutBps: 0    # the spml's cut of each settled fee, 0..10000
+  attestation:
+    enabled: false       # re-attest the verifier from tappscan's record
+    # with enabled: appId, registry, rpcUrl, tappscan.url, tappscan.pubkeyPin
+    # and expected.image are required; requireTcb defaults to ["UpToDate"],
+    # allowAdvisories to none, maxAgeSeconds to 3600, interval to 10m,
+    # tappscan.maxAgeSeconds to 21600, onFail to "block-settlement".
 ```
 
-Wiring: `cfg.Spml.*` → `Ctrl.spmlVerdictFilter` / `spmlVerifierPubkey` /
-`spmlStrictVerdict` ([config.go](../../api/inference/config/config.go),
-[ctrl.go](../../api/inference/internal/ctrl/ctrl.go)). A malformed pubkey — or
-`strictVerdict` without a pubkey — panics at boot rather than silently
-downgrading to trusting unauthenticated verdicts.
+An unknown key under `spml:` (the removed `enabled`, a misspelling) is ignored
+and reported at load, not acted on. Missing `verifierUrl` or `verifierAddress`,
+a negative `pendingMaxAgeSeconds`, or an https `verifierUrl` with no pin refuse
+the config.
+
+Wiring: `cfg.Spml.*` → `Ctrl.spmlVerdictFilter` / `spmlVerifierAddress` /
+`spmlStrictVerdict` / `spmlRejectGates` / `spmlPendingMaxAge`
+([config.go](../../api/inference/config/config.go),
+[spml_hooks.go](../../api/inference/internal/ctrl/spml_hooks.go),
+[ctrl.go](../../api/inference/internal/ctrl/ctrl.go)). A malformed address
+panics at boot rather than silently downgrading to trusting unauthenticated
+verdicts.
 
 Prerequisite: the broker's service `targetUrl` must point at the Spml verifier
-(which emits `ZG-Verdict` and, when signing is available, `ZG-Verdict-Sig`).
-Pin the verifier's key with `--verdict-key` on the verifier so the pubkey
-survives restarts.
+(which emits `ZG-Verdict` and `ZG-Verdict-Sig`). Pin the verifier's key with
+`--verdict-key` on the verifier so the address survives restarts.
 
 ### Behavior matrix
 
 The effective verdict per request is the settlement-check result when
-available, else the header-recorded one:
+available, else the header-recorded one. "Voided" is per request: that row is
+deleted unsettled (user not charged, node not paid) and the rest of the batch
+settles.
 
-| verdict | sig | `enabled=false` | `enabled=true`, no pubkey | + `verifierPubkey` | + `strictVerdict` |
-|--------------|-----|-----------------|---------------------------|--------------------|-------------------|
-| `PASS`       | valid   | settled | settled | settled | settled |
-| `UNVERIFIED` | valid   | settled | settled (fail-open) | settled (fail-open) | settled (fail-open) |
-| `PENDING`    | —       | settled | parked, re-gated later | parked, re-gated later | parked, re-gated later |
-| `UNKNOWN` (check only) | — | settled | settled as `UNVERIFIED_LOST` (fail-open, not paid out) | settled as `UNVERIFIED_LOST` (fail-open, not paid out) | stays parked |
-| *(absent)*   | —       | settled | settled (fail-open) | settled (fail-open) | **batch voided** (`INVALID_SIG`) |
-| `REJECT`     | valid   | settled | **batch voided** | **batch voided** | **batch voided** |
-| any final    | bad/missing | settled | *(trusted as-is)* | ignored → settled | **batch voided** (`INVALID_SIG`) |
+| verdict | sig | `providerType` not `spml` | `spml`, `strictVerdict` off | `spml`, `strictVerdict` on |
+|--------------|-----|-----------------|--------------------|-------------------|
+| `PASS`       | valid   | settled | settled | settled |
+| `UNVERIFIED` | valid   | settled | settled (fail-open) | settled (fail-open) |
+| `PENDING`    | header: valid; check: unsigned | settled | parked, re-gated later | parked, re-gated later — never aged out |
+| `UNKNOWN` (check only), row `PENDING` | — | settled | settled as `UNVERIFIED_LOST` (fail-open, not paid out) | parked; **voided** once older than `pendingMaxAgeSeconds` |
+| `UNKNOWN` (check only), row has no verdict | — | settled | settled (fail-open) | recorded `PENDING` and parked; **voided** once older than `pendingMaxAgeSeconds` |
+| `REJECT`, `rejectGatesSettlement` off | valid | settled | settled — user charged, **not paid out** to the node | settled — user charged, **not paid out** to the node |
+| `REJECT`, `rejectGatesSettlement` on | valid | settled | **voided** | **voided** |
+| `VOID`       | valid   | settled | **voided** | **voided** |
+| header absent, or any header verdict (`PENDING` included) | bad/missing | settled | ignored → settled unless the check decides otherwise | `INVALID_SIG` → **voided**, unless the check supplies a signed final verdict |
+| any final from the check | bad/missing | settled | ignored: the recorded verdict stands | `INVALID_SIG` → **voided** |
 
-Fail-open is intentional in the default modes: a missing or non-`REJECT`
-verdict never blocks revenue. Strict mode inverts that for unauthenticated
-responses so signature stripping cannot launder a `REJECT`. "Batch voided"
-means the *entire* settlement batch is discarded unsettled — cheating anywhere
-in the cycle costs the provider the whole cycle's revenue, which is the
-economic teeth behind sampling only a fraction of requests.
+Fail-open is intentional outside strict mode: a missing verdict never blocks
+revenue. Strict mode inverts that for unauthenticated responses so signature
+stripping cannot launder a `REJECT`, and for audit records the verifier has
+lost. Voiding is always per request. It used to take the whole batch, which
+let a single node zero the provider's revenue at no cost to itself by cheating
+once per cycle.
 
 ---
 
 ## 8. What is *not* changed
 
-- **Smart contract** — untouched. `REJECT` exclusion happens before signing.
+- **Smart contract** — untouched. Voided requests are removed before signing.
 - **GPU node** — untouched. It is upstream of the verdict; the broker never
   contacts it.
 - **Verifier** — emits `ZG-Verdict` as before (now `PENDING`/`UNVERIFIED` in
   its default non-blocking mode, with the final verdicts served by
   `POST /v1/settlement/check`); to support verdict authentication (§3) it
   additionally signs each verdict (`ZG-Verdict-Sig`) with the key from
-  `--verdict-key`. An older verifier without signing still works in the
-  no-pubkey / non-strict configurations, and `--sync-verify` restores the
-  fully synchronous header-only flow.
-- **Existing settlement paths** — inert when `spml.enabled=false`.
+  `--verdict-key`. An older verifier without signing does not work under
+  `providerType: spml`, which requires `spml.verifierAddress`: its verdicts
+  are ignored, or in strict mode recorded as `INVALID_SIG`. `--sync-verify`
+  restores the fully synchronous header-only flow.
+- **Existing settlement paths** — inert unless `providerType` is `spml`.
 
 ---
 
@@ -494,8 +570,9 @@ go test ./inference/internal/ctrl/ -run 'Spml|Rejected|Verdict' -v
 
 Covers ([settlement_spml_test.go](../../api/inference/internal/ctrl/settlement_spml_test.go)):
 
-- `TestPartitionSpmlRequests` — `REJECT`/`INVALID_SIG` ⇒ cheat, `PENDING` ⇒
-  pending, `PASS`/`UNVERIFIED`/empty ⇒ settleable, order preserved.
+- `TestPartitionSpmlRequests` — `REJECT`, `INVALID_SIG` and `VOID` each in
+  their own bucket, `PENDING` ⇒ pending, `PASS`/`UNVERIFIED`/empty ⇒
+  settleable, order preserved.
 - `TestGateSettlementWithSpmlDisabled` — disabled ⇒ passthrough, no DB/HTTP access.
 - `TestGateSettlementWithSpmlAllPass` — enabled, no rejects ⇒ keep all, no DB access.
 - `TestResolveSpmlVerdicts` — settlement-check merge rules: signed finals
@@ -503,7 +580,18 @@ Covers ([settlement_spml_test.go](../../api/inference/internal/ctrl/settlement_s
   adopted unsigned, `UNKNOWN` downgrades a stuck `PENDING` to
   `UNVERIFIED_LOST` — settles fail-open but is not paid out, since the spml
   cannot validate a hash it has no record of (strict ⇒ stays parked),
-  replayed signatures rejected.
+  replayed signatures rejected, `VOID` adopted only when signed.
+- `TestResolveSpmlVerdictsAgesOutUnknownInStrictMode` — the strict-mode
+  age-out: younger than the age stays parked, older is voided, a `PENDING`
+  answer never ages out, non-strict unchanged.
+- `TestGateSettlementRejectIsAdvisoryByDefault` — a `REJECT` settles with
+  `rejectGatesSettlement` off.
+
+With a database (`-tags integration`,
+[settlement_spml_gate_integration_test.go](../../api/inference/internal/ctrl/settlement_spml_gate_integration_test.go)):
+`TestGateVoidsVoidAndInvalidSigButSettlesAdvisoryReject` and
+`TestGateAgesOutPendingTheSpmlLostInStrictMode` run the gate against real rows
+and a stand-in settlement check.
 - `TestVerifySpmlVerdictSig` — signature payload/replay rules (shared with
   the header path).
 
@@ -517,30 +605,36 @@ Covers ([settlement_spml_test.go](../../api/inference/internal/ctrl/settlement_s
    python pipeline/verifier_node/serve_verifier.py \
        --model Qwen/Qwen3-0.6B --gpu-url http://GPU_HOST:8100 --port 8200
    ```
-2. Configure the broker with `spml.enabled: true` and the service
-   `targetUrl: http://VERIFIER_HOST:8200/v1`. Start the broker.
+2. Configure the broker with `service.providerType: spml`, the service
+   `targetUrl: http://VERIFIER_HOST:8200/v1`, and `spml.verifierUrl` /
+   `spml.verifierAddress` (§7). Start the broker.
 3. Confirm verdict capture: send a normal chat request through the broker, then
    inspect the DB row:
    ```sql
    SELECT request_hash, fee, verdict FROM request ORDER BY created_at DESC LIMIT 5;
    ```
-   You should see `verdict = 'PASS'` (or `'UNVERIFIED'` if the verifier is
-   sampling). These settle normally.
+   You should see `verdict = 'PENDING'` until the next settlement check
+   resolves it to `'PASS'` (or `'UNVERIFIED'` if the verifier sampled the
+   request out). These settle normally.
 4. Force a `REJECT` to prove exclusion. The verifier returns `REJECT` when the
    LDD tail exceeds threshold; to exercise the broker deterministically without a
    real cheating GPU, either:
    - point the broker at a stub upstream that returns a fixed
-     `ZG-Verdict: REJECT` header alongside a valid OpenAI body, **or**
+     `ZG-Verdict: REJECT` header alongside a valid OpenAI body, signed in
+     `ZG-Verdict-Sig` with the key behind `spml.verifierAddress` (an unsigned
+     one is ignored, or `INVALID_SIG` in strict mode), **or**
    - lower the verifier's `--tail-fraction-threshold` so benign traffic trips
      `REJECT`.
 5. Send a request that yields `REJECT`, then trigger settlement (wait for the
    settlement interval or hit the settle endpoint). Verify:
-   - the settlement log shows `Spml: CHEAT DETECTED … voiding the entire
-     settlement batch`;
-   - **no** settlement tx is executed for the cycle and **all** of the batch's
-     rows are deleted unsettled (nothing charged);
-   - on a later cycle with only `PASS`/`UNVERIFIED` rows, settlement executes
-     and deletes them as usual.
+   - with `spml.rejectGatesSettlement` off (the default): the settlement log
+     shows `Spml: 1 REJECT'd request(s) […] — ADVISORY ONLY, still settling`,
+     the row settles with the rest of the batch, and with payout on its fee is
+     not accrued to the node;
+   - with it on: the log shows `Spml: CHEAT — voiding 1 REJECT'd request(s)
+     […] (the remaining N in this batch still settle)`, that one row is
+     deleted unsettled (not charged), and the other rows of the batch settle
+     in the same cycle.
 
 ### 9.3 Quick header check
 
@@ -569,22 +663,31 @@ curl -s http://VERIFIER_HOST:8200/v1/settlement/check \
 
 ## 10. Limitations & future work
 
-- **Economics: batch voiding is the deterrent.** With sampling at rate *r*,
-  a single detected `REJECT` voids the **whole settlement batch** — the
-  provider loses the entire cycle's revenue, honest requests included. A
-  provider cheating on fraction *f* of its traffic is caught in a batch of
-  *n* requests with probability ≈ 1 − (1 − r·f)ⁿ, which approaches 1 fast for
-  realistic batch sizes, so sustained cheating forfeits ≈ all revenue rather
-  than ≈ (1 − r) of it. What is still missing on-chain: penalties beyond the
-  withheld batch (stake slashing, eviction, retroactive clawback) — voiding
-  only removes the upside, it doesn't cost the cheater anything they had.
-- **Voiding punishes the batch, not the request.** Honest users' requests in
-  a voided batch are also uncharged (they got their answers free); the
-  provider eats that loss. If per-user rather than per-batch granularity is
-  ever wanted, change the decision rule in `gateSettlementWithSpml`.
+- **Economics: only the detected request is withheld.** A detected `REJECT`
+  costs what was earned on that one request: the node's payout while
+  `spml.rejectGatesSettlement` is off (the default — the user is still
+  charged, and the fee stays in the pool), the whole charge once it is on.
+  With sampling at rate *r*, a node cheating on fraction *f* of its traffic
+  therefore forfeits only ≈ *r·f* of its revenue, so withholding alone does
+  not deter; it removes the upside of the requests that were caught, and the
+  audit record is the evidence. What is still missing on-chain: penalties
+  beyond the withheld request (stake slashing, eviction, retroactive
+  clawback).
+- **Voiding punishes the request, not the batch.** An earlier version voided
+  the whole settlement batch on any `REJECT`: sustained cheating then
+  forfeited ≈ all revenue, but honest users' and honest nodes' requests went
+  uncharged with it, and one node could zero the provider's revenue by
+  cheating once per cycle. The decision rule lives in
+  `gateSettlementWithSpml`.
+- **A `REJECT` is advisory until the thresholds are calibrated.** With
+  `spml.rejectGatesSettlement` off, a user is charged for a request the audit
+  rejected. That is deliberate while a `REJECT` can be a false positive; turn
+  the key on once the calibration ceremony has been run.
 - **Verdict store is bounded.** The verifier keeps the newest 20k verdicts
   (durable across its restarts; only REJECTs are kept forever). A hash that
-  fell off answers `UNKNOWN` at the settlement check; the broker records it
+  fell off answers `UNKNOWN` at the settlement check. In strict mode the
+  request stays parked and is voided once older than
+  `spml.pendingMaxAgeSeconds` (§5). Otherwise the broker records it
   as `UNVERIFIED_LOST`: the request settles fail-open (non-strict) but its
   fee stays in the pool rather than accruing to the node, because the spml's
   invoice validator refuses a hash it has no ledger entry for and would wedge

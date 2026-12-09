@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -149,6 +150,29 @@ func TestReconcileRefusal(t *testing.T) {
 		if note == "" || got.Cumulative != "500" || cutDrop.String() != "50" {
 			t.Fatalf("got cumulative %s cutDrop %s note %q; want 500 / 50", got.Cumulative, cutDrop, note)
 		}
+		// The note is the only record of the write-off: it has to say how
+		// much came off and for which requests (h1 landed, so it is not one).
+		if !strings.Contains(note, "un-accrued 500 from the node's cumulative for [h2 h3]") {
+			t.Fatalf("note %q does not name the un-accrued amount and hashes", note)
+		}
+	})
+
+	t.Run("the hashes named in the note are bounded", func(t *testing.T) {
+		var entries []db.CoveredEntry
+		var failures []string
+		for i := 0; i < unaccruedHashesLogged+5; i++ {
+			h := fmt.Sprintf("x%02d", i)
+			entries = append(entries, db.CoveredEntry{Hash: h, Fee: "10", Cut: "1"})
+			failures = append(failures, h+": not in my ledger")
+		}
+		many := model.SpmlPayout{Node: "node_0", Cumulative: "1000", PendingCovered: db.EncodeCovered(entries)}
+		got, _, note := reconcileRefusal(many, failures)
+		if got.Cumulative != "750" {
+			t.Fatalf("cumulative %s, want 750", got.Cumulative)
+		}
+		if !strings.Contains(note, "un-accrued 250 from") || !strings.Contains(note, "x19] and 5 more") || strings.Contains(note, "x20") {
+			t.Fatalf("note %q: want the amount, the first %d hashes and a count of the rest", note, unaccruedHashesLogged)
+		}
 	})
 
 	t.Run("nothing un-accrued -> zero cut drop, never nil", func(t *testing.T) {
@@ -252,6 +276,7 @@ func TestPayableFeeSkipsRejectLostAndUnattributed(t *testing.T) {
 		{"no verdict", model.Request{Fee: "4600", Node: "node_0"}, true, ""},
 		{"reject", model.Request{Fee: "6000", Node: "node_0", Verdict: constant.SpmlVerdictReject}, false, "REJECT"},
 		{"lost", model.Request{Fee: "6000", Node: "node_0", Verdict: constant.SpmlVerdictUnverifiedLost}, false, "lost"},
+		{"void", model.Request{Fee: "6000", Node: "node_0", Verdict: constant.SpmlVerdictVoid}, false, "VOID"},
 		{"no node", model.Request{Fee: "4600", Verdict: constant.SpmlVerdictPass}, false, "no node attribution"},
 		{"bad fee", model.Request{Fee: "x", Node: "node_0"}, false, "unparseable"},
 	}
