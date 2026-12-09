@@ -47,9 +47,9 @@ import (
 //
 // The rules are the ones compiled into the library (paramnorm.BuiltinRules):
 // they hold the public 0G Foundation broker rows, keyed by address: five for
-// chat, and two of them (0GM-1.0-35B-A3B, glm-5.3-flash) for /messages. A
-// broker they do not name, and the other rows on /messages, has no rules: its
-// requests carrying a value of a kind that needs a rule (tools,
+// chat, and three of them (0GM-1.0-35B-A3B, glm-5.3, glm-5.3-flash) for
+// /messages. A broker they do not name, and the other rows on /messages, has
+// no rules: its requests carrying a value of a kind that needs a rule (tools,
 // response_format, a reasoning level, ...) count as servable="false" with
 // outcome avoid:no_rule. That is the rules' coverage, not a fault of the
 // broker.
@@ -240,7 +240,7 @@ func paramPlanCount(rs *paramnorm.Ruleset, body []byte, ep paramnorm.Endpoint, k
 // ASCII letters, digits and . _ : ? -), and "?" otherwise. It bounds shape and
 // length only; it does not prove the string came from the tables. What keeps
 // request content out of the label values, and their number bounded, is that
-// the library takes these strings from its fixed tables (checked for v0.3.1:
+// the library takes these strings from its fixed tables (checked for v0.3.2:
 // revisit on a library upgrade); this only stops free text should that ever
 // change.
 func tableWord(s string) string {
