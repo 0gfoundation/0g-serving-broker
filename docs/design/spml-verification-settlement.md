@@ -322,11 +322,14 @@ charged and the node is not paid):
 - **`UNKNOWN`** (the verifier has no record of the hash: a restart, or its
   bounded store evicted it) → outside strict mode a request recorded `PENDING`
   becomes `UNVERIFIED_LOST` and settles, not paid out to the node. In strict
-  mode nothing settles unaudited: the request stays `PENDING` and is parked
+  mode a request still waiting for its audit does not settle unaudited: it
+  stays `PENDING` and is parked
   (one whose header verdict was never recorded becomes `PENDING` here too),
   with a warning that names it, until it is older than
   `spml.pendingMaxAgeSeconds` (default 24h, measured from the request row's
-  `created_at`; 0 = never). Then it is voided — the record will not come back,
+  `created_at`; 0 = never). (A request whose header already carried a signed
+  final verdict keeps it: `UNKNOWN` never replaces a final verdict, so an
+  unsampled request recorded `UNVERIFIED` still settles.) Then it is voided — the record will not come back,
   and until the row goes its fee counts against the user's unsettled total:
   `Spml: N request(s) […] older than spml.pendingMaxAgeSeconds (24h0m0s) and
   still without an audit record at the spml (UNKNOWN); voiding those …`.
@@ -426,7 +429,17 @@ Two things follow for operating these spml versions:
   which the broker cannot act on; the node waits until an invoice of it carries a positive
   share, or the spml is rolled forward again.
 
-A provider with a single node needs no broker upgrade for either spml change, in either
+`VOID` needs the broker first. An spml from `ee0d2a9` on answers `VOID` for a stream that
+failed binding or whose node call failed; a broker older than `7d2983d9` does not know the
+word and leaves the request parked `PENDING` (a stream that failed binding used to read
+`REJECT` and settle as advisory, so for that case the old broker with the new spml is a
+step back). Upgrade the broker to `7d2983d9` or later before the spml. The first
+settlement round of that broker also voids every strict `PENDING` request the spml has
+answered `UNKNOWN` for and that is already older than `spml.pendingMaxAgeSeconds`; set
+the key to 0 first if those should be kept.
+
+For the two lost-response changes above, a provider with a single node needs no broker
+upgrade, in either
 order: the broker acts on the spml's answers as before. A provider with more than one node
 should run a broker at `1f1f8dd8` or later, and upgrade the broker before the spml. When
 the spml's chain check refuses a request, every node in it that was not answered from the
@@ -603,8 +616,16 @@ and a stand-in settlement check.
    python pipeline/gpu_node/serve_gpu.py --model Qwen/Qwen3-0.6B --port 8100
    # Verifier (OpenAI front, emits ZG-Verdict)
    python pipeline/verifier_node/serve_verifier.py \
-       --model Qwen/Qwen3-0.6B --gpu-url http://GPU_HOST:8100 --port 8200
+       --model Qwen/Qwen3-0.6B --gpu-url http://GPU_HOST:8100 --port 8200 \
+       --verdict-key verdict.key --no-require-signed-requests
    ```
+   `--verdict-key` is what signs the verdicts; its address goes in
+   `spml.verifierAddress`. Without it every verdict arrives unsigned (ignored,
+   or `INVALID_SIG` in strict mode). `--no-require-signed-requests` is for
+   this local run only: by default the verifier checks the broker's
+   `ZG-Body-Sig` against the provider's on-chain signer (`--payout-rpc`), and
+   with no chain configured it answers 401 to every settlement check, so a
+   `PENDING` row would never resolve. A deployment keeps the default.
 2. Configure the broker with `service.providerType: spml`, the service
    `targetUrl: http://VERIFIER_HOST:8200/v1`, and `spml.verifierUrl` /
    `spml.verifierAddress` (§7). Start the broker.
@@ -649,7 +670,9 @@ curl -si http://VERIFIER_HOST:8200/v1/chat/completions \
 #                           PASS/REJECT only with --sync-verify)
 ```
 
-And the settlement check:
+And the settlement check (this unsigned call is answered only by a verifier
+started with `--no-require-signed-requests`, as in §9.2; a deployed one
+answers 401):
 
 ```bash
 curl -s http://VERIFIER_HOST:8200/v1/settlement/check \
@@ -683,10 +706,13 @@ curl -s http://VERIFIER_HOST:8200/v1/settlement/check \
   `spml.rejectGatesSettlement` off, a user is charged for a request the audit
   rejected. That is deliberate while a `REJECT` can be a false positive; turn
   the key on once the calibration ceremony has been run.
-- **Verdict store is bounded.** The verifier keeps the newest 20k verdicts
-  (durable across its restarts; only REJECTs are kept forever). A hash that
-  fell off answers `UNKNOWN` at the settlement check. In strict mode the
-  request stays parked and is voided once older than
+- **Verdict store is bounded.** What the settlement check can answer depends
+  on the spml version. Up to `c49196f` it reads only the newest 20k verdicts
+  held in memory (plus every `REJECT`), so a hash that fell off answers
+  `UNKNOWN`. From `ee0d2a9` it also reads the durable verdict log (the newest
+  1M) and keeps `VOID` like `REJECT`, so `UNKNOWN` means the record is really
+  gone (lost `/state`, or a verifier that died mid-request). In strict mode
+  an `UNKNOWN` request stays parked and is voided once older than
   `spml.pendingMaxAgeSeconds` (§5). Otherwise the broker records it
   as `UNVERIFIED_LOST`: the request settles fail-open (non-strict) but its
   fee stays in the pool rather than accruing to the node, because the spml's
