@@ -147,10 +147,13 @@ func (c *Ctrl) invoiceSpml(ctx context.Context, states map[string]model.SpmlPayo
 		// everyone batched with it. Send each node that got such a shared
 		// refusal again alone, so only the node it is about stays refused.
 		// (A refusal only one node got is about that node; alone it would
-		// get the same answer.)
+		// get the same answer.) Every refused node counts, also one whose
+		// row the refusal did change: with two nodes in a request, the node
+		// the refusal is about is reconciled and the other is the one left
+		// to ask about again.
 		shared := map[string]int{}
 		for _, r := range resp.Results {
-			if unexplained[r.NodeID] {
+			if !r.OK {
 				shared[strings.Join(r.Failures, "\n")]++
 			}
 		}
@@ -352,9 +355,11 @@ func (c *Ctrl) applyInvoiceResults(ctx context.Context, req invoiceRequest, resp
 			continue
 		}
 		if len(failedHashes(r.Failures, "already covered")) > 0 {
-			// The spml issued a voucher whose response never reached us, so
-			// listSpmlPayee above never ran for it. Sweep again next round
-			// (every settlement round, traffic or not) so its payee is listed.
+			// The spml recorded these hashes and its response never reached
+			// us. If it signed a voucher for them, listSpmlPayee above never
+			// ran for it: sweep again next round (every settlement round,
+			// traffic or not) so its payee is listed. (Zero-share hashes are
+			// recorded without a voucher; the sweep then finds nothing new.)
 			c.spmlPayeesSwept.Store(false)
 		}
 		next, cutDrop, note := reconcileRefusal(st, r.Failures)
