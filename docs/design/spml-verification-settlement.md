@@ -353,7 +353,13 @@ A hash whose node share is zero (a zero gross fee, or a 100% cut) leaves the nod
 where it is. From 0g-spml `84f39d7` on the spml checks such a hash like any other (verdict,
 amount, the declared cut rate against the on-chain cap) and then records it as covered
 without signing a voucher; the broker clears it on that `ok`. `c49196f` answered it as a
-replay without those checks, so run a cut above 0 only against `84f39d7` or later.
+replay without those checks, so run a cut above 0 only against `84f39d7` or later. This
+needs no broker upgrade: the broker acts on the spml's answers as before.
+
+With amounts enforced (`SPML_PAYOUT_ENFORCE_AMOUNT=1`), an spml older than `44bc6de` refuses a
+hash it has no record of as `no token data recorded`, which the broker cannot act on, so the
+node's later hashes wait behind it. From `44bc6de` on the refusal reads `not in my ledger` and
+the broker un-accrues the hash.
 
 Upgrade the spml before the broker, and do not lower `spmlVerifierCutCapBps` while an
 older spml is still answering: a replay that an older spml refuses for the cap is

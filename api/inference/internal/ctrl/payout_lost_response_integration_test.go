@@ -44,7 +44,8 @@ const (
 )
 
 // replayGross is what the harness's verdicts make each hash worth before the
-// cut (test_invoice_replay.py wire()): tokens at price 1.
+// cut (test_invoice_replay.py wire()): tokens at price 1. A hash not in it is
+// one the spml never saw.
 var replayGross = map[string]int64{"h1": 100, "h2": 40, "h0": 0}
 
 // replaySpmlModel is serve_verifier.py's invoice route for one node, in the
@@ -71,9 +72,9 @@ func (m *replaySpmlModel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
 		var rows []string
 		if m.voucher != "" {
-			rows = append(rows, fmt.Sprintf(`%q:{"cumulative":%d,"voucher":%s}`, replayNode, m.cumulative, m.voucher))
+			rows = append(rows, fmt.Sprintf(`%q:{"cumulative":%d,"covered_count":%d,"voucher":%s}`, replayNode, m.cumulative, len(m.covered), m.voucher))
 		} else if len(m.covered) > 0 {
-			rows = append(rows, fmt.Sprintf(`%q:{"cumulative":%d,"voucher":null}`, replayNode, m.cumulative))
+			rows = append(rows, fmt.Sprintf(`%q:{"cumulative":%d,"covered_count":%d,"voucher":null}`, replayNode, m.cumulative, len(m.covered)))
 		}
 		if m.cutVoucher != "" {
 			rows = append(rows, fmt.Sprintf(`%q:{"cumulative":%d,"voucher":%s}`, model.VerifierCutNode, m.cut, m.cutVoucher))
@@ -112,7 +113,7 @@ func (m *replaySpmlModel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		answer(fmt.Sprintf(`{"node_id":%q,"ok":false,"failures":[%s]}`, it.NodeID, strings.Join(failures, ",")))
 	}
-	var spent, mismatch []string
+	var spent, unknown, mismatch []string
 	var fees int64
 	for i, h := range it.Covered {
 		var f int64
@@ -123,7 +124,9 @@ func (m *replaySpmlModel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if m.covered[h] {
 			spent = append(spent, h+": already covered by an earlier voucher")
 		}
-		if share := replayGross[h] - replayGross[h]*req.CutBps/10000; f != share {
+		if _, known := replayGross[h]; !known {
+			unknown = append(unknown, h+": not in my ledger (never verified here)")
+		} else if share := replayGross[h] - replayGross[h]*req.CutBps/10000; f != share {
 			mismatch = append(mismatch, fmt.Sprintf("%s: amount mismatch (got %d, expected %d)", h, f, share))
 		}
 	}
@@ -142,8 +145,8 @@ func (m *replaySpmlModel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case req.CutBps > m.capBps:
 		refuse(fmt.Sprintf("cut_bps %d exceeds on-chain cut cap %d", req.CutBps, m.capBps))
 		return
-	case len(mismatch) > 0:
-		refuse(mismatch...)
+	case len(unknown)+len(mismatch) > 0:
+		refuse(append(unknown, mismatch...)...)
 		return
 	case cum-m.cumulative != fees:
 		refuse(fmt.Sprintf("delta %d is not the sum of fees %d", cum-m.cumulative, fees))
@@ -359,6 +362,25 @@ func (f replayFixture) checkCut(t *testing.T, when, row, issued string) {
 	}
 }
 
+// covered is how many of the node's hashes the spml's ledger holds as covered.
+func (f replayFixture) covered(t *testing.T) int {
+	t.Helper()
+	resp, err := f.c.httpClient.Get(f.c.spmlVerifierURL + "/v1/payout/vouchers")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var list struct {
+		Nodes map[string]struct {
+			Covered int `json:"covered_count"`
+		} `json:"nodes"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&list); err != nil {
+		t.Fatal(err)
+	}
+	return list.Nodes[replayNode].Covered
+}
+
 // accrueCut is what settlement does to the verifier-cut row.
 func (f replayFixture) accrueCut(t *testing.T, cumulative string) {
 	t.Helper()
@@ -422,6 +444,10 @@ func TestZeroNodeShareUnderTheCapIsAcknowledged(t *testing.T) {
 	f.c.settleSpmlPayout(ctx) // replay: h2 is covered now, same voucher
 	f.check(t, "after the replay", "100", 0, "100", 1)
 	f.checkCut(t, "after the replay", "40", "40")
+	// recorded by the spml, not waved through as a replay of h1's voucher
+	if n := f.covered(t); n != 2 {
+		t.Fatalf("the spml holds %d covered hash(es) for the node, want 2 (h1 and h2)", n)
+	}
 
 	sent := *f.invoices
 	f.c.settleSpmlPayout(ctx)
@@ -450,6 +476,28 @@ func TestZeroGrossFeeIsAcknowledgedWithoutAVoucher(t *testing.T) {
 	f.accrue(t, "100", replayH1)
 	f.c.settleSpmlPayout(ctx)
 	f.check(t, "after the first money", "100", 0, "100", 1)
+}
+
+// A hash the spml has no record of, with the spml enforcing amounts (as
+// deployed). The chain check met it before the ledger did and refused it as
+// "no token data recorded", which the broker cannot act on: the node's later
+// work queued behind it for good. It is named "not in my ledger" now, so the
+// broker un-accrues it (the fee stays in the pool) and the node moves on.
+func TestHashTheSpmlNeverSawIsUnaccrued(t *testing.T) {
+	f := setupReplay(t)
+	ctx := context.Background()
+
+	f.accrue(t, "100", replayH1)
+	f.c.settleSpmlPayout(ctx)
+	f.check(t, "after the first voucher", "100", 0, "100", 1)
+
+	f.accrue(t, "105", db.CoveredEntry{Hash: "nope", Fee: "5", Cut: "0", Bps: "0"})
+	f.c.settleSpmlPayout(ctx)
+	f.check(t, "after the refusal", "100", 0, "100", 1)
+
+	f.accrue(t, "140", replayH2) // later work is paid
+	f.c.settleSpmlPayout(ctx)
+	f.check(t, "after later work", "140", 0, "140", 1)
 }
 
 // One node's refusal must not hold up the nodes batched with it (re-review of
