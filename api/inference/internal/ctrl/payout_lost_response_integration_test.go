@@ -26,17 +26,20 @@ import (
 	"github.com/0glabs/0g-serving-broker/inference/model"
 )
 
-// The lost-response regressions (re-reviews of PR #547, 2026-12-07 and
-// 2026-12-08). The spml signs a voucher and the response never reaches the
-// broker; the broker re-sends. What the spml answers to that replay decides
-// everything, so these tests run against the spml's own code when
+// Regressions that turn on what the spml answers (re-reviews of PR #547,
+// 2026-12-07 to 2026-12-09): a re-sent invoice whose response was lost, a
+// hash with a zero node share, a hash the spml never saw. The spml's answer
+// decides everything, so these tests run against the spml's own code when
 // SPML_VERIFIER_HARNESS names it:
 //
 //	SPML_VERIFIER_HARNESS="<python> <0g-spml>/pipeline/tests/replay_harness.py"
 //
 // (the real invoice route, ledger and enforcing chain check; fixed prices,
 // enough deposited, the on-chain cut cap each test asks for). Without it they run against replaySpmlModel,
-// which follows the same order of decisions as that route.
+// which follows the same order of decisions as that route for one node and
+// the hashes of replayGross. It has no verdicts, attribution or deposited
+// check: CI runs the model, so a change to the real route is only caught by
+// a run with the harness.
 const (
 	replayProvider = "0x1111111111111111111111111111111111111111"
 	replayPayee    = "0x2222222222222222222222222222222222222222"
@@ -44,8 +47,10 @@ const (
 )
 
 // replayGross is what the harness's verdicts make each hash worth before the
-// cut (test_invoice_replay.py wire()): tokens at price 1. A hash not in it is
-// one the spml never saw.
+// cut (test_invoice_replay.py wire()): tokens at price 1. The model treats a
+// hash not in it as one the spml never saw (the harness also knows r1, a
+// REJECTed request, and g1 of another node; the model cannot stand in for
+// those).
 var replayGross = map[string]int64{"h1": 100, "h2": 40, "h0": 0}
 
 // replaySpmlModel is serve_verifier.py's invoice route for one node, in the
@@ -424,8 +429,8 @@ func TestZeroNodeShareMeetsTheLoweredCutCap(t *testing.T) {
 }
 
 // The same hash with the cap still at 100%: valid zero-share work. The spml
-// records it without touching the node's voucher, the broker clears it, and
-// the cut is vouched. A lost answer to that is replayed without a second cut.
+// records it without touching the node's voucher and says so; the broker
+// clears it on that answer and the cut is vouched, once.
 func TestZeroNodeShareUnderTheCapIsAcknowledged(t *testing.T) {
 	f := setupReplayCut(t, 10000, 10000)
 	ctx := context.Background()
@@ -436,14 +441,9 @@ func TestZeroNodeShareUnderTheCapIsAcknowledged(t *testing.T) {
 
 	f.accrue(t, "100", db.CoveredEntry{Hash: "h2", Fee: "0", Cut: "40", Bps: "10000"})
 	f.accrueCut(t, "40")
-	*f.lose = 1
-	f.c.settleSpmlPayout(ctx) // acknowledged by the spml, the answer lost
-	f.check(t, "after the lost acknowledgement", "100", 1, "100", 1)
-	f.checkCut(t, "after the lost acknowledgement", "40", "")
-
-	f.c.settleSpmlPayout(ctx) // replay: h2 is covered now, same voucher
-	f.check(t, "after the replay", "100", 0, "100", 1)
-	f.checkCut(t, "after the replay", "40", "40")
+	f.c.settleSpmlPayout(ctx) // acknowledged; the cut goes out in the same round
+	f.check(t, "after the acknowledgement", "100", 0, "100", 1)
+	f.checkCut(t, "after the acknowledgement", "40", "40")
 	// recorded by the spml, not waved through as a replay of h1's voucher
 	if n := f.covered(t); n != 2 {
 		t.Fatalf("the spml holds %d covered hash(es) for the node, want 2 (h1 and h2)", n)
@@ -498,6 +498,71 @@ func TestHashTheSpmlNeverSawIsUnaccrued(t *testing.T) {
 	f.accrue(t, "140", replayH2) // later work is paid
 	f.c.settleSpmlPayout(ctx)
 	f.check(t, "after later work", "140", 0, "140", 1)
+}
+
+// Two nodes in one request, and the spml's chain check names a hash of
+// node_a it has no record of. It refuses the request whole and gives node_b
+// the same line. node_a is reconciled (the hash un-accrued); node_b, the only
+// node left with a refusal that changed nothing of its own, must still be
+// asked about again alone and paid in the same round, not a round later for
+// as long as node_a keeps bringing such hashes.
+func TestOtherNodeOfATwoNodeBatchIsNotHeldByAReconciledRefusal(t *testing.T) {
+	c := setupPayoutReviewCtrl(t, replayProvider, 0)
+	var sizes []int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			_, _ = w.Write([]byte(`{"signer":"0x1","nodes":{}}`))
+			return
+		}
+		raw, _ := io.ReadAll(r.Body)
+		var req invoiceRequest
+		if err := json.Unmarshal(raw, &req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		sizes = append(sizes, len(req.Invoices))
+		resp := invoiceResponse{Epoch: req.Epoch}
+		bad := false
+		for _, it := range req.Invoices {
+			for _, h := range it.Covered {
+				bad = bad || h == "gone"
+			}
+		}
+		for _, it := range req.Invoices {
+			res := invoiceResult{NodeID: it.NodeID, OK: !bad}
+			if bad {
+				res.Failures = []string{"gone: not in my ledger (never verified here)"}
+			}
+			resp.Results = append(resp.Results, res)
+		}
+		_ = json.NewEncoder(w).Encode(resp)
+	}))
+	defer srv.Close()
+	c.httpClient = srv.Client()
+	c.spmlVerifierURL = srv.URL
+	for _, st := range []model.SpmlPayout{
+		{Node: "node_a", Cumulative: "5", Epoch: 7, PendingCovered: db.EncodeCovered([]db.CoveredEntry{{Hash: "gone", Fee: "5", Cut: "0", Bps: "0"}})},
+		{Node: "node_b", Cumulative: "9", Epoch: 7, PendingCovered: db.EncodeCovered([]db.CoveredEntry{{Hash: "hb", Fee: "9", Cut: "0", Bps: "0"}})},
+	} {
+		if err := c.db.UpsertSpmlPayout(st); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c.settleSpmlPayout(context.Background())
+
+	states, err := c.loadPayoutStates()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st := states["node_a"]; !st.Invoiced || st.Cumulative != "0" || len(decodeCovered(st.PendingCovered)) != 0 {
+		t.Fatalf("node_a: %+v (want the unknown hash un-accrued)", st)
+	}
+	if st := states["node_b"]; !st.Invoiced || st.Cumulative != "9" || len(decodeCovered(st.PendingCovered)) != 0 {
+		t.Fatalf("node_b: %+v (want acknowledged in the same round)", st)
+	}
+	if fmt.Sprint(sizes) != "[2 1]" {
+		t.Fatalf("requests of sizes %v, want the batch and then node_b alone", sizes)
+	}
 }
 
 // One node's refusal must not hold up the nodes batched with it (re-review of

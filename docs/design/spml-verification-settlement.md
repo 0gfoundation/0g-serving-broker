@@ -352,18 +352,34 @@ node stays pending and its payee is not listed until the spml is upgraded.
 A hash whose node share is zero (a zero gross fee, or a 100% cut) leaves the node's cumulative
 where it is. From 0g-spml `84f39d7` on the spml checks such a hash like any other (verdict,
 amount, the declared cut rate against the on-chain cap) and then records it as covered
-without signing a voucher; the broker clears it on that `ok`. `c49196f` answered it as a
-replay without those checks, so run a cut above 0 only against `84f39d7` or later. This
-needs no broker upgrade: the broker acts on the spml's answers as before.
+without signing a voucher; the broker clears it on that `ok`. `c49196f` skipped those checks
+when the node already held a voucher at that cumulative: it answered with that voucher, as
+if the hash were a replay. So run a 100% cut only against `84f39d7` or later (at a lower
+rate a positive fee always has a positive node share and `c49196f` checks it). Hashes
+`c49196f` answered that way were never recorded and are not re-checked after the upgrade.
 
 With amounts enforced (`SPML_PAYOUT_ENFORCE_AMOUNT=1`), an spml older than `44bc6de` refuses a
 hash it has no record of as `no token data recorded`, which the broker cannot act on, so the
-node's later hashes wait behind it. From `44bc6de` on the refusal reads `not in my ledger` and
-the broker un-accrues the hash.
+node's later hashes wait behind it. From `44bc6de` on the refusal reads `not in my ledger`, as
+it always did without enforcement, and the broker un-accrues the hash: its node share and
+cut come off the rows and the fee stays in the pool. (A hash whose record exists but lacks
+token counts is still refused as `no token data recorded` and stays for an operator.)
 
-Upgrade the spml before the broker, and do not lower `spmlVerifierCutCapBps` while an
-older spml is still answering: a replay that an older spml refuses for the cap is
-re-split by the broker although its voucher was already signed.
+Two things follow for operating a `44bc6de` or later spml:
+
+- **It must answer invoices with its verdict store.** An spml started on an empty `/state`
+  (a machine move, a tapp reset, a renamed `SPML_VERDICT_STORE`) knows none of the pending
+  hashes, and each one it is invoiced for is un-accrued within a settlement round. Let
+  payout drain (every node row `invoiced`) before such a move, or carry the store over.
+- **Rolling back to `c49196f` or older can hold a node.** A node whose only work so far had
+  a zero share has a ledger entry with no voucher. The older spml refuses that node's next
+  all-zero invoice with `cumulative 0 not above already-issued 0`, which the broker cannot
+  act on; the node waits until the spml is rolled forward again.
+
+The broker needs no upgrade for either spml change: it acts on the spml's answers as before.
+Where both are upgraded, upgrade the spml first. And do not lower `spmlVerifierCutCapBps`
+while an spml older than `c49196f` is still answering: it sends a replay to the cap check,
+and the broker then re-splits hashes whose voucher was already signed.
 
 The broker reads the spml's voucher list in pages (`limit`, `after`) and one payee's row
 for the relay (`payee`). An spml that predates those parameters ignores them and answers
