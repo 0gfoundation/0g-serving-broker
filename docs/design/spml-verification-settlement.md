@@ -344,8 +344,8 @@ and a cut needs no such step.
 
 When the response to an invoice is lost, the spml has already signed the voucher and the
 broker re-sends the invoice. The spml has to answer that replay from its ledger: the same
-voucher again for the same cumulative, or `already covered` for the hashes it paid when new
-work was appended. The spml does so from 0g-spml `c49196f` on. An older spml refuses
+voucher again for the same cumulative, or `already covered` for the hashes its ledger
+already covers when new work was appended. The spml does so from 0g-spml `c49196f` on. An older spml refuses
 both forms with `delta N is not the sum of fees M`, which the broker cannot act on: the
 node stays pending and its payee is not listed until the spml is upgraded.
 
@@ -370,21 +370,24 @@ Two things follow for operating a `44bc6de` or later spml:
 - **It must answer invoices with its verdict store.** An spml started on an empty `/state`
   (a machine move, a tapp reset, a renamed `SPML_VERDICT_STORE`) knows none of the pending
   hashes, and each one it is invoiced for is un-accrued, up to 2,000 per node per settlement
-  round. Let
-  payout drain (every node row `invoiced`) before such a move, or carry the store over.
+  round. Let payout drain (every node row `invoiced`) before such a move, or carry the
+  store over.
 - **Rolling back to `c49196f` or older can hold a node.** A node whose only work so far had
   a zero share has a ledger entry with no voucher. The older spml refuses that node's next
   all-zero invoice with `cumulative 0 not above already-issued 0`, which the broker cannot
   act on; the node waits until the spml is rolled forward again.
 
 A provider with a single node needs no broker upgrade for either spml change: the broker
-acts on the spml's answers as before. A provider with exactly two nodes should run a broker
-at `1f1f8dd8` or later together with an spml at `44bc6de` or later. The spml refuses a
-request whole and gives every node the same lines; when it names one node's unknown hash,
-an older broker un-accrues it and does not ask about the other node again alone, so that
-node is paid a round later, and not at all while the first node brings such a hash every
-round. (With three or more nodes the older broker already re-sends the others.) The order
-of the two upgrades does not matter.
+acts on the spml's answers as before. A provider with more than one node should run a broker
+at `1f1f8dd8` or later. The spml refuses a request whole and gives every node the same
+lines. When the lines name a hash of one node that the broker can reconcile (an unknown
+hash from spml `44bc6de` on, an amount mismatch with any spml), an older broker reconciles
+that node and asks about the others again alone only if at least two of them are left with
+that refusal. A single one left is not asked about: it is paid a round later, and not at
+all while the first node brings such a hash every round. That is every request with two
+nodes, which is what a provider sends whenever only two of its nodes have pending work at
+the same cut rate, and a larger request whose other nodes were answered from the ledger.
+The order of the two upgrades does not matter.
 
 Do not lower `spmlVerifierCutCapBps` while an spml older than `c49196f` is still answering:
 it sends a replay to the cap check, and the broker then re-splits hashes whose voucher was

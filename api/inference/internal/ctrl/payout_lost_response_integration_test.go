@@ -490,6 +490,25 @@ func TestZeroGrossFeeIsAcknowledgedWithoutAVoucher(t *testing.T) {
 	f.check(t, "after the first money", "100", 0, "100", 1)
 }
 
+// A zero gross fee on a node that holds a voucher: the shape the older spml
+// answered with that voucher as if the hash were a replay. It is checked and
+// recorded now, and the node's voucher stays as it was.
+func TestZeroGrossFeeOnANodeWithAVoucherIsRecorded(t *testing.T) {
+	f := setupReplay(t)
+	ctx := context.Background()
+
+	f.accrue(t, "100", replayH1)
+	f.c.settleSpmlPayout(ctx)
+	f.check(t, "after the first voucher", "100", 0, "100", 1)
+
+	f.accrue(t, "100", db.CoveredEntry{Hash: "h0", Fee: "0", Cut: "0", Bps: "0"})
+	f.c.settleSpmlPayout(ctx)
+	f.check(t, "after the zero-fee hash", "100", 0, "100", 1)
+	if n := f.covered(t); n != 2 {
+		t.Fatalf("the spml holds %d covered hash(es) for the node, want 2 (h1 and h0)", n)
+	}
+}
+
 // A hash the spml has no record of, with the spml enforcing amounts (as
 // deployed). The chain check met it before the ledger did and refused it as
 // "no token data recorded", which the broker cannot act on: the node's later
