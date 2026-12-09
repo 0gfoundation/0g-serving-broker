@@ -51,7 +51,7 @@ const (
 // hash not in it as one the spml never saw (the harness also knows r1, a
 // REJECTed request, and g1 of another node; the model cannot stand in for
 // those).
-var replayGross = map[string]int64{"h1": 100, "h2": 40, "h0": 0}
+var replayGross = map[string]int64{"h1": 100, "h2": 40, "h3": 2, "h0": 0}
 
 // replaySpmlModel is serve_verifier.py's invoice route for one node, in the
 // order it decides: the same cumulative again with every hash already
@@ -444,14 +444,26 @@ func TestZeroNodeShareUnderTheCapIsAcknowledged(t *testing.T) {
 	f.c.settleSpmlPayout(ctx) // acknowledged; the cut goes out in the same round
 	f.check(t, "after the acknowledgement", "100", 0, "100", 1)
 	f.checkCut(t, "after the acknowledgement", "40", "40")
+
+	// h3 (gross 2) the same way, and this time the spml's answer is lost:
+	// the re-sent invoice is a replay of covered hashes at the node's voucher
+	f.accrue(t, "100", db.CoveredEntry{Hash: "h3", Fee: "0", Cut: "2", Bps: "10000"})
+	f.accrueCut(t, "42")
+	*f.lose = 1
+	f.c.settleSpmlPayout(ctx)
+	f.check(t, "after the lost acknowledgement", "100", 1, "100", 1)
+	f.checkCut(t, "after the lost acknowledgement", "42", "40")
+	f.c.settleSpmlPayout(ctx)
+	f.check(t, "after the replay", "100", 0, "100", 1)
+	f.checkCut(t, "after the replay", "42", "42")
 	// recorded by the spml, not waved through as a replay of h1's voucher
-	if n := f.covered(t); n != 2 {
-		t.Fatalf("the spml holds %d covered hash(es) for the node, want 2 (h1 and h2)", n)
+	if n := f.covered(t); n != 3 {
+		t.Fatalf("the spml holds %d covered hash(es) for the node, want 3 (h1, h2 and h3)", n)
 	}
 
 	sent := *f.invoices
 	f.c.settleSpmlPayout(ctx)
-	f.checkCut(t, "one round later", "40", "40")
+	f.checkCut(t, "one round later", "42", "42")
 	if *f.invoices != sent {
 		t.Fatalf("%d more invoice(s) sent with nothing pending", *f.invoices-sent)
 	}
@@ -507,8 +519,9 @@ func TestHashTheSpmlNeverSawIsUnaccrued(t *testing.T) {
 // asked about again alone and paid in the same round, not a round later for
 // as long as node_a keeps bringing such hashes.
 func TestOtherNodeOfATwoNodeBatchIsNotHeldByAReconciledRefusal(t *testing.T) {
-	c := setupPayoutReviewCtrl(t, replayProvider, 0)
+	c := setupPayoutReviewCtrl(t, replayProvider, 500) // configured rate; the entries were accrued at 1000
 	var sizes []int
+	var sent []string // provider, cut rate and epoch of each request
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet {
 			_, _ = w.Write([]byte(`{"signer":"0x1","nodes":{}}`))
@@ -521,6 +534,7 @@ func TestOtherNodeOfATwoNodeBatchIsNotHeldByAReconciledRefusal(t *testing.T) {
 			return
 		}
 		sizes = append(sizes, len(req.Invoices))
+		sent = append(sent, fmt.Sprintf("%s %d %d", req.Provider, req.CutBps, req.Epoch))
 		resp := invoiceResponse{Epoch: req.Epoch}
 		bad := false
 		for _, it := range req.Invoices {
@@ -541,8 +555,8 @@ func TestOtherNodeOfATwoNodeBatchIsNotHeldByAReconciledRefusal(t *testing.T) {
 	c.httpClient = srv.Client()
 	c.spmlVerifierURL = srv.URL
 	for _, st := range []model.SpmlPayout{
-		{Node: "node_a", Cumulative: "5", Epoch: 7, PendingCovered: db.EncodeCovered([]db.CoveredEntry{{Hash: "gone", Fee: "5", Cut: "0", Bps: "0"}})},
-		{Node: "node_b", Cumulative: "9", Epoch: 7, PendingCovered: db.EncodeCovered([]db.CoveredEntry{{Hash: "hb", Fee: "9", Cut: "0", Bps: "0"}})},
+		{Node: "node_a", Cumulative: "5", Epoch: 7, PendingCovered: db.EncodeCovered([]db.CoveredEntry{{Hash: "gone", Fee: "5", Cut: "0", Bps: "1000"}})},
+		{Node: "node_b", Cumulative: "9", Epoch: 7, PendingCovered: db.EncodeCovered([]db.CoveredEntry{{Hash: "hb", Fee: "9", Cut: "1", Bps: "1000"}})},
 	} {
 		if err := c.db.UpsertSpmlPayout(st); err != nil {
 			t.Fatal(err)
@@ -562,6 +576,11 @@ func TestOtherNodeOfATwoNodeBatchIsNotHeldByAReconciledRefusal(t *testing.T) {
 	}
 	if fmt.Sprint(sizes) != "[2 1]" {
 		t.Fatalf("requests of sizes %v, want the batch and then node_b alone", sizes)
+	}
+	// the request for node_b alone is the batch's in everything but its nodes:
+	// at another rate the spml would recompute node_b's shares and refuse them
+	if want := fmt.Sprintf("%s 1000 7", replayProvider); len(sent) != 2 || sent[0] != want || sent[1] != want {
+		t.Fatalf("requests sent as %q, want both %q (provider, cut rate, epoch)", sent, want)
 	}
 }
 

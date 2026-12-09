@@ -369,17 +369,26 @@ Two things follow for operating a `44bc6de` or later spml:
 
 - **It must answer invoices with its verdict store.** An spml started on an empty `/state`
   (a machine move, a tapp reset, a renamed `SPML_VERDICT_STORE`) knows none of the pending
-  hashes, and each one it is invoiced for is un-accrued within a settlement round. Let
+  hashes, and each one it is invoiced for is un-accrued, up to 2,000 per node per settlement
+  round. Let
   payout drain (every node row `invoiced`) before such a move, or carry the store over.
 - **Rolling back to `c49196f` or older can hold a node.** A node whose only work so far had
   a zero share has a ledger entry with no voucher. The older spml refuses that node's next
   all-zero invoice with `cumulative 0 not above already-issued 0`, which the broker cannot
   act on; the node waits until the spml is rolled forward again.
 
-The broker needs no upgrade for either spml change: it acts on the spml's answers as before.
-Where both are upgraded, upgrade the spml first. And do not lower `spmlVerifierCutCapBps`
-while an spml older than `c49196f` is still answering: it sends a replay to the cap check,
-and the broker then re-splits hashes whose voucher was already signed.
+A provider with a single node needs no broker upgrade for either spml change: the broker
+acts on the spml's answers as before. A provider with exactly two nodes should run a broker
+at `1f1f8dd8` or later together with an spml at `44bc6de` or later. The spml refuses a
+request whole and gives every node the same lines; when it names one node's unknown hash,
+an older broker un-accrues it and does not ask about the other node again alone, so that
+node is paid a round later, and not at all while the first node brings such a hash every
+round. (With three or more nodes the older broker already re-sends the others.) The order
+of the two upgrades does not matter.
+
+Do not lower `spmlVerifierCutCapBps` while an spml older than `c49196f` is still answering:
+it sends a replay to the cap check, and the broker then re-splits hashes whose voucher was
+already signed.
 
 The broker reads the spml's voucher list in pages (`limit`, `after`) and one payee's row
 for the relay (`payee`). An spml that predates those parameters ignores them and answers

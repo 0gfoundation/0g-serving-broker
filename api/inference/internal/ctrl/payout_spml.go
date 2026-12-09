@@ -62,6 +62,9 @@ type invoiceResult struct {
 	// Voucher: only the payee is read here (to list it on-chain); the voucher
 	// itself reaches the node from the spml or through the relay.
 	Voucher *voucherRef `json:"voucher,omitempty"`
+	// Acknowledged: the hashes had a zero node share, so the spml recorded
+	// them and signed nothing; Voucher is then the node's earlier one, if any.
+	Acknowledged bool `json:"acknowledged,omitempty"`
 }
 
 // voucherRef is the part of an issued voucher the broker reads: its payee.
@@ -351,7 +354,11 @@ func (c *Ctrl) applyInvoiceResults(ctx context.Context, req invoiceRequest, resp
 			if !c.markPayout(r.NodeID, st, next, nil) {
 				continue
 			}
-			c.logger.Infof("Payout: voucher issued for node %s (%d hash(es), %d left for the next invoice) epoch=%d", r.NodeID, n, len(entries)-n, req.Epoch)
+			what := "voucher issued"
+			if r.Acknowledged {
+				what = "zero-share hash(es) recorded by the spml, no new voucher"
+			}
+			c.logger.Infof("Payout: %s for node %s (%d hash(es), %d left for the next invoice) epoch=%d", what, r.NodeID, n, len(entries)-n, req.Epoch)
 			continue
 		}
 		if len(failedHashes(r.Failures, "already covered")) > 0 {
