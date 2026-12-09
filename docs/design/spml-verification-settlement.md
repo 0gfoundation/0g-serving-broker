@@ -349,6 +349,12 @@ work was appended. The spml does so from 0g-spml `c49196f` on. An older spml ref
 both forms with `delta N is not the sum of fees M`, which the broker cannot act on: the
 node stays pending and its payee is not listed until the spml is upgraded.
 
+A hash whose node share is zero (a zero gross fee, or a 100% cut) leaves the node's cumulative
+where it is. From 0g-spml `84f39d7` on the spml checks such a hash like any other (verdict,
+amount, the declared cut rate against the on-chain cap) and then records it as covered
+without signing a voucher; the broker clears it on that `ok`. `c49196f` answered it as a
+replay without those checks, so run a cut above 0 only against `84f39d7` or later.
+
 Upgrade the spml before the broker, and do not lower `spmlVerifierCutCapBps` while an
 older spml is still answering: a replay that an older spml refuses for the cap is
 re-split by the broker although its voucher was already signed.

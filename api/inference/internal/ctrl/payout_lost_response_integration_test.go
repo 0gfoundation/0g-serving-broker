@@ -34,8 +34,8 @@ import (
 //
 //	SPML_VERIFIER_HARNESS="<python> <0g-spml>/pipeline/tests/replay_harness.py"
 //
-// (the real invoice route, ledger and enforcing chain check; cut 0, fixed
-// prices, enough deposited). Without it they run against replaySpmlModel,
+// (the real invoice route, ledger and enforcing chain check; fixed prices,
+// enough deposited, the on-chain cut cap each test asks for). Without it they run against replaySpmlModel,
 // which follows the same order of decisions as that route.
 const (
 	replayProvider = "0x1111111111111111111111111111111111111111"
@@ -43,33 +43,62 @@ const (
 	replayNode     = "gpu_0" // the harness knows h1 (worth 100) and h2 (40) of this node
 )
 
+// replayGross is what the harness's verdicts make each hash worth before the
+// cut (test_invoice_replay.py wire()): tokens at price 1.
+var replayGross = map[string]int64{"h1": 100, "h2": 40, "h0": 0}
+
 // replaySpmlModel is serve_verifier.py's invoice route for one node, in the
-// order it decides: the same cumulative again, naming no unpaid hash with a
-// fee, returns the voucher already issued; hashes an earlier voucher paid are
-// refused by name; then the chain
-// check (delta == sum of fees); then a voucher is issued.
+// order it decides: the same cumulative again with every hash already
+// covered returns the voucher already issued; hashes the ledger covers are
+// refused by name; then the chain check (cut rate within the on-chain cap,
+// each share recomputed at the declared rate, delta == sum of fees); then
+// hashes that add nothing to the cumulative are recorded with no voucher
+// signed, and anything else gets a voucher. A request with no node invoices
+// and a cut is the verifier's cut voucher.
 type replaySpmlModel struct {
 	mu         sync.Mutex
+	capBps     int64
 	cumulative int64
 	covered    map[string]bool
 	voucher    string
+	cut        int64
+	cutVoucher string
 }
 
 func (m *replaySpmlModel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if r.Method == http.MethodGet {
-		nodes := `{}`
+		var rows []string
 		if m.voucher != "" {
-			nodes = fmt.Sprintf(`{%q:{"cumulative":%d,"voucher":%s}}`, replayNode, m.cumulative, m.voucher)
+			rows = append(rows, fmt.Sprintf(`%q:{"cumulative":%d,"voucher":%s}`, replayNode, m.cumulative, m.voucher))
+		} else if len(m.covered) > 0 {
+			rows = append(rows, fmt.Sprintf(`%q:{"cumulative":%d,"voucher":null}`, replayNode, m.cumulative))
 		}
-		_, _ = w.Write([]byte(`{"signer":"0x1","nodes":` + nodes + `}`))
+		if m.cutVoucher != "" {
+			rows = append(rows, fmt.Sprintf(`%q:{"cumulative":%d,"voucher":%s}`, model.VerifierCutNode, m.cut, m.cutVoucher))
+		}
+		_, _ = w.Write([]byte(`{"signer":"0x1","nodes":{` + strings.Join(rows, ",") + `}}`))
 		return
 	}
 	raw, _ := io.ReadAll(r.Body)
 	var req invoiceRequest
-	if err := json.Unmarshal(raw, &req); err != nil || len(req.Invoices) != 1 {
+	if err := json.Unmarshal(raw, &req); err != nil || len(req.Invoices) > 1 || (len(req.Invoices) == 0 && req.Cut == nil) {
 		http.Error(w, "bad invoice", http.StatusBadRequest)
+		return
+	}
+	if len(req.Invoices) == 0 {
+		cut, _ := strconv.ParseInt(*req.Cut, 10, 64)
+		switch {
+		case m.cutVoucher != "" && cut == m.cut:
+		case cut <= m.cut:
+			_, _ = fmt.Fprintf(w, `{"epoch":%d,"results":[],"cut":{"ok":false,"failures":["cumulative %d not above already-issued %d"]}}`, req.Epoch, cut, m.cut)
+			return
+		default:
+			m.cut = cut
+			m.cutVoucher = fmt.Sprintf(`{"node":"0x1","provider":%q,"cumulative":"%d"}`, replayProvider, cut)
+		}
+		_, _ = fmt.Fprintf(w, `{"epoch":%d,"results":[],"cut":{"ok":true,"voucher":%s}}`, req.Epoch, m.cutVoucher)
 		return
 	}
 	it := req.Invoices[0]
@@ -77,9 +106,14 @@ func (m *replaySpmlModel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	answer := func(res string) {
 		_, _ = fmt.Fprintf(w, `{"epoch":%d,"results":[%s]}`, req.Epoch, res)
 	}
-	var spent []string
+	refuse := func(failures ...string) {
+		for i, f := range failures {
+			failures[i] = fmt.Sprintf("%q", f)
+		}
+		answer(fmt.Sprintf(`{"node_id":%q,"ok":false,"failures":[%s]}`, it.NodeID, strings.Join(failures, ",")))
+	}
+	var spent, mismatch []string
 	var fees int64
-	unpaid := false
 	for i, h := range it.Covered {
 		var f int64
 		if i < len(it.Fees) {
@@ -87,21 +121,32 @@ func (m *replaySpmlModel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		fees += f
 		if m.covered[h] {
-			spent = append(spent, fmt.Sprintf("%q", h+": already covered by an earlier voucher"))
-		} else if f != 0 {
-			unpaid = true
+			spent = append(spent, h+": already covered by an earlier voucher")
+		}
+		if share := replayGross[h] - replayGross[h]*req.CutBps/10000; f != share {
+			mismatch = append(mismatch, fmt.Sprintf("%s: amount mismatch (got %d, expected %d)", h, f, share))
 		}
 	}
-	if m.voucher != "" && cum == m.cumulative && !unpaid {
+	voucher := "null"
+	if m.voucher != "" {
+		voucher = m.voucher
+	}
+	if m.voucher != "" && cum == m.cumulative && len(spent) == len(it.Covered) {
 		answer(fmt.Sprintf(`{"node_id":%q,"ok":true,"idempotent":true,"voucher":%s}`, it.NodeID, m.voucher))
 		return
 	}
-	if len(spent) > 0 {
-		answer(fmt.Sprintf(`{"node_id":%q,"ok":false,"failures":[%s]}`, it.NodeID, strings.Join(spent, ",")))
+	switch {
+	case len(spent) > 0:
+		refuse(spent...)
 		return
-	}
-	if cum-m.cumulative != fees {
-		answer(fmt.Sprintf(`{"node_id":%q,"ok":false,"failures":["delta %d is not the sum of fees %d"]}`, it.NodeID, cum-m.cumulative, fees))
+	case req.CutBps > m.capBps:
+		refuse(fmt.Sprintf("cut_bps %d exceeds on-chain cut cap %d", req.CutBps, m.capBps))
+		return
+	case len(mismatch) > 0:
+		refuse(mismatch...)
+		return
+	case cum-m.cumulative != fees:
+		refuse(fmt.Sprintf("delta %d is not the sum of fees %d", cum-m.cumulative, fees))
 		return
 	}
 	if m.covered == nil {
@@ -109,6 +154,10 @@ func (m *replaySpmlModel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	for _, h := range it.Covered {
 		m.covered[h] = true
+	}
+	if cum == m.cumulative { // zero-share hashes: covered, no voucher signed
+		answer(fmt.Sprintf(`{"node_id":%q,"ok":true,"acknowledged":true,"voucher":%s}`, it.NodeID, voucher))
+		return
 	}
 	m.cumulative = cum
 	m.voucher = fmt.Sprintf(`{"node":%q,"provider":%q,"cumulative":"%d"}`, replayPayee, replayProvider, cum)
@@ -118,10 +167,11 @@ func (m *replaySpmlModel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // replaySpml is the spml the broker under test talks to (the harness when
 // configured, the model otherwise) behind a front that can lose responses:
 // while *lose > 0 an invoice is delivered and handled, and its answer dropped.
-// invoices counts the invoice POSTs that reached the spml.
-func replaySpml(t *testing.T) (srv *httptest.Server, lose, invoices *int) {
+// invoices counts the invoice POSTs that reached the spml. capBps is the
+// on-chain cut cap the spml sees.
+func replaySpml(t *testing.T, capBps int64) (srv *httptest.Server, lose, invoices *int) {
 	t.Helper()
-	var upstream http.Handler = &replaySpmlModel{}
+	var upstream http.Handler = &replaySpmlModel{capBps: capBps}
 	if harness := os.Getenv("SPML_VERIFIER_HARNESS"); harness != "" {
 		l, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
@@ -133,6 +183,7 @@ func replaySpml(t *testing.T) (srv *httptest.Server, lose, invoices *int) {
 		argv := append(strings.Fields(harness), port)
 		cmd := exec.Command(argv[0], argv[1:]...)
 		cmd.Stderr = os.Stderr
+		cmd.Env = append(os.Environ(), fmt.Sprintf("SPML_HARNESS_CUT_CAP=%d", capBps))
 		if err := cmd.Start(); err != nil {
 			t.Fatalf("start spml harness: %v", err)
 		}
@@ -178,10 +229,14 @@ type replayFixture struct {
 	invoices *int
 }
 
-func setupReplay(t *testing.T) replayFixture {
+func setupReplay(t *testing.T) replayFixture { return setupReplayCut(t, 0, 0) }
+
+// setupReplayCut: the broker takes cutBps for the spml; the on-chain cap the
+// spml sees is capBps.
+func setupReplayCut(t *testing.T, cutBps, capBps int64) replayFixture {
 	t.Helper()
-	c := setupPayoutReviewCtrl(t, replayProvider, 0)
-	srv, lose, invoices := replaySpml(t)
+	c := setupPayoutReviewCtrl(t, replayProvider, cutBps)
+	srv, lose, invoices := replaySpml(t, capBps)
 	c.httpClient = srv.Client()
 	c.spmlVerifierURL = srv.URL
 	listed := new([]common.Address)
@@ -282,6 +337,119 @@ func TestLostVoucherResponseThenNewWork(t *testing.T) {
 	if *f.invoices != 3 {
 		t.Fatalf("%d invoices sent, want 3 (lost, mixed, follow-up)", *f.invoices)
 	}
+}
+
+// checkCut asserts the verifier-cut row and the cut voucher the spml issued
+// ("" = none).
+func (f replayFixture) checkCut(t *testing.T, when, row, issued string) {
+	t.Helper()
+	states, err := f.c.loadPayoutStates()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := states[model.VerifierCutNode].Cumulative; got != row {
+		t.Fatalf("%s: verifier cut row %q, want %q", when, got, row)
+	}
+	ledger, err := f.c.fetchSpmlVouchers(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Trim(string(ledger.Nodes[model.VerifierCutNode].Cumulative), `"`); got != issued {
+		t.Fatalf("%s: the spml has issued a cut of %q, want %q", when, got, issued)
+	}
+}
+
+// accrueCut is what settlement does to the verifier-cut row.
+func (f replayFixture) accrueCut(t *testing.T, cumulative string) {
+	t.Helper()
+	if err := f.c.db.UpsertSpmlPayout(model.SpmlPayout{Node: model.VerifierCutNode, Cumulative: cumulative, Epoch: 7}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Re-review of fe4e58ac with verifier c49196f (PR #547, 2026-12-09). A hash
+// the spml has not covered was answered as a replay when its node share was
+// zero and the node's cumulative unchanged: the old voucher came back as ok
+// before the hash, its amount or the cut rate were checked, the broker
+// cleared it, and its cut went out in a cut voucher. The three shapes of a
+// zero node share, against the spml's own route:
+
+// Positive gross fee, 100% cut, and the owner lowered the on-chain cap to
+// 10% before the invoice. The spml must refuse the rate; the broker re-splits
+// at the cap. Final amounts follow the current cap: node 100 + 36, cut 4.
+func TestZeroNodeShareMeetsTheLoweredCutCap(t *testing.T) {
+	f := setupReplayCut(t, 10000, 1000)
+	ctx := context.Background()
+
+	f.accrue(t, "100", replayH1) // earned before the cut was taken
+	f.c.settleSpmlPayout(ctx)
+	f.check(t, "after the first voucher", "100", 0, "100", 1)
+
+	// h2 (gross 40) settles at the 100% cut: node share 0, cut 40
+	f.accrue(t, "100", db.CoveredEntry{Hash: "h2", Fee: "0", Cut: "40", Bps: "10000"})
+	f.accrueCut(t, "40")
+	f.c.settleSpmlPayout(ctx) // refused over the cap; re-split, nothing vouched
+	f.check(t, "after the cap refusal", "136", 1, "100", 1)
+	f.checkCut(t, "after the cap refusal", "4", "")
+
+	f.c.settleSpmlPayout(ctx) // invoiced at the cap
+	f.check(t, "after the re-split invoice", "136", 0, "136", 1)
+	f.checkCut(t, "after the re-split invoice", "4", "4")
+
+	f.c.settleSpmlPayout(ctx)
+	f.check(t, "one round later", "136", 0, "136", 1)
+	f.checkCut(t, "one round later", "4", "4")
+}
+
+// The same hash with the cap still at 100%: valid zero-share work. The spml
+// records it without touching the node's voucher, the broker clears it, and
+// the cut is vouched. A lost answer to that is replayed without a second cut.
+func TestZeroNodeShareUnderTheCapIsAcknowledged(t *testing.T) {
+	f := setupReplayCut(t, 10000, 10000)
+	ctx := context.Background()
+
+	f.accrue(t, "100", replayH1)
+	f.c.settleSpmlPayout(ctx)
+	f.check(t, "after the first voucher", "100", 0, "100", 1)
+
+	f.accrue(t, "100", db.CoveredEntry{Hash: "h2", Fee: "0", Cut: "40", Bps: "10000"})
+	f.accrueCut(t, "40")
+	*f.lose = 1
+	f.c.settleSpmlPayout(ctx) // acknowledged by the spml, the answer lost
+	f.check(t, "after the lost acknowledgement", "100", 1, "100", 1)
+	f.checkCut(t, "after the lost acknowledgement", "40", "")
+
+	f.c.settleSpmlPayout(ctx) // replay: h2 is covered now, same voucher
+	f.check(t, "after the replay", "100", 0, "100", 1)
+	f.checkCut(t, "after the replay", "40", "40")
+
+	sent := *f.invoices
+	f.c.settleSpmlPayout(ctx)
+	f.checkCut(t, "one round later", "40", "40")
+	if *f.invoices != sent {
+		t.Fatalf("%d more invoice(s) sent with nothing pending", *f.invoices-sent)
+	}
+}
+
+// A genuinely zero gross fee, for a node the spml has never vouched for: it
+// is checked and recorded, no voucher exists, so no payee is listed. The
+// node's first money is then an ordinary voucher.
+func TestZeroGrossFeeIsAcknowledgedWithoutAVoucher(t *testing.T) {
+	f := setupReplay(t)
+	ctx := context.Background()
+	h0 := db.CoveredEntry{Hash: "h0", Fee: "0", Cut: "0", Bps: "0"}
+
+	f.accrue(t, "0", h0)
+	*f.lose = 1
+	f.c.settleSpmlPayout(ctx) // recorded by the spml, the answer lost
+	f.check(t, "after the lost acknowledgement", "0", 1, "0", 0)
+
+	f.c.settleSpmlPayout(ctx) // named as already covered; dropped
+	f.check(t, "after the replay", "0", 0, "0", 0)
+
+	f.accrue(t, "100", replayH1)
+	f.c.settleSpmlPayout(ctx)
+	f.check(t, "after the first money", "100", 0, "100", 1)
 }
 
 // One node's refusal must not hold up the nodes batched with it (re-review of
