@@ -4335,6 +4335,39 @@ spml:
 	}
 }
 
+// spml.pendingMaxAgeSeconds: 24h unless the operator says otherwise, 0 is a real
+// setting (never void a parked request) and must survive the default, and a
+// negative age is refused rather than read as "off".
+func TestSPML_PendingMaxAgeSeconds(t *testing.T) {
+	const base = `
+spml:
+  verifierUrl: "http://verifier:8200"
+  verifierAddress: "0x1111111111111111111111111111111111111111"
+`
+	for _, tc := range []struct {
+		extra string
+		want  int
+	}{
+		{"", 86400},
+		{"  pendingMaxAgeSeconds: 0\n", 0},
+		{"  pendingMaxAgeSeconds: 3600\n", 3600},
+	} {
+		t.Setenv("CONFIG_FILE", writeTestConfig(t, spmlConfig(t, base+tc.extra)))
+		cfg := defaultConfig()
+		if err := loadConfig(cfg); err != nil {
+			t.Fatalf("%q should load, got: %v", tc.extra, err)
+		}
+		if cfg.Spml.PendingMaxAgeSeconds != tc.want {
+			t.Errorf("%q: pendingMaxAgeSeconds = %d, want %d", tc.extra, cfg.Spml.PendingMaxAgeSeconds, tc.want)
+		}
+	}
+
+	err := loadSPML(t, base+"  pendingMaxAgeSeconds: -1\n")
+	if err == nil || !strings.Contains(err.Error(), "pendingMaxAgeSeconds") {
+		t.Errorf("a negative pendingMaxAgeSeconds must be refused, got: %v", err)
+	}
+}
+
 func TestSPML_RequiresVerifierURL(t *testing.T) {
 	err := loadSPML(t, `
 spml:

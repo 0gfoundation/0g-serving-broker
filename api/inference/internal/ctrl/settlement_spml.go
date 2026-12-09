@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 
@@ -20,9 +21,10 @@ type spmlVerdictResult struct {
 	Verdict string `json:"verdict"`
 	NodeID  string `json:"node_id"`
 	// Sig is the verifier's secp256k1 EIP-191 signature over
-	// "spml-verdict-v1|<verdict>|<requestHash>" (0x hex). Only final
-	// verdicts (PASS/REJECT/UNVERIFIED) are signed; PENDING/UNKNOWN are
-	// transient and arrive unsigned.
+	// "spml-verdict-v1|<verdict>|<requestHash>" (0x hex). Here only final
+	// verdicts (PASS/REJECT/UNVERIFIED/VOID) are signed; PENDING/UNKNOWN are
+	// transient and arrive unsigned. (The ZG-Verdict response header is
+	// different: there PENDING is signed too, see recordSpmlVerdict.)
 	Sig string `json:"sig"`
 }
 
@@ -40,12 +42,19 @@ type spmlCheckResponse struct {
 // background, so right before settling the broker asks it once for the
 // batch's final verdicts and then decides:
 //
-//   - any REJECT (or strict-mode INVALID_SIG) in the batch → cheating was
-//     detected: the ENTIRE batch is voided — every request is deleted
-//     unsettled and nothing is charged for this cycle;
+//   - VOID (the spml says the request did not happen) and strict-mode
+//     INVALID_SIG → exactly those requests are voided: deleted unsettled, the
+//     user not charged, the node not paid. The rest of the batch settles;
+//   - REJECT → with spml.rejectGatesSettlement on, voided the same way. Off
+//     (the default, while the LDD thresholds are uncalibrated) it is
+//     advisory: the request settles — the user IS charged — and only the
+//     node's payout is withheld (db.PayableFee);
 //   - PENDING audits → those requests are parked (skip_until) and re-gated
-//     on a later cycle, the rest of the batch settles;
-//   - otherwise (PASS / UNVERIFIED / no verdict) → settle normally.
+//     on a later cycle, the rest of the batch settles. In strict mode a
+//     request the spml has no record of (UNKNOWN) is parked the same way,
+//     and voided once it is older than spml.pendingMaxAgeSeconds;
+//   - otherwise (PASS / UNVERIFIED / UNVERIFIED_LOST / no verdict) → settle
+//     normally.
 //
 // Verdicts fetched from the verifier are authenticated with
 // spml.verifierAddress when configured, exactly like the response-header
@@ -56,6 +65,7 @@ func (c *Ctrl) gateSettlementWithSpml(ctx context.Context, reqs []model.Request)
 	if !c.spmlVerdictFilter || len(reqs) == 0 {
 		return reqs
 	}
+	var expiredHashes []string
 
 	if c.spmlVerifierURL != "" {
 		results, err := c.fetchSpmlVerdicts(ctx, requestHashes(reqs))
@@ -64,16 +74,47 @@ func (c *Ctrl) gateSettlementWithSpml(ctx context.Context, reqs []model.Request)
 				c.spmlVerifierURL, err)
 		} else {
 			reqs = backfillNodes(reqs, results, c.db.UpdateRequestNode, c.logger.Warnf)
-			changed := resolveSpmlVerdicts(reqs, results, c.spmlVerifierAddress, c.spmlStrictVerdict)
+			var cutoff time.Time // zero: the age-out is off
+			if c.spmlPendingMaxAge > 0 {
+				cutoff = time.Now().Add(-c.spmlPendingMaxAge)
+			}
+			var changed map[string]string
+			changed, expiredHashes = resolveSpmlVerdicts(reqs, results, c.spmlVerifierAddress, c.spmlStrictVerdict, cutoff)
 			for hash, verdict := range changed {
 				if err := c.db.UpdateRequestVerdict(hash, verdict); err != nil {
 					c.logger.Warnf("Spml: failed to record verdict %q for request %s: %v", verdict, hash, err)
 				}
 			}
+			isExpired := make(map[string]bool, len(expiredHashes))
+			for _, hash := range expiredHashes {
+				isExpired[hash] = true
+			}
+			if c.spmlStrictVerdict {
+				// An aged-out request leaves the round here: it is neither
+				// settled nor parked again, only deleted below. The others the
+				// spml has no record of are parked like a running audit, but
+				// are not one: say so, since only the age-out ends it.
+				kept := make([]model.Request, 0, len(reqs))
+				var unknown []string
+				for _, req := range reqs {
+					if isExpired[req.RequestHash] {
+						continue
+					}
+					kept = append(kept, req)
+					if req.Verdict == constant.SpmlVerdictPending && results[req.RequestHash].Verdict == constant.SpmlVerdictUnknown {
+						unknown = append(unknown, req.RequestHash)
+					}
+				}
+				reqs = kept
+				if len(unknown) > 0 {
+					c.logger.Warnf("Spml: %d PENDING request(s) %v have no audit record at the spml (it answers UNKNOWN); strict mode keeps them parked, and voids each once it is older than spml.pendingMaxAgeSeconds (%v; 0 = never)",
+						len(unknown), unknown, c.spmlPendingMaxAge)
+				}
+			}
 		}
 	}
 
-	settleable, rejected, pendingHashes, invalidSigHashes := partitionSpmlRequests(reqs)
+	settleable, rejected, pendingHashes, invalidSigHashes, voidHashes := partitionSpmlRequests(reqs)
 	rejectHashes := requestHashes(rejected)
 
 	// Void exactly the implicated requests, not the batch they arrived in.
@@ -85,11 +126,14 @@ func (c *Ctrl) gateSettlementWithSpml(ctx context.Context, reqs []model.Request)
 	// to itself: cheat once per cycle. spml-design.md §4 step 9 always
 	// specified "non-cheat requests only".
 	void := append([]string{}, invalidSigHashes...)
+	void = append(void, voidHashes...)
+	void = append(void, expiredHashes...)
 
 	// A REJECT is a threshold judgement and the thresholds are uncalibrated,
-	// so by default it is recorded and surfaced but does not withhold money
-	// (config spml.rejectGatesSettlement). INVALID_SIG is a signature
-	// failure — no calibration involved — and always withholds.
+	// so by default it is recorded and surfaced but does not withhold the
+	// user's payment (config spml.rejectGatesSettlement). INVALID_SIG is a
+	// signature failure and VOID a request that did not happen — no
+	// calibration involved — so both always withhold.
 	if len(rejectHashes) > 0 {
 		if c.spmlRejectGates {
 			void = append(void, rejectHashes...)
@@ -106,6 +150,14 @@ func (c *Ctrl) gateSettlementWithSpml(ctx context.Context, reqs []model.Request)
 	if len(invalidSigHashes) > 0 {
 		c.logger.Warnf("Spml: %d request(s) with missing/bad verdict signature %v; voiding those",
 			len(invalidSigHashes), invalidSigHashes)
+	}
+	if len(voidHashes) > 0 {
+		c.logger.Warnf("Spml: %d request(s) the spml answered VOID for %v (commitment failed binding, or the stream failed after its PENDING header); voiding those — deleted unsettled, user not charged, node not paid",
+			len(voidHashes), voidHashes)
+	}
+	if len(expiredHashes) > 0 {
+		c.logger.Warnf("Spml: %d request(s) %v older than spml.pendingMaxAgeSeconds (%v) and still without an audit record at the spml (UNKNOWN); voiding those — deleted unsettled, user not charged, node not paid",
+			len(expiredHashes), expiredHashes, c.spmlPendingMaxAge)
 	}
 
 	if len(void) > 0 {
@@ -193,12 +245,12 @@ func (c *Ctrl) fetchSpmlVerdicts(ctx context.Context, hashes []string) (map[stri
 // isFinalSpmlVerdict reports whether a verdict is a decision rather than a
 // placeholder. PENDING (audit still running) and UNKNOWN (verifier has no
 // record) are placeholders; INVALID_SIG is final, recorded locally when strict
-// mode rejects a response's verdict.
+// mode rejects a response's verdict; VOID is final, signed by the verifier.
 func isFinalSpmlVerdict(v string) bool {
 	switch v {
 	case constant.SpmlVerdictPass, constant.SpmlVerdictReject,
-		constant.SpmlVerdictUnverified, constant.SpmlVerdictInvalidSig,
-		constant.SpmlVerdictUnverifiedLost:
+		constant.SpmlVerdictUnverified, constant.SpmlVerdictVoid,
+		constant.SpmlVerdictInvalidSig, constant.SpmlVerdictUnverifiedLost:
 		return true
 	}
 	return false
@@ -206,21 +258,32 @@ func isFinalSpmlVerdict(v string) bool {
 
 // resolveSpmlVerdicts merges the verifier's settlement-check results into the
 // requests' verdicts (in place) and returns the {hash: verdict} changes to
-// persist. Pure over its inputs so the merge rules are unit-testable:
+// persist, plus the hashes of the requests that aged out. Pure over its inputs
+// (the clock comes in as pendingCutoff) so the merge rules are unit-testable:
 //
-//   - final verdicts (PASS/REJECT/UNVERIFIED): adopted — but when pubkey is
-//     set, only with a valid signature; an unauthenticated final verdict is
-//     ignored (fail-open) or, in strict mode, recorded as INVALID_SIG;
+//   - final verdicts (PASS/REJECT/UNVERIFIED/VOID): adopted — but when signer
+//     is set, only with a valid signature; an unauthenticated final verdict
+//     is ignored (fail-open) or, in strict mode, recorded as INVALID_SIG;
 //   - PENDING: adopted as-is (non-final, only defers settlement — it never
 //     needs authentication because it can't decide who gets paid);
-//   - UNKNOWN (verifier has no record, e.g. restart): a request stuck in
-//     PENDING is downgraded to UNVERIFIED_LOST (the audit evidence is gone;
-//     settles like an unsampled request but is not paid out, since the spml
-//     cannot validate the hash) — except in strict mode, where it stays
-//     PENDING and keeps being parked rather than settling unaudited;
+//   - UNKNOWN (verifier has no record, e.g. restart): outside strict mode a
+//     request stuck in PENDING is downgraded to UNVERIFIED_LOST (the audit
+//     evidence is gone; settles like an unsampled request but is not paid
+//     out, since the spml cannot validate the hash). In strict mode nothing
+//     settles unaudited: a PENDING request stays PENDING and keeps being
+//     parked, and so does one with no recorded verdict at all (the write of
+//     its response-header verdict failed) — it becomes PENDING here. Parking
+//     is bounded: a request created before pendingCutoff is returned in
+//     expired instead, for the caller to void, since a record the spml has
+//     lost never comes back and the fee would otherwise count against the
+//     user's balance for good. A zero pendingCutoff, or a row without a
+//     creation time, never expires;
 //   - absent from results: left untouched.
-func resolveSpmlVerdicts(reqs []model.Request, results map[string]spmlVerdictResult, signer *common.Address, strict bool) map[string]string {
-	changed := make(map[string]string)
+//
+// Only an UNKNOWN answer ages a request out. One the spml answers PENDING for
+// has an audit running and stays parked however old it is.
+func resolveSpmlVerdicts(reqs []model.Request, results map[string]spmlVerdictResult, signer *common.Address, strict bool, pendingCutoff time.Time) (changed map[string]string, expired []string) {
+	changed = make(map[string]string)
 	for i := range reqs {
 		req := &reqs[i]
 		r, ok := results[req.RequestHash]
@@ -243,13 +306,21 @@ func resolveSpmlVerdicts(reqs []model.Request, results map[string]spmlVerdictRes
 		case constant.SpmlVerdictPending:
 			verdict = constant.SpmlVerdictPending
 		case constant.SpmlVerdictUnknown:
-			if req.Verdict != constant.SpmlVerdictPending || strict {
+			if req.Verdict != constant.SpmlVerdictPending && !(strict && req.Verdict == "") {
 				continue
 			}
-			// Settles, but is not payable: the spml cannot validate a hash
-			// it has no record of (db.PayableFee).
-			verdict = constant.SpmlVerdictUnverifiedLost
-		case constant.SpmlVerdictPass, constant.SpmlVerdictReject, constant.SpmlVerdictUnverified:
+			if !strict {
+				// Settles, but is not payable: the spml cannot validate a hash
+				// it has no record of (db.PayableFee).
+				verdict = constant.SpmlVerdictUnverifiedLost
+				break
+			}
+			if !pendingCutoff.IsZero() && req.CreatedAt != nil && req.CreatedAt.Before(pendingCutoff) {
+				expired = append(expired, req.RequestHash)
+				continue
+			}
+			verdict = constant.SpmlVerdictPending
+		case constant.SpmlVerdictPass, constant.SpmlVerdictReject, constant.SpmlVerdictUnverified, constant.SpmlVerdictVoid:
 			if signer != nil && !verifySpmlVerdictSig(*signer, r.Verdict, req.RequestHash, r.Sig) {
 				if !strict {
 					continue
@@ -268,7 +339,7 @@ func resolveSpmlVerdicts(reqs []model.Request, results map[string]spmlVerdictRes
 			changed[req.RequestHash] = verdict
 		}
 	}
-	return changed
+	return changed, expired
 }
 
 func requestHashes(reqs []model.Request) []string {
@@ -280,23 +351,27 @@ func requestHashes(reqs []model.Request) []string {
 }
 
 // partitionSpmlRequests splits reqs by their effective verdict, preserving
-// order: settleable (PASS, UNVERIFIED, or no verdict), pending (audit still
-// running), rejected (the LDD threshold verdict), and invalid-sig (strict-mode
-// signature failures). The last two are kept apart because only one of them is
-// a calibration judgement — see gateSettlementWithSpml. Pure (no DB); the
+// order: settleable (PASS, UNVERIFIED, UNVERIFIED_LOST, or no verdict), pending
+// (audit still running), rejected (the LDD threshold verdict), invalid-sig
+// (strict-mode signature failures), and void (the spml's VOID). Rejected is
+// kept apart from the last two because only it is a calibration judgement —
+// see gateSettlementWithSpml; those two are always withheld, and are kept
+// apart from each other only so each gets its own log line. Pure (no DB); the
 // side effects live in gateSettlementWithSpml.
-func partitionSpmlRequests(reqs []model.Request) (settleable, rejected []model.Request, pendingHashes, invalidSigHashes []string) {
+func partitionSpmlRequests(reqs []model.Request) (settleable, rejected []model.Request, pendingHashes, invalidSigHashes, voidHashes []string) {
 	for _, req := range reqs {
 		switch req.Verdict {
 		case constant.SpmlVerdictReject:
 			rejected = append(rejected, req)
 		case constant.SpmlVerdictInvalidSig:
 			invalidSigHashes = append(invalidSigHashes, req.RequestHash)
+		case constant.SpmlVerdictVoid:
+			voidHashes = append(voidHashes, req.RequestHash)
 		case constant.SpmlVerdictPending:
 			pendingHashes = append(pendingHashes, req.RequestHash)
 		default:
 			settleable = append(settleable, req)
 		}
 	}
-	return settleable, rejected, pendingHashes, invalidSigHashes
+	return settleable, rejected, pendingHashes, invalidSigHashes, voidHashes
 }

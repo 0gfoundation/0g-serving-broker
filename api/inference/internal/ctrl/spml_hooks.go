@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/ethereum/go-ethereum/accounts"
 	"github.com/ethereum/go-ethereum/common"
@@ -68,7 +69,8 @@ func (h *spmlHooks) settlementBlocked() (bool, string) {
 }
 
 // filterSettlement fetches the batch's final audit verdicts (resolving PENDING async
-// audits): any REJECT voids the batch, pending audits are parked for a later round.
+// audits): VOID and INVALID_SIG requests are deleted unsettled, a REJECT only when
+// spml.rejectGatesSettlement is on, and pending audits are parked for a later round.
 func (h *spmlHooks) filterSettlement(ctx context.Context, reqs []model.Request) []model.Request {
 	return h.c.gateSettlementWithSpml(ctx, reqs)
 }
@@ -193,6 +195,7 @@ func (s *spmlSetup) apply(p *Ctrl, cfg *config.Config, logger log.Logger) {
 	p.spmlVerifierAddress = s.verifierAddr
 	p.spmlStrictVerdict = cfg.Spml.StrictVerdict
 	p.spmlRejectGates = cfg.Spml.RejectGatesSettlement
+	p.spmlPendingMaxAge = time.Duration(cfg.Spml.PendingMaxAgeSeconds) * time.Second
 	p.spmlVerifierURL = strings.TrimSuffix(cfg.Spml.VerifierURL, "/")
 	p.spmlCheckWaitMs = cfg.Spml.SettlementCheckWaitMs
 	p.spmlPayoutEnabled = cfg.Spml.Payout.Enabled
@@ -211,10 +214,13 @@ func (s *spmlSetup) apply(p *Ctrl, cfg *config.Config, logger log.Logger) {
 
 // recordSpmlVerdict persists the Spml/LDD audit verdict from the verifier's
 // ZG-Verdict response header onto the request row. With a non-blocking
-// verifier this is PENDING (audit queued) or UNVERIFIED (sampled out); the
-// final PASS/REJECT is fetched by the settlement gate from the verifier's
-// /v1/settlement/check (see gateSettlementWithSpml), which is what decides
-// whether the batch settles. No-op when the integration is disabled, for
+// verifier this is PENDING (audit queued) or UNVERIFIED (sampled out), both
+// signed; the final PASS/REJECT/VOID is fetched by the settlement gate from
+// the verifier's /v1/settlement/check (see gateSettlementWithSpml), which is
+// what decides whether each request settles. Whatever verdict the header
+// carries is recorded as it is, so a signed final one — VOID included, though
+// the verifier only reaches it after the headers have gone — is acted on at
+// the gate just the same. No-op when the integration is disabled, for
 // whitelisted (unbilled) traffic, or when the upstream set no verdict header
 // (fail-open).
 //
@@ -224,8 +230,9 @@ func (s *spmlSetup) apply(p *Ctrl, cfg *config.Config, logger log.Logger) {
 // unauthenticated plaintext header must not decide who gets paid. The hash
 // (sent upstream as ZG-Request-Hash) makes each signature single-use, so a
 // PASS captured from one response can't be replayed onto another. In strict
-// mode a missing/unverifiable verdict is recorded as INVALID_SIG (excluded
-// from settlement like REJECT); otherwise it is ignored (fail-open).
+// mode a missing/unverifiable verdict is recorded as INVALID_SIG (always
+// excluded from settlement: the row is deleted unsettled); otherwise it is
+// ignored (fail-open).
 func (c *Ctrl) recordSpmlVerdict(resp *http.Response, reqModel model.Request) {
 	if !c.spmlVerdictFilter || reqModel.IsWhitelisted {
 		return

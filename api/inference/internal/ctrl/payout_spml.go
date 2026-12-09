@@ -613,6 +613,14 @@ func (c *Ctrl) markPayout(node string, prev, next model.SpmlPayout, cutDrop *big
 //
 // With nothing left pending the cumulative is fully acknowledged, so the
 // node is marked invoiced and asks for nothing until new work accrues.
+//
+// An un-accrual is a write-off nothing can reverse, and the note is the only
+// record of it (the caller logs it), so it names what was written off: the
+// amount taken off the node's cumulative and the hashes it was earned on —
+// the first unaccruedHashesLogged of them, with a count of the rest, so one
+// refusal over a large backlog cannot produce an unbounded log line.
+const unaccruedHashesLogged = 20
+
 func reconcileRefusal(st model.SpmlPayout, failures []string) (next model.SpmlPayout, cutDrop *big.Int, note string) {
 	cutDrop = big.NewInt(0)
 	landed := failedHashes(failures, "already covered")
@@ -637,6 +645,8 @@ func reconcileRefusal(st model.SpmlPayout, failures []string) (next model.SpmlPa
 	}
 	mismatch := failedHashes(failures, "amount mismatch")
 	var unaccrued, unknownFee, unknownRate int
+	unaccruedFee := big.NewInt(0)
+	var unaccruedHashes []string
 	for _, h := range lost {
 		drop[h] = true
 	}
@@ -668,6 +678,10 @@ func reconcileRefusal(st model.SpmlPayout, failures []string) (next model.SpmlPa
 			cutDrop.Add(cutDrop, c) // entries stored before the cut was kept have none to return
 		}
 		unaccrued++
+		unaccruedFee.Add(unaccruedFee, fee)
+		if len(unaccruedHashes) < unaccruedHashesLogged {
+			unaccruedHashes = append(unaccruedHashes, e.Hash)
+		}
 	}
 	st.Cumulative = cum.String()
 	st.PendingCovered = db.EncodeCovered(remaining)
@@ -676,6 +690,12 @@ func reconcileRefusal(st model.SpmlPayout, failures []string) (next model.SpmlPa
 	}
 	note = fmt.Sprintf("%d hash(es) already covered by an earlier voucher (lost response), %d un-accrued as lost by the spml, %d left pending",
 		len(landed), unaccrued, len(remaining))
+	if unaccrued > 0 {
+		note += fmt.Sprintf("; un-accrued %s from the node's cumulative for %v", unaccruedFee, unaccruedHashes)
+		if more := unaccrued - len(unaccruedHashes); more > 0 {
+			note += fmt.Sprintf(" and %d more", more)
+		}
+	}
 	if unknownFee > 0 {
 		note += fmt.Sprintf(" (%d lost hash(es) stored without a fee cannot be un-accrued — operator action needed)", unknownFee)
 	}

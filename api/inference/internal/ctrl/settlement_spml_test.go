@@ -5,6 +5,7 @@ import (
 	"crypto/ecdsa"
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/accounts"
 	"github.com/ethereum/go-ethereum/common"
@@ -19,9 +20,9 @@ import (
 // gate relies on: REJECT (the LDD threshold verdict) and INVALID_SIG
 // (strict-mode signature failure) are kept in SEPARATE buckets, because only
 // the first is a calibration judgement and only it is subject to
-// spml.rejectGatesSettlement; PENDING marks an audit still in flight; PASS,
-// UNVERIFIED, and unrecorded (empty) verdicts are settleable, in their
-// original order.
+// spml.rejectGatesSettlement; VOID has a bucket of its own and is never
+// settleable; PENDING marks an audit still in flight; PASS, UNVERIFIED, and
+// unrecorded (empty) verdicts are settleable, in their original order.
 func TestPartitionSpmlRequests(t *testing.T) {
 	reqs := []model.Request{
 		{RequestHash: "a", Verdict: constant.SpmlVerdictPass},
@@ -31,9 +32,10 @@ func TestPartitionSpmlRequests(t *testing.T) {
 		{RequestHash: "e", Verdict: constant.SpmlVerdictPending},
 		{RequestHash: "f", Verdict: constant.SpmlVerdictInvalidSig},     // strict-mode sig failure -> cheat
 		{RequestHash: "g", Verdict: constant.SpmlVerdictUnverifiedLost}, // audit lost -> settles, just not paid out
+		{RequestHash: "h", Verdict: constant.SpmlVerdictVoid},           // did not happen -> never settles
 	}
 
-	settleable, rejected, pending, invalidSig := partitionSpmlRequests(reqs)
+	settleable, rejected, pending, invalidSig, void := partitionSpmlRequests(reqs)
 
 	wantSettleable := []string{"a", "c", "d", "g"}
 	if len(settleable) != len(wantSettleable) {
@@ -55,6 +57,10 @@ func TestPartitionSpmlRequests(t *testing.T) {
 
 	if len(invalidSig) != 1 || invalidSig[0] != "f" {
 		t.Errorf("invalidSig = %v, want [f]", invalidSig)
+	}
+
+	if len(void) != 1 || void[0] != "h" {
+		t.Errorf("void = %v, want [h]", void)
 	}
 }
 
@@ -217,6 +223,60 @@ func TestResolveSpmlVerdicts(t *testing.T) {
 			wantChanged: false,
 		},
 		{
+			name:        "signed VOID adopted",
+			req:         model.Request{RequestHash: "h13", Verdict: constant.SpmlVerdictPending},
+			result:      &spmlVerdictResult{Verdict: "VOID", Sig: signSpmlVerdict(priv, "VOID", "h13")},
+			signer:      &addr,
+			strict:      true,
+			wantVerdict: constant.SpmlVerdictVoid,
+			wantChanged: true,
+		},
+		{
+			name:        "unsigned VOID ignored (fail-open)",
+			req:         model.Request{RequestHash: "h14", Verdict: constant.SpmlVerdictPending},
+			result:      &spmlVerdictResult{Verdict: "VOID"},
+			signer:      &addr,
+			wantVerdict: constant.SpmlVerdictPending,
+			wantChanged: false,
+		},
+		{
+			name:        "VOID signed for another request in strict mode -> INVALID_SIG",
+			req:         model.Request{RequestHash: "h15", Verdict: constant.SpmlVerdictPending},
+			result:      &spmlVerdictResult{Verdict: "VOID", Sig: signSpmlVerdict(priv, "VOID", "other")},
+			signer:      &addr,
+			strict:      true,
+			wantVerdict: constant.SpmlVerdictInvalidSig,
+			wantChanged: true,
+		},
+		{
+			name:        "a PASS signature does not authenticate a VOID",
+			req:         model.Request{RequestHash: "h16", Verdict: constant.SpmlVerdictPending},
+			result:      &spmlVerdictResult{Verdict: "VOID", Sig: signSpmlVerdict(priv, "PASS", "h16")},
+			signer:      &addr,
+			strict:      true,
+			wantVerdict: constant.SpmlVerdictInvalidSig,
+			wantChanged: true,
+		},
+		{
+			// The write of the response-header verdict failed, so the row has
+			// none. Strict mode must not let it settle unaudited.
+			name:        "UNKNOWN in strict mode parks a row with no recorded verdict",
+			req:         model.Request{RequestHash: "h17", Verdict: ""},
+			result:      &spmlVerdictResult{Verdict: "UNKNOWN"},
+			signer:      &addr,
+			strict:      true,
+			wantVerdict: constant.SpmlVerdictPending,
+			wantChanged: true,
+		},
+		{
+			name:        "UNKNOWN outside strict mode leaves a row with no recorded verdict settleable",
+			req:         model.Request{RequestHash: "h18", Verdict: ""},
+			result:      &spmlVerdictResult{Verdict: "UNKNOWN"},
+			signer:      &addr,
+			wantVerdict: "",
+			wantChanged: false,
+		},
+		{
 			name:        "unrecognized verdict value never enters the DB",
 			req:         model.Request{RequestHash: "h12", Verdict: ""},
 			result:      &spmlVerdictResult{Verdict: "BOGUS", Sig: signSpmlVerdict(priv, "BOGUS", "h12")},
@@ -234,7 +294,10 @@ func TestResolveSpmlVerdicts(t *testing.T) {
 				results[tt.req.RequestHash] = *tt.result
 			}
 
-			changed := resolveSpmlVerdicts(reqs, results, tt.signer, tt.strict)
+			changed, expired := resolveSpmlVerdicts(reqs, results, tt.signer, tt.strict, time.Time{})
+			if len(expired) != 0 {
+				t.Errorf("expired = %v with the age-out off", expired)
+			}
 
 			if reqs[0].Verdict != tt.wantVerdict {
 				t.Errorf("verdict = %q, want %q", reqs[0].Verdict, tt.wantVerdict)
@@ -304,6 +367,7 @@ func TestResolveSpmlVerdictsKeepsFinalVerdicts(t *testing.T) {
 		constant.SpmlVerdictPass,
 		constant.SpmlVerdictUnverified,
 		constant.SpmlVerdictInvalidSig,
+		constant.SpmlVerdictVoid,
 	}
 	nonFinal := []string{
 		constant.SpmlVerdictPending,
@@ -316,7 +380,7 @@ func TestResolveSpmlVerdictsKeepsFinalVerdicts(t *testing.T) {
 				reqs := []model.Request{{RequestHash: "h", Verdict: was}}
 				results := map[string]spmlVerdictResult{"h": {Verdict: now}}
 
-				changed := resolveSpmlVerdicts(reqs, results, nil, false)
+				changed, _ := resolveSpmlVerdicts(reqs, results, nil, false, time.Time{})
 
 				if len(changed) != 0 {
 					t.Errorf("%s was overwritten by %s: %v", was, now, changed)
@@ -337,7 +401,7 @@ func TestResolveSpmlVerdictsStillResolvesPending(t *testing.T) {
 		"h": {Verdict: constant.SpmlVerdictReject},
 	}
 
-	changed := resolveSpmlVerdicts(reqs, results, nil, false)
+	changed, _ := resolveSpmlVerdicts(reqs, results, nil, false, time.Time{})
 
 	if reqs[0].Verdict != constant.SpmlVerdictReject {
 		t.Errorf("verdict = %q, want REJECT", reqs[0].Verdict)
@@ -393,7 +457,7 @@ func TestPartitionKeepsHonestRequestsAwayFromACheat(t *testing.T) {
 		{RequestHash: "honest-2", Verdict: constant.SpmlVerdictUnverified, Node: "node_2"},
 	}
 
-	settleable, rejected, _, _ := partitionSpmlRequests(reqs)
+	settleable, rejected, _, _, _ := partitionSpmlRequests(reqs)
 
 	if len(settleable) != 2 {
 		t.Fatalf("settleable = %v, want the two honest requests",
@@ -423,5 +487,64 @@ func TestSignSpmlBodyFailsClosedWithoutTEEKey(t *testing.T) {
 	}
 	if got := req.Header.Get("ZG-Body-Sig"); got != "" {
 		t.Errorf("ZG-Body-Sig = %q, want empty on failure", got)
+	}
+}
+
+// Strict mode parks a request the spml has no audit record of (UNKNOWN) rather
+// than settle it unaudited, and used to park it forever: the record never comes
+// back, and the fee kept counting against the user's unsettled total. Parking
+// is now bounded by the row's own age.
+func TestResolveSpmlVerdictsAgesOutUnknownInStrictMode(t *testing.T) {
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	cutoff := now.Add(-24 * time.Hour)
+	young := now.Add(-23 * time.Hour)
+	old := now.Add(-25 * time.Hour)
+	unknown := spmlVerdictResult{Verdict: constant.SpmlVerdictUnknown}
+	pending := spmlVerdictResult{Verdict: constant.SpmlVerdictPending}
+
+	tests := []struct {
+		name        string
+		recorded    string
+		createdAt   *time.Time
+		answer      spmlVerdictResult
+		strict      bool
+		cutoff      time.Time
+		wantVerdict string
+		wantExpired bool
+	}{
+		{"younger than the age stays parked", constant.SpmlVerdictPending, &young, unknown, true, cutoff, constant.SpmlVerdictPending, false},
+		{"older is voided", constant.SpmlVerdictPending, &old, unknown, true, cutoff, constant.SpmlVerdictPending, true},
+		{"age-out disabled: older stays parked", constant.SpmlVerdictPending, &old, unknown, true, time.Time{}, constant.SpmlVerdictPending, false},
+		{"no creation time: stays parked", constant.SpmlVerdictPending, nil, unknown, true, cutoff, constant.SpmlVerdictPending, false},
+		{"audit still running (PENDING answer) never ages out", constant.SpmlVerdictPending, &old, pending, true, cutoff, constant.SpmlVerdictPending, false},
+		{"no recorded verdict, younger: parked as PENDING", "", &young, unknown, true, cutoff, constant.SpmlVerdictPending, false},
+		{"no recorded verdict, older: voided", "", &old, unknown, true, cutoff, "", true},
+		{"no recorded verdict, PENDING answer, older: parked", "", &old, pending, true, cutoff, constant.SpmlVerdictPending, false},
+		{"a recorded final verdict is not aged out", constant.SpmlVerdictPass, &old, unknown, true, cutoff, constant.SpmlVerdictPass, false},
+		{"non-strict unchanged: old PENDING settles as UNVERIFIED_LOST", constant.SpmlVerdictPending, &old, unknown, false, cutoff, constant.SpmlVerdictUnverifiedLost, false},
+		{"non-strict unchanged: young PENDING settles as UNVERIFIED_LOST", constant.SpmlVerdictPending, &young, unknown, false, cutoff, constant.SpmlVerdictUnverifiedLost, false},
+		{"non-strict unchanged: no recorded verdict stays settleable", "", &old, unknown, false, cutoff, "", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := model.Request{RequestHash: "h", Verdict: tt.recorded}
+			req.CreatedAt = tt.createdAt
+			reqs := []model.Request{req}
+
+			changed, expired := resolveSpmlVerdicts(reqs, map[string]spmlVerdictResult{"h": tt.answer}, nil, tt.strict, tt.cutoff)
+
+			if got := len(expired) == 1 && expired[0] == "h"; got != tt.wantExpired {
+				t.Errorf("expired = %v, want expired=%v", expired, tt.wantExpired)
+			}
+			if reqs[0].Verdict != tt.wantVerdict {
+				t.Errorf("verdict = %q, want %q", reqs[0].Verdict, tt.wantVerdict)
+			}
+			if tt.wantExpired && len(changed) != 0 {
+				t.Errorf("changed = %v for a request that is about to be deleted", changed)
+			}
+			if _, ok := changed["h"]; ok != (tt.wantVerdict != tt.recorded) {
+				t.Errorf("changed = %v, recorded %q -> %q", changed, tt.recorded, tt.wantVerdict)
+			}
+		})
 	}
 }

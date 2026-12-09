@@ -91,7 +91,10 @@ func DecodeCovered(s string) ([]CoveredEntry, error) {
 //     are calibrated) but NOT payable — the spml's ledger refuses a REJECT
 //     hash, and refuses the whole invoice with it (seen live 2026-09-10);
 //   - verdict UNVERIFIED_LOST: the spml has no record of the request, so its
-//     ledger would refuse the hash the same way.
+//     ledger would refuse the hash the same way;
+//   - verdict VOID: the settlement gate deletes these rows unsettled, so
+//     none should arrive here. Refused anyway: a request the spml says did
+//     not happen must not be paid for if some path ever does settle one.
 //
 // In every case the money reaches the pool and stays there — the design's
 // loss ceiling. Pure, so the rule is testable without a database.
@@ -108,6 +111,8 @@ func PayableFee(req *model.Request) (*big.Int, string) {
 		return nil, fmt.Sprintf("REJECT'd by the spml on node %s; fee %s stays in the pool", req.Node, req.Fee)
 	case constant.SpmlVerdictUnverifiedLost:
 		return nil, fmt.Sprintf("audit record lost by the spml for node %s; fee %s stays in the pool", req.Node, req.Fee)
+	case constant.SpmlVerdictVoid:
+		return nil, fmt.Sprintf("VOID'd by the spml on node %s; fee %s stays in the pool", req.Node, req.Fee)
 	}
 	return fee, ""
 }
