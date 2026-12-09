@@ -127,8 +127,11 @@ sequenceDiagram
 ```
 
 `recordSpmlVerdict` is a no-op when the integration is disabled and for
-whitelisted (unbilled) traffic. A response with no `ZG-Verdict` header records
-nothing outside strict mode (**fail-open**) and `INVALID_SIG` in strict mode.
+whitelisted (unbilled) traffic. It runs for a 200 response only. A 200 with no
+`ZG-Verdict` header records nothing outside strict mode (**fail-open**) and
+`INVALID_SIG` in strict mode. A non-200 from the verifier goes to the error
+path (`handleServiceError`) before any verdict is recorded, in strict mode
+too, and the request is not billed.
 
 **Non-blocking verdicts.** The verifier answers immediately: a sampled request
 carries `ZG-Verdict: PENDING` (its LDD recompute is queued in a background
@@ -136,10 +139,18 @@ worker), an unsampled one `UNVERIFIED`. Both are signed. The final
 `PASS`/`REJECT`/`VOID` is fetched by the settlement gate from the verifier's
 `POST /v1/settlement/check` (§5), so clients never wait on the FP32 recompute.
 `VOID` is the verifier's final verdict for a request that failed for a reason
-that is not a threshold judgement — a streamed request whose commitment failed
-binding (wrong prompt, output not matching what was streamed, empty output), or
-a stream whose GPU call failed after the signed `PENDING` header had gone out.
-It means the request did not happen as far as money is concerned. The verifier's legacy blocking mode
+that is not a threshold judgement. Only a streamed request gets it, and (from
+spml `6cc3571`) only for a failure after its first forwarded token, when the
+response head with the signed `PENDING`/`UNVERIFIED` header is out: the
+commitment failed binding (wrong prompt, output not matching what was
+streamed, stopped early without an end-of-sequence token), the GPU call
+failed or timed out, the verifier itself failed to finish the request, or a
+verifier restart cut the stream (the restarted verifier resolves it to
+`VOID`). A failure before the first token is answered like a failed
+non-streamed request: a plain 502/503/504 with no verdict header, and nothing
+recorded. While a stream is in flight the settlement check answers `PENDING`
+for it. `VOID` means the request did not happen as far as money is concerned.
+The verifier's legacy blocking mode
 (`--sync-verify`) still puts the final verdict in the response header, and
 `force_verify` traffic (dashboard samples, dataset-test overrides) always
 verifies inline.
@@ -189,10 +200,12 @@ verifier's `/health` as `verdict_address`).
 
 ## 4. When is a request verified? (randomized sampling)
 
-Verification is decided **per request, inline and synchronously, inside the
-verifier** — not by the broker, and (in the current implementation) not deferred
-to settlement. The broker never samples; it only reads whatever `ZG-Verdict`
-comes back.
+Whether a request is verified is decided **per request, inside the verifier,
+when the request arrives** — not by the broker. By default the recompute
+itself runs after the response, in a background worker: the header says
+`PENDING` and the broker reads the final verdict at settlement (§5). With
+`--sync-verify` the recompute runs inline, before the response. The broker
+never samples; it only reads the `ZG-Verdict` header and the settlement check.
 
 For every request the verifier always **generates** (it needs the text and the
 commitment). It then samples whether to pay for the expensive part — the **FP32
@@ -433,8 +446,12 @@ Two things follow for operating these spml versions:
 failed binding or whose node call failed; a broker older than `7d2983d9` does not know the
 word and leaves the request parked `PENDING` (a stream that failed binding used to read
 `REJECT` and settle as advisory, so for that case the old broker with the new spml is a
-step back). Upgrade the broker to `7d2983d9` or later before the spml. The first
-settlement round of that broker also voids every strict `PENDING` request the spml has
+step back). Upgrade the broker to `7d2983d9` or later before the spml. `6cc3571` narrows
+and extends this: `ee0d2a9` sends a stream's response head before it calls the node, so a
+node failure at any point of a stream is a `VOID`; from `6cc3571` the head goes out with
+the first token, a failure before it is a plain 502/503/504 with nothing recorded, and a
+stream that a verifier restart cut is resolved to `VOID` at the next start. The first
+settlement round of a `7d2983d9` broker also voids every strict `PENDING` request the spml has
 answered `UNKNOWN` for and that is already older than `spml.pendingMaxAgeSeconds`; set
 the key to 0 first if those should be kept.
 
@@ -617,7 +634,8 @@ and a stand-in settlement check.
    # Verifier (OpenAI front, emits ZG-Verdict)
    python pipeline/verifier_node/serve_verifier.py \
        --model Qwen/Qwen3-0.6B --gpu-url http://GPU_HOST:8100 --port 8200 \
-       --verdict-key verdict.key --no-require-signed-requests
+       --verdict-key verdict.key --no-require-signed-requests \
+       --verdict-store '' --rejects-store ''
    ```
    `--verdict-key` is what signs the verdicts; its address goes in
    `spml.verifierAddress`. Without it every verdict arrives unsigned (ignored,
@@ -626,6 +644,12 @@ and a stand-in settlement check.
    `ZG-Body-Sig` against the provider's on-chain signer (`--payout-rpc`), and
    with no chain configured it answers 401 to every settlement check, so a
    `PENDING` row would never resolve. A deployment keeps the default.
+   `--verdict-store ''` and `--rejects-store ''` keep verdicts in memory only.
+   Their defaults are `/state/verdicts.jsonl` and `/state/rejects.json`; on a
+   machine without a writable `/state` the verifier fails at start on the
+   first and cannot persist a `REJECT`/`VOID` to the second. Name two local
+   files instead to keep verdicts across a restart. The payout ledger
+   (`--payout-store`) and the reputation store are in memory unless named.
 2. Configure the broker with `service.providerType: spml`, the service
    `targetUrl: http://VERIFIER_HOST:8200/v1`, and `spml.verifierUrl` /
    `spml.verifierAddress` (§7). Start the broker.
@@ -710,8 +734,12 @@ curl -s http://VERIFIER_HOST:8200/v1/settlement/check \
   on the spml version. Up to `c49196f` it reads only the newest 20k verdicts
   held in memory (plus every `REJECT`), so a hash that fell off answers
   `UNKNOWN`. From `ee0d2a9` it also reads the durable verdict log (the newest
-  1M) and keeps `VOID` like `REJECT`, so `UNKNOWN` means the record is really
-  gone (lost `/state`, or a verifier that died mid-request). In strict mode
+  1M) and keeps `VOID` like `REJECT`, so `UNKNOWN` means the verifier has no
+  record: `/state` was lost, or the verifier died while a non-streamed request
+  or a stream before its first token was in flight (nothing is written for
+  those until they finish). From `6cc3571` a stream that was past its first
+  token when the verifier died answers `VOID` after the restart, not
+  `UNKNOWN`. In strict mode
   an `UNKNOWN` request stays parked and is voided once older than
   `spml.pendingMaxAgeSeconds` (§5). Otherwise the broker records it
   as `UNVERIFIED_LOST`: the request settles fail-open (non-strict) but its
