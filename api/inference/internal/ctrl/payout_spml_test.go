@@ -264,6 +264,43 @@ func TestReconcileRefusal(t *testing.T) {
 
 // A REJECT'd or audit-lost request settles but must not be invoiced: the
 // spml refuses the hash and the whole invoice with it, wedging the node.
+// The spml's amount check refuses a hash whose entry has no token counts as
+// "<hash>: no token data recorded". That line matched none of the un-accrue
+// prefixes, so the hash stayed pending and was refused again every cycle,
+// with every later hash of the node's chunk behind it. The spml says it only
+// of a final entry; a request still in flight reads "audit still pending",
+// which must go on leaving the row untouched, as must the whole-invoice
+// refusal of a pool seen withdrawn.
+func TestReconcileRefusalNoTokenData(t *testing.T) {
+	pending := db.EncodeCovered([]db.CoveredEntry{
+		{Hash: "h1", Fee: "100", Cut: "10"}, {Hash: "h2", Fee: "200", Cut: "20"}, {Hash: "h3", Fee: "300", Cut: "30"},
+	})
+	st := model.SpmlPayout{Node: "node_0", Cumulative: "600", PendingCovered: pending}
+
+	got, cutDrop, note := reconcileRefusal(st, []string{"h2: no token data recorded"})
+	if got.Cumulative != "400" || cutDrop.String() != "20" {
+		t.Fatalf("cumulative %s cutDrop %s note %q; want 400 / 20", got.Cumulative, cutDrop, note)
+	}
+	left, err := db.DecodeCovered(got.PendingCovered)
+	if err != nil || len(left) != 2 || left[0].Hash != "h1" || left[1].Hash != "h3" {
+		t.Fatalf("pending after = %v (%v); want h1, h3", left, err)
+	}
+	if !strings.Contains(note, "un-accrued 200 from the node's cumulative for [h2]") {
+		t.Fatalf("note %q does not name the write-off", note)
+	}
+
+	for _, transient := range []string{
+		"h2: audit still pending",
+		"the pool's on-chain deposited fell from 140 at block 7 to 0 at block 9, which is how a pool withdrawal shows, and that forgives every voucher not redeemed by then. The ledger still carries them, so nothing is signed or re-signed until the operator has checked the chain, rebased the ledger and cleared the latch (POST /payout/pool-withdrawn/clear)",
+		"the pool's on-chain deposited read 0 at block 8, below the highest seen; nothing is signed until the next reading confirms or drops that (retry next cycle)",
+	} {
+		got, cutDrop, note := reconcileRefusal(st, []string{transient})
+		if note != "" || got.Cumulative != "600" || got.PendingCovered != pending || cutDrop.Sign() != 0 {
+			t.Fatalf("%q changed the row: cumulative %s note %q", transient, got.Cumulative, note)
+		}
+	}
+}
+
 func TestPayableFeeSkipsRejectLostAndUnattributed(t *testing.T) {
 	cases := []struct {
 		name    string

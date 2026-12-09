@@ -19,8 +19,11 @@ it.
 > vouchers, the voucher relay, attested TLS with public-key pinning, the
 > attestation gate, and signed invoice / settlement-check requests. That work
 > *does* change the contract (`api/libs/0g-serving-contract` tracks the
-> `spml-spml-payout` branch) and *does* change the GPU node. None of it is
-> described below.
+> `spml-spml-payout` branch) and *does* change the GPU node. Two parts of it
+> are described below: what a verdict means for the node's payout (§5, §7,
+> §10) and what to watch when upgrading with pending payout rows (§6). The
+> rest is not, and "unchanged" / "untouched" in §2 and §8 speak of the verdict
+> gate only.
 >
 > - **Specification**: the Spml repo's `docs/spml-design.md` — §4 the money
 >   path, §5 the three communication layers, §7 attestation gating.
@@ -72,7 +75,8 @@ flowchart LR
   sampled subset in FP32, decides `PASS`/`REJECT`, and sets `ZG-Verdict`.
 - **Broker** — points its `targetUrl` at the verifier, records the verdict per
   request, and gates each request's settlement on it (§5).
-- **Contract** — unchanged. It verifies the broker's TEE signature over
+- **Contract** — unchanged by the verdict gate (the payout work changes it,
+  see the scope note). It verifies the broker's TEE signature over
   `(RequestsHash, TotalFee, …)`; because voided requests are removed *before*
   signing, the fee and hash naturally cover only the requests that settle.
 
@@ -147,8 +151,8 @@ streamed, stopped early without an end-of-sequence token), the GPU call
 failed or timed out, the verifier itself failed to finish the request, or a
 verifier restart cut the stream (the restarted verifier resolves it to
 `VOID`). A failure before the first token is answered like a failed
-non-streamed request: a plain 502/503/504 with no verdict header, and nothing
-recorded. While a stream is in flight the settlement check answers `PENDING`
+non-streamed request: a plain 502/503/504 (500 when the failure is the
+verifier's own) with no verdict header, and nothing recorded. While a stream is in flight the settlement check answers `PENDING`
 for it. `VOID` means the request did not happen as far as money is concerned.
 The verifier's legacy blocking mode
 (`--sync-verify`) still puts the final verdict in the response header, and
@@ -208,33 +212,45 @@ itself runs after the response, in a background worker: the header says
 never samples; it only reads the `ZG-Verdict` header and the settlement check.
 
 For every request the verifier always **generates** (it needs the text and the
-commitment). It then samples whether to pay for the expensive part — the **FP32
-LDD recompute**:
+commitment). Whether to pay for the expensive part — the **FP32 LDD
+recompute** — is sampled before the node is called, because a streamed
+response sends its verdict header with the first token. The default
+(asynchronous) flow:
 
 ```mermaid
 flowchart TD
-    A[request arrives at verifier] --> B[build prompt]
-    B --> C[GPU /generate: text + top-K commitment]
-    C --> D{_should_verify?}
-    D -- "sampled in (prob = rate)" --> E[decode commitment]
-    E --> F[ldd.verify: FP32 recompute under verify_lock]
+    A[request arrives at verifier] --> B[build prompt, pick node]
+    B --> D{_should_verify?}
+    D -- "sampled in (prob = rate)" --> P[header verdict = PENDING]
+    D -- "sampled out" --> K[header verdict = UNVERIFIED]
+    P --> C[GPU /generate: text + top-K commitment]
+    K --> C
+    C --> E[decode commitment, bind it to this request]
+    E --> L[respond with signed ZG-Verdict header]
+    L -- "PENDING only" --> F[background worker: ldd.verify, FP32 recompute under verify_lock]
     F --> G{tail test}
-    G -- pass --> H[verdict = PASS]
-    G -- fail --> I[verdict = REJECT]
-    D -- "sampled out" --> J[skip recompute - fast path]
-    J --> K[verdict = UNVERIFIED]
-    H --> L[respond with ZG-Verdict header]
-    I --> L
-    K --> L
+    G -- pass --> H[final verdict = PASS]
+    G -- fail --> I[final verdict = REJECT]
+    H --> S[read by the broker at /v1/settlement/check]
+    I --> S
 ```
 
-- **Sampled in** → slow path: FP32 recompute. Because the reference fork uses a
-  process-global verification log, these run serialized behind a lock.
-- **Sampled out** → fast path: the commitment is not even decoded; the response
-  returns as soon as the GPU finishes. **This latency gap is the point of
-  sampling.**
-- The verdict is available in the response header immediately, which is what
-  makes the broker's inline capture (§3) possible.
+- **Every request**, sampled or not: the commitment is decoded and bound to
+  the request (its prompt ids must be the prompt the verifier sent, its output
+  ids must fit `max_tokens` and end-of-sequence), and the bill is counted from
+  the committed ids. (A streamed response's header leaves with the first
+  token, before the commitment exists; a binding failure after that is a
+  `VOID`, §3.)
+- **Sampled in** → the header says `PENDING`; the FP32 recompute is queued and
+  runs after the response, one at a time behind a lock (`_verify_lock`). Its
+  `PASS` or `REJECT` is what the settlement check returns.
+- **Sampled out** → no recompute: the header says `UNVERIFIED`, and that is
+  the final verdict.
+- Neither path waits for the recompute, so the header never carries `PASS` or
+  `REJECT` in this mode. With `--sync-verify`, and for `force_verify`
+  requests, the recompute runs inline and the header carries the final
+  verdict; only there does a sampled request return later than an unsampled
+  one (table below).
 
 ### Sampling strategies
 
@@ -275,7 +291,7 @@ This is the "randomized auditing reduces proving cost" result.
 | When recompute runs | during the request | right after the response, in a background worker |
 | Hot-path latency | sampled requests pay FP32 cost | none — every response returns at GPU speed |
 | Verdict availability | immediately, in `ZG-Verdict` header | header says `PENDING`; final verdict via `POST /v1/settlement/check` |
-| Extra needs | none | in-memory verdict store keyed by `ZG-Request-Hash` + the settlement check (§5) |
+| Extra needs | none | verdict store keyed by `ZG-Request-Hash` (in memory, backed by the durable log `SPML_VERDICT_STORE`) + the settlement check (§5) |
 
 The sampling math is identical either way; the only difference is **when** the
 recompute cost is paid and where the final verdict is read. The async mode is
@@ -332,8 +348,12 @@ charged and the node is not paid):
   `skip_until` (`SpmlPendingRetryDelay`, 5 min) and re-gated on a later
   cycle; the rest of the batch settles normally. A request the check keeps
   answering `PENDING` for is parked for as long as its audit runs.
-- **`UNKNOWN`** (the verifier has no record of the hash: a restart, or its
-  bounded store evicted it) → outside strict mode a request recorded `PENDING`
+- **`UNKNOWN`** (the verifier has no record of the hash: no entry was ever
+  written for it — the verifier died before the request finished, or its
+  `/state` was lost — or the entry was trimmed from its durable verdict log,
+  which is cut to the newest 1M entries at each start; a restart alone, or
+  eviction from the in-memory store, no longer causes it, see §10 for the spml
+  versions) → outside strict mode a request recorded `PENDING`
   becomes `UNVERIFIED_LOST` and settles, not paid out to the node. In strict
   mode a request still waiting for its audit does not settle unaudited: it
   stays `PENDING` and is parked
@@ -416,15 +436,40 @@ rate a positive fee always has a positive node share and `c49196f` checks it). H
 `c49196f` answered that way were never recorded and are not re-checked after the upgrade.
 
 With amounts enforced (`SPML_PAYOUT_ENFORCE_AMOUNT=1`), an spml older than `44bc6de` refuses a
-hash it has no record of as `no token data recorded`, which the broker cannot act on, so the
-node's later hashes wait behind it. From `44bc6de` on the refusal reads `not in my ledger`, as
+hash it has no record of as `no token data recorded`, which a broker up to `62362de2` cannot act
+on, so the node's later hashes wait behind it. From `44bc6de` on the refusal reads `not in my ledger`, as
 it always did without enforcement, and the broker un-accrues the hash: its node share and
 cut come off the rows and the fee stays in the pool (an entry stored without a fee is kept
 for an operator instead). Deploy `3b461bc` or later for this: `44bc6de` up to it could
 also give that answer for a verified hash that left the spml's in-memory verdict store
 while the invoice was being checked. The rest of that node's invoice is
-sent again in the next round, not the same one. (A hash whose record exists but lacks
-token counts is still refused as `no token data recorded` and stays for an operator.)
+sent again in the next round, not the same one.
+
+A hash whose record exists but carries no token counts gets one of three answers from an
+spml after `aee800f` (not in a commit yet), still with amounts enforced:
+
+| Refusal line | The spml's entry | What the broker does |
+|---|---|---|
+| `<hash>: audit still pending` | `PENDING`: a stream still in flight, whose counts come when it ends | nothing; the hash stays pending and is invoiced again next round |
+| `<hash>: verdict X is not payable` | final and not payable (the `VOID` a restart makes of an open stream) | un-accrues the hash, as for a `REJECT` |
+| `<hash>: no token data recorded` | final and payable, recorded without counts; that never changes | a broker after `62362de2` (not in a commit yet) un-accrues the hash, like an amount mismatch; an older broker cannot act on the line and the rest of the node's chunk waits behind the hash |
+
+An spml up to `aee800f` answers `no token data recorded` in all three cases, so against
+such an spml the newer broker un-accrues on that line whatever the entry is. The second
+row is also what ends a rollback: an spml older than `6cc3571` rewrites the marker of a
+stream that was open at its start as a payable `UNVERIFIED` without counts, and the spml
+after `aee800f` makes that entry `VOID` again at its next start.
+
+The un-accrue prefixes are in `reconcileRefusal`: `not in my ledger`, `verdict `,
+`attributed to `, `amount mismatch`, `no token data recorded`; `already covered` clears the
+hash as paid. A rate above the on-chain cut cap is re-split at the cap (`resplitAboveCap`).
+Any other line leaves the row as it is. That includes the two whole-invoice
+refusals of an spml after `aee800f` that has read its pool's on-chain `deposited` below the
+highest value it had seen: `the pool's on-chain deposited fell from … to …, which is how a
+pool withdrawal shows, …` (read twice; the spml refuses every invoice until its operator
+clears that latch) and `the pool's on-chain deposited read … below the highest seen; nothing
+is signed until the next reading confirms or drops that (retry next cycle)` (read once).
+The broker logs `Payout: spml REFUSED invoice for node …` and invoices again next round.
 
 Two things follow for operating these spml versions:
 
@@ -432,8 +477,9 @@ Two things follow for operating these spml versions:
   store (`SPML_VERDICT_STORE`) both live under `/state`, and a move to another machine or a
   tapp reset has to carry both over. Without the verdict store, a hash pending in the
   broker's rows is one the spml has no record of: with amounts enforced it is un-accrued
-  when invoiced from `44bc6de` on (up to 2,000 per node per settlement round), and holds
-  its node on `no token data recorded` before that. Without the ledger, any spml version
+  when invoiced from `44bc6de` on (up to 2,000 per node per settlement round), and before
+  that holds its node on `no token data recorded` unless the broker un-accrues on those
+  words (above). Without the ledger, any spml version
   refuses the later work of every node that already holds a voucher with
   `delta N is not the sum of fees M`, which the broker cannot act on.
 - **From `84f39d7` on, rolling back to `c49196f` or older can hold a node.** A node whose
@@ -449,7 +495,7 @@ word and leaves the request parked `PENDING` (a stream that failed binding used 
 step back). Upgrade the broker to `7d2983d9` or later before the spml. `6cc3571` narrows
 and extends this: `ee0d2a9` sends a stream's response head before it calls the node, so a
 node failure at any point of a stream is a `VOID`; from `6cc3571` the head goes out with
-the first token, a failure before it is a plain 502/503/504 with nothing recorded, and a
+the first token, a failure before it is a plain 5xx (§3) with nothing recorded, and a
 stream that a verifier restart cut is resolved to `VOID` at the next start. The first
 settlement round of a `7d2983d9` broker also voids every strict `PENDING` request the spml has
 answered `UNKNOWN` for and that is already older than `spml.pendingMaxAgeSeconds`; set
@@ -574,9 +620,16 @@ once per cycle.
 
 ## 8. What is *not* changed
 
-- **Smart contract** — untouched. Voided requests are removed before signing.
-- **GPU node** — untouched. It is upstream of the verdict; the broker never
-  contacts it.
+This section is about the verdict gate of §3–§5. The payout work on the same
+branch (scope note at the top) does change the first two.
+
+- **Smart contract** — untouched by the gate: voided requests are removed
+  before signing. The payout work changes it (settlement into a per-provider
+  pool, payout vouchers, `claim`).
+- **GPU node** — untouched by the gate. It is upstream of the verdict, and the
+  broker never calls it. The payout work changes it: the node signs its
+  commitments with its payout key and fetches its voucher through the
+  broker's relay (`GET /v1/payout/voucher`).
 - **Verifier** — emits `ZG-Verdict` as before (now `PENDING`/`UNVERIFIED` in
   its default non-blocking mode, with the final verdicts served by
   `POST /v1/settlement/check`); to support verdict authentication (§3) it

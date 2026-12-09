@@ -610,6 +610,15 @@ func (c *Ctrl) markPayout(node string, prev, next model.SpmlPayout, cutDrop *big
 //     and node behind it. The exception is an entry stored with neither its
 //     cut rate nor its cut: the rate it was invoiced at is a guess, so the
 //     mismatch may be the broker's and the entry stays for an operator.
+//   - "no token data recorded": the spml holds a final, payable entry for the
+//     hash that carries no token counts, so with its amount check enforced
+//     it can never recompute the share and never vouches for it; the line
+//     matched no prefix here, and the one hash held the node's whole chunk
+//     behind it for good. Un-accrue it like a mismatch. The spml reserves
+//     these words for an entry that is final: a stream still in flight is
+//     answered "audit still pending" and a VOID "verdict VOID is not
+//     payable" (ChainGuard.check in payout.py), so the hash of a request
+//     that can still complete is never written off on this line.
 //
 // With nothing left pending the cumulative is fully acknowledged, so the
 // node is marked invoiced and asks for nothing until new work accrues.
@@ -625,7 +634,7 @@ func reconcileRefusal(st model.SpmlPayout, failures []string) (next model.SpmlPa
 	cutDrop = big.NewInt(0)
 	landed := failedHashes(failures, "already covered")
 	var lost []string
-	for _, prefix := range []string{"not in my ledger", "verdict ", "attributed to ", "amount mismatch"} {
+	for _, prefix := range []string{"not in my ledger", "verdict ", "attributed to ", "amount mismatch", "no token data recorded"} {
 		lost = append(lost, failedHashes(failures, prefix)...)
 	}
 	if len(landed) == 0 && len(lost) == 0 {
