@@ -446,25 +446,25 @@ while the invoice was being checked. The rest of that node's invoice is
 sent again in the next round, not the same one.
 
 A hash whose record exists but carries no token counts gets one of three answers from an
-spml after `aee800f` (not in a commit yet), still with amounts enforced:
+spml from `9c38e4c`, still with amounts enforced:
 
 | Refusal line | The spml's entry | What the broker does |
 |---|---|---|
 | `<hash>: audit still pending` | `PENDING`: a stream still in flight, whose counts come when it ends | nothing; the hash stays pending and is invoiced again next round |
 | `<hash>: verdict X is not payable` | final and not payable (the `VOID` a restart makes of an open stream) | un-accrues the hash, as for a `REJECT` |
-| `<hash>: no token data recorded` | final and payable, recorded without counts; that never changes | a broker after `62362de2` (not in a commit yet) un-accrues the hash, like an amount mismatch; an older broker cannot act on the line and the rest of the node's chunk waits behind the hash |
+| `<hash>: no token data recorded` | final and payable, recorded without counts; that never changes | a broker from `067f43d6` un-accrues the hash, like an amount mismatch; an older broker cannot act on the line and the rest of the node's chunk waits behind the hash |
 
 An spml up to `aee800f` answers `no token data recorded` in all three cases, so against
 such an spml the newer broker un-accrues on that line whatever the entry is. The second
 row is also what ends a rollback: an spml older than `6cc3571` rewrites the marker of a
 stream that was open at its start as a payable `UNVERIFIED` without counts, and the spml
-after `aee800f` makes that entry `VOID` again at its next start.
+from `9c38e4c` makes that entry `VOID` again at its next start.
 
 The un-accrue prefixes are in `reconcileRefusal`: `not in my ledger`, `verdict `,
 `attributed to `, `amount mismatch`, `no token data recorded`; `already covered` clears the
 hash as paid. A rate above the on-chain cut cap is re-split at the cap (`resplitAboveCap`).
 Any other line leaves the row as it is. That includes the two whole-invoice
-refusals of an spml after `aee800f` that has read its pool's on-chain `deposited` below the
+refusals of an spml from `9c38e4c` that has read its pool's on-chain `deposited` below the
 highest value it had seen: `the pool's on-chain deposited fell from … to …, which is how a
 pool withdrawal shows, …` (read twice; the spml refuses every invoice until its operator
 clears that latch) and `the pool's on-chain deposited read … below the highest seen; nothing
