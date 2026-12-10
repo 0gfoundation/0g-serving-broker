@@ -103,15 +103,16 @@ name it recognizes as a native thinking control (`enable_thinking`, …) and pic
 that as the translation **target**. `reasoning_effort` is never a target — it is
 the translation *input*. A model that advertises no native control (a genuine
 OpenAI-surface upstream) gets no translation: `reasoning_effort` passes through
-untouched.
+untouched. (By this translation, that is. A row with parameter rules may
+have had its level rewritten just before it: [param-rules-apply.md](param-rules-apply.md).)
 
 ### 2. The `switch` (input → output)
 
 The client's `reasoning_effort` is first normalized to a binary intent:
 
 ```
-none, minimal   → Off
-low, medium, high (any other non-empty value) → On
+none            → Off
+minimal, low, medium, high (any other non-empty value) → On
 absent / ""     → Unset  → emit nothing, upstream default stands
 ```
 
@@ -172,6 +173,13 @@ translated exactly as it was before this path existed: the bool alone.
 without `chat_template_kwargs` in `supportedParameters`, so both mistakes fail at
 load time rather than on a live request.
 
+On a row the library's built-in parameter rules name and whose rules mark some
+levels supported (glm-5.3, glm-5.3-flash), the levels written are the rules',
+not the declared ones (K26; [param-rules-apply.md](param-rules-apply.md)): the
+declaration then only says that the template takes a graded level. Those
+levels are the ones measured on the row; a template that rejected one would
+fail at runtime, not at load.
+
 When levels are declared, `resolveChatTemplateEffort` maps the request onto them:
 the **deepest declared level that does not exceed the request**, or the
 shallowest declared level when the request is shallower than everything
@@ -193,8 +201,7 @@ Two properties motivate that rule over forwarding the client's value verbatim:
   deeper still: on GLM-5.2's `high`/`max`, a client asking for `low` is better
   served by `high` than by the default `max`.
 
-Depth applies only to a thinking-*on* request: `none` (and `minimal`, see below)
-is fully expressed by `enable_thinking: false`, and pairing that with a level
+Depth applies only to a thinking-*on* request: `none` is fully expressed by `enable_thinking: false`, and pairing that with a level
 would be contradictory. The precedence rule below still comes first — a client
 that wrote its own nested `reasoning_effort` gets neither key derived for it.
 
@@ -266,6 +273,8 @@ Because `supportedParameters` advertises both names, a client may send
 > If the client already set the native parameter (in its wire location), it is
 > left untouched and `reasoning_effort` is not translated. The broker only derives
 > the native value from `reasoning_effort` when the native parameter is absent.
+> (A row's parameter rules, which run just before, may still rewrite the
+> top-level level: [param-rules-apply.md](param-rules-apply.md).)
 
 This keeps the explicit/advanced path authoritative and prevents the broker from
 writing two conflicting controls into one upstream body.
@@ -311,15 +320,11 @@ value. This is why no `defaultOn` flag is needed.
 
 ## Open questions
 
-- Whether `none` vs `minimal` should ever differ (today both → `Off`). In OpenAI's
-  semantics `minimal` means "very little reasoning" and `none` is the off switch,
-  so `Off` is an approximation for `minimal`. Mapping it to the shallowest
-  declared level *only on models that declare levels* was considered and
-  rejected: the same request would then mean "off" on one provider and "shallow"
-  on another for one canonical model id, which is the class of inconsistency this
-  work is trying to remove. Changing it uniformly is a behaviour change for every
-  dialect (DashScope, MiniMax, OpenRouter included) and belongs in its own
-  decision.
+- ~~Whether `none` vs `minimal` should ever differ.~~ Decided (library
+  v0.4.0): `minimal` is the lowest level of thinking, as OpenAI and OpenRouter
+  define it, uniformly: the shallowest declared level on a model that declares
+  levels, thinking on at the upstream's default depth on an on/off switch. Only
+  `none` turns thinking off. Before, both were `Off` (#557, kept in #712).
 - What `reasoning_effort: none` should do on an upstream that *cannot* disable
   thinking. Zhipu/Tencent-hosted GLM-5.3 rejects it outright (`该模型始终思考，
   不支持关闭思考；请使用 low、high 或 max`, HTTP 400) while a self-hosted vLLM

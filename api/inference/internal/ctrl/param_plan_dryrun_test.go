@@ -21,6 +21,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
+	"github.com/sirupsen/logrus"
 
 	"github.com/0glabs/0g-serving-broker/common/log"
 	"github.com/0glabs/0g-serving-broker/inference/config"
@@ -267,8 +268,9 @@ func TestBuiltinParamRulesNameBrokerRows(t *testing.T) {
 	}
 }
 
-// captureLogger records Debugf, Infof, Warnf and Errorf lines; everything else
-// goes to the embedded logger.
+// captureLogger records the lines written at debug, info, warning and error
+// level, by any of the logger's spellings, and through WithFields; the rest
+// (fatal, panic) goes to the embedded logger.
 type captureLogger struct {
 	log.Logger
 	mu    sync.Mutex
@@ -299,12 +301,57 @@ func (l *captureLogger) Warnf(format string, args ...interface{}) {
 	l.lines = append(l.lines, "WARN "+fmt.Sprintf(format, args...))
 }
 
-// all returns every captured line, whatever it says.
+func (l *captureLogger) add(level string, args ...interface{}) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.lines = append(l.lines, level+" "+fmt.Sprint(args...))
+}
+
+func (l *captureLogger) Debug(args ...interface{})   { l.add("DEBUG", args...) }
+func (l *captureLogger) Debugln(args ...interface{}) { l.add("DEBUG", args...) }
+func (l *captureLogger) Info(args ...interface{})    { l.add("INFO", args...) }
+func (l *captureLogger) Infoln(args ...interface{})  { l.add("INFO", args...) }
+func (l *captureLogger) Print(args ...interface{})   { l.add("INFO", args...) }
+func (l *captureLogger) Println(args ...interface{}) { l.add("INFO", args...) }
+func (l *captureLogger) Printf(format string, args ...interface{}) {
+	l.add("INFO", fmt.Sprintf(format, args...))
+}
+func (l *captureLogger) Warn(args ...interface{})      { l.add("WARN", args...) }
+func (l *captureLogger) Warnln(args ...interface{})    { l.add("WARN", args...) }
+func (l *captureLogger) Warning(args ...interface{})   { l.add("WARN", args...) }
+func (l *captureLogger) Warningln(args ...interface{}) { l.add("WARN", args...) }
+func (l *captureLogger) Warningf(format string, args ...interface{}) {
+	l.add("WARN", fmt.Sprintf(format, args...))
+}
+func (l *captureLogger) Error(args ...interface{})   { l.add("ERROR", args...) }
+func (l *captureLogger) Errorln(args ...interface{}) { l.add("ERROR", args...) }
+
+// WithFields keeps capturing: a line written with fields is still a line.
+func (l *captureLogger) WithFields(logrus.Fields) log.Logger { return l }
+
+// all returns every captured line but the once-per-model line saying whether
+// the built-in rules name the row (rulesMatchLine; it is about the
+// deployment, not a request).
 func (l *captureLogger) all() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var out []string
+	for _, s := range l.lines {
+		if !strings.Contains(s, rulesMatchLine) {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// raw returns every captured line.
+func (l *captureLogger) raw() []string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return append([]string(nil), l.lines...)
 }
+
+const rulesMatchLine = "param rules: model "
 
 func (l *captureLogger) planLines() []string {
 	l.mu.Lock()
@@ -759,25 +806,27 @@ func TestParamPlanOutcomeCellsMatchTheDesignNote(t *testing.T) {
 		}
 	}
 	want := map[string]int{
-		"0GM-1.0-35B-A3B chat avoid:ignored":      2,
-		"0GM-1.0-35B-A3B chat drop":               2,
-		"0GM-1.0-35B-A3B messages drop":           1,
-		"0GM-1.0-35B-A3B-SIA chat avoid:ignored":  7,
-		"0GM-1.0-35B-A3B-SIA chat avoid:rejected": 1,
-		"0GM-1.0-35B-A3B-SIA chat drop":           2,
-		"Unlimited-OCR chat avoid:rejected":       1,
-		"Unlimited-OCR chat drop":                 1,
-		"glm-5.3 chat avoid:ignored":              5,
-		"glm-5.3 chat drop":                       2,
-		"glm-5.3 chat rewrite:level:low":          1,
-		"glm-5.3 chat rewrite:level:high":         1,
-		"glm-5.3 messages avoid:ignored":          1,
-		"glm-5.3-flash chat avoid:ignored":        7,
-		"glm-5.3-flash chat drop":                 1,
-		"glm-5.3-flash chat rewrite:level:low":    1,
-		"glm-5.3-flash chat rewrite:level:high":   1,
-		"glm-5.3-flash messages avoid:ignored":    1,
-		"glm-5.3-flash messages avoid:rejected":   1,
+		"0GM-1.0-35B-A3B chat rewrite:chat_template_kwargs":     1,
+		"0GM-1.0-35B-A3B chat avoid:ignored":                    1,
+		"0GM-1.0-35B-A3B chat drop":                             2,
+		"0GM-1.0-35B-A3B messages drop":                         1,
+		"0GM-1.0-35B-A3B-SIA chat avoid:ignored":                6,
+		"0GM-1.0-35B-A3B-SIA chat rewrite:chat_template_kwargs": 1,
+		"0GM-1.0-35B-A3B-SIA chat avoid:rejected":               1,
+		"0GM-1.0-35B-A3B-SIA chat drop":                         2,
+		"Unlimited-OCR chat avoid:rejected":                     1,
+		"Unlimited-OCR chat drop":                               1,
+		"glm-5.3 chat avoid:ignored":                            4,
+		"glm-5.3 chat drop":                                     2,
+		"glm-5.3 chat rewrite:level:low":                        2,
+		"glm-5.3 chat rewrite:level:high":                       1,
+		"glm-5.3-flash chat avoid:ignored":                      6,
+		"glm-5.3-flash chat drop":                               1,
+		"glm-5.3-flash chat rewrite:level:low":                  2,
+		"glm-5.3-flash chat rewrite:level:high":                 1,
+		"glm-5.3-flash messages avoid:ignored":                  1,
+		"glm-5.3 messages avoid:ignored":                        1,
+		"glm-5.3-flash messages avoid:rejected":                 1,
 	}
 	for k, n := range want {
 		if got[k] != n {

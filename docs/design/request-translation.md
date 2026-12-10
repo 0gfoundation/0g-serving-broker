@@ -34,8 +34,9 @@ Details: `max_tokens.go` in the shared library.
 ### 2. Reasoning / thinking control
 
 The OpenAI input is `reasoning_effort`. It is normalized to a binary on/off intent:
-`none` / `minimal` → **off**; any other non-empty value (`low` / `medium` / `high`)
-→ **on**. That intent is then written in the upstream's dialect. On
+`none` → **off**; any other non-empty value (`minimal` / `low` / `medium` /
+`high` / ...) → **on** (`minimal` is the lowest level of thinking, not off,
+as OpenAI and OpenRouter define it; library v0.4.0). That intent is then written in the upstream's dialect. On
 `chat_template_kwargs` the graded depth additionally survives when the model
 declares the levels its chat template accepts (`reasoningEffortLevels`) — see
 [reasoning-translation.md](reasoning-translation.md#graded-depth-on-chat_template_kwargs).
@@ -145,7 +146,9 @@ model id, and before the operator strip/inject steps. Full chatbot rewrite order
 ```
 EnsureStreamOptions → RewriteLoRARequest → ValidateModelAllowlist / EnforceConfiguredModel
   → enforceRequestFormat
-  → normalizeParams (output cap → max_tokens rename → reasoning → request profile)
+  → normalizeParams (paramnorm.NormalizeWithRules: on a row the built-in rules
+      name, their drops, translations and output cap first (param-rules-apply.md);
+      then output cap → max_tokens rename → reasoning → request profile)
   → StripBodyFields → InjectBodyFields → forward upstream
 ```
 

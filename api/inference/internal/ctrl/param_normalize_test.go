@@ -86,7 +86,7 @@ func TestNormalizeParams_Reasoning_MultiModel_PerModelNativeParam(t *testing.T) 
 	)
 
 	// qwen-a → top-level enable_thinking, no thinking object.
-	gotA, err := c.normalizeParams([]byte(`{"model":"qwen-a","reasoning_effort":"high","messages":[]}`), "qwen-a", "", "")
+	gotA, err := c.normalizeParams([]byte(`{"model":"qwen-a","reasoning_effort":"high","messages":[]}`), "qwen-a", "", "", false)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -102,7 +102,7 @@ func TestNormalizeParams_Reasoning_MultiModel_PerModelNativeParam(t *testing.T) 
 	}
 
 	// minimax-b → thinking object, no top-level enable_thinking.
-	gotB, err := c.normalizeParams([]byte(`{"model":"minimax-b","reasoning_effort":"high","messages":[]}`), "minimax-b", "", "")
+	gotB, err := c.normalizeParams([]byte(`{"model":"minimax-b","reasoning_effort":"high","messages":[]}`), "minimax-b", "", "", false)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -130,7 +130,7 @@ func TestNormalizeParams_Reasoning_MultiModel_FallbackToServiceModelInfo(t *test
 		},
 	)
 
-	got, err := c.normalizeParams([]byte(`{"model":"qwen-a","reasoning_effort":"high","messages":[]}`), "qwen-a", "", "")
+	got, err := c.normalizeParams([]byte(`{"model":"qwen-a","reasoning_effort":"high","messages":[]}`), "qwen-a", "", "", false)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -151,7 +151,7 @@ func TestNormalizeParams_Reasoning_MultiModel_WildcardEntry(t *testing.T) {
 		},
 	)
 
-	got, err := c.normalizeParams([]byte(`{"model":"some-unlisted-model","reasoning_effort":"high","messages":[]}`), "some-unlisted-model", "", "")
+	got, err := c.normalizeParams([]byte(`{"model":"some-unlisted-model","reasoning_effort":"high","messages":[]}`), "some-unlisted-model", "", "", false)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -184,7 +184,7 @@ func TestNormalizeParams_Reasoning_ThinkingTypesPerIdentity(t *testing.T) {
 	}
 	c := &Ctrl{Service: svc, logger: testLogger(), whitelistUsers: make(map[string]struct{})}
 	for identity, want := range map[string]string{"minimax": "adaptive", "other": "enabled"} {
-		got, err := c.normalizeParams([]byte(`{"model":"minimax-m3","reasoning_effort":"high","messages":[]}`), "minimax-m3", identity, "")
+		got, err := c.normalizeParams([]byte(`{"model":"minimax-m3","reasoning_effort":"high","messages":[]}`), "minimax-m3", identity, "", false)
 		if err != nil {
 			t.Fatalf("%s: unexpected error: %v", identity, err)
 		}
@@ -227,7 +227,7 @@ func TestNormalizeParams_MaxTokens_MultiModelPerModelDetection(t *testing.T) {
 
 	// deepseek-op advertises only max_tokens → translate. The lookup is keyed on
 	// the resolved public id (CtxKeyResolvedModel), not the body's model field.
-	got, err := c.normalizeParams([]byte(`{"model":"deepseek-op","max_completion_tokens":500}`), "deepseek-op", "", "")
+	got, err := c.normalizeParams([]byte(`{"model":"deepseek-op","max_completion_tokens":500}`), "deepseek-op", "", "", false)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -238,7 +238,7 @@ func TestNormalizeParams_MaxTokens_MultiModelPerModelDetection(t *testing.T) {
 
 	// modern-model advertises both → no-op.
 	body := []byte(`{"model":"modern-model","max_completion_tokens":500}`)
-	got, err = c.normalizeParams(body, "modern-model", "", "")
+	got, err = c.normalizeParams(body, "modern-model", "", "", false)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -269,7 +269,7 @@ func TestNormalizeParams_MaxTokens_MultiModelUpstreamModelRewrite(t *testing.T) 
 	// Body's model has already been rewritten to the upstream id (which is NOT a
 	// pricing-map key); resolvedModel carries the public id.
 	body := []byte(`{"model":"vllm-internal-id","max_completion_tokens":500}`)
-	got, err := c.normalizeParams(body, "deepseek-op", "", "")
+	got, err := c.normalizeParams(body, "deepseek-op", "", "", false)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -397,7 +397,7 @@ func TestNormalizeParams_RequestProfileWithoutModelInfo(t *testing.T) {
 			RequestProfile: config.RequestProfileSGLang, RequestProfileEnforce: true},
 		logger: testLogger(),
 	}
-	got, err := c.normalizeParams([]byte(`{"model":"glm-5.3","thinking":{"type":"enabled","display":"updates"}}`), "", "", config.APIFormatAnthropic)
+	got, err := c.normalizeParams([]byte(`{"model":"glm-5.3","thinking":{"type":"enabled","display":"updates"}}`), "", "", config.APIFormatAnthropic, false)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}

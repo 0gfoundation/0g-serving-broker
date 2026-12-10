@@ -104,3 +104,21 @@ func TestRecordParamPlan_NilSafe(t *testing.T) {
 		t.Fatal("a nil Metrics reports the dry run enabled")
 	}
 }
+
+// RecordParamRulesApplied leaves the parameter's name out for a request that
+// arrived sealed, whatever its caller passes.
+func TestRecordParamRulesApplied_SealedLeavesParamOut(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	m := NewMetrics("t", paramPlanTestAddress, reg)
+	m.RecordParamRulesApplied(ParamRulesApplied{Endpoint: "chat", Model: "m", Sealed: true, Changes: []ParamRuleChange{{Param: "seed", Action: "drop"}}})
+	m.RecordParamRulesApplied(ParamRulesApplied{Endpoint: "chat", Model: "m", Changes: []ParamRuleChange{{Param: "seed", Action: "drop"}}})
+	if n := testutil.ToFloat64(m.paramPlan.applied.WithLabelValues("chat", "true", "m", "", "drop")); n != 1 {
+		t.Errorf("sealed drop = %v, want 1 with no param", n)
+	}
+	if n := testutil.ToFloat64(m.paramPlan.applied.WithLabelValues("chat", "false", "m", "seed", "drop")); n != 1 {
+		t.Errorf("unsealed drop = %v, want 1 with the param", n)
+	}
+	if n := testutil.CollectAndCount(m.paramPlan.applied); n != 2 {
+		t.Errorf("%d series, want 2", n)
+	}
+}
