@@ -514,6 +514,12 @@ func (d *DB) MigrateSPML() error {
 				return tx.Exec("ALTER TABLE spml_payout MODIFY pending_covered LONGTEXT NOT NULL").Error
 			},
 		},
+		{
+			ID: "create-spml-writeoff",
+			Migrate: func(tx *gorm.DB) error {
+				return tx.AutoMigrate(&model.SpmlWriteoff{})
+			},
+		},
 	})
 
 	return errors.Wrap(m.Migrate(), "migrate SPML payout database")

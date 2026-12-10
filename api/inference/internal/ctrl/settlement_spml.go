@@ -203,9 +203,34 @@ func backfillNodes(reqs []model.Request, results map[string]spmlVerdictResult, w
 	return kept
 }
 
+// spmlCheckChunk is how many request hashes one settlement check carries. An
+// answer is ~230 bytes a hash and is read through a 4 MiB cap, so every
+// unsettled hash in one request stopped decoding past ~18k rows: the check
+// failed each round from then on and the backlog that caused it never drained.
+const spmlCheckChunk = 2000
+
 // fetchSpmlVerdicts asks the verifier for the final verdicts of the given
-// request hashes, holding up to spmlCheckWaitMs for in-flight audits.
+// request hashes, spmlCheckChunk at a time. Any chunk failing fails the
+// whole check, as one request did: the caller's fallback is all or nothing.
 func (c *Ctrl) fetchSpmlVerdicts(ctx context.Context, hashes []string) (map[string]spmlVerdictResult, error) {
+	out := make(map[string]spmlVerdictResult, len(hashes))
+	for len(hashes) > 0 {
+		n := min(len(hashes), spmlCheckChunk)
+		part, err := c.fetchSpmlVerdictsChunk(ctx, hashes[:n])
+		if err != nil {
+			return nil, err
+		}
+		for h, v := range part {
+			out[h] = v
+		}
+		hashes = hashes[n:]
+	}
+	return out, nil
+}
+
+// fetchSpmlVerdictsChunk is one settlement-check request, holding up to
+// spmlCheckWaitMs for in-flight audits.
+func (c *Ctrl) fetchSpmlVerdictsChunk(ctx context.Context, hashes []string) (map[string]spmlVerdictResult, error) {
 	body, err := json.Marshal(map[string]interface{}{
 		"request_hashes": hashes,
 		"wait_ms":        c.spmlCheckWaitMs,
