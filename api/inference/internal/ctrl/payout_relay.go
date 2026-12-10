@@ -3,12 +3,14 @@ package ctrl
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ethereum/go-ethereum/accounts"
@@ -144,10 +146,76 @@ func voucherFetchPayload(provider string, ts int64) string {
 // caller supplies: the address is what the spml's signature commits to and
 // what the contract pays, so matching on it is what makes mis-delivery
 // impossible. A node id is just a label the spml's operator chose.
+//
+// The answer is remembered per payee for spmlVoucherRelayTTL, and callers
+// asking for the same payee at once share one fetch: the route is public, the
+// signature that opens it costs the caller nothing, and every miss is a signed
+// fetch at a host only this broker can reach.
 func (c *Ctrl) RelaySpmlVoucher(ctx context.Context, node common.Address) (*SpmlVoucherEntry, error) {
 	if !c.SpmlPayoutEnabled() {
 		return nil, fmt.Errorf("spml payout is not enabled on this broker")
 	}
+	s := c.spmlVoucherCache.slot(node)
+	s.mu.Lock() // held across the fetch: whoever waits here reuses its answer
+	defer s.mu.Unlock()
+	if time.Now().Before(s.until) {
+		return s.entry, s.err
+	}
+	entry, err := c.relaySpmlVoucher(ctx, node)
+	switch {
+	case err == nil || errors.Is(err, ErrNoVoucher):
+		s.until = time.Now().Add(spmlVoucherRelayTTL)
+	case ctx.Err() != nil:
+		return nil, err // this caller went away; says nothing about the spml
+	default:
+		s.until = time.Now().Add(spmlVoucherRelayFailTTL)
+	}
+	s.entry, s.err = entry, err
+	return entry, err
+}
+
+// A voucher is cumulative and changes once a settlement round, so half a
+// minute of staleness costs a node nothing. A failure is remembered just long
+// enough that a retry loop during a spml outage is not a fetch per call.
+const (
+	spmlVoucherRelayTTL     = 30 * time.Second
+	spmlVoucherRelayFailTTL = 3 * time.Second
+	spmlVoucherRelayMaxKeys = 4096
+)
+
+// spmlVoucherCache holds one slot per payee address — the address recovered
+// from the caller's signature, so one caller is never served another's slot.
+// The zero value is ready to use.
+type spmlVoucherCache struct {
+	mu    sync.Mutex
+	slots map[common.Address]*spmlVoucherSlot
+}
+
+type spmlVoucherSlot struct {
+	mu    sync.Mutex
+	entry *SpmlVoucherEntry
+	err   error
+	until time.Time
+}
+
+func (vc *spmlVoucherCache) slot(node common.Address) *spmlVoucherSlot {
+	vc.mu.Lock()
+	defer vc.mu.Unlock()
+	s := vc.slots[node]
+	if s == nil {
+		// ponytail: a full map is dropped whole, so a caller minting addresses
+		// cannot grow it without bound; evict by expiry if real node counts
+		// ever get near spmlVoucherRelayMaxKeys.
+		if vc.slots == nil || len(vc.slots) >= spmlVoucherRelayMaxKeys {
+			vc.slots = map[common.Address]*spmlVoucherSlot{}
+		}
+		s = &spmlVoucherSlot{}
+		vc.slots[node] = s
+	}
+	return s
+}
+
+func (c *Ctrl) relaySpmlVoucher(ctx context.Context, node common.Address) (*SpmlVoucherEntry, error) {
 	parsed, err := c.fetchSpmlVouchers(ctx, &node)
 	if err != nil {
 		return nil, err

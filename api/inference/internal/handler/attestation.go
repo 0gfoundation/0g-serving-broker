@@ -61,7 +61,10 @@ func (h *Handler) GetSpmlAttestation(ctx *gin.Context) {
 		// 502, not 500: the failure is upstream of us, and saying so lets an
 		// auditor tell "the broker is broken" from "the broker will not show
 		// me the spml" — the second is the one worth escalating.
-		ctx.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+		// The detail (it can name the spml's URL) goes to the log, not to an
+		// unauthenticated caller.
+		h.logger.Warnf("Attestation relay: fetching the spml's document failed: %v", err)
+		ctx.JSON(http.StatusBadGateway, gin.H{"error": "cannot reach the spml for its attestation document"})
 		return
 	}
 	// The spml's document verbatim under `spml`, our fetch time beside it.
@@ -72,7 +75,7 @@ func (h *Handler) GetSpmlAttestation(ctx *gin.Context) {
 	// because its FAILURE is credible: we would be admitting the money path is
 	// blocked. Its success is not evidence — see SpmlAttestationSnapshot.
 	out := gin.H{
-		"spml":       json.RawMessage(body),
+		"spml":        json.RawMessage(body),
 		"relayed_by":  "broker",
 		"fetched_at":  fetchedAt.Format(time.RFC3339),
 		"cached_note": "This document is cached for up to 10 minutes and fetched_at says when we took it; add ?fresh=1 to make us re-fetch now (rate-limited). The cache is here because the spml's port is reachable only through us, so an uncached public endpoint would be an amplifier pointed at it.",

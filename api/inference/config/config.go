@@ -1388,6 +1388,12 @@ func (a SpmlAttestation) IntervalOrDefault() time.Duration {
 	if a.Interval <= 0 {
 		return 10 * time.Minute
 	}
+	// A bare integer in YAML (interval: 600) decodes as nanoseconds, and the
+	// loop then polls tappscan without pause. Nobody means a sub-millisecond
+	// interval, so read it as seconds.
+	if a.Interval < time.Millisecond {
+		return a.Interval * time.Second
+	}
 	return a.Interval
 }
 
@@ -2132,6 +2138,11 @@ var IngressAllowedEnvKeys = []string{
 // "verification on, against an upstream we cannot recompute" is not a
 // configuration you can express and then have rejected — it is one you cannot
 // write down.
+var (
+	spmlAddressRe = regexp.MustCompile(`^(0[xX])?[0-9a-fA-F]{40}$`) // what common.IsHexAddress accepts
+	spmlPinRe     = regexp.MustCompile(`^(0x)?[0-9a-fA-F]{64}$`)
+)
+
 func validateSPMLService(cfg *Config) error {
 	if !cfg.Service.IsSPML() {
 		return nil
@@ -2177,6 +2188,28 @@ func validateSPMLService(cfg *Config) error {
 		}
 		if at.Expected.Image == "" {
 			return fmt.Errorf("invalid config: spml.attestation.source=tappscan needs expected.image (the reference-values path the spml's boot chain must match, e.g. gcp/uki/v0.7.0/dev.json)")
+		}
+	}
+	// Format errors that would otherwise pass here and panic in the boot path
+	// (ctrl.newSPMLSetup), where the controller's validation never sees them.
+	if !spmlAddressRe.MatchString(cfg.Spml.VerifierAddress) {
+		return fmt.Errorf("invalid config: spml.verifierAddress must be a 20-byte hex Ethereum address, got %q", cfg.Spml.VerifierAddress)
+	}
+	if p := cfg.Spml.VerifierKeyPin; p != "" && !spmlPinRe.MatchString(p) {
+		return fmt.Errorf("invalid config: spml.verifierKeyPin must be 32 bytes of hex (sha256 of the verifier's SPKI), got %q", p)
+	}
+	if at.Enabled {
+		if at.OnFail != "" && at.OnFail != "block-settlement" && at.OnFail != "warn-only" {
+			return fmt.Errorf("invalid config: spml.attestation.onFail must be block-settlement or warn-only, got %q", at.OnFail)
+		}
+		if !spmlPinRe.MatchString(at.Tappscan.PubkeyPin) {
+			return fmt.Errorf("invalid config: spml.attestation.tappscan.pubkeyPin must be 32 bytes of hex (sha256 of tappscan's SPKI), got %q", at.Tappscan.PubkeyPin)
+		}
+		if u, err := url.Parse(at.Tappscan.URL); err != nil || u.Scheme != "https" || u.Host == "" {
+			return fmt.Errorf("invalid config: spml.attestation.tappscan.url %q must be an https URL", at.Tappscan.URL)
+		}
+		if u, err := url.Parse(cfg.Spml.VerifierURL); err != nil || u.Host == "" {
+			return fmt.Errorf("invalid config: spml.verifierUrl %q has no host for the attestation's live TLS probe", cfg.Spml.VerifierURL)
 		}
 	}
 	if s := cfg.Spml.PendingMaxAgeSeconds; s < 0 {

@@ -162,6 +162,8 @@ type Ctrl struct {
 	spmlAttestor *spmlAttestor
 	// spmlAttCache memoises the relayed spml attestation (see attestation_relay.go).
 	spmlAttCache *spmlAttestationCache
+	// spmlVoucherCache memoises relayed vouchers per payee (see payout_relay.go).
+	spmlVoucherCache spmlVoucherCache
 	// spmlVerifierAddress, when non-nil, is the verifier's secp256k1 signing
 	// address (cfg.Spml.VerifierAddress). A verdict is then only recorded if
 	// ZG-Verdict-Sig recovers to this address over the verdict + request hash —
@@ -399,7 +401,7 @@ func New(
 		svcCache:             svcCache,
 		teeService:           teeService,
 		hooks:                hooks,
-		spmlAttCache:        &spmlAttestationCache{ttl: constant.SpmlAttestationRelayTTL},
+		spmlAttCache:         &spmlAttestationCache{ttl: constant.SpmlAttestationRelayTTL},
 		chatCacheExpiration:  cfg.ChatCacheExpiration,
 		logger:               logger,
 		// Initialize session cache with 5 minute expiration and cleanup every 10 minutes

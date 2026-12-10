@@ -30,10 +30,17 @@ import (
 //   - the invoice gate (settleSpmlPayout: no cumulative disclosure)
 
 type attestedSpml struct {
-	pin       []byte // sha256 of the verifier's TLS SPKI, from "tls key"
+	pin       []byte // sha256 of the verifier's TLS SPKI, from the last verification that passed
 	checkedAt time.Time
 	ok        bool
 	detail    string // one-line reason, for logs and /health-style surfaces
+	// goodAt is when the verification that produced pin passed. A later poll
+	// that could not observe (unobserved) carries pin and goodAt forward, so
+	// one tappscan/RPC/verifier hiccup does not throw away a verification
+	// that is still within MaxAge. A poll that observed everything and found
+	// a mismatch carries nothing: the gates engage at once.
+	goodAt     time.Time
+	unobserved bool // this poll failed to fetch the record, read the registry or probe the live key
 }
 
 type spmlAttestor struct {
@@ -56,16 +63,17 @@ func (a *spmlAttestor) current() attestedSpml {
 	return a.snap.Load().(attestedSpml)
 }
 
-// fresh is true when the last successful verification is within MaxAge.
+// fresh is true when the last successful verification is within MaxAge and no
+// poll since has observed a mismatch (see attestedSpml.goodAt).
 func (a *spmlAttestor) fresh() bool {
 	s := a.current()
-	return s.ok && time.Since(s.checkedAt) <= a.cfg.MaxAge()
+	return !s.goodAt.IsZero() && time.Since(s.goodAt) <= a.cfg.MaxAge()
 }
 
 // pin returns the attested pin when fresh, else nil (callers fall back to the
 // configured static pin — the pre-Phase-2 trust level, never less).
 func (a *spmlAttestor) pinOrNil() []byte {
-	if s := a.current(); s.ok && len(s.pin) > 0 {
+	if s := a.current(); a.fresh() && len(s.pin) > 0 {
 		return s.pin
 	}
 	return nil
@@ -142,8 +150,17 @@ func (a *spmlAttestor) run(ctx context.Context) {
 }
 
 func (a *spmlAttestor) verifyOnce(ctx context.Context) {
+	a.record(a.executeAndParse(ctx))
+}
+
+// record makes one poll's result the current snapshot.
+func (a *spmlAttestor) record(next attestedSpml) {
 	prev := a.current()
-	next := a.executeAndParse(ctx)
+	if next.ok {
+		next.goodAt = next.checkedAt
+	} else if next.unobserved {
+		next.pin, next.goodAt = prev.pin, prev.goodAt
+	}
 	a.snap.Store(next)
 	// Every state flip gets a loud line — it is the only operator-visible
 	// signal (design §14).
@@ -151,8 +168,8 @@ func (a *spmlAttestor) verifyOnce(ctx context.Context) {
 		if next.ok {
 			a.logger.Infof("Spml attestation OK: pin=%x (%s)", next.pin, next.detail)
 		} else {
-			a.logger.Errorf("Spml attestation FAILED — %s gates engage per onFail=%s: %s",
-				a.cfg.AppID, a.cfg.OnFail, next.detail)
+			a.logger.Errorf("Spml attestation FAILED — %s gates engage per onFail=%s (last good verification still in force: %v): %s",
+				a.cfg.AppID, a.cfg.OnFail, a.fresh(), next.detail)
 		}
 	}
 }
