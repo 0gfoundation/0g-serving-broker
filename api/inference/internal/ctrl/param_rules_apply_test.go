@@ -1,0 +1,1273 @@
+package ctrl
+
+// The rules and Apply are tested in the shared library. These tests cover what
+// the broker adds: that the rules are carried out on the forward path for this
+// broker's own row, what that changes with the built-in rules, what is counted
+// (names, never values), that nothing is logged per request, and that no
+// failure reaches the request.
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+	"testing"
+
+	paramnorm "github.com/0gfoundation/0g-param-normalization"
+	"github.com/gin-gonic/gin"
+	"github.com/prometheus/client_golang/prometheus"
+
+	"github.com/0glabs/0g-serving-broker/inference/config"
+	providercontract "github.com/0glabs/0g-serving-broker/inference/internal/contract"
+	"github.com/0glabs/0g-serving-broker/inference/monitor"
+)
+
+const applyMsg = `"messages":[{"role":"user","content":"hi"}]`
+
+// appliedSeries reads broker_param_rules_applied_total and
+// broker_param_plan_errors_total out of reg, sorted.
+func appliedSeries(t *testing.T, reg *prometheus.Registry) []string {
+	t.Helper()
+	fams, err := reg.Gather()
+	if err != nil {
+		t.Fatalf("gather: %v", err)
+	}
+	var out []string
+	for _, f := range fams {
+		if f.GetName() != "broker_param_rules_applied_total" && f.GetName() != "broker_param_plan_errors_total" {
+			continue
+		}
+		for _, m := range f.GetMetric() {
+			out = append(out, fmt.Sprintf("%s{%s} %g", strings.TrimPrefix(f.GetName(), "broker_param_"), planLabels(m), m.GetCounter().GetValue()))
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// appliedLines is every line logged, whatever it says: carrying the rules out
+// logs nothing per request.
+func appliedLines(l *captureLogger) []string { return l.all() }
+
+// rowCtrl is a broker for one built-in row.
+func rowCtrl(t *testing.T, model, address string, sealed bool, path string, body []byte) (*Ctrl, *captureLogger, *gin.Context, *prometheus.Registry) {
+	t.Helper()
+	c := newChatbotTestCtrl(t, config.Service{Type: "chatbot", ModelType: model})
+	c.contract = &providercontract.ProviderContract{ProviderAddress: address}
+	logs := &captureLogger{Logger: testLogger()}
+	c.logger = logs
+	reg := prometheus.NewRegistry()
+	c.SetMetrics(monitor.NewMetrics("apply-test", address, reg))
+	return c, logs, planTestCtx(sealed, path, body), reg
+}
+
+func forwardBody(t *testing.T, c *Ctrl, ctx *gin.Context, path string, body []byte) map[string]json.RawMessage {
+	t.Helper()
+	req, err := c.PrepareHTTPRequest(ctx, "http://upstream.invalid"+path, body, "chatbot")
+	if err != nil {
+		t.Fatalf("PrepareHTTPRequest: %v", err)
+	}
+	out, err := io.ReadAll(req.Body)
+	if err != nil {
+		t.Fatalf("read forwarded body: %v", err)
+	}
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(out, &m); err != nil {
+		t.Fatalf("forwarded body is not an object: %v (%s)", err, out)
+	}
+	return m
+}
+
+// The forward path carries out the row's rules: the dropped value is gone, the
+// level is translated, the broker's own fields and everything else are as
+// before; each change is counted with its name, and nothing is logged for
+// it.
+func TestPrepareHTTPRequest_AppliesParamRules(t *testing.T) {
+	const model, address = "glm-5.3", "0xD179F4526064846dE9a9E9D93683AF75CB72E503"
+	body := []byte(`{"model":"glm-5.3","stream":true,` + applyMsg + `,"reasoning_effort":"medium","parallel_tool_calls":false,"temperature":0.25,"stop":["zzstop"]}`)
+	sent := bytes.Clone(body)
+	c, logs, ctx, reg := rowCtrl(t, model, address, false, "/v1/chat/completions", body)
+	got := forwardBody(t, c, ctx, "/v1/chat/completions", body)
+	if !bytes.Equal(body, sent) {
+		t.Fatalf("the client's body was modified in place")
+	}
+	if _, ok := got["parallel_tool_calls"]; ok {
+		t.Errorf("parallel_tool_calls was forwarded: %s", got["parallel_tool_calls"])
+	}
+	if string(got["reasoning_effort"]) != `"low"` {
+		t.Errorf("reasoning_effort = %s, want \"low\"", got["reasoning_effort"])
+	}
+	for k, want := range map[string]string{"temperature": `0.25`, "stop": `["zzstop"]`, "stream": `true`, "model": `"glm-5.3"`} {
+		if string(got[k]) != want {
+			t.Errorf("%s = %s, want %s", k, got[k], want)
+		}
+	}
+	if !strings.Contains(string(got["stream_options"]), "include_usage") {
+		t.Errorf("the broker's stream_options is gone: %s", got["stream_options"])
+	}
+	want := []string{
+		`rules_applied_total{action=drop,endpoint=chat,model=glm-5.3,param=parallel_tool_calls,sealed=false} 1`,
+		`rules_applied_total{action=rewrite,endpoint=chat,model=glm-5.3,param=reasoning_effort,sealed=false} 1`,
+	}
+	if s := appliedSeries(t, reg); strings.Join(s, "\n") != strings.Join(want, "\n") {
+		t.Errorf("series = %q, want %q", s, want)
+	}
+	if l := appliedLines(logs); len(l) != 0 {
+		t.Errorf("carrying the rules out logged %q", l)
+	}
+	for _, l := range logs.all() {
+		for _, v := range []string{"reasoning_effort", "parallel_tool_calls", "medium", "zzstop", "0.25", `"hi"`, "false,"} {
+			if strings.Contains(l, v) {
+				t.Errorf("a log line names a changed parameter or carries a value from the request (%q): %q", v, l)
+			}
+		}
+	}
+
+	// The same request through a broker the rules do not name is forwarded
+	// with both values as sent: the difference above is the rules'.
+	plain, plainLogs, ctx2, plainReg := rowCtrl(t, model, "0x00000000000000000000000000000000000000Aa", false, "/v1/chat/completions", body)
+	was := forwardBody(t, plain, ctx2, "/v1/chat/completions", body)
+	if string(was["parallel_tool_calls"]) != `false` || string(was["reasoning_effort"]) != `"medium"` {
+		t.Fatalf("without rules: %s / %s", was["parallel_tool_calls"], was["reasoning_effort"])
+	}
+	delete(was, "parallel_tool_calls")
+	delete(was, "reasoning_effort")
+	delete(got, "reasoning_effort")
+	if a, b := fmt.Sprint(len(got), string(got["messages"]), string(got["stream_options"])), fmt.Sprint(len(was), string(was["messages"]), string(was["stream_options"])); a != b {
+		t.Errorf("the rest of the body differs: %s vs %s", a, b)
+	}
+	if s, l := appliedSeries(t, plainReg), appliedLines(plainLogs); len(s) != 0 || len(l) != 0 {
+		t.Errorf("without rules: series %q, lines %q", s, l)
+	}
+}
+
+// On a multi-model broker the row is the one the request's model resolved to,
+// not the service's default: a model the rules name is rewritten, another on
+// the same broker is not.
+func TestPrepareHTTPRequest_AppliesParamRulesForTheResolvedModel(t *testing.T) {
+	svc := config.Service{Type: "chatbot", ModelType: "other-model", ModelPricing: []config.ModelPricingEntry{
+		{Model: "other-model"}, {Model: "glm-5.3-flash"},
+	}}
+	if err := svc.BuildModelPricingMap(); err != nil {
+		t.Fatal(err)
+	}
+	for model, want := range map[string]string{"glm-5.3-flash": `"high"`, "other-model": `"xhigh"`} {
+		body := []byte(`{"model":"` + model + `",` + applyMsg + `,"reasoning_effort":"xhigh"}`)
+		c := newChatbotTestCtrl(t, svc)
+		c.contract = &providercontract.ProviderContract{ProviderAddress: planTestAddress}
+		reg := prometheus.NewRegistry()
+		c.SetMetrics(monitor.NewMetrics("apply-test", planTestAddress, reg))
+		got := forwardBody(t, c, planTestCtx(false, "/v1/chat/completions", body), "/v1/chat/completions", body)
+		if string(got["reasoning_effort"]) != want {
+			t.Errorf("%s: reasoning_effort = %s, want %s", model, got["reasoning_effort"], want)
+		}
+		s := appliedSeries(t, reg)
+		if model == "other-model" && len(s) != 0 {
+			t.Errorf("other-model: series %q", s)
+		}
+		if model == "glm-5.3-flash" && (len(s) != 1 || s[0] != `rules_applied_total{action=rewrite,endpoint=chat,model=glm-5.3-flash,param=reasoning_effort,sealed=false} 1`) {
+			t.Errorf("glm-5.3-flash: series %q", s)
+		}
+	}
+}
+
+// A self-hosted broker forwards only the fields on its allowlist
+// (engine_controls.go), and verbosity is not one: it is gone before the rules
+// run, so the rule that drops it has nothing to do there and reports nothing.
+func TestPrepareHTTPRequest_SelfHostedStripsVerbosityBeforeTheRules(t *testing.T) {
+	body := []byte(`{"model":"glm-5.3-flash",` + applyMsg + `,"verbosity":"low"}`)
+	c, logs, ctx, reg := planTestCtrl(t, false, "/v1/chat/completions", body)
+	if !c.Service.IsSelfHosted() {
+		t.Skip("the test broker is not self-hosted")
+	}
+	got := forwardBody(t, c, ctx, "/v1/chat/completions", body)
+	if _, ok := got["verbosity"]; ok {
+		t.Fatalf("verbosity forwarded")
+	}
+	if s, l := appliedSeries(t, reg), appliedLines(logs); len(s) != 0 || len(l) != 0 {
+		t.Errorf("series %q, lines %q", s, l)
+	}
+}
+
+// A sealed request is rewritten the same way. Its counters carry no parameter
+// name, and nothing at all is logged for it.
+func TestApplyParamRules_Sealed(t *testing.T) {
+	body := []byte(`{"model":"glm-5.3-flash",` + applyMsg + `,"reasoning_effort":"xhigh","verbosity":"high"}`)
+	c, logs, ctx, reg := planTestCtrl(t, true, "/v1/chat/completions", body)
+	out := c.normalizeForTest(ctx, body, "")
+	var got map[string]json.RawMessage
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := got["verbosity"]; ok || string(got["reasoning_effort"]) != `"high"` {
+		t.Fatalf("sealed request not rewritten: %s", out)
+	}
+	want := []string{
+		`rules_applied_total{action=drop,endpoint=chat,model=glm-5.3-flash,param=,sealed=true} 1`,
+		`rules_applied_total{action=rewrite,endpoint=chat,model=glm-5.3-flash,param=,sealed=true} 1`,
+	}
+	if s := appliedSeries(t, reg); strings.Join(s, "\n") != strings.Join(want, "\n") {
+		t.Errorf("series = %q, want %q", s, want)
+	}
+	if l := logs.all(); len(l) != 0 {
+		t.Errorf("a changed sealed request logged %q", l)
+	}
+}
+
+// Nothing is logged for a request the rules change, sealed or not: only the
+// counter moves.
+func TestApplyParamRules_LogsNothingPerRequest(t *testing.T) {
+	for _, sealed := range []bool{false, true} {
+		body := []byte(`{"model":"glm-5.3-flash",` + applyMsg + `,"reasoning_effort":"xhigh","verbosity":"high"}`)
+		c, logs, ctx, reg := planTestCtrl(t, sealed, "/v1/chat/completions", body)
+		if out := c.normalizeForTest(ctx, body, ""); bytes.Equal(out, body) {
+			t.Fatalf("sealed=%t: not rewritten: %s", sealed, out)
+		}
+		if s := appliedSeries(t, reg); len(s) != 2 {
+			t.Errorf("sealed=%t: series %q", sealed, s)
+		}
+		if l := logs.all(); len(l) != 0 {
+			t.Errorf("sealed=%t: logged %q", sealed, l)
+		}
+	}
+}
+
+// What the built-in rules change on each Foundation row, pinned: a library
+// upgrade that changes it fails here, and docs/design/param-rules-apply.md
+// must be re-read with it.
+func TestApplyParamRules_BuiltinRows(t *testing.T) {
+	rs, err := paramnorm.BuiltinRuleset()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var raw struct {
+		Rows []struct{ Model, Address, Endpoint string }
+	}
+	if err := json.Unmarshal(paramnorm.BuiltinRules(), &raw); err != nil {
+		t.Fatal(err)
+	}
+	fragments := []string{
+		`"stream":true,"stream_options":{"include_usage":true}`, `"verbosity":"low"`,
+		`"parallel_tool_calls":false`, `"parallel_tool_calls":true`, `"seed":7`,
+		`"reasoning_effort":"none"`, `"reasoning_effort":"minimal"`, `"reasoning_effort":"low"`, `"reasoning_effort":"medium"`,
+		`"reasoning_effort":"high"`, `"reasoning_effort":"xhigh"`, `"reasoning_effort":"max"`,
+		`"enable_thinking":false`, `"enable_thinking":true`, `"thinking":{"type":"disabled"}`,
+		`"thinking":{"type":"enabled","budget_tokens":2000}`, `"thinking":{"type":"enabled","display":"updates"}`, `"thinking":{"type":"adaptive"}`,
+		`"chat_template_kwargs":{"enable_thinking":false}`, `"chat_template_kwargs":{"enable_thinking":true,"reasoning_effort":"medium"}`,
+		`"n":2`, `"logprobs":true,"top_logprobs":3`, `"response_format":{"type":"json_object"}`, `"stop":["x"]`, `"stop_sequences":["x"]`,
+		`"top_k":5`, `"temperature":0.3,"top_p":0.9`, `"frequency_penalty":0.1,"presence_penalty":0.1`, `"logit_bias":{"1":2}`,
+		`"user":"u","metadata":{"a":"b"}`, `"max_tokens":100`, `"max_completion_tokens":100`, `"max_tokens":999999`,
+		`"service_tier":"auto"`, `"prompt_cache_key":"k"`, `"store":true`, `"lora_adapter_name":"ft-x"`, `"output_config":{"effort":"medium"}`,
+		`"tools":[{"type":"function","function":{"name":"f","parameters":{}}}],"tool_choice":"required"`,
+		`"tools":[{"name":"f","input_schema":{}}],"tool_choice":{"type":"auto","disable_parallel_tool_use":true}`,
+	}
+	want := map[string][]string{
+		"0GM-1.0-35B-A3B chat": {
+			`"parallel_tool_calls":false => dropped parallel_tool_calls`,
+			`"thinking":{"type":"disabled"} => translated thinking.type disabled->chat_template_kwargs:off`,
+			`"verbosity":"low" => dropped verbosity`,
+		},
+		"0GM-1.0-35B-A3B-SIA chat": {
+			`"seed":7 => dropped seed`,
+			`"thinking":{"type":"disabled"} => translated thinking.type disabled->chat_template_kwargs:off`,
+			`"verbosity":"low" => dropped verbosity`,
+		},
+		"Unlimited-OCR chat": {
+			`"verbosity":"low" => dropped verbosity`,
+		},
+		"glm-5.3 chat": {
+			`"parallel_tool_calls":false => dropped parallel_tool_calls`,
+			`"reasoning_effort":"medium" => translated reasoning_effort medium->low`,
+			`"reasoning_effort":"minimal" => translated reasoning_effort minimal->low`,
+			`"reasoning_effort":"xhigh" => translated reasoning_effort xhigh->high`,
+			`"verbosity":"low" => dropped verbosity`,
+		},
+		"glm-5.3-flash chat": {
+			`"reasoning_effort":"medium" => translated reasoning_effort medium->low`,
+			`"reasoning_effort":"minimal" => translated reasoning_effort minimal->low`,
+			`"reasoning_effort":"xhigh" => translated reasoning_effort xhigh->high`,
+			`"verbosity":"low" => dropped verbosity`,
+		},
+		"0GM-1.0-35B-A3B messages": {
+			`"parallel_tool_calls":false => dropped parallel_tool_calls`,
+			`"tools":[{"name":"f","input_schema":{}}],"tool_choice":{"type":"auto","disable_parallel_tool_use":true} => dropped parallel_tool_calls`,
+		},
+		"glm-5.3-flash messages": nil,
+		"glm-5.3 messages":       nil,
+	}
+	seen := map[string]bool{}
+	for _, r := range raw.Rows {
+		name := r.Model + " " + r.Endpoint
+		seen[name] = true
+		var got []string
+		for _, f := range fragments {
+			body := []byte(`{"model":"` + r.Model + `",` + applyMsg + `,` + f + `}`)
+			// The rules part alone: no Row, no config step.
+			format := config.APIFormatOpenAI
+			if r.Endpoint == "messages" {
+				format = config.APIFormatAnthropic
+			}
+			res, err := paramnorm.NormalizeWithRules(paramnorm.Request{Body: body, Format: format}, rs, paramnorm.RowKey{Model: r.Model, Address: r.Address}, nil, paramnorm.Options{Rules: paramnorm.On})
+			if err != nil || res.Rules != paramnorm.RulesPlanned || len(res.RuleSkipped) != 0 {
+				t.Errorf("%s %s: err=%v outcome=%s skipped=%v", name, f, err, res.Rules, res.RuleSkipped)
+			}
+			for _, ch := range res.RuleChanges {
+				s := f + " => " + string(ch.Action) + " " + ch.Param
+				if ch.Action == paramnorm.ActionTranslated {
+					s += " " + ch.From + "->" + ch.To
+				}
+				got = append(got, s)
+			}
+			if len(res.RuleChanges) == 0 && !bytes.Equal(res.Body, body) {
+				t.Errorf("%s %s: no change reported, body differs", name, f)
+			}
+		}
+		sort.Strings(got)
+		w, listed := want[name]
+		if !listed {
+			t.Errorf("built-in row %s is not listed in this test", name)
+		}
+		if strings.Join(got, "\n") != strings.Join(w, "\n") {
+			t.Errorf("%s:\n got %q\nwant %q", name, got, w)
+		}
+	}
+	for name := range want {
+		if !seen[name] {
+			t.Errorf("row %s is no longer in the built-in rules", name)
+		}
+	}
+}
+
+// A request the rules leave alone is forwarded byte for byte as a broker with
+// no rules for its row forwards it, with nothing counted and nothing logged.
+func TestApplyParamRules_UnchangedRequestIsUntouched(t *testing.T) {
+	for _, body := range []string{
+		`{"model":"glm-5.3-flash",` + applyMsg + `,"temperature":0.5,"reasoning_effort":"high"}`,
+		// a value the rules say the row ignores but do not drop: forwarded
+		`{"model":"glm-5.3-flash",` + applyMsg + `,"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object"}}}],"tool_choice":{"type":"function","function":{"name":"f"}}}`,
+		// a value no rule covers
+		`{"model":"glm-5.3-flash",` + applyMsg + `,"response_format":{"type":"json_object"},"zz_unknown":1}`,
+	} {
+		c, logs, ctx, reg := planTestCtrl(t, false, "/v1/chat/completions", []byte(body))
+		if out := c.normalizeForTest(ctx, []byte(body), ""); string(out) != body {
+			t.Errorf("body changed:\n got %s\nwant %s", out, body)
+		}
+		if s := appliedSeries(t, reg); len(s) != 0 {
+			t.Errorf("counted %q for %s", s, body)
+		}
+		if l := appliedLines(logs); len(l) != 0 {
+			t.Errorf("logged %q for %s", l, body)
+		}
+	}
+}
+
+// Nothing is refused: a request carrying a value the rules say the row cannot
+// serve still gets the row's drops and translations, and that value goes as it
+// came.
+func TestApplyParamRules_AvoidedValueDoesNotStopTheRest(t *testing.T) {
+	const model, address = "glm-5.3", "0xD179F4526064846dE9a9E9D93683AF75CB72E503"
+	body := []byte(`{"model":"glm-5.3",` + applyMsg + `,"parallel_tool_calls":false,"reasoning_effort":"xhigh","web_search_options":{"search_context_size":"low"}}`)
+	rs, _ := builtinParamRules()
+	plan, err := paramnorm.Plan(rs, body, paramnorm.EndpointChat, []paramnorm.RowKey{{Model: model, Address: address}}, paramnorm.PlanOptions{})
+	var reject *paramnorm.RejectError
+	if !errors.As(err, &reject) || len(plan.Rows) != 1 || plan.Rows[0].Servable {
+		t.Fatalf("the request is meant to be one the row does not serve (err %v)", err)
+	}
+	c, _, ctx, _ := rowCtrl(t, model, address, false, "/v1/chat/completions", body)
+	var got map[string]json.RawMessage
+	if err := json.Unmarshal(c.normalizeForTest(ctx, body, ""), &got); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := got["parallel_tool_calls"]; ok || string(got["reasoning_effort"]) != `"high"` {
+		t.Errorf("drops and translations not carried out: %v", got)
+	}
+	if string(got["web_search_options"]) != `{"search_context_size":"low"}` {
+		t.Errorf("an avoided value was changed: %s", got["web_search_options"])
+	}
+}
+
+// A broker the built-in rules do not name changes nothing, whatever the
+// request carries, and its body is not planned at all: neither a body over
+// the limit nor a planning failure is counted for it.
+func TestApplyParamRules_RowWithoutRules(t *testing.T) {
+	planned := 0
+	hookRules(t, func(req paramnorm.Request, rs *paramnorm.Ruleset, key paramnorm.RowKey, row *paramnorm.Row, opts paramnorm.Options) (paramnorm.RulesResult, error) {
+		res, err := paramnorm.NormalizeWithRules(req, rs, key, row, opts)
+		if res.Rules != paramnorm.RulesNone {
+			planned++
+		}
+		return res, err
+	})
+	big := append([]byte(`{"model":"some-model","verbosity":"low","messages":[{"role":"user","content":"`),
+		append(bytes.Repeat([]byte("a"), paramPlanMaxBody), []byte(`"}]}`)...)...)
+	bc, _, bctx, breg := rowCtrl(t, "some-model", "0x00000000000000000000000000000000000000Aa", false, "/v1/chat/completions", big)
+	if out := bc.normalizeForTest(bctx, big, ""); !bytes.Equal(out, big) {
+		t.Fatalf("rewritten")
+	}
+	if s := appliedSeries(t, breg); len(s) != 0 || planned != 0 {
+		t.Fatalf("a row the rules cannot name: series %q, planned %d times", s, planned)
+	}
+	// A model the rules do name, at another address, has no rules: not
+	// planned either (the library checks the row, address included).
+	other := []byte(`{"model":"glm-5.3",` + applyMsg + `,"reasoning_effort":"medium"}`)
+	oc, _, octx, oreg := rowCtrl(t, "glm-5.3", "0x00000000000000000000000000000000000000Aa", false, "/v1/chat/completions", other)
+	if out := oc.normalizeForTest(octx, other, ""); !bytes.Equal(out, other) || planned != 0 {
+		t.Fatalf("same model at another address: out %s, planned %d", out, planned)
+	}
+	if s := appliedSeries(t, oreg); len(s) != 0 {
+		t.Fatalf("series %q", s)
+	}
+
+	body := []byte(`{"model":"some-model",` + applyMsg + `,"verbosity":"low","seed":1,"parallel_tool_calls":false,"reasoning_effort":"medium"}`)
+	c, logs, ctx, reg := rowCtrl(t, "some-model", "0x00000000000000000000000000000000000000Aa", false, "/v1/chat/completions", body)
+	if out := c.normalizeForTest(ctx, body, ""); !bytes.Equal(out, body) {
+		t.Fatalf("a row without rules was rewritten: %s", out)
+	}
+	if s, l := appliedSeries(t, reg), appliedLines(logs); len(s) != 0 || len(l) != 0 {
+		t.Fatalf("series %q, lines %q", s, l)
+	}
+}
+
+// What is left alone: surfaces without rules, a body that is not an object, a
+// body over the limit (counted on a row the rules may name), and a request with a value the library cannot
+// read (counted, nothing changed, not even the drop).
+func TestApplyParamRules_WhatIsNotRewritten(t *testing.T) {
+	loud := []byte(`{"model":"glm-5.3-flash","input":"hi","verbosity":"low","reasoning_effort":"medium"}`)
+	for _, path := range []string{"/v1/embeddings", "/v1/responses", "/v1/models"} {
+		c, logs, ctx, reg := planTestCtrl(t, false, path, loud)
+		if out := c.normalizeForTest(ctx, loud, ""); !bytes.Equal(out, loud) {
+			t.Errorf("%s: rewritten: %s", path, out)
+		}
+		if s, l := appliedSeries(t, reg), appliedLines(logs); len(s) != 0 || len(l) != 0 {
+			t.Errorf("%s: series %q, lines %q", path, s, l)
+		}
+	}
+	for _, body := range []string{`[{"verbosity":"low"}]`, `"verbosity"`, `{"verbosity":`, `null`, ``} {
+		c, logs, ctx, reg := planTestCtrl(t, false, "/v1/chat/completions", []byte(body))
+		if out := c.normalizeForTest(ctx, []byte(body), ""); string(out) != body {
+			t.Errorf("%q: rewritten: %s", body, out)
+		}
+		if s, l := appliedSeries(t, reg), appliedLines(logs); len(s) != 0 || len(l) != 0 {
+			t.Errorf("%q: series %q, lines %q", body, s, l)
+		}
+	}
+
+	// One byte over the limit, sealed: forwarded as it came and counted.
+	big := append([]byte(`{"model":"glm-5.3-flash","reasoning_effort":"xhigh","messages":[{"role":"user","content":"`), bytes.Repeat([]byte("a"), paramPlanMaxBody)...)
+	big = append(big[:paramPlanMaxBody-3], []byte(`"}]}`)...)
+	if len(big) != paramPlanMaxBody+1 {
+		t.Fatalf("test body is %d bytes", len(big))
+	}
+	c, logs, ctx, reg := planTestCtrl(t, true, "/v1/chat/completions", big)
+	if out := c.normalizeForTest(ctx, big, ""); !bytes.Equal(out, big) {
+		t.Errorf("a body over the limit was rewritten")
+	}
+	if s := appliedSeries(t, reg); len(s) != 1 || s[0] != `rules_applied_total{action=too_large,endpoint=chat,model=glm-5.3-flash,param=,sealed=true} 1` {
+		t.Errorf("too large: series %q", s)
+	}
+	if l := appliedLines(logs); len(l) != 0 {
+		t.Errorf("too large: logged %q", l)
+	}
+	// Unsealed, it is counted the same way: no parameter name.
+	c, logs, ctx, reg = planTestCtrl(t, false, "/v1/chat/completions", big)
+	if out := c.normalizeForTest(ctx, big, ""); !bytes.Equal(out, big) {
+		t.Errorf("a body over the limit was rewritten")
+	}
+	if s := appliedSeries(t, reg); len(s) != 1 || s[0] != `rules_applied_total{action=too_large,endpoint=chat,model=glm-5.3-flash,param=,sealed=false} 1` {
+		t.Errorf("too large, unsealed: series %q", s)
+	}
+	// A body of exactly the limit is planned.
+	fits := append([]byte(`{"model":"glm-5.3-flash","reasoning_effort":"xhigh","messages":[{"role":"user","content":"`), bytes.Repeat([]byte("a"), paramPlanMaxBody)...)
+	fits = append(fits[:paramPlanMaxBody-4], []byte(`"}]}`)...)
+	c, logs, ctx, _ = planTestCtrl(t, false, "/v1/chat/completions", fits)
+	if out := c.normalizeForTest(ctx, fits, ""); len(fits) != paramPlanMaxBody || !bytes.Contains(out, []byte(`"reasoning_effort":"high"`)) {
+		t.Errorf("a body of exactly the limit (%d bytes) was not rewritten", len(fits))
+	}
+	if l := appliedLines(logs); len(l) != 0 {
+		t.Errorf("too large: logged %q", l)
+	}
+
+	odd := []byte(`{"model":"glm-5.3-flash",` + applyMsg + `,"reasoning_effort":"MEDIUM","verbosity":"low"}`)
+	c, logs, ctx, reg = planTestCtrl(t, false, "/v1/chat/completions", odd)
+	if out := c.normalizeForTest(ctx, odd, ""); !bytes.Equal(out, odd) {
+		t.Errorf("a request with an unreadable value was rewritten: %s", out)
+	}
+	if s := appliedSeries(t, reg); len(s) != 1 || s[0] != `rules_applied_total{action=unreadable,endpoint=chat,model=glm-5.3-flash,param=,sealed=false} 1` {
+		t.Errorf("unreadable: series %q", s)
+	}
+	if l := appliedLines(logs); len(l) != 0 {
+		t.Errorf("unreadable: logged %q", l)
+	}
+}
+
+// The rules are carried out with monitoring off too: the counts go nowhere,
+// the request is still rewritten.
+func TestApplyParamRules_WithoutMonitoring(t *testing.T) {
+	body := []byte(`{"model":"glm-5.3-flash",` + applyMsg + `,"reasoning_effort":"xhigh"}`)
+	c, logs, ctx, _ := planTestCtrl(t, false, "/v1/chat/completions", body)
+	c.SetMetrics(nil)
+	got := forwardBody(t, c, ctx, "/v1/chat/completions", body)
+	if string(got["reasoning_effort"]) != `"high"` {
+		t.Fatalf("reasoning_effort = %s with monitoring off, want \"high\"", got["reasoning_effort"])
+	}
+	if l := appliedLines(logs); len(l) != 0 {
+		t.Errorf("logged %q", l)
+	}
+}
+
+// A panic or an error while carrying the rules out must not reach the
+// request: the library leaves the body as it came and reports it (its own
+// tests cover the recovery); here it is counted every time, a panic is said
+// once and nothing of the value, and an error's message goes nowhere.
+func TestApplyParamRules_FailuresDoNotReachTheRequest(t *testing.T) {
+	paramRulesPanicOnce = sync.Once{}
+	t.Cleanup(func() { paramRulesPanicOnce = sync.Once{} })
+	body := []byte(`{"model":"glm-5.3-flash",` + applyMsg + `,"verbosity":"low","user":"zzsecret"}`)
+
+	hookRules(t, func(req paramnorm.Request, _ *paramnorm.Ruleset, _ paramnorm.RowKey, _ *paramnorm.Row, _ paramnorm.Options) (paramnorm.RulesResult, error) {
+		return paramnorm.RulesResult{Result: paramnorm.Result{Body: req.Body}, Rules: paramnorm.RulesFailed, RulesPanicked: true}, nil
+	})
+	c, logs, ctx, reg := planTestCtrl(t, false, "/v1/chat/completions", body)
+	for i := 0; i < 2; i++ {
+		if out := c.normalizeForTest(ctx, body, ""); !bytes.Equal(out, body) {
+			t.Fatalf("after a panic the body is not the one that came: %s", out)
+		}
+	}
+	if s := appliedSeries(t, reg); len(s) != 1 || s[0] != `plan_errors_total{kind=apply_panic} 2` {
+		t.Errorf("panic: series %q", s)
+	}
+	if l := appliedLines(logs); len(l) != 1 || l[0] != "ERROR param rules panicked; the request is forwarded without them; said once, counted in broker_param_plan_errors_total" {
+		t.Errorf("panic: want one line and nothing of the value, got %q", l)
+	}
+
+	hookRules(t, func(req paramnorm.Request, _ *paramnorm.Ruleset, _ paramnorm.RowKey, _ *paramnorm.Row, _ paramnorm.Options) (paramnorm.RulesResult, error) {
+		return paramnorm.RulesResult{Result: paramnorm.Result{Body: req.Body}, Rules: paramnorm.RulesFailed, RulesErr: errors.New("bad " + string(body))}, nil
+	})
+	c, logs2, ctx, reg := planTestCtrl(t, false, "/v1/chat/completions", body)
+	if out := c.normalizeForTest(ctx, body, ""); !bytes.Equal(out, body) {
+		t.Fatalf("after an error the body is not the one that came: %s", out)
+	}
+	if s := appliedSeries(t, reg); len(s) != 1 || s[0] != `plan_errors_total{kind=apply} 1` {
+		t.Errorf("error: series %q", s)
+	}
+	if l := logs2.all(); len(l) != 0 {
+		t.Errorf("an error logged %q", l)
+	}
+	for _, l := range logs.all() {
+		if strings.Contains(l, "zzsecret") || strings.Contains(l, "verbosity") {
+			t.Errorf("a failure line quotes the request: %q", l)
+		}
+	}
+}
+
+// A name Apply reports that is not in the library's table (a member of a
+// thinking object the client made up) never reaches a label.
+func TestRuleParamName(t *testing.T) {
+	for in, want := range map[string]string{
+		"verbosity":              "verbosity",
+		"reasoning_effort":       "reasoning_effort",
+		"thinking.budget_tokens": "thinking.budget_tokens",
+		"thinking.zz made up":    "thinking.*",
+		"verbosity.zz made up":   "verbosity.*",
+		"zz_made_up":             "other",
+		"zz.made.up":             "other",
+		"":                       "other",
+	} {
+		if got := ruleParamName(in); got != want {
+			t.Errorf("ruleParamName(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// With no change reported, the body that goes on is the one that came, byte
+// for byte, whatever body the library hands back alongside.
+func TestApplyParamRules_NoChangeForwardsTheBodyAsItCame(t *testing.T) {
+	hookRules(t, func(req paramnorm.Request, _ *paramnorm.Ruleset, _ paramnorm.RowKey, _ *paramnorm.Row, _ paramnorm.Options) (paramnorm.RulesResult, error) {
+		return paramnorm.RulesResult{Result: paramnorm.Result{Body: req.Body}, Rules: paramnorm.RulesPlanned, RuleSkipped: []paramnorm.Decision{{Value: paramnorm.Value{Param: "reasoning_effort"}}}}, nil
+	})
+	body := []byte(`{"model":"glm-5.3-flash",` + applyMsg + `}`)
+	c, _, ctx, reg := planTestCtrl(t, false, "/v1/chat/completions", body)
+	if out := c.normalizeForTest(ctx, body, ""); !bytes.Equal(out, body) {
+		t.Fatalf("out = %s, want the body as it came", out)
+	}
+	if s := appliedSeries(t, reg); len(s) != 1 || s[0] != `rules_applied_total{action=skipped,endpoint=chat,model=glm-5.3-flash,param=reasoning_effort,sealed=false} 1` {
+		t.Errorf("series %q", s)
+	}
+}
+
+// A change Apply reports under a key the client chose reaches neither a label
+// nor a log under that key, and repeats of one name are counted once.
+func TestApplyParamRules_ClientChosenNamesAreNotRecorded(t *testing.T) {
+	hookRules(t, func(req paramnorm.Request, _ *paramnorm.Ruleset, _ paramnorm.RowKey, _ *paramnorm.Row, _ paramnorm.Options) (paramnorm.RulesResult, error) {
+		return paramnorm.RulesResult{Result: paramnorm.Result{Body: []byte(`{"ok":true}`)}, Rules: paramnorm.RulesPlanned, RuleChanges: []paramnorm.Change{
+			{Param: "thinking.type", Action: paramnorm.ActionTranslated, From: "disabled", To: "enable_thinking:off"},
+			{Param: "thinking.zzclient one", Action: paramnorm.ActionDropped, From: "present"},
+			{Param: "thinking.zzclient two", Action: paramnorm.ActionDropped, From: "present"},
+			{Param: "zzclient", Action: paramnorm.ActionDropped, From: "present"},
+		}, RuleSkipped: []paramnorm.Decision{{Value: paramnorm.Value{Param: "zzclient skipped", Class: "zzclass"}}}}, nil
+	})
+	body := []byte(`{"model":"glm-5.3-flash",` + applyMsg + `}`)
+	c, logs, ctx, reg := planTestCtrl(t, false, "/v1/chat/completions", body)
+	if out := c.normalizeForTest(ctx, body, ""); string(out) != `{"ok":true}` {
+		t.Fatalf("out = %s", out)
+	}
+	want := []string{
+		`rules_applied_total{action=drop,endpoint=chat,model=glm-5.3-flash,param=other,sealed=false} 1`,
+		`rules_applied_total{action=drop,endpoint=chat,model=glm-5.3-flash,param=thinking.*,sealed=false} 1`,
+		`rules_applied_total{action=rewrite,endpoint=chat,model=glm-5.3-flash,param=thinking.type,sealed=false} 1`,
+		`rules_applied_total{action=skipped,endpoint=chat,model=glm-5.3-flash,param=other,sealed=false} 1`,
+	}
+	if s := appliedSeries(t, reg); strings.Join(s, "\n") != strings.Join(want, "\n") {
+		t.Errorf("series = %q, want %q", s, want)
+	}
+	if l := logs.all(); len(l) != 0 {
+		t.Errorf("logged %q", l)
+	}
+	for _, s := range appliedSeries(t, reg) {
+		if strings.Contains(s, "zz") || strings.Contains(s, "enable_thinking") || strings.Contains(s, "disabled") {
+			t.Errorf("client text or a value reached %q", s)
+		}
+	}
+}
+
+// On a wildcard entry the model is the client's own string. One that spells a
+// built-in row's model is rewritten as that row; the label says "*", never
+// the string.
+func TestApplyParamRules_WildcardModelIsNotNamed(t *testing.T) {
+	c := newTestCtrlForReasoningMultiModel(t, nil, map[string][]string{config.ModelWildcard: nil})
+	c.contract = &providercontract.ProviderContract{ProviderAddress: planTestAddress}
+	logs := &captureLogger{Logger: testLogger()}
+	c.logger = logs
+	reg := prometheus.NewRegistry()
+	c.SetMetrics(monitor.NewMetrics("apply-test", planTestAddress, reg))
+	body := []byte(`{"model":"glm-5.3-flash",` + applyMsg + `,"verbosity":"low"}`)
+	if out := c.normalizeForTest(planTestCtx(false, "/v1/chat/completions", body), body, "glm-5.3-flash"); bytes.Contains(out, []byte("verbosity")) {
+		t.Fatalf("not rewritten: %s", out)
+	}
+	if s := appliedSeries(t, reg); len(s) != 1 || s[0] != `rules_applied_total{action=drop,endpoint=chat,model=*,param=verbosity,sealed=false} 1` {
+		t.Errorf("series %q", s)
+	}
+	if l := logs.all(); len(l) != 0 {
+		t.Errorf("logged %q", l)
+	}
+}
+
+// The rule's level translation runs before the broker's own reasoning
+// translation (normalizeParams). What reaches the upstream, against what
+// reached it before the rules were carried out:
+//
+//   - a row that declares its chat template's levels, request carrying only
+//     reasoning_effort: the broker's translation maps the rule's level onto
+//     the declared ones. The result is the same as before whenever the rule's
+//     level and the client's map onto the same declared level; checked here
+//     for every subset of the ladder against that statement. On low/high/max
+//     (glm-5.3, glm-5.3-flash) it is the same for every level;
+//   - the client set the native switch itself (chat_template_kwargs), or the
+//     row declares no native switch: the broker's translation does not run,
+//     and the top-level reasoning_effort, which went as sent, now goes as the
+//     rule's level.
+func TestApplyParamRules_ThenReasoningTranslation(t *testing.T) {
+	forward := func(params, declared []string, extra, effort string, rules bool) string {
+		t.Helper()
+		body := []byte(`{"model":"glm-5.3-flash",` + applyMsg + extra + `,"reasoning_effort":"` + effort + `"}`)
+		c, _, ctx, _ := planTestCtrl(t, false, "/v1/chat/completions", body)
+		c.Service.ModelInfo = &config.ModelInfo{SupportedParameters: params, ReasoningEffortLevels: declared}
+		if !rules {
+			c.contract = &providercontract.ProviderContract{ProviderAddress: "0x00000000000000000000000000000000000000Aa"}
+		}
+		got := forwardBody(t, c, ctx, "/v1/chat/completions", body)
+		return string(got["chat_template_kwargs"]) + "|" + string(got["reasoning_effort"])
+	}
+	native := []string{"chat_template_kwargs", "reasoning_effort", "max_tokens"}
+	glm := []string{"low", "high", "max"}
+	for effort, want := range map[string]string{
+		"minimal": `{"enable_thinking":true,"reasoning_effort":"low"}|`,
+		"medium":  `{"enable_thinking":true,"reasoning_effort":"low"}|`,
+		"xhigh":   `{"enable_thinking":true,"reasoning_effort":"high"}|`,
+	} {
+		if got := forward(native, glm, "", effort, true); got != want {
+			t.Errorf("%s on low/high/max = %s, want %s", effort, got, want)
+		}
+	}
+
+	// resolve is the config's mapping of a level onto the declared ones (rows
+	// the rules do not name): the deepest declared level not above it, else
+	// the shallowest declared.
+	ladder := paramnorm.ReasoningEffortLadder
+	resolve := func(level string, declared []string) string {
+		want, _ := paramnorm.ReasoningEffortRank(level)
+		below, shallowest := -1, len(ladder)
+		for _, d := range declared {
+			r, _ := paramnorm.ReasoningEffortRank(d)
+			if r <= want && r > below {
+				below = r
+			}
+			if r < shallowest {
+				shallowest = r
+			}
+		}
+		switch {
+		case below >= 0:
+			return ladder[below]
+		case shallowest < len(ladder):
+			return ladder[shallowest]
+		}
+		return ""
+	}
+	ruleLevel := map[string]string{"minimal": "low", "medium": "low", "xhigh": "high"}
+	differing := 0
+	for mask := 0; mask < 1<<len(ladder); mask++ {
+		var declared []string
+		for i, l := range ladder {
+			if mask&(1<<i) != 0 {
+				declared = append(declared, l)
+			}
+		}
+		for _, effort := range append([]string{"none"}, ladder...) {
+			with, without := forward(native, declared, "", effort, true), forward(native, declared, "", effort, false)
+			// Without rules: the config maps the client's level onto the
+			// declared ones.
+			if lv := resolve(effort, declared); effort != "none" && len(declared) > 0 &&
+				without != `{"enable_thinking":true,"reasoning_effort":"`+lv+`"}|` {
+				t.Errorf("declared %v, effort %s, without rules: %s, want level %s", declared, effort, without, lv)
+			}
+			// With rules (K26, A'): the rules' level, whatever is declared;
+			// a config with no levels writes on/off only, and "none" is
+			// the config's off either way.
+			if effort == "none" || len(declared) == 0 {
+				if with != without {
+					t.Errorf("declared %v, effort %s: with rules %s, without %s", declared, effort, with, without)
+				}
+				continue
+			}
+			to := effort
+			if r, ok := ruleLevel[effort]; ok {
+				to = r
+			}
+			if want := `{"enable_thinking":true,"reasoning_effort":"` + to + `"}|`; with != want {
+				t.Errorf("declared %v, effort %s, with rules: %s, want %s", declared, effort, with, want)
+			}
+			if with != without {
+				differing++
+			}
+		}
+	}
+	if differing == 0 {
+		t.Errorf("no declared set differs: the check above compares nothing")
+	}
+
+	// The client set the native switch itself: the broker's translation
+	// leaves the request alone, and the rule's level is what goes.
+	const explicit = `,"chat_template_kwargs":{"enable_thinking":true}`
+	if with, without := forward(native, glm, explicit, "medium", true), forward(native, glm, explicit, "medium", false); with != `{"enable_thinking":true}|"low"` || without != `{"enable_thinking":true}|"medium"` {
+		t.Errorf("explicit native switch: with rules %s, without %s", with, without)
+	}
+	// A row that declares no native switch: only the rule acts.
+	if with, without := forward([]string{"reasoning_effort"}, nil, "", "xhigh", true), forward([]string{"reasoning_effort"}, nil, "", "xhigh", false); with != `|"high"` || without != `|"xhigh"` {
+		t.Errorf("no native switch: with rules %s, without %s", with, without)
+	}
+}
+
+// A translation the library does not carry out, with the real rules: the
+// request sets the level twice (top level and in chat_template_kwargs). The
+// level goes as sent and is counted skipped; sealed, without its name. A
+// value the library cannot read on a sealed request is counted the same way
+// as on an unsealed one.
+func TestApplyParamRules_SkippedAndUnreadableSealed(t *testing.T) {
+	const model, address = "glm-5.3", "0xD179F4526064846dE9a9E9D93683AF75CB72E503"
+	body := []byte(`{"model":"glm-5.3",` + applyMsg + `,"reasoning_effort":"medium","chat_template_kwargs":{"reasoning_effort":"medium"},"parallel_tool_calls":false}`)
+	c, logs, ctx, reg := rowCtrl(t, model, address, true, "/v1/chat/completions", body)
+	var got map[string]json.RawMessage
+	if err := json.Unmarshal(c.normalizeForTest(ctx, body, ""), &got); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := got["parallel_tool_calls"]; ok || string(got["reasoning_effort"]) != `"medium"` {
+		t.Errorf("want the drop made and the level as sent: %v", got)
+	}
+	want := []string{
+		`rules_applied_total{action=drop,endpoint=chat,model=glm-5.3,param=,sealed=true} 1`,
+		`rules_applied_total{action=skipped,endpoint=chat,model=glm-5.3,param=,sealed=true} 1`,
+	}
+	if s := appliedSeries(t, reg); strings.Join(s, "\n") != strings.Join(want, "\n") {
+		t.Errorf("series = %q, want %q", s, want)
+	}
+	if l := appliedLines(logs); len(l) != 0 {
+		t.Errorf("lines = %q", l)
+	}
+
+	odd := []byte(`{"model":"glm-5.3",` + applyMsg + `,"reasoning_effort":"MEDIUM","parallel_tool_calls":false}`)
+	c, logs, ctx, reg = rowCtrl(t, model, address, true, "/v1/chat/completions", odd)
+	if out := c.normalizeForTest(ctx, odd, ""); !bytes.Equal(out, odd) {
+		t.Errorf("rewritten: %s", out)
+	}
+	if s := appliedSeries(t, reg); len(s) != 1 || s[0] != `rules_applied_total{action=unreadable,endpoint=chat,model=glm-5.3,param=,sealed=true} 1` {
+		t.Errorf("unreadable sealed: series %q", s)
+	}
+	if l := appliedLines(logs); len(l) != 0 {
+		t.Errorf("unreadable sealed: logged %q", l)
+	}
+}
+
+// /v1/messages on 0GM-1.0-35B-A3B: parallel tool calls turned off are dropped
+// in the spelling the surface uses.
+func TestApplyParamRules_MessagesSurface(t *testing.T) {
+	const model, address = "0GM-1.0-35B-A3B", "0xf4FB8d2bD856e672b5f9848b0eD235A20079B250"
+	body := []byte(`{"model":"` + model + `","max_tokens":10,` + applyMsg + `,"tools":[{"name":"f","input_schema":{"type":"object"}}],"tool_choice":{"type":"auto","disable_parallel_tool_use":true}}`)
+	c, logs, ctx, reg := rowCtrl(t, model, address, false, "/v1/messages", body)
+	out := c.normalizeForTest(ctx, body, "")
+	if bytes.Contains(out, []byte("disable_parallel_tool_use")) || !bytes.Contains(out, []byte(`"tool_choice":{"type":"auto"}`)) {
+		t.Fatalf("messages body = %s", out)
+	}
+	if s := appliedSeries(t, reg); len(s) != 1 || s[0] != `rules_applied_total{action=drop,endpoint=messages,model=`+model+`,param=parallel_tool_calls,sealed=false} 1` {
+		t.Errorf("series %q", s)
+	}
+	if l := appliedLines(logs); len(l) != 0 {
+		t.Errorf("lines %q", l)
+	}
+}
+
+// On /messages the switch can sit inside tool_choice, which the gateway seals
+// by default. A sealed request is rewritten like any other, counted without a
+// name, and nothing is logged for it.
+func TestApplyParamRules_MessagesSurfaceSealed(t *testing.T) {
+	const model, address = "0GM-1.0-35B-A3B", "0xf4FB8d2bD856e672b5f9848b0eD235A20079B250"
+	body := []byte(`{"model":"` + model + `","max_tokens":10,` + applyMsg + `,"tools":[{"name":"f","input_schema":{"type":"object"}}],"tool_choice":{"type":"auto","disable_parallel_tool_use":true}}`)
+	c, logs, ctx, reg := rowCtrl(t, model, address, true, "/v1/messages", body)
+	if out := c.normalizeForTest(ctx, body, ""); bytes.Contains(out, []byte("disable_parallel_tool_use")) {
+		t.Fatalf("messages body = %s", out)
+	}
+	if s := appliedSeries(t, reg); len(s) != 1 || s[0] != `rules_applied_total{action=drop,endpoint=messages,model=`+model+`,param=,sealed=true} 1` {
+		t.Errorf("series %q", s)
+	}
+	if l := logs.all(); len(l) != 0 {
+		t.Errorf("logged %q", l)
+	}
+}
+
+// One increment per series. A sealed request's names are not recorded, so two
+// drops in it move the nameless drop series once, not twice: the size of the
+// step must not say how many parameters were behind it. Skipped translations
+// are counted once per name as well.
+func TestApplyParamRules_OneIncrementPerSeries(t *testing.T) {
+	hookRules(t, func(req paramnorm.Request, _ *paramnorm.Ruleset, _ paramnorm.RowKey, _ *paramnorm.Row, _ paramnorm.Options) (paramnorm.RulesResult, error) {
+		return paramnorm.RulesResult{Result: paramnorm.Result{Body: []byte(`{"ok":true}`)}, Rules: paramnorm.RulesPlanned, RuleChanges: []paramnorm.Change{
+			{Param: "verbosity", Action: paramnorm.ActionDropped},
+			{Param: "parallel_tool_calls", Action: paramnorm.ActionDropped},
+			{Param: "reasoning_effort", Action: paramnorm.ActionTranslated},
+		}, RuleSkipped: []paramnorm.Decision{
+			{Value: paramnorm.Value{Param: "seed"}}, {Value: paramnorm.Value{Param: "seed"}}, {Value: paramnorm.Value{Param: "stop"}},
+		}}, nil
+	})
+	body := []byte(`{"model":"glm-5.3-flash",` + applyMsg + `}`)
+	for sealed, want := range map[bool][]string{
+		true: {
+			`rules_applied_total{action=drop,endpoint=chat,model=glm-5.3-flash,param=,sealed=true} 1`,
+			`rules_applied_total{action=rewrite,endpoint=chat,model=glm-5.3-flash,param=,sealed=true} 1`,
+			`rules_applied_total{action=skipped,endpoint=chat,model=glm-5.3-flash,param=,sealed=true} 1`,
+		},
+		false: {
+			`rules_applied_total{action=drop,endpoint=chat,model=glm-5.3-flash,param=parallel_tool_calls,sealed=false} 1`,
+			`rules_applied_total{action=drop,endpoint=chat,model=glm-5.3-flash,param=verbosity,sealed=false} 1`,
+			`rules_applied_total{action=rewrite,endpoint=chat,model=glm-5.3-flash,param=reasoning_effort,sealed=false} 1`,
+			`rules_applied_total{action=skipped,endpoint=chat,model=glm-5.3-flash,param=seed,sealed=false} 1`,
+			`rules_applied_total{action=skipped,endpoint=chat,model=glm-5.3-flash,param=stop,sealed=false} 1`,
+		},
+	} {
+		c, _, ctx, reg := planTestCtrl(t, sealed, "/v1/chat/completions", body)
+		c.normalizeForTest(ctx, body, "")
+		if s := appliedSeries(t, reg); strings.Join(s, "\n") != strings.Join(want, "\n") {
+			t.Errorf("sealed=%t: series = %q, want %q", sealed, s, want)
+		}
+	}
+}
+
+// A row the rules cannot name (no provider address) and a wildcard entry
+// asked for a model no built-in row has are forwarded untouched, and nothing
+// is logged: on the wildcard entry the model is the client's own string.
+func TestApplyParamRules_UnnamedRowsLogNothing(t *testing.T) {
+	body := []byte(`{"model":"zzclient-model",` + applyMsg + `,"verbosity":"low"}`)
+	c := newTestCtrlForReasoningMultiModel(t, nil, map[string][]string{config.ModelWildcard: nil})
+	c.contract = &providercontract.ProviderContract{ProviderAddress: planTestAddress}
+	logs := &captureLogger{Logger: testLogger()}
+	c.logger = logs
+	if out := c.normalizeForTest(planTestCtx(false, "/v1/chat/completions", body), body, "zzclient-model"); !bytes.Equal(out, body) {
+		t.Fatalf("rewritten: %s", out)
+	}
+	c.contract = &providercontract.ProviderContract{}
+	flash := []byte(`{"model":"glm-5.3-flash",` + applyMsg + `,"verbosity":"low"}`)
+	if out := c.normalizeForTest(planTestCtx(false, "/v1/chat/completions", flash), flash, "glm-5.3-flash"); !bytes.Equal(out, flash) {
+		t.Fatalf("a row without an address was rewritten: %s", out)
+	}
+	if l := logs.all(); len(l) != 0 {
+		t.Errorf("logged %q", l)
+	}
+}
+
+// normalizeForTest runs normalizeParams on the request in ctx as the forward
+// path does (identity, surface and sealed from ctx). On an error it returns
+// the body as it came.
+func (c *Ctrl) normalizeForTest(ctx *gin.Context, body []byte, model string) []byte {
+	sealed, _ := ctx.Get(CtxKeyE2EESealed)
+	out, err := c.normalizeParams(body, model, resolvedIdentity(ctx), apiFormatForPath(ctx.Request.URL.Path), sealed == true)
+	if err != nil {
+		return body
+	}
+	return out
+}
+
+// hookRules replaces NormalizeWithRules for the test.
+func hookRules(t *testing.T, f func(paramnorm.Request, *paramnorm.Ruleset, paramnorm.RowKey, *paramnorm.Row, paramnorm.Options) (paramnorm.RulesResult, error)) {
+	t.Helper()
+	orig := normalizeWithRulesFn
+	t.Cleanup(func() { normalizeWithRulesFn = orig })
+	normalizeWithRulesFn = f
+}
+
+// K26: on a row the built-in rules name, the output cap is the rules' limit
+// for the row on that surface, not the model's maxCompletionTokens; the
+// switch is still enforceMaxCompletionTokens. A row the rules do not name,
+// and a named row on a surface the rules give no cap for, keep the config's.
+func TestPrepareHTTPRequest_OutputCapFromRules(t *testing.T) {
+	const sia = "0x15aDd680050Ecd0B25eb7d480e7BB1f48594Eabe"
+	const ocr = "0x54aCA19a4CA09B1F9b5b710531FE5717E1C8bB4a"
+	for _, tc := range []struct {
+		name, model, address, path string
+		enforce                    bool
+		configCap                  int
+		in, want                   string
+	}{
+		{"rules cap above the config's", "0GM-1.0-35B-A3B-SIA", sia, "/v1/chat/completions", true, 4096, `100000`, `8192`},
+		{"rules cap below the config's", "0GM-1.0-35B-A3B-SIA", sia, "/v1/chat/completions", true, 65536, `100000`, `8192`},
+		{"under the rules cap: as sent", "0GM-1.0-35B-A3B-SIA", sia, "/v1/chat/completions", true, 4096, `5000`, `5000`},
+		{"switch off: no cap", "0GM-1.0-35B-A3B-SIA", sia, "/v1/chat/completions", false, 4096, `100000`, `100000`},
+		{"row the rules do not name: the config's", "0GM-1.0-35B-A3B-SIA", "0x00000000000000000000000000000000000000Aa", "/v1/chat/completions", true, 4096, `100000`, `4096`},
+		{"no rule row for the surface: the config's", "Unlimited-OCR", ocr, "/v1/messages", true, 4096, `100000`, `4096`},
+		{"no cap sent: the rules' is injected", "0GM-1.0-35B-A3B-SIA", sia, "/v1/chat/completions", true, 65536, ``, `8192`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := []byte(`{"model":"` + tc.model + `",` + applyMsg + `,"max_tokens":` + tc.in + `}`)
+			if tc.in == "" {
+				body = []byte(`{"model":"` + tc.model + `",` + applyMsg + `}`)
+			}
+			c, _, ctx, _ := rowCtrl(t, tc.model, tc.address, false, tc.path, body)
+			c.Service.EnforceMaxCompletionTokens = tc.enforce
+			c.Service.ModelInfo = &config.ModelInfo{MaxCompletionTokens: tc.configCap, SupportedParameters: []string{"max_tokens"}}
+			got := forwardBody(t, c, ctx, tc.path, body)
+			if string(got["max_tokens"]) != tc.want {
+				t.Errorf("max_tokens = %s, want %s", got["max_tokens"], tc.want)
+			}
+		})
+	}
+}
+
+// K26: what the rules change on the thinking controls, through the forward
+// path with each row's config (glm: levels low / high / max under
+// chat_template_kwargs; 0GM: an on/off switch there).
+func TestPrepareHTTPRequest_ThinkingFromRules(t *testing.T) {
+	const glm, ogm, sia = "0xD179F4526064846dE9a9E9D93683AF75CB72E503", "0xf4FB8d2bD856e672b5f9848b0eD235A20079B250", "0x15aDd680050Ecd0B25eb7d480e7BB1f48594Eabe"
+	native := []string{"chat_template_kwargs", "reasoning_effort", "max_tokens"}
+	for _, tc := range []struct {
+		name, model, address string
+		levels               []string
+		extra                string
+		wantKwargs           string
+		gone                 []string
+		series               string
+	}{
+		{"glm minimal is low", "glm-5.3", glm, []string{"low", "high", "max"}, `"reasoning_effort":"minimal"`,
+			`{"enable_thinking":true,"reasoning_effort":"low"}`, []string{"reasoning_effort"},
+			`rules_applied_total{action=rewrite,endpoint=chat,model=glm-5.3,param=reasoning_effort,sealed=SEALED} 1`},
+		{"0GM thinking disabled", "0GM-1.0-35B-A3B", ogm, nil, `"thinking":{"type":"disabled"}`,
+			`{"enable_thinking":false}`, []string{"thinking"},
+			`rules_applied_total{action=rewrite,endpoint=chat,model=0GM-1.0-35B-A3B,param=thinking.type,sealed=SEALED} 1`},
+		// Known gap, recorded as ignored in the rules: a self-hosted broker
+		// drops top-level enable_thinking (not on its field allowlist)
+		// before the rules run, so it never turns thinking off.
+		{"0GM top-level enable_thinking is dropped before the rules", "0GM-1.0-35B-A3B", ogm, nil, `"enable_thinking":false`,
+			``, []string{"enable_thinking"}, ``},
+		{"SIA thinking disabled", "0GM-1.0-35B-A3B-SIA", sia, nil, `"thinking":{"type":"disabled"}`,
+			`{"enable_thinking":false}`, []string{"thinking"},
+			`rules_applied_total{action=rewrite,endpoint=chat,model=0GM-1.0-35B-A3B-SIA,param=thinking.type,sealed=SEALED} 1`},
+		// minimal on an on/off row: thinking on (no rule; the config's
+		// translation reads it as the lowest level, not off).
+		{"0GM minimal thinks", "0GM-1.0-35B-A3B", ogm, nil, `"reasoning_effort":"minimal"`,
+			`{"enable_thinking":true}`, []string{"reasoning_effort"}, ``},
+	} {
+		for _, sealed := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s sealed=%t", tc.name, sealed), func(t *testing.T) {
+				body := []byte(`{"model":"` + tc.model + `",` + applyMsg + `,` + tc.extra + `}`)
+				c, logs, ctx, reg := rowCtrl(t, tc.model, tc.address, sealed, "/v1/chat/completions", body)
+				c.Service.ModelInfo = &config.ModelInfo{SupportedParameters: native, ReasoningEffortLevels: tc.levels}
+				got := forwardBody(t, c, ctx, "/v1/chat/completions", body)
+				if string(got["chat_template_kwargs"]) != tc.wantKwargs {
+					t.Errorf("chat_template_kwargs = %s, want %s", got["chat_template_kwargs"], tc.wantKwargs)
+				}
+				for _, k := range tc.gone {
+					if v, ok := got[k]; ok {
+						t.Errorf("%s still forwarded: %s", k, v)
+					}
+				}
+				want := strings.ReplaceAll(tc.series, "SEALED", fmt.Sprint(sealed))
+				if sealed {
+					want = regexp.MustCompile(`param=[^,]*,`).ReplaceAllString(want, "param=,")
+				}
+				if s := appliedSeries(t, reg); strings.Join(s, "\n") != want {
+					t.Errorf("series = %q, want %q", s, want)
+				}
+				if l := appliedLines(logs); len(l) != 0 {
+					t.Errorf("logged %q", l)
+				}
+			})
+		}
+	}
+}
+
+// A request Normalize refuses is not forwarded: what the rules changed in it
+// is not counted (a failure in the rules part still is).
+func TestNormalizeParams_RefusedRequestCountsNoChanges(t *testing.T) {
+	body := []byte(`{"model":"glm-5.3-flash",` + applyMsg + `,"verbosity":"low"}`)
+	hookRules(t, func(req paramnorm.Request, _ *paramnorm.Ruleset, _ paramnorm.RowKey, _ *paramnorm.Row, _ paramnorm.Options) (paramnorm.RulesResult, error) {
+		return paramnorm.RulesResult{
+				Result:      paramnorm.Result{Body: req.Body},
+				Rules:       paramnorm.RulesPlanned,
+				RuleChanges: []paramnorm.Change{{Step: paramnorm.StepRules, Param: "verbosity", Action: paramnorm.ActionDropped}},
+			},
+			&paramnorm.StepError{Step: paramnorm.StepCapOutput, Err: errors.New("refused")}
+	})
+	c, _, ctx, reg := planTestCtrl(t, false, "/v1/chat/completions", body)
+	if _, err := c.normalizeParams(body, "", resolvedIdentity(ctx), apiFormatForPath(ctx.Request.URL.Path), false); err == nil {
+		t.Fatal("want the step's error")
+	}
+	if s := appliedSeries(t, reg); len(s) != 0 {
+		t.Errorf("a refused request counted %q", s)
+	}
+	// A failure in the rules part is still counted on a refused request.
+	for _, c := range []struct {
+		res  paramnorm.RulesResult
+		want string
+	}{
+		{paramnorm.RulesResult{Rules: paramnorm.RulesFailed, RulesPanicked: true}, `plan_errors_total{kind=apply_panic} 1`},
+		{paramnorm.RulesResult{Rules: paramnorm.RulesTooLarge}, `rules_applied_total{action=too_large,endpoint=chat,model=glm-5.3-flash,param=,sealed=false} 1`},
+	} {
+		c := c
+		hookRules(t, func(req paramnorm.Request, _ *paramnorm.Ruleset, _ paramnorm.RowKey, _ *paramnorm.Row, _ paramnorm.Options) (paramnorm.RulesResult, error) {
+			r := c.res
+			r.Result = paramnorm.Result{Body: req.Body}
+			return r, &paramnorm.StepError{Step: paramnorm.StepCapOutput, Err: errors.New("refused")}
+		})
+		ctrl, _, ctx, reg := planTestCtrl(t, false, "/v1/chat/completions", body)
+		if _, err := ctrl.normalizeParams(body, "", resolvedIdentity(ctx), apiFormatForPath(ctx.Request.URL.Path), false); err == nil {
+			t.Fatal("want the step's error")
+		}
+		if s := appliedSeries(t, reg); len(s) != 1 || s[0] != c.want {
+			t.Errorf("refused, rules %q: series %q, want %q", c.res.Rules, s, c.want)
+		}
+	}
+}
+
+// The config steps' lines (written by logParamChanges) still come out of
+// normalizeParams, from the library's result.
+func TestNormalizeParams_LogsTheConfigSteps(t *testing.T) {
+	body := []byte(`{"model":"glm-5.3-flash",` + applyMsg + `}`)
+	hookRules(t, func(req paramnorm.Request, _ *paramnorm.Ruleset, _ paramnorm.RowKey, _ *paramnorm.Row, _ paramnorm.Options) (paramnorm.RulesResult, error) {
+		return paramnorm.RulesResult{Result: paramnorm.Result{Body: req.Body, Applied: []paramnorm.Change{
+			{Step: paramnorm.StepCapOutput, Action: paramnorm.ActionNotInjected, From: "900", To: "32768"},
+		}}}, nil
+	})
+	c, logs, ctx, _ := planTestCtrl(t, false, "/v1/chat/completions", body)
+	c.normalizeForTest(ctx, body, "")
+	found := false
+	for _, l := range logs.all() {
+		if strings.Contains(l, "capMaxOutputTokens: no room for the 32768-token cap") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("no cap line in %q", logs.all())
+	}
+}
+
+// K26 keeps rows the rules do not name on their config (third parties,
+// models not yet public). The built-in rules hold row rules only: a family
+// rule would reach every broker. A model no built-in row names is untouched
+// by them, whatever it carries.
+func TestBuiltinRules_LeaveUnnamedRows(t *testing.T) {
+	rs, err := paramnorm.BuiltinRuleset()
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := []byte(`{"model":"x",` + applyMsg + `,"verbosity":"low","parallel_tool_calls":false,"seed":1,"reasoning_effort":"minimal","thinking":{"type":"disabled"},"max_tokens":100000}`)
+	for _, model := range []string{"some-unreleased-model", "gpt-4o", "claude-sonnet-4"} {
+		res, err := paramnorm.NormalizeWithRules(paramnorm.Request{Body: body, Format: paramnorm.APIFormatOpenAI}, rs,
+			paramnorm.RowKey{Model: model, Address: "0x1111111111111111111111111111111111111111"}, nil, paramnorm.Options{Rules: paramnorm.On})
+		if err != nil || res.Rules != paramnorm.RulesNone || !bytes.Equal(res.Body, body) {
+			t.Errorf("%s: rules %q, body %s, %v", model, res.Rules, res.Body, err)
+		}
+	}
+}
+
+// A row whose configured cap differs from the rules' is said once per model
+// and surface; an equal one is not said.
+func TestPrepareHTTPRequest_CapMismatchLoggedOnce(t *testing.T) {
+	const sia = "0x15aDd680050Ecd0B25eb7d480e7BB1f48594Eabe"
+	capMismatchSeen = sync.Map{}
+	t.Cleanup(func() { capMismatchSeen = sync.Map{} })
+	count := func(configCap int) int {
+		body := []byte(`{"model":"0GM-1.0-35B-A3B-SIA",` + applyMsg + `,"max_tokens":100000}`)
+		n := 0
+		for i := 0; i < 2; i++ {
+			c, logs, ctx, _ := rowCtrl(t, "0GM-1.0-35B-A3B-SIA", sia, false, "/v1/chat/completions", body)
+			c.Service.EnforceMaxCompletionTokens = true
+			c.Service.ModelInfo = &config.ModelInfo{MaxCompletionTokens: configCap, SupportedParameters: []string{"max_tokens"}}
+			forwardBody(t, c, ctx, "/v1/chat/completions", body)
+			for _, l := range logs.all() {
+				if strings.Contains(l, "differs from the built-in rules' cap 8192") {
+					n++
+				}
+			}
+		}
+		return n
+	}
+	if n := count(8192); n != 0 {
+		t.Errorf("equal caps: %d lines", n)
+	}
+	if n := count(65536); n != 1 {
+		t.Errorf("different caps: %d lines, want 1", n)
+	}
+	// Per surface: glm-5.3 on /v1/messages is its own pair, checked against
+	// the rules' messages cap.
+	const glm = "0xd179f4526064846de9a9e9d93683af75cb72e503"
+	body := []byte(`{"model":"glm-5.3",` + applyMsg + `,"max_tokens":100000}`)
+	n := 0
+	for _, path := range []string{"/v1/chat/completions", "/v1/messages", "/v1/messages"} {
+		c, logs, ctx, _ := rowCtrl(t, "glm-5.3", glm, false, path, body)
+		c.Service.EnforceMaxCompletionTokens = true
+		c.Service.ModelInfo = &config.ModelInfo{MaxCompletionTokens: 4096, SupportedParameters: []string{"max_tokens"}, SupportedFormats: []string{config.APIFormatOpenAI, config.APIFormatAnthropic}}
+		forwardBody(t, c, ctx, path, body)
+		for _, l := range logs.all() {
+			if strings.Contains(l, "differs from the built-in rules' cap 32768") {
+				n++
+			}
+		}
+	}
+	if n != 2 {
+		t.Errorf("glm chat + messages: %d lines, want 2 (one per surface)", n)
+	}
+}
+
+// A model with no modelInfo declares no max_tokens spelling: the rules' cap
+// is not injected under a guessed one (config load cannot check it).
+func TestPrepareHTTPRequest_NoModelInfoNoRulesCap(t *testing.T) {
+	const glm = "0xd179f4526064846de9a9e9d93683af75cb72e503"
+	body := []byte(`{"model":"glm-5.3",` + applyMsg + `}`)
+	c, _, ctx, _ := rowCtrl(t, "glm-5.3", glm, false, "/v1/chat/completions", body)
+	c.Service.EnforceMaxCompletionTokens = true
+	got := forwardBody(t, c, ctx, "/v1/chat/completions", body)
+	if _, ok := got["max_tokens"]; ok {
+		t.Errorf("max_tokens injected: %s", got["max_tokens"])
+	}
+	if _, ok := got["max_completion_tokens"]; ok {
+		t.Errorf("max_completion_tokens injected: %s", got["max_completion_tokens"])
+	}
+}
+
+// Once per model and surface, whether the built-in rules name the row: yes on
+// the 0G row's address, no elsewhere; said once, not per request.
+func TestNormalizeParams_RulesMatchSaidOnce(t *testing.T) {
+	const glm = "0xd179f4526064846de9a9e9d93683af75cb72e503"
+	rulesMatchSeen = sync.Map{}
+	t.Cleanup(func() { rulesMatchSeen = sync.Map{} })
+	body := []byte(`{"model":"glm-5.3",` + applyMsg + `}`)
+	lines := func(addr string) []string {
+		var out []string
+		for i := 0; i < 2; i++ {
+			c, logs, ctx, _ := rowCtrl(t, "glm-5.3", addr, false, "/v1/chat/completions", body)
+			c.normalizeForTest(ctx, body, "")
+			for _, l := range logs.raw() {
+				if strings.Contains(l, rulesMatchLine) {
+					out = append(out, l)
+				}
+			}
+		}
+		return out
+	}
+	if l := lines(glm); len(l) != 1 || !strings.HasSuffix(l[0], "named by the built-in rules: true") {
+		t.Errorf("0G row: %q", l)
+	}
+	// Said again for the other surface, once.
+	var msgs []string
+	for i := 0; i < 2; i++ {
+		mb := []byte(`{"model":"glm-5.3","max_tokens":10,"messages":[{"role":"user","content":"hi"}]}`)
+		c, logs, ctx, _ := rowCtrl(t, "glm-5.3", glm, false, "/v1/messages", mb)
+		c.Service.ModelInfo = &config.ModelInfo{SupportedParameters: []string{"max_tokens"}, SupportedFormats: []string{config.APIFormatOpenAI, config.APIFormatAnthropic}}
+		forwardBody(t, c, ctx, "/v1/messages", mb)
+		for _, l := range logs.raw() {
+			if strings.Contains(l, rulesMatchLine) {
+				msgs = append(msgs, l)
+			}
+		}
+	}
+	if len(msgs) != 1 || !strings.Contains(msgs[0], "(messages)") || !strings.HasSuffix(msgs[0], ": true") {
+		t.Errorf("messages after chat: %q", msgs)
+	}
+	rulesMatchSeen = sync.Map{}
+	if l := lines("0x1111111111111111111111111111111111111111"); len(l) != 1 || !strings.HasSuffix(l[0], "named by the built-in rules: false") {
+		t.Errorf("another address: %q", l)
+	}
+}
+
+// A thinking object turned off on 0GM is replaced whole: its other members
+// are reported dropped beside the rewrite (the sealed table lists it).
+func TestPrepareHTTPRequest_ThinkingOffDropsOtherMembers(t *testing.T) {
+	const ogm = "0xf4fb8d2bd856e672b5f9848b0ed235a20079b250"
+	for _, sealed := range []bool{false, true} {
+		body := []byte(`{"model":"0GM-1.0-35B-A3B",` + applyMsg + `,"thinking":{"type":"disabled","budget_tokens":100}}`)
+		c, _, ctx, reg := rowCtrl(t, "0GM-1.0-35B-A3B", ogm, sealed, "/v1/chat/completions", body)
+		c.Service.ModelInfo = &config.ModelInfo{SupportedParameters: []string{"reasoning_effort", "chat_template_kwargs", "max_tokens"}}
+		got := forwardBody(t, c, ctx, "/v1/chat/completions", body)
+		if _, ok := got["thinking"]; ok || string(got["chat_template_kwargs"]) != `{"enable_thinking":false}` {
+			t.Fatalf("sealed=%v: thinking %s, ctk %s", sealed, got["thinking"], got["chat_template_kwargs"])
+		}
+		s := strings.Join(appliedSeries(t, reg), "\n")
+		drop, rewrite := `action=drop,endpoint=chat,model=0GM-1.0-35B-A3B,param=thinking.budget_tokens,sealed=false} 1`, `action=rewrite,endpoint=chat,model=0GM-1.0-35B-A3B,param=thinking.type,sealed=false} 1`
+		if sealed {
+			drop, rewrite = `action=drop,endpoint=chat,model=0GM-1.0-35B-A3B,param=,sealed=true} 1`, `action=rewrite,endpoint=chat,model=0GM-1.0-35B-A3B,param=,sealed=true} 1`
+		}
+		if !strings.Contains(s, drop) || !strings.Contains(s, rewrite) {
+			t.Errorf("sealed=%v: series\n%s", sealed, s)
+		}
+	}
+}
+
+// The rules' cap under either declared spelling, and on /v1/messages.
+func TestPrepareHTTPRequest_RulesCapSpellingsAndMessages(t *testing.T) {
+	const ogm = "0xf4fb8d2bd856e672b5f9848b0ed235a20079b250"
+	const glm = "0xd179f4526064846de9a9e9d93683af75cb72e503"
+	// 0GM declares max_completion_tokens only (its /v1/providers source).
+	body := []byte(`{"model":"0GM-1.0-35B-A3B",` + applyMsg + `,"max_completion_tokens":100000}`)
+	c, _, ctx, _ := rowCtrl(t, "0GM-1.0-35B-A3B", ogm, false, "/v1/chat/completions", body)
+	c.Service.EnforceMaxCompletionTokens = true
+	c.Service.ModelInfo = &config.ModelInfo{MaxCompletionTokens: 4096, SupportedParameters: []string{"max_completion_tokens"}}
+	if got := forwardBody(t, c, ctx, "/v1/chat/completions", body); string(got["max_completion_tokens"]) != "32768" {
+		t.Errorf("max_completion_tokens only: %s", got["max_completion_tokens"])
+	}
+	// glm-5.3 on /v1/messages: the rules' messages cap, on and off.
+	for _, enforce := range []bool{true, false} {
+		body := []byte(`{"model":"glm-5.3",` + applyMsg + `,"max_tokens":100000}`)
+		c, _, ctx, _ := rowCtrl(t, "glm-5.3", glm, false, "/v1/messages", body)
+		c.Service.EnforceMaxCompletionTokens = enforce
+		c.Service.ModelInfo = &config.ModelInfo{MaxCompletionTokens: 4096, SupportedParameters: []string{"max_tokens"}, SupportedFormats: []string{config.APIFormatOpenAI, config.APIFormatAnthropic}}
+		want := "100000"
+		if enforce {
+			want = "32768"
+		}
+		if got := forwardBody(t, c, ctx, "/v1/messages", body); string(got["max_tokens"]) != want {
+			t.Errorf("glm messages, enforce %v: %s, want %s", enforce, got["max_tokens"], want)
+		}
+	}
+}

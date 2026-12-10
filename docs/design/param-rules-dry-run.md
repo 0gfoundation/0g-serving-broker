@@ -8,9 +8,11 @@ candidate rows with these rules (`paramnorm.Plan`).
 
 The broker is one row. For every chat request it now plans for itself and
 **counts** what following the rules would do with the request. It does nothing
-else: the body is not changed and no request is refused. Carrying the rules
-out in the broker is a later change; this one measures what that change would
-do. The translations in [request-translation.md](request-translation.md) are
+else: the body is not changed and no request is refused. Carrying the rules'
+drops and translations out, and taking the output cap and reasoning levels
+from them, is a separate step, right after it
+([param-rules-apply.md](param-rules-apply.md)); the dry run still counts
+every outcome, including the ones that step does not act on (`avoid:*`). The translations in [request-translation.md](request-translation.md) are
 unaffected.
 
 Code: `inference/internal/ctrl/param_plan_dryrun.go`, called from
@@ -60,7 +62,7 @@ planning error or a panic is counted and the request goes on.
 
 ## The counters
 
-Nothing is logged per request. Three counters, with the broker's usual
+The dry run logs nothing per request. Three counters, with the broker's usual
 `server` and `provider_address` labels:
 
 **`broker_param_plan_requests_total`**: every planned request (the
@@ -86,7 +88,7 @@ not forward as sent. Labels `endpoint`, `sealed`, `model` as above, and:
 
 | Outcome | Meaning |
 |---|---|
-| `drop` | removed, and the client told |
+| `drop` | removed |
 | `rewrite:<translation>` | the rule names a translation. The library's `Apply` carries out those whose result is certain (a level to another level) and leaves the rest as sent |
 | `avoid:rejected` | a rule says the row refuses the value |
 | `avoid:ignored` | a rule says the value has no effect on the row |
@@ -97,7 +99,9 @@ not forward as sent. Labels `endpoint`, `sealed`, `model` as above, and:
 
 **`broker_param_plan_errors_total{kind}`**: requests that could not be
 planned: `plan` (the library returned an error it is not expected to) or
-`panic` (also logged once, with the panic's Go type only).
+`panic` (also logged once, with the panic's Go type only). Carrying the rules
+out counts its own failures here under `apply` and `apply_panic`
+([param-rules-apply.md](param-rules-apply.md)); filter on `kind`.
 
 ```promql
 # share of sealed requests this row would not serve with the rules carried out
@@ -160,25 +164,28 @@ and the outcome of each.
 
 **The outcome still narrows the parameter, and in some cells names it.** A
 row's rules are few, so on one model and endpoint an outcome can have a
-single value behind it. With the built-in rules (library v0.3.2):
+single value behind it. With the built-in rules (library v0.4.0):
 
 | Row, endpoint | Outcome | The only value(s) behind it |
 |---|---|---|
-| glm-5.3, glm-5.3-flash chat | `rewrite:level:low` | `reasoning_effort: "medium"` |
+| glm-5.3, glm-5.3-flash chat | `rewrite:level:low` | `reasoning_effort: "minimal"` or `"medium"` |
 | glm-5.3, glm-5.3-flash chat | `rewrite:level:high` | `reasoning_effort: "xhigh"` |
+| 0GM-1.0-35B-A3B, 0GM-1.0-35B-A3B-SIA chat | `rewrite:chat_template_kwargs` | `thinking.type: "disabled"` |
+| 0GM-1.0-35B-A3B chat | `avoid:ignored` | `enable_thinking: false` (top level; a self-hosted broker drops it before the rules) |
 | glm-5.3-flash, Unlimited-OCR chat | `drop` | `verbosity` |
 | 0GM-1.0-35B-A3B messages | `drop` | parallel tool calls turned off (either spelling) |
 | 0GM-1.0-35B-A3B-SIA, Unlimited-OCR chat | `avoid:rejected` | `tools` with a function tool |
 | glm-5.3-flash messages | `avoid:rejected` | `thinking.type: "disabled"` |
 | glm-5.3-flash messages | `avoid:ignored` | `tool_choice` naming a tool |
 | glm-5.3 messages | `avoid:ignored` | `thinking.type: "disabled"` |
-| 0GM-1.0-35B-A3B chat | `avoid:ignored` | thinking turned off with a top-level spelling (2 values) |
-| glm-5.3 chat | `avoid:ignored` | thinking off or `minimal` (5 values) |
+| glm-5.3 chat | `avoid:ignored` | thinking off (4 values) |
 | 0GM-1.0-35B-A3B, glm-5.3 chat | `drop` | `parallel_tool_calls` or `verbosity` |
 | 0GM-1.0-35B-A3B-SIA chat | `drop` | `seed` or `verbosity` |
 
 The table lists the cells with five values or fewer; the other `avoid:ignored`
-cells have seven (SIA chat, glm-5.3-flash chat). When the count for an
+cells have six (glm-5.3-flash chat: thinking off, or a forced `tool_choice`;
+0GM-1.0-35B-A3B-SIA chat: top-level `enable_thinking: false`, `logprobs`,
+`top_logprobs`, `n`, or `response_format` JSON). When the count for an
 outcome equals the cell's size, every value in the cell was set (`drop` +2 on
 glm-5.3 chat is both `parallel_tool_calls` and `verbosity`).
 `avoid:no_rule` (more than fifty values in every cell) and
@@ -186,11 +193,14 @@ glm-5.3 chat is both `parallel_tool_calls` and `verbosity`).
 pins the cell sizes to the built-in rules as `Decide` answers them value by
 value, and fails on a built-in row it does not list. It does not see outcomes
 only a whole-request plan produces (`avoid:limits`, `avoid:translate`; neither
-occurs with the v0.3.2 built-in rules): recheck those on a library upgrade.
+occurs with the v0.4.0 built-in rules): recheck those on a library upgrade.
 A request counted in `broker_requests_total` and absent from
 `broker_param_plan_requests_total`
 was not planned: among the causes are a body over 1 MiB or not a JSON
 object, and a request refused before the dry run runs.
+
+`broker_param_rules_applied_total` narrows the `drop` cells further on a
+self-hosted broker: see [param-rules-apply.md](param-rules-apply.md).
 
 So this is less than `param` and `class`, not nothing. Two stricter shapes,
 if this is still too much:

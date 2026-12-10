@@ -404,6 +404,16 @@ type ModelInfo struct {
 	// validates its input rejects an unknown value with a Jinja error surfaced as
 	// HTTP 400 — which is why the broker writes nothing here unless a model opts
 	// in. See docs/design/reasoning-translation.md.
+	//
+	// On a row the library's built-in parameter rules name and whose rules
+	// mark some levels supported (glm-5.3, glm-5.3-flash), a request whose
+	// level the rules have a verdict on is written with the rules' supported
+	// levels; this list then only says that the engine takes a graded level
+	// at all, and must be non-empty for that (K26;
+	// docs/design/param-rules-apply.md). A level no rule covers is resolved
+	// against this list, as before. Keep it within what the
+	// template accepts and the rules within it too: a level the rules write is
+	// not checked against this list at load.
 	ReasoningEffortLevels []string `yaml:"reasoningEffortLevels"`
 
 	// ThinkingTypes lists the thinking.type values this model's OpenAI-surface
@@ -886,8 +896,10 @@ type Service struct {
 	// so a profile can be watched on live traffic before it changes any request.
 	RequestProfileEnforce bool `yaml:"requestProfileEnforce"`
 
-	// EnforceMaxCompletionTokens makes the advertised modelInfo.maxCompletionTokens
-	// binding instead of decorative.
+	// EnforceMaxCompletionTokens makes the output cap binding instead of
+	// decorative. The cap is the advertised modelInfo.maxCompletionTokens,
+	// except on a row the built-in parameter rules name, where it is the
+	// rules' (see below); "advertised maximum" in what follows means that.
 	//
 	// Today that number is published in /v1/models and enforced by nobody: the
 	// broker does not read it, and an OpenAI-compatible engine given no
@@ -904,6 +916,16 @@ type Service struct {
 	// injectBodyFields cannot express this. It is server-config-wins by
 	// definition, so it would rewrite that client's 512 to the cap and charge
 	// them for output they did not ask for.
+	//
+	// On a row the library's built-in parameter rules name (the public 0G
+	// rows; docs/design/param-rules-apply.md), the cap is the rules' limit for
+	// the row on that surface, not maxCompletionTokens (K26: the rules are the
+	// one copy of the cap). maxCompletionTokens is then not what is enforced
+	// but what /v1/models advertises (and config load still requires it, as
+	// below), and must be kept equal to the rules' limit by hand: when the two
+	// differ the broker logs it once per model and surface, and enforces the
+	// rules'. A model with no modelInfo (no declared max_tokens spelling) gets
+	// no cap, from the rules either. Elsewhere, as below.
 	//
 	// No-op unless the resolved model declares a positive maxCompletionTokens.
 	// Off by default: turning it on changes what reaches the upstream, and a

@@ -10,6 +10,8 @@ github.com/0gfoundation/0g-param-normalization v0.3.1 h1:OyAp+H1S/BNEG/F8Rmo+i/T
 github.com/0gfoundation/0g-param-normalization v0.3.1/go.mod h1:HMDXDZd+G+ll3rhD85LLAcE9YPXdCYWEL8SDBKM1nmw=
 github.com/0gfoundation/0g-param-normalization v0.3.2 h1:ApW+8X7OOww5+7ReIRAqidWMIMLPImjSjzXUI1bHdaQ=
 github.com/0gfoundation/0g-param-normalization v0.3.2/go.mod h1:HMDXDZd+G+ll3rhD85LLAcE9YPXdCYWEL8SDBKM1nmw=
+github.com/0gfoundation/0g-param-normalization v0.4.0 h1:7xNu1U5tenrj6vFyENNgUR/zo/xU3KHMulE2QLUThlg=
+github.com/0gfoundation/0g-param-normalization v0.4.0/go.mod h1:HMDXDZd+G+ll3rhD85LLAcE9YPXdCYWEL8SDBKM1nmw=
 github.com/0gfoundation/0g-pc-e2ee/protocol v0.0.0-20260902071953-f37e99707bc4 h1:VN7Bfz//EnkOfqNPRn3x86MuZP9MrMG4MrH68ul24Uc=
 github.com/0gfoundation/0g-pc-e2ee/protocol v0.0.0-20260902071953-f37e99707bc4/go.mod h1:5pJJr/FHG05oVbwDF0F9RsIOT2REcrzz0cyyV2QmMjw=
 github.com/0gfoundation/0g-pc-e2ee/protocol v0.0.0-20260903170136-d256e753fc10 h1:NFx6COmex92KBtzpqDjrxONP7H2ylcDzVWirEE3n4ek=

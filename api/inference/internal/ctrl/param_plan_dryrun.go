@@ -18,7 +18,9 @@ import (
 // translation. The router plans over a request's candidate rows with them; the
 // broker is one row, and here it plans for itself and COUNTS what following
 // the rules would do with the request. Nothing else: the body is not changed
-// and the request is not refused. Carrying the rules out is a later change.
+// and the request is not refused. The rules' drops and translations are
+// carried out right after it, by the library's NormalizeWithRules called
+// from normalizeParams (counted in param_rules_apply.go).
 //
 // It runs in the broker because this is the only place that sees the whole
 // request. A sealed request reaches the router with its sealed fields replaced
@@ -38,7 +40,7 @@ import (
 // sealed, the parameter's name and the value's class are left out and only the
 // outcome is counted (monitor/param_plan.go says why).
 //
-// Nothing is logged per request. A line per request, however well scrubbed,
+// The dry run logs nothing per request. A line per request, however well scrubbed,
 // can be joined by time to the request it is about, and would tell whoever
 // reads the logs which parameters one sealed request set. Three things are
 // logged, each once per process: the built-in rules failing to parse, rule
@@ -181,7 +183,7 @@ var (
 // For each value the row would not forward as sent, the outcome names what
 // would happen instead:
 //
-//	drop                  removed, and the client told
+//	drop                  removed
 //	rewrite:<translation> the rule names a translation for the value. The
 //	                      library's Apply carries out those whose result is
 //	                      certain (a level to another level, ...) and leaves
@@ -240,7 +242,7 @@ func paramPlanCount(rs *paramnorm.Ruleset, body []byte, ep paramnorm.Endpoint, k
 // ASCII letters, digits and . _ : ? -), and "?" otherwise. It bounds shape and
 // length only; it does not prove the string came from the tables. What keeps
 // request content out of the label values, and their number bounded, is that
-// the library takes these strings from its fixed tables (checked for v0.3.2:
+// the library takes these strings from its fixed tables (checked for v0.4.0:
 // revisit on a library upgrade); this only stops free text should that ever
 // change.
 func tableWord(s string) string {

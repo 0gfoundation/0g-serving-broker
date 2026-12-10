@@ -54,12 +54,46 @@ type ParamPlanRequest struct {
 const (
 	ParamPlanErrorPlan  = "plan"
 	ParamPlanErrorPanic = "panic"
+	// Carrying the rules out (internal/ctrl/param_rules_apply.go).
+	ParamPlanErrorApply      = "apply"
+	ParamPlanErrorApplyPanic = "apply_panic"
 )
+
+// Actions for ParamRuleChange.
+const (
+	ParamRuleDrop    = "drop"    // the value was removed
+	ParamRuleRewrite = "rewrite" // the value was translated
+	// ParamRuleSkipped: a translation the rules name was not carried out,
+	// and the value went as it came.
+	ParamRuleSkipped = "skipped"
+	// ParamRuleUnreadable: the rules would have changed the request, and a
+	// value the library cannot read stopped all of it. No parameter.
+	ParamRuleUnreadable = "unreadable"
+	// ParamRuleTooLarge: the body is over the size that is planned, on a
+	// row the rules may name. No parameter.
+	ParamRuleTooLarge = "too_large"
+)
+
+// ParamRuleChange is one thing carrying the rules out did, or did not do,
+// with a request.
+type ParamRuleChange struct {
+	Param  string
+	Action string
+}
+
+// ParamRulesApplied is what carrying the rules out did with one request.
+type ParamRulesApplied struct {
+	Endpoint string
+	Model    string
+	Sealed   bool
+	Changes  []ParamRuleChange
+}
 
 type paramPlanMetrics struct {
 	values   *prometheus.CounterVec
 	requests *prometheus.CounterVec
 	errors   *prometheus.CounterVec
+	applied  *prometheus.CounterVec
 }
 
 func newParamPlanMetrics(constLabels prometheus.Labels, reg prometheus.Registerer) *paramPlanMetrics {
@@ -76,11 +110,16 @@ func newParamPlanMetrics(constLabels prometheus.Labels, reg prometheus.Registere
 		}, []string{"endpoint", "sealed", "model", "servable", "has_unknown_fields", "truncated"}),
 		errors: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name:        "broker_param_plan_errors_total",
-			Help:        "Parameter rules dry run: requests it could not plan, by kind (plan: the library returned an unexpected error; panic). The request itself is unaffected.",
+			Help:        "Parameter rules: requests the dry run could not plan (plan: the library returned an unexpected error; panic) and requests whose rules could not be carried out (apply; apply_panic), by kind. The failing step leaves the request as that step got it (the config's steps after it still run); the request is not failed.",
 			ConstLabels: constLabels,
 		}, []string{"kind"}),
+		applied: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name:        "broker_param_rules_applied_total",
+			Help:        "Parameter rules carried out: what was done to chat and messages requests before the config's steps (a request a later step refuses is counted too), by endpoint (chat|messages), whether the request arrived sealed, model, parameter and action (drop: the value was removed; rewrite: it was translated; skipped: a translation was not carried out and the value went as it came; unreadable: a value the library cannot read stopped every change; too_large: the body is over the size that is planned, on a row the rules name). One increment per parameter and action (for a request that arrived sealed, one per action however many parameters). skipped and unreadable are about this step only: the later translations still run. param is empty for a request that arrived sealed, and for unreadable and too_large (see docs/design/param-rules-apply.md).",
+			ConstLabels: constLabels,
+		}, []string{"endpoint", "sealed", "model", "param", "action"}),
 	}
-	reg.MustRegister(p.values, p.requests, p.errors)
+	reg.MustRegister(p.values, p.requests, p.errors, p.applied)
 	return p
 }
 
@@ -103,7 +142,24 @@ func (m *Metrics) RecordParamPlan(r ParamPlanRequest) {
 	}
 }
 
-// RecordParamPlanError counts a request the dry run could not plan. kind is one
+// RecordParamRulesApplied counts what carrying the rules out did with one
+// request. For a request that arrived sealed the parameter's name is left
+// empty, as RecordParamPlan does. No-op when monitoring is disabled.
+func (m *Metrics) RecordParamRulesApplied(r ParamRulesApplied) {
+	if m == nil || m.paramPlan == nil {
+		return
+	}
+	sealed := strconv.FormatBool(r.Sealed)
+	for _, ch := range r.Changes {
+		if r.Sealed {
+			ch.Param = ""
+		}
+		m.paramPlan.applied.WithLabelValues(r.Endpoint, sealed, r.Model, ch.Param, ch.Action).Inc()
+	}
+}
+
+// RecordParamPlanError counts a request the dry run could not plan, or whose
+// rules could not be carried out. kind is one
 // of the ParamPlanError* constants. No-op when monitoring is disabled.
 func (m *Metrics) RecordParamPlanError(kind string) {
 	if m == nil || m.paramPlan == nil {

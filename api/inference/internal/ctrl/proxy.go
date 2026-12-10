@@ -115,9 +115,11 @@ func (c *Ctrl) PrepareHTTPRequest(ctx *gin.Context, targetURL string, reqBody []
 
 		// Parameter handling for the resolved entry, in the shared library's fixed
 		// order (see normalizeParams):
-		//  1. clamp the output-token cap to the model's advertised
-		//     maxCompletionTokens, take-the-minimum, injecting one when the request
-		//     carried none. No-op unless the service sets enforceMaxCompletionTokens;
+		//  1. clamp the output-token cap to the row's limit (the built-in rules'
+		//     on a row they name, else the model's advertised
+		//     maxCompletionTokens), take-the-minimum, injecting one when the
+		//     request carried none. No-op unless the service sets
+		//     enforceMaxCompletionTokens and the model declares a cap spelling;
 		//  2. translate the cap to the field name the target model accepts
 		//     (max_tokens vs max_completion_tokens), detected from its advertised
 		//     supportedParameters — the DeepSeek-on-vLLM case rejects the newer
@@ -139,7 +141,13 @@ func (c *Ctrl) PrepareHTTPRequest(ctx *gin.Context, targetURL string, reqBody []
 		// do with the request on this row (param_plan_dryrun.go). It reads
 		// the client's body and changes nothing.
 		c.paramPlanDryRun(ctx, clientBody, resolvedModelStr)
-		modifiedBody, err = c.normalizeParams(reqBody, resolvedModelStr, resolvedIdentity(ctx), apiFormatForPath(ctx.Request.URL.Path))
+		// Then the handling itself, on the body being forwarded: on a row the
+		// built-in rules name, their drops, translations and output cap
+		// first (the library's NormalizeWithRules; counted in
+		// param_rules_apply.go; a failure there never fails the request),
+		// then the steps above from the entry's config.
+		sealedVal, _ := ctx.Get(CtxKeyE2EESealed)
+		modifiedBody, err = c.normalizeParams(reqBody, resolvedModelStr, resolvedIdentity(ctx), apiFormatForPath(ctx.Request.URL.Path), sealedVal == true)
 		if err != nil {
 			return nil, err
 		}
