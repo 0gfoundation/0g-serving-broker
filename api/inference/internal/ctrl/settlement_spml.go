@@ -33,8 +33,8 @@ type spmlVerdictResult struct {
 // the decision from the (authenticated) per-request verdicts.
 type spmlCheckResponse struct {
 	Results       map[string]spmlVerdictResult `json:"results"`
-	CheatDetected bool                          `json:"cheat_detected"`
-	Settle        bool                          `json:"settle"`
+	CheatDetected bool                         `json:"cheat_detected"`
+	Settle        bool                         `json:"settle"`
 }
 
 // gateSettlementWithSpml is the pre-settlement Spml gate. The verifier
@@ -59,7 +59,9 @@ type spmlCheckResponse struct {
 // Verdicts fetched from the verifier are authenticated with
 // spml.verifierAddress when configured, exactly like the response-header
 // path. If the verifier is unreachable the gate falls back to the verdicts
-// recorded from response headers (fail-open for requests without one).
+// recorded from response headers. A request without one settles (fail-open)
+// outside strict mode; in strict mode it is parked for the round like a
+// PENDING one, since strict mode settles nothing unaudited.
 // No-op when the Spml integration is disabled.
 func (c *Ctrl) gateSettlementWithSpml(ctx context.Context, reqs []model.Request) []model.Request {
 	if !c.spmlVerdictFilter || len(reqs) == 0 {
@@ -72,6 +74,16 @@ func (c *Ctrl) gateSettlementWithSpml(ctx context.Context, reqs []model.Request)
 		if err != nil {
 			c.logger.Warnf("Spml: settlement check against %s failed (falling back to recorded verdicts): %v",
 				c.spmlVerifierURL, err)
+			if c.spmlStrictVerdict {
+				// A row with no recorded verdict (the write of its header
+				// verdict failed) has nothing to fall back to. Parked for this
+				// round only: nothing is written, the next check decides.
+				for i := range reqs {
+					if reqs[i].Verdict == "" {
+						reqs[i].Verdict = constant.SpmlVerdictPending
+					}
+				}
+			}
 		} else {
 			reqs = backfillNodes(reqs, results, c.db.UpdateRequestNode, c.logger.Warnf)
 			var cutoff time.Time // zero: the age-out is off

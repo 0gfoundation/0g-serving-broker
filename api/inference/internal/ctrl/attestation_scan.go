@@ -261,11 +261,14 @@ func evaluateScanRecord(raw []byte, in scanInputs) scanEval {
 	ev := scanEval{observedAt: in.now, raw: raw,
 		facts: scanFacts{ChainSigner: in.chainSigner, LiveTLS: in.liveTLS,
 			ExpectedImage: in.expectedImage, ExpectedUki: in.expectedUki}}
+	// The statement is public and signed: an upstream error can name the RPC
+	// URL or the verifier's address, so it says only that the read failed.
+	// verifyOnce logs the error itself.
 	if in.chainErr != nil {
-		ev.facts.ChainSigner = "error: " + in.chainErr.Error()
+		ev.facts.ChainSigner = "error: registry read failed"
 	}
 	if in.liveErr != nil {
-		ev.facts.LiveTLS = "error: " + in.liveErr.Error()
+		ev.facts.LiveTLS = "error: live TLS probe failed"
 	}
 	var failed []string
 	fail := func(label, why string) { failed = append(failed, label+": "+why) }
@@ -399,7 +402,14 @@ func (s *scanSource) verifyOnce(ctx context.Context) attestedSpml {
 	in.liveTLS, in.liveErr = liveSPKI(ctx, s.verifierHost)
 	ev := evaluateScanRecord(raw, in)
 	if ferr != nil {
-		ev.detail = "tappscan fetch: " + ferr.Error() + "; " + ev.detail
+		ev.detail = "tappscan fetch failed; " + ev.detail
+	}
+	// What could not be observed is kept out of the public statement
+	// (evaluateScanRecord) and logged here in full.
+	unobserved := ferr != nil || in.chainErr != nil || in.liveErr != nil
+	if unobserved && s.logger != nil {
+		s.logger.Warnf("Spml attestation: poll could not observe everything: tappscan fetch: %v; registry read: %v; live TLS probe: %v",
+			ferr, in.chainErr, in.liveErr)
 	}
 	s.mu.Lock()
 	s.last = &ev
@@ -408,7 +418,7 @@ func (s *scanSource) verifyOnce(ctx context.Context) attestedSpml {
 	if ev.ok {
 		pin, _ = hex.DecodeString(strings.TrimPrefix(ev.tlsKey, "0x"))
 	}
-	return attestedSpml{pin: pin, checkedAt: now, ok: ev.ok, detail: ev.detail}
+	return attestedSpml{pin: pin, checkedAt: now, ok: ev.ok, detail: ev.detail, unobserved: unobserved}
 }
 
 // scanStatement is the signed document served by /v1/attestation/spml/scan.

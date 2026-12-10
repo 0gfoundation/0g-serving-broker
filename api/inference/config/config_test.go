@@ -4404,7 +4404,7 @@ spml:
 spml:
   verifierUrl: "https://verifier:8200"
   verifierAddress: "0x1111111111111111111111111111111111111111"
-  verifierKeyPin: "0xaa"
+  verifierKeyPin: "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 `); err != nil {
 		t.Errorf("https with a pin should load, got: %v", err)
 	}
@@ -4679,5 +4679,59 @@ func TestModelInfo_Validate_ThinkingTypes(t *testing.T) {
 				t.Fatalf("err = %v, want one containing %q", err, tt.wantErr)
 			}
 		})
+	}
+}
+
+// A bare integer for a time.Duration decodes as nanoseconds: `interval: 600`
+// made the attestation loop poll tappscan without pause. It is read as seconds.
+func TestSPML_AttestationIntervalBareIntegerIsSeconds(t *testing.T) {
+	for in, want := range map[string]time.Duration{"600": 10 * time.Minute, `"45s"`: 45 * time.Second, "0": 10 * time.Minute} {
+		cfg := &Config{}
+		t.Setenv("CONFIG_FILE", writeTestConfig(t, spmlConfig(t, "spml:\n  verifierUrl: \"http://verifier:8200\"\n"+
+			"  verifierAddress: \"0x1111111111111111111111111111111111111111\"\n  attestation:\n    interval: "+in+"\n")))
+		if err := loadConfig(cfg); err != nil {
+			t.Fatal(err)
+		}
+		if got := cfg.Spml.Attestation.IntervalOrDefault(); got != want {
+			t.Errorf("interval: %s -> %s, want %s", in, got, want)
+		}
+	}
+}
+
+// Each of these passed validation and panicked in the boot path instead
+// (ctrl.newSPMLSetup), which the controller's config validation never runs.
+func TestSPML_RefusesMalformedValues(t *testing.T) {
+	const pin = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	attestation := func(onFail, scanURL, scanPin string) string {
+		return `
+spml:
+  verifierUrl: "https://verifier:8200"
+  verifierAddress: "0x1111111111111111111111111111111111111111"
+  attestation:
+    enabled: true
+    onFail: "` + onFail + `"
+    appId: "spml-verifier"
+    registry: "0x2222222222222222222222222222222222222222"
+    rpcUrl: "https://rpc.example"
+    tappscan:
+      url: "` + scanURL + `"
+      pubkeyPin: "` + scanPin + `"
+    expected:
+      image: "gcp/uki/v0.7.0/dev.json"
+`
+	}
+	if err := loadSPML(t, attestation("warn-only", "https://scan.example", pin)); err != nil {
+		t.Fatalf("a well-formed attestation config should load, got: %v", err)
+	}
+	for name, tc := range map[string]struct{ cfg, want string }{
+		"verifierAddress": {"spml:\n  verifierUrl: \"http://verifier:8200\"\n  verifierAddress: \"0x1234\"\n", "spml.verifierAddress"},
+		"verifierKeyPin":  {"spml:\n  verifierUrl: \"https://verifier:8200\"\n  verifierAddress: \"0x1111111111111111111111111111111111111111\"\n  verifierKeyPin: \"0xzz\"\n", "spml.verifierKeyPin"},
+		"onFail":          {attestation("block", "https://scan.example", pin), "onFail"},
+		"tappscan pin":    {attestation("", "https://scan.example", "0xbb"), "tappscan.pubkeyPin"},
+		"tappscan url":    {attestation("", "http://scan.example", pin), "tappscan.url"},
+	} {
+		if err := loadSPML(t, tc.cfg); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: want a validation error naming %s, got: %v", name, tc.want, err)
+		}
 	}
 }
