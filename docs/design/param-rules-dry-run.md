@@ -43,7 +43,8 @@ says which kind it was.
   space, `*` or non-ASCII) is skipped silently.
 - **Rules**: the ones compiled into the library (`paramnorm.BuiltinRules`).
   They hold the public 0G Foundation broker rows, keyed by address: five for
-  chat, and two of them (`0GM-1.0-35B-A3B`, `glm-5.3-flash`) for `/messages`.
+  chat, and three of them (`0GM-1.0-35B-A3B`, `glm-5.3`, `glm-5.3-flash`) for
+  `/messages`.
   A rule's model is matched to the broker's model name exactly (case
   included), so a broker whose `service.model` is spelled differently from
   the rule's counts as having no rules.
@@ -159,7 +160,7 @@ and the outcome of each.
 
 **The outcome still narrows the parameter, and in some cells names it.** A
 row's rules are few, so on one model and endpoint an outcome can have a
-single value behind it. With the built-in rules (library v0.3.1):
+single value behind it. With the built-in rules (library v0.3.2):
 
 | Row, endpoint | Outcome | The only value(s) behind it |
 |---|---|---|
@@ -170,6 +171,7 @@ single value behind it. With the built-in rules (library v0.3.1):
 | 0GM-1.0-35B-A3B-SIA, Unlimited-OCR chat | `avoid:rejected` | `tools` with a function tool |
 | glm-5.3-flash messages | `avoid:rejected` | `thinking.type: "disabled"` |
 | glm-5.3-flash messages | `avoid:ignored` | `tool_choice` naming a tool |
+| glm-5.3 messages | `avoid:ignored` | `thinking.type: "disabled"` |
 | 0GM-1.0-35B-A3B chat | `avoid:ignored` | thinking turned off with a top-level spelling (2 values) |
 | glm-5.3 chat | `avoid:ignored` | thinking off or `minimal` (5 values) |
 | 0GM-1.0-35B-A3B, glm-5.3 chat | `drop` | `parallel_tool_calls` or `verbosity` |
@@ -184,8 +186,9 @@ glm-5.3 chat is both `parallel_tool_calls` and `verbosity`).
 pins the cell sizes to the built-in rules as `Decide` answers them value by
 value, and fails on a built-in row it does not list. It does not see outcomes
 only a whole-request plan produces (`avoid:limits`, `avoid:translate`; neither
-occurs with the v0.3.1 built-in rules): recheck those on a library upgrade. A request counted in
-`broker_requests_total` and absent from `broker_param_plan_requests_total`
+occurs with the v0.3.2 built-in rules): recheck those on a library upgrade.
+A request counted in `broker_requests_total` and absent from
+`broker_param_plan_requests_total`
 was not planned: among the causes are a body over 1 MiB or not a JSON
 object, and a request refused before the dry run runs.
 

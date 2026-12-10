@@ -589,9 +589,9 @@ func TestParamPlanDryRun_MessagesSurface(t *testing.T) {
 	}
 }
 
-// The built-in rules cover this row on /messages too (library v0.3.1): a named
-// tool is judged by its rule there, not counted as having none, and tools are
-// served.
+// The built-in rules cover this row on /messages too (since library v0.3.1):
+// a named tool is judged by its rule there, not counted as having none, and
+// tools are served.
 func TestParamPlanDryRun_MessagesBuiltinRules(t *testing.T) {
 	body := []byte(`{"model":"glm-5.3-flash","max_tokens":10,"messages":[{"role":"user","content":"hi"}],` +
 		`"tools":[{"name":"f","input_schema":{"type":"object"}}],"tool_choice":{"type":"tool","name":"f"}}`)
@@ -697,8 +697,9 @@ func TestParamPlanDryRun_UnplannableBodyIsNotCounted(t *testing.T) {
 // docs/design/param-rules-dry-run.md ("What the counters tell their reader")
 // lists, for a sealed request, the (row, endpoint, outcome) cells with few
 // values behind them: there the outcome alone says which parameter the
-// request set. This pins that list to the rule data: a library upgrade that
-// changes which cells are small fails here, and the note must follow.
+// request set. This pins that list, copied into want below, to the rule data:
+// a library upgrade that changes which cells are small fails here. The test
+// does not read the note: when want changes, update the note's table by hand.
 func TestParamPlanOutcomeCellsMatchTheDesignNote(t *testing.T) {
 	rs, err := paramnorm.ParseRules(paramnorm.BuiltinRules())
 	if err != nil {
@@ -714,6 +715,7 @@ func TestParamPlanOutcomeCellsMatchTheDesignNote(t *testing.T) {
 		{"0GM-1.0-35B-A3B-SIA", "0x15add680050ecd0b25eb7d480e7bb1f48594eabe", paramnorm.EndpointChat},
 		{"Unlimited-OCR", "0x54aca19a4ca09b1f9b5b710531fe5717e1c8bb4a", paramnorm.EndpointChat},
 		{"glm-5.3", "0xd179f4526064846de9a9e9d93683af75cb72e503", paramnorm.EndpointChat},
+		{"glm-5.3", "0xd179f4526064846de9a9e9d93683af75cb72e503", paramnorm.EndpointMessages},
 		{"glm-5.3-flash", "0x2161583f7ba3a01c011987e418f8ce957649348c", paramnorm.EndpointChat},
 		{"glm-5.3-flash", "0x2161583f7ba3a01c011987e418f8ce957649348c", paramnorm.EndpointMessages},
 	}
@@ -769,6 +771,7 @@ func TestParamPlanOutcomeCellsMatchTheDesignNote(t *testing.T) {
 		"glm-5.3 chat drop":                       2,
 		"glm-5.3 chat rewrite:level:low":          1,
 		"glm-5.3 chat rewrite:level:high":         1,
+		"glm-5.3 messages avoid:ignored":          1,
 		"glm-5.3-flash chat avoid:ignored":        7,
 		"glm-5.3-flash chat drop":                 1,
 		"glm-5.3-flash chat rewrite:level:low":    1,
