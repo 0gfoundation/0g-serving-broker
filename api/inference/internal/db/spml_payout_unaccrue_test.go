@@ -18,7 +18,7 @@ import (
 // settled again) but is neither read as empty nor overwritten.
 func TestUnaccrueVerifierCutAndCorruptPending(t *testing.T) {
 	d := setupTestDB(t)
-	if err := d.db.AutoMigrate(&model.Request{}, &model.SpmlPayout{}); err != nil {
+	if err := d.db.AutoMigrate(&model.Request{}, &model.SpmlPayout{}, &model.SpmlWriteoff{}); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
 	seed := model.SpmlPayout{Node: "node_0", Cumulative: "1350", Epoch: 7,
@@ -43,7 +43,7 @@ func TestUnaccrueVerifierCutAndCorruptPending(t *testing.T) {
 	}
 	// Cut row below the drop: nothing is written, not even the node row.
 	cutRow("20")
-	if ok, err := d.UpdateSpmlPayoutIfUnchanged(seed, next, big.NewInt(50)); err == nil || ok {
+	if ok, err := d.UpdateSpmlPayoutIfUnchanged(seed, next, big.NewInt(50), "why"); err == nil || ok {
 		t.Fatalf("un-accruing more than the cut row holds must fail (ok=%v err=%v)", ok, err)
 	}
 	if m := rowsByNode(); m["node_0"].Cumulative != "1350" || m["node_0"].PendingCovered != seed.PendingCovered || m[model.VerifierCutNode].Cumulative != "20" {
@@ -51,23 +51,29 @@ func TestUnaccrueVerifierCutAndCorruptPending(t *testing.T) {
 	}
 	// Enough on the cut row: node share and cut come off together.
 	cutRow("150")
-	if ok, err := d.UpdateSpmlPayoutIfUnchanged(seed, next, big.NewInt(50)); err != nil || !ok {
+	if ok, err := d.UpdateSpmlPayoutIfUnchanged(seed, next, big.NewInt(50), "why"); err != nil || !ok {
 		t.Fatalf("un-accrue: ok=%v err=%v", ok, err)
 	}
 	if m := rowsByNode(); m["node_0"].Cumulative != "900" || m["node_0"].PendingCovered != next.PendingCovered || m[model.VerifierCutNode].Cumulative != "100" || !m[model.VerifierCutNode].Invoiced {
 		t.Fatalf("rows after un-accrue = %+v, want node 900/[h1], cut 100 still invoiced", m)
 	}
 	// Stale snapshot: the node moved, so neither row is touched.
-	if ok, err := d.UpdateSpmlPayoutIfUnchanged(seed, next, big.NewInt(50)); err != nil || ok {
+	if ok, err := d.UpdateSpmlPayoutIfUnchanged(seed, next, big.NewInt(50), "why"); err != nil || ok {
 		t.Fatalf("stale prev must be a no-op (ok=%v err=%v)", ok, err)
 	}
 	if m := rowsByNode(); m[model.VerifierCutNode].Cumulative != "100" {
 		t.Fatalf("cut row touched on a stale CAS: %+v", m)
 	}
+	// Exactly one write took something away, and it left its record.
+	var offs []model.SpmlWriteoff
+	if err := d.db.Find(&offs).Error; err != nil || len(offs) != 1 ||
+		offs[0].Node != "node_0" || offs[0].Amount != "450" || offs[0].Cut != "50" || offs[0].Note != "why" {
+		t.Fatalf("write-offs = %+v (err %v), want one: node_0 450 cut 50", offs, err)
+	}
 	// nil drop: a plain compare-and-set.
 	done := next
 	done.Invoiced = true
-	if ok, err := d.UpdateSpmlPayoutIfUnchanged(next, done, nil); err != nil || !ok {
+	if ok, err := d.UpdateSpmlPayoutIfUnchanged(next, done, nil, ""); err != nil || !ok {
 		t.Fatalf("plain CAS: ok=%v err=%v", ok, err)
 	}
 	if m := rowsByNode(); !m["node_0"].Invoiced || m[model.VerifierCutNode].Cumulative != "100" {

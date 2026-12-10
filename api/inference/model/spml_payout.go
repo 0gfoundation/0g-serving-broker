@@ -23,5 +23,22 @@ type SpmlPayout struct {
 	UpdatedAt      *time.Time `gorm:"type:datetime" json:"updatedAt"`
 }
 
+// SpmlWriteoff is one un-accrual: fees the spml refused for good, taken off
+// a node's cumulative (and their cut off the verifier row). Written in the
+// transaction that takes them off. It was a log line only, and the broker's
+// TEE shows its log to nobody: a node paid less than it served had nothing
+// to point at.
+type SpmlWriteoff struct {
+	ID     uint64 `gorm:"primaryKey;autoIncrement" json:"id"`
+	Node   string `gorm:"type:varchar(64);not null;index" json:"node"`
+	Amount string `gorm:"type:varchar(255);not null" json:"amount"` // off the node's cumulative
+	Cut    string `gorm:"type:varchar(255);not null" json:"cut"`    // off the verifier row
+	// Hashes is a JSON array of every hash that left the pending set in
+	// this write (the refused ones, and any the spml said had already landed).
+	Hashes    string     `gorm:"type:longtext;not null" json:"hashes"`
+	Note      string     `gorm:"type:text;not null" json:"note"`
+	CreatedAt *time.Time `gorm:"type:datetime" json:"createdAt"`
+}
+
 // VerifierCutNode is the reserved SpmlPayout.Node for the spml's own cut.
 const VerifierCutNode = "__verifier__"

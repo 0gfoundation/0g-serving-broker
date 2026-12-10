@@ -187,7 +187,10 @@ func upsertSpmlPayoutTx(tx *gorm.DB, row model.SpmlPayout) error {
 // cannot absorb the drop (only reachable by a hand edit: accrual writes the
 // entry's cut and the cut row in one tx) fails the whole write, so the hash
 // stays pending and the next invoice repeats the refusal with an Error.
-func (d *DB) UpdateSpmlPayoutIfUnchanged(prev, next model.SpmlPayout, cutDrop *big.Int) (bool, error) {
+//
+// A write that lowers the node's cumulative or takes a cut back leaves a
+// spml_writeoff row in the same transaction, with note as its explanation.
+func (d *DB) UpdateSpmlPayoutIfUnchanged(prev, next model.SpmlPayout, cutDrop *big.Int, note string) (bool, error) {
 	drop := cutDrop != nil && cutDrop.Sign() > 0
 	nodes := []string{prev.Node}
 	if drop {
@@ -207,7 +210,15 @@ func (d *DB) UpdateSpmlPayoutIfUnchanged(prev, next model.SpmlPayout, cutDrop *b
 			return res.Error
 		}
 		ok = res.RowsAffected == 1
-		if !ok || !drop {
+		if !ok {
+			return nil
+		}
+		if w := writeoff(prev, next, cutDrop, note, &now); w != nil {
+			if err := tx.Create(w).Error; err != nil {
+				return err
+			}
+		}
+		if !drop {
 			return nil
 		}
 		var cut *model.SpmlPayout
@@ -230,6 +241,38 @@ func (d *DB) UpdateSpmlPayoutIfUnchanged(prev, next model.SpmlPayout, cutDrop *b
 			Updates(map[string]interface{}{"cumulative": cum.Sub(cum, cutDrop).String(), "updated_at": &now}).Error
 	})
 	return ok && err == nil, err
+}
+
+// writeoff is the record of what a write takes away, nil when it takes
+// nothing (cumulative not lowered, no cut returned).
+func writeoff(prev, next model.SpmlPayout, cutDrop *big.Int, note string, now *time.Time) *model.SpmlWriteoff {
+	amount := big.NewInt(0)
+	if a, ok := new(big.Int).SetString(prev.Cumulative, 10); ok {
+		if b, ok := new(big.Int).SetString(next.Cumulative, 10); ok {
+			amount.Sub(a, b)
+		}
+	}
+	if cutDrop == nil {
+		cutDrop = big.NewInt(0)
+	}
+	if amount.Sign() <= 0 && cutDrop.Sign() <= 0 {
+		return nil
+	}
+	kept := map[string]bool{}
+	after, _ := DecodeCovered(next.PendingCovered)
+	for _, e := range after {
+		kept[e.Hash] = true
+	}
+	gone := []string{}
+	before, _ := DecodeCovered(prev.PendingCovered)
+	for _, e := range before {
+		if !kept[e.Hash] {
+			gone = append(gone, e.Hash)
+		}
+	}
+	hashes, _ := json.Marshal(gone)
+	return &model.SpmlWriteoff{Node: prev.Node, Amount: amount.String(), Cut: cutDrop.String(),
+		Hashes: string(hashes), Note: note, CreatedAt: now}
 }
 
 // DeleteSettledRequestsByHashes deletes settled request rows by hash, accruing

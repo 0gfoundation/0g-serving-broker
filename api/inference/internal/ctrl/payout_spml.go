@@ -351,7 +351,7 @@ func (c *Ctrl) applyInvoiceResults(ctx context.Context, req invoiceRequest, resp
 			next := st
 			next.PendingCovered = db.EncodeCovered(entries[n:])
 			next.Invoiced = len(entries) == n
-			if !c.markPayout(r.NodeID, st, next, nil) {
+			if !c.markPayout(r.NodeID, st, next, nil, "") {
 				continue
 			}
 			what := "voucher issued"
@@ -396,7 +396,7 @@ func (c *Ctrl) applyInvoiceResults(ctx context.Context, req invoiceRequest, resp
 		// The cut of every un-accrued hash comes off the cut row in the same
 		// transaction, so the whole fee stays in the pool rather than the
 		// spml keeping a cut of a request it refused for good.
-		c.markPayout(r.NodeID, st, next, cutDrop)
+		c.markPayout(r.NodeID, st, next, cutDrop, note)
 	}
 	return unexplained
 }
@@ -448,7 +448,7 @@ func (c *Ctrl) invoiceSpmlCut(ctx context.Context) {
 	}
 	next := cutState
 	next.Invoiced = true
-	c.markPayout(cutState.Node, cutState, next, nil)
+	c.markPayout(cutState.Node, cutState, next, nil, "")
 }
 
 // acceptedCut splits the cut row into the part the spml may vouch for and the
@@ -567,8 +567,8 @@ func (c *Ctrl) sweepSpmlPayees(ctx context.Context) {
 // the snapshot the invoice was built from. A row that moved meanwhile (the
 // event process accrued into it during the POST) is left alone and
 // re-invoiced next round; overwriting it would drop that accrual.
-func (c *Ctrl) markPayout(node string, prev, next model.SpmlPayout, cutDrop *big.Int) bool {
-	ok, err := c.db.UpdateSpmlPayoutIfUnchanged(prev, next, cutDrop)
+func (c *Ctrl) markPayout(node string, prev, next model.SpmlPayout, cutDrop *big.Int, note string) bool {
+	ok, err := c.db.UpdateSpmlPayoutIfUnchanged(prev, next, cutDrop, note)
 	if err != nil {
 		c.logger.Errorf("Payout: failed to record spml answer for node %s (cut to un-accrue %s): %v", node, cutDrop, err)
 		return false
