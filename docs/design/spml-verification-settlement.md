@@ -6,24 +6,21 @@ billed to the user. It covers the trust model, the request-time and
 settlement-time flows, the data model, configuration, behavior, and how to test
 it.
 
-> **Scope — read this first.** This document covers the **Tier-1** integration
-> only (landed 2026-08): the broker reads a per-request verdict the verifier
-> emits and gates each request's settlement on it (§5): a voided request never
-> enters the TEE-signed settlement batch.
-> *That step* needed no smart-contract change and no GPU-node change — the
-> broker only consumes the `ZG-Verdict` response header the Spml pipeline
-> already produces.
+> **Scope — read this first.** This document covers the **verdict gate**: the
+> broker reads a per-request verdict the verifier emits and gates each
+> request's settlement on it (§5), so a voided request never enters the
+> TEE-signed settlement batch. The gate needs no smart-contract change and no
+> GPU-node change.
 >
-> **It is no longer the whole picture.** Since 2026-08-24 this same branch also
-> carries the **SPML payout** work: pool-funded settlement, EIP-712 payout
-> vouchers, the voucher relay, attested TLS with public-key pinning, the
-> attestation gate, and signed invoice / settlement-check requests. That work
-> *does* change the contract (`api/libs/0g-serving-contract` is pinned at
-> `4fdacff`, the merge of 0g-serving-contract #53) and *does* change the GPU node. Two parts of it
-> are described below: what a verdict means for the node's payout (§5, §7,
-> §10) and what to watch when upgrading with pending payout rows (§6). The
-> rest is not, and "unchanged" / "untouched" in §2 and §8 speak of the verdict
-> gate only.
+> The branch also carries the **SPML payout** work: pool-funded settlement,
+> EIP-712 payout vouchers, the voucher relay, attested TLS with public-key
+> pinning, the attestation gate, and signed invoice / settlement-check
+> requests. That work *does* change the contract (`api/libs/0g-serving-contract`
+> is pinned at `4fdacff`, the merge of 0g-serving-contract #53) and *does*
+> change the GPU node. Two parts of it are described below: what a verdict
+> means for the node's payout (§5, §7, §10) and what to watch when upgrading
+> with pending payout rows (§6). The rest is not, and "unchanged" /
+> "untouched" in §2 and §8 speak of the verdict gate only.
 >
 > - **Specification**: the Spml repo's `docs/spml-design.md` — §4 the money
 >   path, §5 the three communication layers, §7 attestation gating.
@@ -194,7 +191,7 @@ header path checks whichever one arrives. Two failure modes, chosen by
 - **strict off (default)**: an unauthenticated verdict is *ignored* (logged;
   the request settles under fail-open). Protects revenue, but a
   header-stripping attacker can still launder a REJECT — acceptable only under
-  Tier-1's detection-not-deterrence posture (§10).
+  the gate's detection-not-deterrence posture (§10).
 - **strict on**: a missing/unverifiable verdict — an unsigned `PENDING` too —
   is recorded as `INVALID_SIG`, and the request is **voided** at settlement
   (deleted unsettled, §5) whatever `spml.rejectGatesSettlement` says, unless
