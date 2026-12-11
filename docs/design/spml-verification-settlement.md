@@ -17,9 +17,11 @@ it.
 > pinning, the attestation gate, and signed invoice / settlement-check
 > requests. That work *does* change the contract (`api/libs/0g-serving-contract`
 > is pinned at `4fdacff`, the merge of 0g-serving-contract #53) and *does*
-> change the GPU node. Two parts of it are described below: what a verdict
-> means for the node's payout (§5, §7, §10) and what to watch when upgrading
-> with pending payout rows (§6). The rest is not, and "unchanged" /
+> change the GPU node. Parts of it are described below, where the gate depends
+> on them: what a verdict means for the node's payout (§5, §7, §10), the payout
+> tables and what to watch when upgrading with pending payout rows (§6), and
+> the attestation gate's configuration and its `verdict_key` check (§2, §7).
+> The full design is in the specification below, and "unchanged" /
 > "untouched" in §2 and §8 speak of the verdict gate only.
 >
 > - **Specification**: the Spml repo's `docs/spml-design.md` — §3 the end-to-end
@@ -96,8 +98,9 @@ TDX — that attestation is the *only* thing separating "independent audit" from
   the attested verifier is checked indirectly: with the attestation gate on,
   each poll reads `verdict_address` from the verifier's `/health` on the TLS
   key the attestation covers and requires it to equal `spml.verifierAddress`
-  (check `verdict_key` of the scan statement; a mismatch fails the gate like
-  any other check). This trusts the attested image to report its own key: the
+  (check `verdict_key` of the scan statement). Another address, or none,
+  fails the gate at once like any other check; a `/health` that could not be
+  read, with nothing else wrong, is a poll that could not observe (§7). This trusts the attested image to report its own key: the
   address is not in the quote or in the tappscan record, whose attested
   runtime data holds only the tapp signer, the TLS key and a nonce. On chain,
   `spmlSigner` is still set by the contract owner.
@@ -105,7 +108,7 @@ TDX — that attestation is the *only* thing separating "independent audit" from
   independently of providers (shared/rotating, or network-operated), so the
   audit is adversarial by construction rather than by attestation alone.
 
-Until either lands, read every guarantee in this document with that assumption
+Until the neutral verifier tier exists, read every guarantee in this document with that assumption
 attached.
 
 ---
@@ -160,8 +163,8 @@ verifier restart cut the stream (the restarted verifier resolves it to
 non-streamed request: a plain 502/503/504 (500 when the failure is the
 verifier's own) with no verdict header, and nothing recorded. While a stream is in flight the settlement check answers `PENDING`
 for it. `VOID` means the request did not happen as far as money is concerned,
-once the broker has read it: the row is deleted unsettled. It is read only in
-the settlement check. In a round where that check does not reach the verifier
+once the broker has read it: the row is deleted unsettled. In practice it reaches the
+broker only through the settlement check. In a round where that check does not reach the verifier
 the gate falls back to the verdict recorded from the response header (§5), so a
 stream whose header said `UNVERIFIED` settles in that round although the
 verifier holds a `VOID` for it; one whose header said `PENDING` stays parked.
@@ -263,8 +266,9 @@ flowchart TD
 - **Sampled out** → no recompute: the header says `UNVERIFIED`, and that is
   the final verdict.
 - Neither path waits for the recompute, so the header never carries `PASS` or
-  `REJECT` in this mode (one exception: a request that re-uses the hash of one
-  that ended `REJECT` or `VOID` gets that verdict in its header; the broker
+  `REJECT` in this mode (one exception: a non-streamed request that re-uses the
+  hash of one that ended `REJECT` or `VOID` gets that verdict in its header; a
+  streamed one still gets a signed `PENDING` / `UNVERIFIED` head. The broker
   sends a fresh hash per request). With `--sync-verify`, and for `force_verify`
   requests, the recompute runs inline and the header carries the final
   verdict; only there does a sampled request return later than an unsampled
@@ -430,7 +434,9 @@ what it did: how many hashes had landed, how many were un-accrued and for how mu
 the spml's own refusal line is not stored). Two cases write a row: an un-accrual
 (§6 below), and a re-split at a lowered cut cap, whose row has a negative `amount`
 (the node gains what the cut loses) and no hashes. Un-accrual cannot be undone, and
-neither TEE exposes its log, so this table is the record of what a node lost and why.
+a node can read neither TEE's log (the broker's is served only to the provider wallet,
+`GET /v1/logs`), so this table is the durable record of what a node lost and why. No
+endpoint serves it: it is read from the database.
 (The general migration list also still creates an unused `assay_payout` table on every
 broker, whatever its provider type.)
 
@@ -513,8 +519,9 @@ is signed until the next reading confirms or drops that (retry next cycle)` (rea
 The broker logs `Payout: spml REFUSED invoice for node …` and invoices again next round.
 When two or more nodes of the refused request got the same lines, the
 broker first sends each of them whose row the refusal left unchanged again alone in the
-same round (`payout_spml.go`, from `fe4e58ac`); against one of these two refusals each
-node is refused again. A refusal that says `unavailable` (the spml failing closed on its
+same round (`payout_spml.go`, from `fe4e58ac`); against the latched refusal each
+node is refused again; against the read-once one the re-send is the next reading, which
+either latches the fall or drops it, and in the second case the node is invoiced normally. A refusal that says `unavailable` (the spml failing closed on its
 chain RPC) is not re-sent alone.
 
 Two things follow for operating these spml versions:
@@ -600,7 +607,8 @@ spml:
   # requests are then parked and retried next cycle.
   settlementCheckWaitMs: 0
   # strict mode: a missing/unverifiable verdict -> INVALID_SIG, voided at
-  # settlement; an UNKNOWN never settles unaudited. false = fail-open.
+  # settlement; a request still waiting for its audit (PENDING, or no
+  # verdict recorded) never settles on an UNKNOWN. false = fail-open.
   strictVerdict: false
   # Whether a REJECT withholds settlement. false = advisory while the LDD
   # thresholds are uncalibrated: the request settles (the user is charged) and
@@ -627,7 +635,8 @@ spml:
 ```
 
 From `418ce8e5` a poll that could not observe (tappscan, the registry or the verifier's TLS
-port unreachable) keeps the last verification that passed, and its TLS pin, until
+port unreachable; also a `/health` whose verdict address could not be read
+while every other check passed) keeps the last verification that passed, and its TLS pin, until
 `maxAgeSeconds` after that verification; a poll that observed everything and found a
 mismatch drops it at once. Malformed `verifierAddress`, `verifierKeyPin`,
 `attestation.onFail`, `tappscan.pubkeyPin` and URLs are refused when the config is

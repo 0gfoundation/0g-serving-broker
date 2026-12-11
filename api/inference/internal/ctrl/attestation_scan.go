@@ -458,7 +458,7 @@ func (s *scanSource) verifyOnce(ctx context.Context) attestedSpml {
 	}
 	// What could not be observed is kept out of the public statement
 	// (evaluateScanRecord) and logged here in full.
-	unobserved := ferr != nil || in.chainErr != nil || in.liveErr != nil || in.verdictErr != nil
+	unobserved := ferr != nil || in.chainErr != nil || in.liveErr != nil || verdictReadOnly(raw, in)
 	if unobserved && s.logger != nil {
 		s.logger.Warnf("Spml attestation: poll could not observe everything: tappscan fetch: %v; registry read: %v; live TLS probe: %v; verdict address read: %v",
 			ferr, in.chainErr, in.liveErr, in.verdictErr)
@@ -471,6 +471,19 @@ func (s *scanSource) verifyOnce(ctx context.Context) attestedSpml {
 		pin, _ = hex.DecodeString(strings.TrimPrefix(ev.tlsKey, "0x"))
 	}
 	return attestedSpml{pin: pin, checkedAt: now, ok: ev.ok, detail: ev.detail, unobserved: unobserved}
+}
+
+// verdictReadOnly reports whether the failed read of the spml's verdict
+// address is all that is wrong with this poll. Only then is the poll one that
+// could not observe: a read that failed next to a check that did observe a
+// mismatch (another TLS key, another image) must not carry the last good
+// verification forward.
+func verdictReadOnly(raw []byte, in scanInputs) bool {
+	if in.verdictErr == nil {
+		return false
+	}
+	in.verdictErr, in.liveVerdict = nil, in.expectedVerdict
+	return evaluateScanRecord(raw, in).ok
 }
 
 // scanStatement is the signed document served by /v1/attestation/spml/scan.
