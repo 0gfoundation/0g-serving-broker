@@ -159,6 +159,7 @@ func newSPMLSetup(cfg *config.Config, teeService *tee.TeeService, logger log.Log
 			if err != nil {
 				panic(err)
 			}
+			scan.verdictAddr = cfg.Spml.VerifierAddress
 			attestor.scan = scan
 		}
 	}

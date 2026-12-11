@@ -41,6 +41,7 @@ type scanSource struct {
 	cfg          config.SpmlAttestation
 	provider     string // our provider address, echoed into the statement
 	verifierHost string // host:port of the spml's https endpoint (live SPKI probe)
+	verdictAddr  string // spml.verifierAddress: what the spml must report as its own on that key
 	scanPin      []byte
 	client       *http.Client
 	sign         func(hash []byte) ([]byte, error) // personal_sign by the TEE key; nil = unsigned
@@ -63,6 +64,7 @@ type scanChecks struct {
 	Tcb         bool `json:"tcb"`          // tcb_status in requireTcb
 	Clean       bool `json:"clean"`        // no note, every advisory in allowAdvisories
 	TlsKey      bool `json:"tls_key"`      // attested tls key == what the spml serves right now
+	VerdictKey  bool `json:"verdict_key"`  // the spml, on that tls key, reports spml.verifierAddress as its signer (true when not configured)
 	Fresh       bool `json:"fresh"`        // record's checked_at within tappscan.maxAgeSeconds
 }
 
@@ -71,6 +73,7 @@ type scanChecks struct {
 type scanFacts struct {
 	ChainSigner   string `json:"chain_signer"`
 	LiveTLS       string `json:"live_tls_pubkey_sha256"`
+	LiveVerdict   string `json:"live_verdict_address,omitempty"`
 	ExpectedImage string `json:"expected_image"`
 	ExpectedUki   string `json:"expected_uki,omitempty"`
 }
@@ -99,6 +102,9 @@ type scanInputs struct {
 	chainErr        error
 	liveTLS         string
 	liveErr         error
+	liveVerdict     string // verdict_address read on the connection liveTLS was seen on
+	verdictErr      error
+	expectedVerdict string
 	expectedImage   string
 	expectedUki     string
 	requireTcb      []string
@@ -229,24 +235,56 @@ func (s *scanSource) chainSigner(ctx context.Context) (string, error) {
 	return strings.ToLower(nodes[0].Hex()), nil
 }
 
-// liveSPKI opens a TLS connection to the spml's public port and returns
-// sha256 of the leaf SubjectPublicKeyInfo. No verification here on purpose:
-// this observes what is served; the comparison happens in the evaluation.
-func liveSPKI(ctx context.Context, host string) (string, error) {
-	d := tls.Dialer{Config: &tls.Config{InsecureSkipVerify: true}} //nolint:gosec // observation only, compared against the attested key by the caller
-	cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-	conn, err := d.DialContext(cctx, "tcp", host)
+// liveIdentity asks the spml's public port for /health and returns sha256 of
+// the leaf SubjectPublicKeyInfo it was served on and the verdict_address the
+// answer names. No verification here on purpose: this observes what is
+// served; the comparisons happen in the evaluation. Both values come from one
+// connection, which is what lets the evaluation say "the holder of the
+// attested TLS key reports this signer". tlsErr: no handshake; verdictErr: a
+// handshake, but no readable answer.
+func liveIdentity(ctx context.Context, host string) (spki, verdict string, tlsErr, verdictErr error) {
+	client := &http.Client{
+		Timeout: 15 * time.Second,
+		Transport: &http.Transport{
+			DisableKeepAlives: true,
+			TLSClientConfig: &tls.Config{
+				InsecureSkipVerify: true, //nolint:gosec // observation only, compared against the attested key by the caller
+				VerifyConnection: func(cs tls.ConnectionState) error {
+					if len(cs.PeerCertificates) == 0 {
+						return errors.New("peer presented no certificate")
+					}
+					sum := sha256.Sum256(cs.PeerCertificates[0].RawSubjectPublicKeyInfo)
+					spki = "0x" + hex.EncodeToString(sum[:])
+					return nil
+				},
+			},
+		},
+		CheckRedirect: func(req *http.Request, _ []*http.Request) error {
+			return fmt.Errorf("spml redirected to %s; refusing to follow", req.URL)
+		},
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+host+"/health", nil)
 	if err != nil {
-		return "", err
+		return "", "", err, err
 	}
-	defer conn.Close()
-	certs := conn.(*tls.Conn).ConnectionState().PeerCertificates
-	if len(certs) == 0 {
-		return "", errors.New("peer presented no certificate")
+	resp, err := client.Do(req)
+	if err != nil {
+		if spki == "" {
+			return "", "", err, err
+		}
+		return spki, "", nil, err
 	}
-	sum := sha256.Sum256(certs[0].RawSubjectPublicKeyInfo)
-	return "0x" + hex.EncodeToString(sum[:]), nil
+	defer resp.Body.Close()
+	var body struct {
+		VerdictAddress string `json:"verdict_address"`
+	}
+	if resp.StatusCode != http.StatusOK {
+		return spki, "", nil, fmt.Errorf("/health answered %d", resp.StatusCode)
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&body); err != nil {
+		return spki, "", nil, err
+	}
+	return spki, body.VerdictAddress, nil, nil
 }
 
 func eqHex(a, b string) bool {
@@ -259,7 +297,7 @@ func eqHex(a, b string) bool {
 // external observation arrives in scanInputs.
 func evaluateScanRecord(raw []byte, in scanInputs) scanEval {
 	ev := scanEval{observedAt: in.now, raw: raw,
-		facts: scanFacts{ChainSigner: in.chainSigner, LiveTLS: in.liveTLS,
+		facts: scanFacts{ChainSigner: in.chainSigner, LiveTLS: in.liveTLS, LiveVerdict: in.liveVerdict,
 			ExpectedImage: in.expectedImage, ExpectedUki: in.expectedUki}}
 	// The statement is public and signed: an upstream error can name the RPC
 	// URL or the verifier's address, so it says only that the read failed.
@@ -377,6 +415,16 @@ func evaluateScanRecord(raw []byte, in scanInputs) scanEval {
 	if !ev.checks.TlsKey {
 		fail("tls_key", fmt.Sprintf("attested %s vs live %s", a.TlsPublicKey, ev.facts.LiveTLS))
 	}
+	// The address is only worth something read from the attested key.
+	ev.checks.VerdictKey = in.expectedVerdict == "" ||
+		(ev.checks.TlsKey && in.verdictErr == nil && eqHex(in.liveVerdict, in.expectedVerdict))
+	if !ev.checks.VerdictKey {
+		got := in.liveVerdict
+		if in.verdictErr != nil {
+			got = "error: read failed"
+		}
+		fail("verdict_key", fmt.Sprintf("spml.verifierAddress %s vs reported %q", in.expectedVerdict, got))
+	}
 	age := in.now.Sub(time.Unix(st.CheckedAt, 0))
 	ev.checks.Fresh = st.CheckedAt > 0 && age >= -5*time.Minute && age <= in.maxRecordAge
 	if !ev.checks.Fresh {
@@ -399,17 +447,21 @@ func (s *scanSource) verifyOnce(ctx context.Context) attestedSpml {
 		expectedImage: s.cfg.Expected.Image, expectedUki: s.cfg.Expected.Uki,
 		requireTcb: s.cfg.RequireTcb, allowAdvisories: s.cfg.AllowAdvisories, maxRecordAge: s.cfg.TappscanMaxAge()}
 	in.chainSigner, in.chainErr = s.chainSigner(ctx)
-	in.liveTLS, in.liveErr = liveSPKI(ctx, s.verifierHost)
+	in.expectedVerdict = s.verdictAddr
+	in.liveTLS, in.liveVerdict, in.liveErr, in.verdictErr = liveIdentity(ctx, s.verifierHost)
+	if s.verdictAddr == "" {
+		in.verdictErr = nil
+	}
 	ev := evaluateScanRecord(raw, in)
 	if ferr != nil {
 		ev.detail = "tappscan fetch failed; " + ev.detail
 	}
 	// What could not be observed is kept out of the public statement
 	// (evaluateScanRecord) and logged here in full.
-	unobserved := ferr != nil || in.chainErr != nil || in.liveErr != nil
+	unobserved := ferr != nil || in.chainErr != nil || in.liveErr != nil || in.verdictErr != nil
 	if unobserved && s.logger != nil {
-		s.logger.Warnf("Spml attestation: poll could not observe everything: tappscan fetch: %v; registry read: %v; live TLS probe: %v",
-			ferr, in.chainErr, in.liveErr)
+		s.logger.Warnf("Spml attestation: poll could not observe everything: tappscan fetch: %v; registry read: %v; live TLS probe: %v; verdict address read: %v",
+			ferr, in.chainErr, in.liveErr, in.verdictErr)
 	}
 	s.mu.Lock()
 	s.last = &ev

@@ -92,11 +92,15 @@ TDX — that attestation is the *only* thing separating "independent audit" from
 "the provider grading its own homework". Two consequences:
 
 - The verdict-authentication mechanism (§3) pins the verifier's signing key,
-  which proves the verdict came from *that key holder* — it does not yet prove
-  the key holder is an attested TDX verifier. Binding the verdict key to the
-  verifier's TDX attestation (e.g. via the existing `TargetTeeAddress` /
-  attestation path) is the natural next step; until then, the address pin is an
-  operator-managed trust anchor.
+  which proves the verdict came from *that key holder*. That the key holder is
+  the attested verifier is checked indirectly: with the attestation gate on,
+  each poll reads `verdict_address` from the verifier's `/health` on the TLS
+  key the attestation covers and requires it to equal `spml.verifierAddress`
+  (check `verdict_key` of the scan statement; a mismatch fails the gate like
+  any other check). This trusts the attested image to report its own key: the
+  address is not in the quote or in the tappscan record, whose attested
+  runtime data holds only the tapp signer, the TLS key and a nonce. On chain,
+  `spmlSigner` is still set by the contract owner.
 - The target end-state is a **neutral verifier tier**: verifiers operated
   independently of providers (shared/rotating, or network-operated), so the
   audit is adversarial by construction rather than by attestation alone.
