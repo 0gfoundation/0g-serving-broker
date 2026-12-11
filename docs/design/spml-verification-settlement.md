@@ -855,12 +855,12 @@ curl -s http://VERIFIER_HOST:8200/v1/settlement/check \
   auditing: detection probability depends on the cheating fraction, not on
   verifying every request. See §4 for the timing, strategies, and the N-vs-α
   argument.
-- **Tier-2 (deferred batch audit) — now largely built.** The broker forwards
-  `RequestHash` upstream and calls the batch `/v1/settlement/check` at
-  settlement time; the verifier audits asynchronously after responding. What
-  remains of the original Tier-2 idea is persisting commitments so audits can
-  be re-run (or deferred entirely) instead of the audit racing the settlement
-  cycle in memory.
+- **Audits waiting at a verifier restart are not re-run.** The verifier
+  answers first and audits afterwards; the broker parks a `PENDING` row and
+  reads the final verdict from `/v1/settlement/check` (§5). Verdicts are kept
+  on disk, but the commitment of an audit still waiting in the queue is held
+  in memory only. A verifier restart therefore turns each such `PENDING` into
+  `UNVERIFIED`, which settles without having been audited.
 - **Node attribution & penalties.** Attributing a `REJECT` to a specific GPU
   node (for routing de-weighting or stake slashing) is a verifier-side concern
   and does not change the broker settlement path described here.
