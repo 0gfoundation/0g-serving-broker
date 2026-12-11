@@ -95,10 +95,10 @@ func TestFailedReadsDoNotHideAnObservedMismatch(t *testing.T) {
 
 // Both values come off one connection: the key it was served on, and the body.
 func TestLiveIdentityReadsKeyAndAddressFromOneAnswer(t *testing.T) {
-	status, body := http.StatusOK, `{"status":"ok","verdict_address":"`+fxVerdict+`"}`
+	status, body := http.StatusOK, `{"framework":"tapp","signer":"`+fxVerdict+`"}`
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/health" {
-			http.Redirect(w, r, "/health", http.StatusFound)
+		if r.URL.Path != "/v1/attestation" {
+			http.Redirect(w, r, "/v1/attestation", http.StatusFound)
 			return
 		}
 		w.WriteHeader(status)
