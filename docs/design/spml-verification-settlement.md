@@ -755,66 +755,11 @@ and a stand-in settlement check.
 - `TestVerifySpmlVerdictSig` — signature payload/replay rules (shared with
   the header path).
 
-### 9.2 Manual end-to-end (broker + verifier + GPU)
+### 9.2 End-to-end
 
-1. Start the Spml GPU node and verifier (Spml pipeline repo):
-   ```bash
-   # GPU node (vLLM commitment server)
-   python pipeline/gpu_node/serve_gpu.py --model Qwen/Qwen3-0.6B --port 8100 --no-sign
-   # Verifier (OpenAI front, emits ZG-Verdict); the key file must exist
-   openssl rand -hex 32 > verdict.key
-   python pipeline/verifier_node/serve_verifier.py \
-       --model Qwen/Qwen3-0.6B --gpu-url http://GPU_HOST:8100 --port 8200 \
-       --verdict-key verdict.key --no-require-signed-requests \
-       --verdict-store '' --rejects-store ''
-   ```
-   `--no-sign` on the node is for this local run only: `--gpu-url` gives the
-   verifier no signer address for the node, and a signed commitment it cannot
-   pin ends every audit in `REJECT` (the deployed way is `--nodes` with each
-   node's `payout_address`).
-   `--verdict-key` is what signs the verdicts; its address goes in
-   `spml.verifierAddress`. Without it every verdict arrives unsigned (ignored,
-   or `INVALID_SIG` in strict mode). `--no-require-signed-requests` is for
-   this local run only: by default the verifier checks the broker's
-   `ZG-Body-Sig` against the provider's on-chain signer (`--payout-rpc`), and
-   with no chain configured it answers 401 to every settlement check, so a
-   `PENDING` row would never resolve. A deployment keeps the default.
-   `--verdict-store ''` and `--rejects-store ''` keep verdicts in memory only.
-   Their defaults are `/state/verdicts.jsonl` and `/state/rejects.json`; on a
-   machine without a writable `/state` the verifier fails at start on the
-   first and cannot persist a `REJECT`/`VOID` to the second. Name two local
-   files instead to keep verdicts across a restart. The payout ledger
-   (`--payout-store`) and the reputation store are in memory unless named.
-2. Configure the broker with `service.providerType: spml`, the service
-   `targetUrl: http://VERIFIER_HOST:8200/v1`, and `spml.verifierUrl` /
-   `spml.verifierAddress` (§7). Start the broker.
-3. Confirm verdict capture: send a normal chat request through the broker, then
-   inspect the DB row:
-   ```sql
-   SELECT request_hash, fee, verdict FROM request ORDER BY created_at DESC LIMIT 5;
-   ```
-   You should see `verdict = 'PENDING'` until the next settlement check
-   resolves it to `'PASS'` (or `'UNVERIFIED'` if the verifier sampled the
-   request out). These settle normally.
-4. Force a `REJECT` to prove exclusion. The verifier returns `REJECT` when the
-   LDD tail exceeds threshold; to exercise the broker deterministically without a
-   real cheating GPU, either:
-   - point the broker at a stub upstream that returns a fixed
-     `ZG-Verdict: REJECT` header alongside a valid OpenAI body, signed in
-     `ZG-Verdict-Sig` with the key behind `spml.verifierAddress` (an unsigned
-     one is ignored, or `INVALID_SIG` in strict mode), **or**
-   - lower the verifier's `--tvp-token-threshold` and `--tail-fraction-threshold`
-     (both must stay above 0) so benign traffic trips `REJECT`.
-5. Send a request that yields `REJECT`, then trigger settlement (wait for the
-   settlement interval; there is no endpoint that triggers it). Verify:
-   - with `spml.rejectGatesSettlement` off (the default): the settlement log
-     shows `Spml: 1 REJECT'd request(s) […] — ADVISORY ONLY, still settling`,
-     the row settles with the rest of the batch, and with payout on its fee is
-     not accrued to the node;
-   - with it on: the log shows `Spml: CHEAT — voiding 1 REJECT'd request(s)
-     […] (the remaining N in this batch still settle)`, that one row is
-     deleted unsettled (not charged), and the other rows of the batch settle
-     in the same cycle.
+The end-to-end procedure against a deployed stack (attestation scan, one
+request per path, settlement, voucher, conservation, then a workload run) is
+the acceptance in the Spml repo's `docs/spml-deploy.md` §4 and §4b.
 
 ### 9.3 Quick header check
 
@@ -831,7 +776,7 @@ curl -si http://VERIFIER_HOST:8200/v1/chat/completions \
 ```
 
 And the settlement check (this unsigned call is answered only by a verifier
-started with `--no-require-signed-requests`, as in §9.2; a deployed one
+started with `--no-require-signed-requests`, as for a local run; a deployed one
 answers 401):
 
 ```bash
