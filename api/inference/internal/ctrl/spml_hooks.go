@@ -278,7 +278,7 @@ func (c *Ctrl) recordSpmlVerdict(resp *http.Response, reqModel model.Request) {
 // against the pinned verifier address (the same recovery on-chain ecrecover
 // performs). Pure so it can be unit-tested without a Ctrl. Payload layout must
 // match the verifier's signer (pipeline/verifier_node/serve_verifier.py in
-// 0g-assay):
+// 0g-spml):
 //
 //	"spml-verdict-v1|" + verdict + "|" + requestHash
 func verifySpmlVerdictSig(signer common.Address, verdict, requestHash, sigHex string) bool {

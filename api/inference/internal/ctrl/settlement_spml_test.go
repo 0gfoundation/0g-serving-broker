@@ -317,7 +317,7 @@ func TestResolveSpmlVerdicts(t *testing.T) {
 // "spml-verdict-v1|<verdict>|<requestHash>" exactly, so a signature can't be
 // transplanted onto a different verdict or a different request (replay), and
 // garbage signatures never verify. The payload layout must stay in sync with
-// _sign_verdict in the Spml verifier (0g-assay
+// _sign_verdict in the Spml verifier (0g-spml
 // pipeline/verifier_node/serve_verifier.py).
 func TestVerifySpmlVerdictSig(t *testing.T) {
 	priv, err := crypto.GenerateKey()
