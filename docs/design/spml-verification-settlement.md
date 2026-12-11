@@ -165,9 +165,10 @@ verifier's own) with no verdict header, and nothing recorded. While a stream is 
 for it. `VOID` means the request did not happen as far as money is concerned,
 once the broker has read it: the row is deleted unsettled. In practice it reaches the
 broker only through the settlement check. In a round where that check does not reach the verifier
-the gate falls back to the verdict recorded from the response header (§5), so a
-stream whose header said `UNVERIFIED` settles in that round although the
-verifier holds a `VOID` for it; one whose header said `PENDING` stays parked.
+the gate falls back to the verdict recorded from the response header (§5). A stream's
+header always says `PENDING`, sampled or not, so it stays parked until the check answers
+(a verifier before 0g-spml `cabb228` signed `UNVERIFIED` on a sampled-out stream's head, and such a
+stream settled in that round although the verifier held a `VOID` for it).
 The verifier's legacy blocking mode
 (`--sync-verify`) still puts the final verdict in the response header, and
 `force_verify` traffic (dashboard samples, dataset-test overrides; honoured
@@ -268,7 +269,7 @@ flowchart TD
 - Neither path waits for the recompute, so the header never carries `PASS` or
   `REJECT` in this mode (one exception: a non-streamed request that re-uses the
   hash of one that ended `REJECT` or `VOID` gets that verdict in its header; a
-  streamed one still gets a signed `PENDING` / `UNVERIFIED` head. The broker
+  streamed one still gets a signed `PENDING` head. The broker
   sends a fresh hash per request). With `--sync-verify`, and for `force_verify`
   requests, the recompute runs inline and the header carries the final
   verdict; only there does a sampled request return later than an unsampled
