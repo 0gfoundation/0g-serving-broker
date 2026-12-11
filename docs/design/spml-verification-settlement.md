@@ -22,8 +22,8 @@ it.
 > with pending payout rows (§6). The rest is not, and "unchanged" /
 > "untouched" in §2 and §8 speak of the verdict gate only.
 >
-> - **Specification**: the Spml repo's `docs/spml-design.md` — §4 the money
->   path, §5 the three communication layers, §7 attestation gating.
+> - **Specification**: the Spml repo's `docs/spml-design.md` — §3 the end-to-end
+>   flow, §4 vouchers, §5 the three communication layers, §7 attestation gating.
 > - **Implementation here**: `internal/ctrl/{payout_spml,payout_relay,
 >   attestation_spml,tls_pin,spml_sign,settlement_spml}.go`,
 >   `internal/handler/payout.go`, `internal/db/spml_payout.go`,
@@ -37,8 +37,9 @@ it.
 The Spml pipeline (based on the *Immaculate* paper) audits an untrusted GPU
 provider by recomputing a sampled subset of inferences in FP32 and measuring the
 **Logit-Distance-Distribution (LDD)** between the provider's committed logits and
-the reference model. A request is judged `PASS` or `REJECT` by a tail-probability
-test; sampled-out requests are `UNVERIFIED`; a streamed request that failed after
+the reference model. A request is judged `PASS` or `REJECT` by tail-probability
+tests (a commitment that fails its integrity checks is a `REJECT` without them);
+sampled-out requests are `UNVERIFIED`; a streamed request that failed after
 its first token is `VOID` (§3).
 
 The verifier node speaks the OpenAI chat-completions API and returns, per
@@ -70,7 +71,8 @@ flowchart LR
 ```
 
 - **GPU node** — untrusted prover. Produces text plus a per-token top-K logit
-  commitment. It is *upstream of the verdict* and never talks to the broker.
+  commitment. It is *upstream of the verdict*; on the inference path it never talks to the
+  broker (for its payout it fetches a voucher from the broker's relay, §8).
 - **Verifier (CPU-B, in TDX)** — the trust root and auditor. Recomputes the
   sampled subset in FP32, decides `PASS`/`REJECT`, and sets `ZG-Verdict`.
 - **Broker** — points its `targetUrl` at the verifier, records the verdict per
@@ -142,8 +144,8 @@ carries `ZG-Verdict: PENDING` (its LDD recompute is queued in a background
 worker), an unsampled one `UNVERIFIED`. Both are signed. The final
 `PASS`/`REJECT`/`VOID` is fetched by the settlement gate from the verifier's
 `POST /v1/settlement/check` (§5), so clients never wait on the FP32 recompute.
-`VOID` is the verifier's final verdict for a request that failed for a reason
-that is not a threshold judgement. Only a streamed request gets it, and (from
+`VOID` is the verifier's final verdict for a stream that failed, not a
+judgement of the node's work. Only a streamed request gets it, and (from
 spml `6cc3571`) only for a failure after its first forwarded token, when the
 response head with the signed `PENDING`/`UNVERIFIED` header is out: the
 commitment failed binding (wrong prompt, output not matching what was
@@ -161,8 +163,9 @@ stream whose header said `UNVERIFIED` settles in that round although the
 verifier holds a `VOID` for it; one whose header said `PENDING` stays parked.
 The verifier's legacy blocking mode
 (`--sync-verify`) still puts the final verdict in the response header, and
-`force_verify` traffic (dashboard samples, dataset-test overrides) always
-verifies inline.
+`force_verify` traffic (dashboard samples, dataset-test overrides; honoured
+on the verifier's operator surface only) verifies inline. Neither is available
+for a streamed request, which is refused with 400.
 
 ### Verdict authentication
 
@@ -189,8 +192,9 @@ header path checks whichever one arrives. Two failure modes, chosen by
 `spml.strictVerdict`:
 
 - **strict off (default)**: an unauthenticated verdict is *ignored* (logged;
-  the request settles under fail-open). Protects revenue, but a
-  header-stripping attacker can still launder a REJECT — acceptable only under
+  the request settles under fail-open). Protects revenue. Stripping the header alone launders nothing, since
+  the settlement check fills in a row with no recorded verdict (§5); an
+  attacker who also makes that check fail can still launder a REJECT — acceptable only under
   the gate's detection-not-deterrence posture (§10).
 - **strict on**: a missing/unverifiable verdict — an unsigned `PENDING` too —
   is recorded as `INVALID_SIG`, and the request is **voided** at settlement
@@ -201,7 +205,7 @@ header path checks whichever one arrives. Two failure modes, chosen by
 
 Relevant code: [`recordSpmlVerdict` / `verifySpmlVerdictSig`](../../api/inference/internal/ctrl/spml_hooks.go),
 [`UpdateRequestVerdict`](../../api/inference/internal/db/request.go); verifier-side
-signer: `_sign_verdict` in `pipeline/verifier_node/serve_verifier.py` (0g-assay
+signer: `_sign_verdict` in `pipeline/verifier_node/serve_verifier.py` (0g-spml
 repo; key via `--verdict-key` / `$SPML_VERDICT_KEY`, its address surfaced on the
 verifier's `/health` as `verdict_address`).
 
@@ -226,14 +230,14 @@ response sends its verdict header with the first token. The default
 flowchart TD
     A[request arrives at verifier] --> B[build prompt, pick node]
     B --> D{_should_verify?}
-    D -- "sampled in (prob = rate)" --> P[header verdict = PENDING]
+    D -- "sampled in (prob = rate, or forced)" --> P[header verdict = PENDING]
     D -- "sampled out" --> K[header verdict = UNVERIFIED]
     P --> C[GPU /generate: text + top-K commitment]
     K --> C
     C --> E[decode commitment, bind it to this request]
     E --> L[respond with signed ZG-Verdict header]
-    L -- "PENDING only" --> F[background worker: ldd.verify, FP32 recompute under verify_lock]
-    F --> G{tail test}
+    L -- "PENDING only" --> F[background worker: ldd.verify, FP32 recompute under _verify_lock]
+    F --> G{integrity checks + tail tests}
     G -- pass --> H[final verdict = PASS]
     G -- fail --> I[final verdict = REJECT]
     H --> S[read by the broker at /v1/settlement/check]
@@ -248,11 +252,16 @@ flowchart TD
   `VOID`, §3.)
 - **Sampled in** → the header says `PENDING`; the FP32 recompute is queued and
   runs after the response, one at a time behind a lock (`_verify_lock`). Its
-  `PASS` or `REJECT` is what the settlement check returns.
+  `PASS` or `REJECT` is what the settlement check returns. An audit that
+  never ran to a judgement ends `UNVERIFIED` instead: the verifier restarted
+  while it was queued (§10), or ran out of memory on it. Any other error
+  raised by the audit is a `REJECT`.
 - **Sampled out** → no recompute: the header says `UNVERIFIED`, and that is
   the final verdict.
 - Neither path waits for the recompute, so the header never carries `PASS` or
-  `REJECT` in this mode. With `--sync-verify`, and for `force_verify`
+  `REJECT` in this mode (one exception: a request that re-uses the hash of one
+  that ended `REJECT` or `VOID` gets that verdict in its header; the broker
+  sends a fresh hash per request). With `--sync-verify`, and for `force_verify`
   requests, the recompute runs inline and the header carries the final
   verdict; only there does a sampled request return later than an unsampled
   one (table below).
@@ -265,13 +274,13 @@ Controlled by two verifier settings, `SPML_VERIFY_SAMPLE_RATE` (0..1) and
 | `rate`        | behavior                                              |
 |---------------|------------------------------------------------------|
 | `>= 1.0`      | verify every request (default in the demo config)    |
-| `<= 0.0`      | verify nothing                                        |
+| `<= 0.0`      | sample nothing (probes of quarantined or probation nodes and operator `force_verify` requests are still audited) |
 | `0 < rate < 1`| sample per `SPML_SAMPLE_STRATEGY` below              |
 
 | Strategy        | Rule                                              | Use |
 |-----------------|---------------------------------------------------|-----|
 | `random` (default) | independent coin flip `rand() < rate` per request | **Production.** Unpredictable to the provider — the paper *requires* audit selection be indistinguishable, else a provider could cheat only on requests it knows are unaudited. |
-| `deterministic` | accumulator: `acc += rate`, fire when `acc >= 1.0` (exact 1-in-N stride) | **Load-test only.** Predictable, so unsafe in production; exists to make the sampled fraction easy to verify. (Note: float accumulation makes `0.1` fire slightly late — see the verifier docstring.) |
+| `deterministic` | accumulator: `acc += rate`, fire when `acc >= 1.0` (exact 1-in-N stride) | **Load-test only.** Predictable, so unsafe in production; exists to make the sampled fraction easy to verify. |
 
 ### Why a small sample suffices (N vs α)
 
@@ -309,8 +318,8 @@ is what makes it still bite at billing time.
 
 Settlement is already batch-based. The addition is a **gate** immediately after
 the unprocessed requests are listed and before they are grouped into a
-TEE-signed batch: the broker asks the verifier once for the batch's final
-verdicts (resolving the `PENDING` ones from the async audit path), then
+TEE-signed batch: the broker asks the verifier for the final verdicts of all of
+them, 2000 hashes a request (one failed request fails the whole check) (resolving the `PENDING` ones from the async audit path), then
 decides, request by request, which of them settle.
 
 ```mermaid
@@ -319,7 +328,7 @@ flowchart TD
     B --> C{providerType spml?}
     C -- no --> E[group by user]
     C -- yes --> D[gateSettlementWithSpml]
-    D --> D0[POST verifier /v1/settlement/check with batch hashes]
+    D --> D0[POST verifier /v1/settlement/check with the listed hashes, 2000 a request]
     D0 --> D1[authenticate + merge verdicts, persist changes]
     D1 --> X[partition by verdict, per request]
     X -- "VOID / INVALID_SIG / aged-out / REJECT with rejectGatesSettlement" --> V[delete those rows unsettled: not charged, not paid]
@@ -356,7 +365,8 @@ charged and the node is not paid):
 - **`UNKNOWN`** (the verifier has no record of the hash: no entry was ever
   written for it — the verifier died before the request finished, or its
   `/state` was lost — or the entry was trimmed from its durable verdict log,
-  which is cut to the newest 1M entries at each start; a restart alone, or
+  which is cut to the newest 1M entries (`SPML_VERDICT_LOG_KEEP`) at each start;
+  with that log on, as it is by default, a restart alone, or
   eviction from the in-memory store, no longer causes it, see §10 for the spml
   versions) → outside strict mode a request recorded `PENDING`
   becomes `UNVERIFIED_LOST` and settles, not paid out to the node. In strict
@@ -388,30 +398,37 @@ parked for that round instead of settling.
 Relevant code:
 [`gateSettlementWithSpml` / `resolveSpmlVerdicts` / `partitionSpmlRequests`](../../api/inference/internal/ctrl/settlement_spml.go);
 verifier-side: `settlement_check` in `pipeline/verifier_node/serve_verifier.py`
-(0g-assay repo).
+(0g-spml repo).
 
 ---
 
 ## 6. Data model
 
-A single nullable column is added to `request`:
+Two columns are added to `request`, both `not null default ''`:
 
 | Column   | Type           | Meaning                                              |
 |----------|----------------|------------------------------------------------------|
 | `verdict`| `varchar(16)`  | `PASS` / `REJECT` / `UNVERIFIED` / `VOID` / `PENDING` (async audit in flight) / `INVALID_SIG` (strict mode) / `UNVERIFIED_LOST` (audit record lost, non-strict), or `''` if unrecorded |
+| `node`   | `varchar(64)`  | the GPU node that served the request (payout attribution), or `''` |
 
-Migration: `add-verdict-to-request`
-([migrate.go](../../api/inference/internal/db/migrate.go)). The column defaults to
+Migrations: `add-verdict-to-request` and `add-node-to-request`
+([migrate.go](../../api/inference/internal/db/migrate.go)). Both columns default to
 `''`, so existing rows and the disabled path are unaffected.
 
 Payout accrual lives in two more tables, created only under `providerType: spml`:
 `spml_payout` (one row per node plus the spml's cut row: cumulative owed and the
-pending hashes) and, from `edce8feb`, `spml_writeoff`. Every time a refused hash is
-un-accrued (§6 below), the same transaction that lowers the node's cumulative writes
+pending hashes) and, from `edce8feb`, `spml_writeoff`. Every time a refusal
+changes what a node or the spml is owed, the transaction that changes it writes
 one `spml_writeoff` row: `node`, `amount` (off the node), `cut` (off the spml's row),
-`hashes` (JSON array) and `note` (the refusal line). Un-accrual cannot be undone, and
-neither TEE exposes its log, so this table is the record of what an honest node lost
-and why.
+`hashes` (JSON array of every hash that left the node's pending set in that write, the
+ones the spml said had already landed included) and `note` (the broker's summary of
+what it did: how many hashes had landed, how many were un-accrued and for how much;
+the spml's own refusal line is not stored). Two cases write a row: an un-accrual
+(§6 below), and a re-split at a lowered cut cap, whose row has a negative `amount`
+(the node gains what the cut loses) and no hashes. Un-accrual cannot be undone, and
+neither TEE exposes its log, so this table is the record of what a node lost and why.
+(The general migration list also still creates an unused `assay_payout` table on every
+broker, whatever its provider type.)
 
 ### Upgrading with pending payout rows
 
@@ -469,7 +486,7 @@ spml from `9c38e4c`, still with amounts enforced:
 
 | Refusal line | The spml's entry | What the broker does |
 |---|---|---|
-| `<hash>: audit still pending` | `PENDING`: a stream still in flight, whose counts come when it ends | nothing; the hash stays pending and is invoiced again next round |
+| `<hash>: audit still pending` | `PENDING`: a stream still in flight, whose counts come when it ends | changes nothing and logs the refusal (`Payout: spml REFUSED invoice …`); the hash stays pending and the node's chunk is invoiced again next round |
 | `<hash>: verdict X is not payable` | final and not payable (the `VOID` a restart makes of an open stream) | un-accrues the hash, as for a `REJECT` |
 | `<hash>: no token data recorded` | final and payable, recorded without counts; that never changes | a broker from `067f43d6` un-accrues the hash, like an amount mismatch; an older broker cannot act on the line and the rest of the node's chunk waits behind the hash |
 
@@ -490,9 +507,11 @@ cleared on its operator port, which a deployment without access to that port can
 Spml repo's `docs/spml-deploy.md` §5) and `the pool's on-chain deposited read … below the highest seen; nothing
 is signed until the next reading confirms or drops that (retry next cycle)` (read once).
 The broker logs `Payout: spml REFUSED invoice for node …` and invoices again next round.
-When the refused request held two or more nodes and they all got the same lines, the
-broker first sends each of those nodes again alone in the same round (`payout_spml.go`,
-from `fe4e58ac`); against one of these two refusals each node is refused again.
+When two or more nodes of the refused request got the same lines, the
+broker first sends each of them whose row the refusal left unchanged again alone in the
+same round (`payout_spml.go`, from `fe4e58ac`); against one of these two refusals each
+node is refused again. A refusal that says `unavailable` (the spml failing closed on its
+chain RPC) is not re-sent alone.
 
 Two things follow for operating these spml versions:
 
@@ -544,8 +563,8 @@ for the relay (`payee`). An spml that predates those parameters ignores them and
 with the whole list, which the broker reads as a single page of at most 4 MiB.
 
 The settlement check is sent in requests of at most 2000 hashes (from `edce8feb`), as
-invoices already are, so a backlog of any size stays under that 4 MiB answer cap. The
-relay route `GET /v1/payout/voucher` remembers its answer per payee for 30 s (3 s for a
+invoices already are, so a backlog of any size stays under the check's own 4 MiB answer cap. The
+relay route `GET /v1/payout/voucher` remembers its answer per payee for 30 s (a "no voucher" answer too; 3 s for a
 failed fetch) and callers for one payee share one fetch (from `418ce8e5`): the route is
 public and each miss is a signed fetch at the spml.
 
@@ -612,8 +631,9 @@ validated instead of at boot.
 
 Set `providerHttp.totalTimeout` at or above the spml's node deadline (`SPML_GPU_DEADLINE_S`,
 3600 s). With the broker's default of 15 minutes a longer stream is cut and billed on an
-estimate while the spml records the full token count; the invoice for that hash is then
-refused as an amount mismatch and the node's fee is written off.
+estimate while the spml records the full token count; where the spml enforces amounts
+(`SPML_PAYOUT_ENFORCE_AMOUNT=1`, as the deployed composes set) the invoice for that hash
+is then refused as an amount mismatch and the node's fee is written off.
 
 An unknown key under `spml:` (the removed `enabled`, a misspelling) is ignored
 and reported at load, not acted on. Missing `verifierUrl` or `verifierAddress`,
@@ -625,12 +645,13 @@ Wiring: `cfg.Spml.*` → `Ctrl.spmlVerdictFilter` / `spmlVerifierAddress` /
 ([config.go](../../api/inference/config/config.go),
 [spml_hooks.go](../../api/inference/internal/ctrl/spml_hooks.go),
 [ctrl.go](../../api/inference/internal/ctrl/ctrl.go)). A malformed address
-panics at boot rather than silently downgrading to trusting unauthenticated
-verdicts.
+is refused when the config is validated, so the broker does not start rather
+than silently downgrading to trusting unauthenticated verdicts.
 
 Prerequisite: the broker's service `targetUrl` must point at the Spml verifier
-(which emits `ZG-Verdict` and `ZG-Verdict-Sig`). Pin the verifier's key with
-`--verdict-key` on the verifier so the address survives restarts.
+(which emits `ZG-Verdict` and `ZG-Verdict-Sig`). Give the verifier its key with
+`--verdict-key`: without it verdicts are unsigned and `/health` shows no
+`verdict_address`.
 
 ### Behavior matrix
 
@@ -726,13 +747,18 @@ and a stand-in settlement check.
 1. Start the Spml GPU node and verifier (Spml pipeline repo):
    ```bash
    # GPU node (vLLM commitment server)
-   python pipeline/gpu_node/serve_gpu.py --model Qwen/Qwen3-0.6B --port 8100
-   # Verifier (OpenAI front, emits ZG-Verdict)
+   python pipeline/gpu_node/serve_gpu.py --model Qwen/Qwen3-0.6B --port 8100 --no-sign
+   # Verifier (OpenAI front, emits ZG-Verdict); the key file must exist
+   openssl rand -hex 32 > verdict.key
    python pipeline/verifier_node/serve_verifier.py \
        --model Qwen/Qwen3-0.6B --gpu-url http://GPU_HOST:8100 --port 8200 \
        --verdict-key verdict.key --no-require-signed-requests \
        --verdict-store '' --rejects-store ''
    ```
+   `--no-sign` on the node is for this local run only: `--gpu-url` gives the
+   verifier no signer address for the node, and a signed commitment it cannot
+   pin ends every audit in `REJECT` (the deployed way is `--nodes` with each
+   node's `payout_address`).
    `--verdict-key` is what signs the verdicts; its address goes in
    `spml.verifierAddress`. Without it every verdict arrives unsigned (ignored,
    or `INVALID_SIG` in strict mode). `--no-require-signed-requests` is for
@@ -764,10 +790,10 @@ and a stand-in settlement check.
      `ZG-Verdict: REJECT` header alongside a valid OpenAI body, signed in
      `ZG-Verdict-Sig` with the key behind `spml.verifierAddress` (an unsigned
      one is ignored, or `INVALID_SIG` in strict mode), **or**
-   - lower the verifier's `--tail-fraction-threshold` so benign traffic trips
-     `REJECT`.
+   - lower the verifier's `--tvp-token-threshold` and `--tail-fraction-threshold`
+     (both must stay above 0) so benign traffic trips `REJECT`.
 5. Send a request that yields `REJECT`, then trigger settlement (wait for the
-   settlement interval or hit the settle endpoint). Verify:
+   settlement interval; there is no endpoint that triggers it). Verify:
    - with `spml.rejectGatesSettlement` off (the default): the settlement log
      shows `Spml: 1 REJECT'd request(s) […] — ADVISORY ONLY, still settling`,
      the row settles with the rest of the batch, and with payout on its fee is
@@ -779,7 +805,8 @@ and a stand-in settlement check.
 
 ### 9.3 Quick header check
 
-The verifier sets the header on every response; confirm with curl directly
+The verifier sets the header on every 200 response (a refusal, or a failure
+before the first token, carries none); confirm with curl directly
 against the verifier:
 
 ```bash
@@ -862,5 +889,6 @@ curl -s http://VERIFIER_HOST:8200/v1/settlement/check \
   in memory only. A verifier restart therefore turns each such `PENDING` into
   `UNVERIFIED`, which settles without having been audited.
 - **Node attribution & penalties.** Attributing a `REJECT` to a specific GPU
-  node (for routing de-weighting or stake slashing) is a verifier-side concern
-  and does not change the broker settlement path described here.
+  node for routing de-weighting or stake slashing is a verifier-side
+  concern. The broker's part is recording the node on each row and withholding
+  that node's payout for a non-payable verdict (§5, §6).
