@@ -103,7 +103,7 @@ type scanInputs struct {
 	chainErr        error
 	liveTLS         string
 	liveErr         error
-	liveVerdict     string // verdict_address read on the connection liveTLS was seen on
+	liveVerdict     string // the spml's own signer address, read on the connection liveTLS was seen on
 	verdictErr      error
 	expectedVerdict string
 	expectedImage   string
@@ -236,7 +236,9 @@ func (s *scanSource) chainSigner(ctx context.Context) (string, error) {
 	return strings.ToLower(nodes[0].Hex()), nil
 }
 
-// liveIdentity asks the spml's public port for /health and returns sha256 of
+// liveIdentity asks the spml's public port for /v1/attestation (a fixed
+// answer: /health relays what every GPU node reports, which a node could use
+// to make it fail) and returns sha256 of
 // the leaf SubjectPublicKeyInfo it was served on and the verdict_address the
 // answer names. No verification here on purpose: this observes what is
 // served; the comparisons happen in the evaluation. Both values come from one
@@ -275,7 +277,7 @@ func liveIdentity(ctx context.Context, host string) (spki, verdict string, tlsEr
 			return fmt.Errorf("spml redirected to %s; refusing to follow", req.URL)
 		},
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+host+"/health", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+host+"/v1/attestation", nil)
 	if err != nil {
 		return "", "", err, err
 	}
@@ -285,10 +287,10 @@ func liveIdentity(ctx context.Context, host string) (spki, verdict string, tlsEr
 	}
 	defer resp.Body.Close()
 	var body struct {
-		VerdictAddress string `json:"verdict_address"`
+		VerdictAddress string `json:"signer"`
 	}
 	if resp.StatusCode != http.StatusOK {
-		return spki, "", nil, fmt.Errorf("/health answered %d", resp.StatusCode)
+		return spki, "", nil, fmt.Errorf("/v1/attestation answered %d", resp.StatusCode)
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&body); err != nil {
 		return spki, "", nil, err

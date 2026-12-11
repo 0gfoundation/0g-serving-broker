@@ -96,10 +96,10 @@ TDX — that attestation is the *only* thing separating "independent audit" from
 - The verdict-authentication mechanism (§3) pins the verifier's signing key,
   which proves the verdict came from *that key holder*. That the key holder is
   the attested verifier is checked indirectly: with the attestation gate on,
-  each poll reads `verdict_address` from the verifier's `/health` on the TLS
+  each poll reads `signer` from the verifier's `/v1/attestation` on the TLS
   key the attestation covers and requires it to equal `spml.verifierAddress`
   (check `verdict_key` of the scan statement). Another address, or none,
-  fails the gate at once like any other check; a `/health` that could not be
+  fails the gate at once like any other check; an answer that could not be
   read, with nothing else wrong, is a poll that could not observe (§7). This trusts the attested image to report its own key: the
   address is not in the quote or in the tappscan record, whose attested
   runtime data holds only the tapp signer, the TLS key and a nonce. On chain,
@@ -214,7 +214,7 @@ Relevant code: [`recordSpmlVerdict` / `verifySpmlVerdictSig`](../../api/inferenc
 [`UpdateRequestVerdict`](../../api/inference/internal/db/request.go); verifier-side
 signer: `_sign_verdict` in `pipeline/verifier_node/serve_verifier.py` (0g-spml
 repo; key via `--verdict-key` / `$SPML_VERDICT_KEY`, its address surfaced on the
-verifier's `/health` as `verdict_address`).
+verifier's `/v1/attestation` as `signer`).
 
 ---
 
@@ -599,7 +599,7 @@ spml:
   # verdicts of the verifier's non-blocking mode. Required.
   verifierUrl: "http://verifier:8200"
   # The verifier's secp256k1 signing address (20-byte hex); read it off the
-  # verifier's /health ("verdict_address"). A verdict is only acted on if
+  # verifier's /v1/attestation ("signer"). A verdict is only acted on if
   # ZG-Verdict-Sig recovers to it (see §3, Verdict authentication). Required.
   verifierAddress: "0x99ba…"
   # How long (ms) the verifier may hold the settlement check waiting for
@@ -634,11 +634,11 @@ spml:
     # nanoseconds and polled tappscan without pause).
 ```
 
-From `418ce8e5` a poll that could not observe (tappscan, the registry or the verifier's TLS
-port unreachable; also a `/health` whose verdict address could not be read
-while every other check passed) keeps the last verification that passed, and its TLS pin, until
-`maxAgeSeconds` after that verification; a poll that observed everything and found a
-mismatch drops it at once. Malformed `verifierAddress`, `verifierKeyPin`,
+A poll that could not observe keeps the last verification that passed, and its TLS pin, until
+`maxAgeSeconds` after that verification. That is a poll whose only faults are reads that failed
+(tappscan, the registry, the verifier's TLS port, its `/v1/attestation`): each failed read is
+replaced by the value that would pass and the record is evaluated again. A poll that observed a
+mismatch drops the verification at once, whatever else failed to read beside it. Malformed `verifierAddress`, `verifierKeyPin`,
 `attestation.onFail`, `tappscan.pubkeyPin` and URLs are refused when the config is
 validated instead of at boot.
 
