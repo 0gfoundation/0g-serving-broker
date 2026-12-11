@@ -42,6 +42,26 @@ func TestScanVerdictKey(t *testing.T) {
 	}
 }
 
+// A failed read of the address is a poll that could not observe only when
+// nothing else is wrong: next to an observed mismatch it carries nothing forward.
+func TestVerdictReadFailureDoesNotHideAnObservedMismatch(t *testing.T) {
+	raw, m := loadScanFixture(t)
+	in := goodInputs(m)
+	in.expectedVerdict, in.verdictErr = fxVerdict, errors.New("boom")
+	if !verdictReadOnly(raw, in) {
+		t.Fatal("a failed read alone must count as unobserved")
+	}
+	in.liveTLS = "0x" + strings.Repeat("22", 32)
+	if verdictReadOnly(raw, in) {
+		t.Fatal("a failed read next to a TLS key mismatch must not count as unobserved")
+	}
+	in = goodInputs(m)
+	in.expectedVerdict, in.liveVerdict = fxVerdict, "0x"+strings.Repeat("11", 20)
+	if verdictReadOnly(raw, in) {
+		t.Fatal("an observed other address is a mismatch, not an unobserved poll")
+	}
+}
+
 // Both values come off one connection: the key it was served on, and the body.
 func TestLiveIdentityReadsKeyAndAddressFromOneAnswer(t *testing.T) {
 	status, body := http.StatusOK, `{"status":"ok","verdict_address":"`+fxVerdict+`"}`
