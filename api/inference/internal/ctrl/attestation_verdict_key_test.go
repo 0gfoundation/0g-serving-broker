@@ -23,6 +23,7 @@ func TestScanVerdictKey(t *testing.T) {
 	}{
 		"reported on the attested key": {func(in *scanInputs) {}, true},
 		"case differs":                 {func(in *scanInputs) { in.liveVerdict = strings.ToLower(fxVerdict) }, true},
+		"0X prefix in the config":      {func(in *scanInputs) { in.expectedVerdict = "0X" + fxVerdict[2:] }, true},
 		"another address":              {func(in *scanInputs) { in.liveVerdict = "0x" + strings.Repeat("11", 20) }, false},
 		"no address reported":          {func(in *scanInputs) { in.liveVerdict = "" }, false},
 		"read failed":                  {func(in *scanInputs) { in.verdictErr = errors.New("boom") }, false},
@@ -42,23 +43,53 @@ func TestScanVerdictKey(t *testing.T) {
 	}
 }
 
-// A failed read of the address is a poll that could not observe only when
-// nothing else is wrong: next to an observed mismatch it carries nothing forward.
-func TestVerdictReadFailureDoesNotHideAnObservedMismatch(t *testing.T) {
+// A failed read makes a poll one that could not observe only when nothing
+// else is wrong: next to an observed mismatch it carries nothing forward.
+func TestFailedReadsDoNotHideAnObservedMismatch(t *testing.T) {
 	raw, m := loadScanFixture(t)
-	in := goodInputs(m)
-	in.expectedVerdict, in.verdictErr = fxVerdict, errors.New("boom")
-	if !verdictReadOnly(raw, in) {
-		t.Fatal("a failed read alone must count as unobserved")
+	boom := errors.New("boom")
+	good := func() scanInputs {
+		in := goodInputs(m)
+		in.expectedVerdict, in.liveVerdict = fxVerdict, fxVerdict
+		return in
 	}
-	in.liveTLS = "0x" + strings.Repeat("22", 32)
-	if verdictReadOnly(raw, in) {
-		t.Fatal("a failed read next to a TLS key mismatch must not count as unobserved")
+	reads := map[string]func(*scanInputs){
+		"registry": func(in *scanInputs) { in.chainErr, in.chainSigner = boom, "" },
+		"tls":      func(in *scanInputs) { in.liveErr, in.verdictErr, in.liveTLS, in.liveVerdict = boom, boom, "", "" },
+		"verdict":  func(in *scanInputs) { in.verdictErr, in.liveVerdict = boom, "" },
 	}
-	in = goodInputs(m)
-	in.expectedVerdict, in.liveVerdict = fxVerdict, "0x"+strings.Repeat("11", 20)
-	if verdictReadOnly(raw, in) {
-		t.Fatal("an observed other address is a mismatch, not an unobserved poll")
+	mismatches := map[string]func(*scanInputs){
+		"another tls key":  func(in *scanInputs) { in.liveTLS = "0x" + strings.Repeat("22", 32) },
+		"another signer":   func(in *scanInputs) { in.chainSigner = "0x" + strings.Repeat("33", 20) },
+		"another image":    func(in *scanInputs) { in.expectedImage = "uki/other.json" },
+		"another verdict":  func(in *scanInputs) { in.liveVerdict = "0x" + strings.Repeat("11", 20) },
+		"tcb not accepted": func(in *scanInputs) { in.requireTcb = []string{"Nope"} },
+	}
+	for rn, failRead := range reads {
+		in := good()
+		failRead(&in)
+		if !couldNotObserve(raw, in, nil) {
+			t.Errorf("%s read failed alone: must count as unobserved", rn)
+		}
+		for mn, mismatch := range mismatches {
+			in := good()
+			mismatch(&in)
+			failRead(&in)
+			// A failed read hides the value it would have brought: only a
+			// mismatch seen through another read must still count.
+			hidden := (rn == "registry" && mn == "another signer") ||
+				(rn == "tls" && (mn == "another tls key" || mn == "another verdict")) ||
+				(rn == "verdict" && mn == "another verdict")
+			if got := couldNotObserve(raw, in, nil); got != hidden {
+				t.Errorf("%s read failed next to %q: unobserved = %v, want %v", rn, mn, got, hidden)
+			}
+		}
+	}
+	if in := good(); couldNotObserve(raw, in, nil) {
+		t.Error("a poll that read everything is observed")
+	}
+	if in := good(); !couldNotObserve(nil, in, boom) {
+		t.Error("no record: nothing was observed")
 	}
 }
 

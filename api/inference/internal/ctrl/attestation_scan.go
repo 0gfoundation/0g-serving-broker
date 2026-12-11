@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ethereum/go-ethereum"
@@ -243,6 +244,16 @@ func (s *scanSource) chainSigner(ctx context.Context) (string, error) {
 // attested TLS key reports this signer". tlsErr: no handshake; verdictErr: a
 // handshake, but no readable answer.
 func liveIdentity(ctx context.Context, host string) (spki, verdict string, tlsErr, verdictErr error) {
+	// The handshake callback can still be running when a timed-out Do returns.
+	var seen atomic.Pointer[string]
+	defer func() {
+		if p := seen.Load(); p != nil {
+			spki = *p
+		}
+		if spki == "" && tlsErr == nil {
+			tlsErr = verdictErr
+		}
+	}()
 	client := &http.Client{
 		Timeout: 15 * time.Second,
 		Transport: &http.Transport{
@@ -254,7 +265,8 @@ func liveIdentity(ctx context.Context, host string) (spki, verdict string, tlsEr
 						return errors.New("peer presented no certificate")
 					}
 					sum := sha256.Sum256(cs.PeerCertificates[0].RawSubjectPublicKeyInfo)
-					spki = "0x" + hex.EncodeToString(sum[:])
+					v := "0x" + hex.EncodeToString(sum[:])
+					seen.Store(&v)
 					return nil
 				},
 			},
@@ -269,10 +281,7 @@ func liveIdentity(ctx context.Context, host string) (spki, verdict string, tlsEr
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		if spki == "" {
-			return "", "", err, err
-		}
-		return spki, "", nil, err
+		return "", "", nil, err
 	}
 	defer resp.Body.Close()
 	var body struct {
@@ -288,8 +297,8 @@ func liveIdentity(ctx context.Context, host string) (spki, verdict string, tlsEr
 }
 
 func eqHex(a, b string) bool {
-	a = strings.ToLower(strings.TrimPrefix(a, "0x"))
-	b = strings.ToLower(strings.TrimPrefix(b, "0x"))
+	a = strings.TrimPrefix(strings.ToLower(a), "0x")
+	b = strings.TrimPrefix(strings.ToLower(b), "0x")
 	return a != "" && a == b
 }
 
@@ -458,7 +467,7 @@ func (s *scanSource) verifyOnce(ctx context.Context) attestedSpml {
 	}
 	// What could not be observed is kept out of the public statement
 	// (evaluateScanRecord) and logged here in full.
-	unobserved := ferr != nil || in.chainErr != nil || in.liveErr != nil || verdictReadOnly(raw, in)
+	unobserved := couldNotObserve(raw, in, ferr)
 	if unobserved && s.logger != nil {
 		s.logger.Warnf("Spml attestation: poll could not observe everything: tappscan fetch: %v; registry read: %v; live TLS probe: %v; verdict address read: %v",
 			ferr, in.chainErr, in.liveErr, in.verdictErr)
@@ -473,16 +482,30 @@ func (s *scanSource) verifyOnce(ctx context.Context) attestedSpml {
 	return attestedSpml{pin: pin, checkedAt: now, ok: ev.ok, detail: ev.detail, unobserved: unobserved}
 }
 
-// verdictReadOnly reports whether the failed read of the spml's verdict
-// address is all that is wrong with this poll. Only then is the poll one that
-// could not observe: a read that failed next to a check that did observe a
-// mismatch (another TLS key, another image) must not carry the last good
-// verification forward.
-func verdictReadOnly(raw []byte, in scanInputs) bool {
-	if in.verdictErr == nil {
+// couldNotObserve reports whether failed reads are all that is wrong with
+// this poll. Only then may the last good verification be carried forward: a
+// read that failed next to a check that did observe a mismatch (another TLS
+// key, another image, another signer) must drop it at once, or a host could
+// buy itself the max age by failing one probe. Each failed read is replaced by
+// the value that would pass and the record is evaluated again. Without the
+// record itself nothing was observed.
+func couldNotObserve(raw []byte, in scanInputs, ferr error) bool {
+	if ferr != nil {
+		return true
+	}
+	if in.chainErr == nil && in.liveErr == nil && in.verdictErr == nil {
 		return false
 	}
-	in.verdictErr, in.liveVerdict = nil, in.expectedVerdict
+	rec := evaluateScanRecord(raw, in)
+	if in.chainErr != nil {
+		in.chainErr, in.chainSigner = nil, rec.signer
+	}
+	if in.liveErr != nil {
+		in.liveErr, in.liveTLS = nil, rec.tlsKey
+	}
+	if in.verdictErr != nil {
+		in.verdictErr, in.liveVerdict = nil, in.expectedVerdict
+	}
 	return evaluateScanRecord(raw, in).ok
 }
 
