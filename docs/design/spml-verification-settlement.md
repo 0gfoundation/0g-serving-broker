@@ -18,8 +18,8 @@ it.
 > carries the **SPML payout** work: pool-funded settlement, EIP-712 payout
 > vouchers, the voucher relay, attested TLS with public-key pinning, the
 > attestation gate, and signed invoice / settlement-check requests. That work
-> *does* change the contract (`api/libs/0g-serving-contract` tracks the
-> `spml-spml-payout` branch) and *does* change the GPU node. Two parts of it
+> *does* change the contract (`api/libs/0g-serving-contract` is pinned at
+> `4fdacff`, the merge of 0g-serving-contract #53) and *does* change the GPU node. Two parts of it
 > are described below: what a verdict means for the node's payout (§5, §7,
 > §10) and what to watch when upgrading with pending payout rows (§6). The
 > rest is not, and "unchanged" / "untouched" in §2 and §8 speak of the verdict
@@ -41,10 +41,13 @@ The Spml pipeline (based on the *Immaculate* paper) audits an untrusted GPU
 provider by recomputing a sampled subset of inferences in FP32 and measuring the
 **Logit-Distance-Distribution (LDD)** between the provider's committed logits and
 the reference model. A request is judged `PASS` or `REJECT` by a tail-probability
-test; sampled-out requests are `UNVERIFIED`.
+test; sampled-out requests are `UNVERIFIED`; a streamed request that failed after
+its first token is `VOID` (§3).
 
 The verifier node speaks the OpenAI chat-completions API and returns, per
-request, a `ZG-Verdict` response header (`PASS` / `REJECT` / `UNVERIFIED`). The
+request, a `ZG-Verdict` response header: `PENDING` or `UNVERIFIED`, and
+`PASS` / `REJECT` only in its blocking mode; the final `PASS` / `REJECT` / `VOID`
+comes from its settlement check (§3). The
 broker already proxies through this verifier as its inference target. This
 integration makes the broker **act on that verdict at settlement time**.
 
@@ -153,7 +156,12 @@ verifier restart cut the stream (the restarted verifier resolves it to
 `VOID`). A failure before the first token is answered like a failed
 non-streamed request: a plain 502/503/504 (500 when the failure is the
 verifier's own) with no verdict header, and nothing recorded. While a stream is in flight the settlement check answers `PENDING`
-for it. `VOID` means the request did not happen as far as money is concerned.
+for it. `VOID` means the request did not happen as far as money is concerned,
+once the broker has read it: the row is deleted unsettled. It is read only in
+the settlement check. In a round where that check does not reach the verifier
+the gate falls back to the verdict recorded from the response header (§5), so a
+stream whose header said `UNVERIFIED` settles in that round although the
+verifier holds a `VOID` for it; one whose header said `PENDING` stays parked.
 The verifier's legacy blocking mode
 (`--sync-verify`) still puts the final verdict in the response header, and
 `force_verify` traffic (dashboard samples, dataset-test overrides) always
@@ -377,7 +385,8 @@ in strict mode recorded as `INVALID_SIG`. Unlike in a response header,
 `PENDING` and `UNKNOWN` arrive unsigned here: they are transient and can only
 defer — never decide — payment, and neither can replace a final verdict
 already recorded. If the verifier is unreachable the gate falls back to the
-header-recorded verdicts.
+header-recorded verdicts; in strict mode a request with none recorded is
+parked for that round instead of settling.
 
 Relevant code:
 [`gateSettlementWithSpml` / `resolveSpmlVerdicts` / `partitionSpmlRequests`](../../api/inference/internal/ctrl/settlement_spml.go);
@@ -398,11 +407,24 @@ Migration: `add-verdict-to-request`
 ([migrate.go](../../api/inference/internal/db/migrate.go)). The column defaults to
 `''`, so existing rows and the disabled path are unaffected.
 
+Payout accrual lives in two more tables, created only under `providerType: spml`:
+`spml_payout` (one row per node plus the spml's cut row: cumulative owed and the
+pending hashes) and, from `edce8feb`, `spml_writeoff`. Every time a refused hash is
+un-accrued (§6 below), the same transaction that lowers the node's cumulative writes
+one `spml_writeoff` row: `node`, `amount` (off the node), `cut` (off the spml's row),
+`hashes` (JSON array) and `note` (the refusal line). Un-accrual cannot be undone, and
+neither TEE exposes its log, so this table is the record of what an honest node lost
+and why.
+
 ### Upgrading with pending payout rows
 
 `spml_payout.pending_covered` holds, per node, the settled requests the spml has not
 acknowledged yet. Its entry format grew over time, and an upgrade keeps whatever is
 pending, so a newer broker can meet all three:
+
+(That holds for a broker that already has a `spml_payout` table. One that accrued under the
+earlier table name, `assay_payout`, starts with an empty `spml_payout`: nothing carries the rows
+over, so rename the table before the first start on this code or what was pending stays behind.)
 
 | Entry | Written by | How it is invoiced now |
 |---|---|---|
@@ -466,10 +488,14 @@ hash as paid. A rate above the on-chain cut cap is re-split at the cap (`resplit
 Any other line leaves the row as it is. That includes the two whole-invoice
 refusals of an spml from `9c38e4c` that has read its pool's on-chain `deposited` below the
 highest value it had seen: `the pool's on-chain deposited fell from … to …, which is how a
-pool withdrawal shows, …` (read twice; the spml refuses every invoice until its operator
-clears that latch) and `the pool's on-chain deposited read … below the highest seen; nothing
+pool withdrawal shows, …` (read twice; the spml refuses every invoice until that latch is
+cleared on its operator port, which a deployment without access to that port cannot do: the
+Spml repo's `docs/spml-deploy.md` §5) and `the pool's on-chain deposited read … below the highest seen; nothing
 is signed until the next reading confirms or drops that (retry next cycle)` (read once).
 The broker logs `Payout: spml REFUSED invoice for node …` and invoices again next round.
+When the refused request held two or more nodes and they all got the same lines, the
+broker first sends each of those nodes again alone in the same round (`payout_spml.go`,
+from `fe4e58ac`); against one of these two refusals each node is refused again.
 
 Two things follow for operating these spml versions:
 
@@ -519,6 +545,12 @@ already signed.
 The broker reads the spml's voucher list in pages (`limit`, `after`) and one payee's row
 for the relay (`payee`). An spml that predates those parameters ignores them and answers
 with the whole list, which the broker reads as a single page of at most 4 MiB.
+
+The settlement check is sent in requests of at most 2000 hashes (from `edce8feb`), as
+invoices already are, so a backlog of any size stays under that 4 MiB answer cap. The
+relay route `GET /v1/payout/voucher` remembers its answer per payee for 30 s (3 s for a
+failed fetch) and callers for one payee share one fetch (from `418ce8e5`): the route is
+public and each miss is a signed fetch at the spml.
 
 ---
 
@@ -570,7 +602,21 @@ spml:
     # and expected.image are required; requireTcb defaults to ["UpToDate"],
     # allowAdvisories to none, maxAgeSeconds to 3600, interval to 10m,
     # tappscan.maxAgeSeconds to 21600, onFail to "block-settlement".
+    # interval as a bare number is seconds (from 418ce8e5; it was read as
+    # nanoseconds and polled tappscan without pause).
 ```
+
+From `418ce8e5` a poll that could not observe (tappscan, the registry or the verifier's TLS
+port unreachable) keeps the last verification that passed, and its TLS pin, until
+`maxAgeSeconds` after that verification; a poll that observed everything and found a
+mismatch drops it at once. Malformed `verifierAddress`, `verifierKeyPin`,
+`attestation.onFail`, `tappscan.pubkeyPin` and URLs are refused when the config is
+validated instead of at boot.
+
+Set `providerHttp.totalTimeout` at or above the spml's node deadline (`SPML_GPU_DEADLINE_S`,
+3600 s). With the broker's default of 15 minutes a longer stream is cut and billed on an
+estimate while the spml records the full token count; the invoice for that hash is then
+refused as an amount mismatch and the node's fee is written off.
 
 An unknown key under `spml:` (the removed `enabled`, a misspelling) is ignored
 and reported at load, not acted on. Missing `verifierUrl` or `verifierAddress`,
