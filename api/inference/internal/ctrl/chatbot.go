@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"math/big"
+	"mime"
 	"net/http"
 	"strings"
 
@@ -213,11 +214,34 @@ func (c *Ctrl) handleChatbotResponse(ctx *gin.Context, resp *http.Response, acco
 		c.handleBrokerError(ctx, err, "check if stream")
 		return err
 	}
+	// The stream branch is chosen by the CLIENT's `stream: true`, but only the
+	// upstream decides whether it actually answers with SSE. An upstream that
+	// ignores the flag replies with one `application/json` body, and running
+	// that through sanitizeStreamLine drops every line (nothing matches
+	// "data: {...}") — the client got 200 and zero bytes while the raw body was
+	// still read and BILLED. Fall back to the non-stream path so the user gets
+	// what they paid for; it is not SSE, but it is the answer.
+	if isStream && spmlJSONFallback(c.Service.IsSPML(), resp.Header.Get("Content-Type")) {
+		c.logger.Warnf("request %s asked for stream but upstream replied Content-Type %q; forwarding non-streamed",
+			reqModel.RequestHash, resp.Header.Get("Content-Type"))
+		isStream = false
+	}
+
 	if !isStream {
 		return c.handleChargingResponse(ctx, resp, account, outputPrice, reqBody, reqModel)
 	} else {
 		return c.handleChargingStreamResponse(ctx, resp, account, outputPrice, reqBody, reqModel)
 	}
+}
+
+// spmlJSONFallback preserves the existing stream behavior for other providers
+// and for upstream responses that do not explicitly advertise JSON.
+func spmlJSONFallback(spml bool, contentType string) bool {
+	if !spml {
+		return false
+	}
+	mt, _, err := mime.ParseMediaType(contentType)
+	return err == nil && mt == "application/json"
 }
 
 // responseIDRewrite is the id the client-facing chat body gets in place of the

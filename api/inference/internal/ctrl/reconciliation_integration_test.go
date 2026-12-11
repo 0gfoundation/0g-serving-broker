@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"math/big"
+	"os"
 	"testing"
 	"time"
 
@@ -27,7 +28,11 @@ func setupReconcileCtrl(t *testing.T) *Ctrl {
 	t.Helper()
 	ctx := context.Background()
 
-	container, err := tcmysql.Run(ctx, "mysql:8.0",
+	image := os.Getenv("TEST_MYSQL_IMAGE") // see db.setupTestDB
+	if image == "" {
+		image = "mysql:8.0"
+	}
+	container, err := tcmysql.Run(ctx, image,
 		tcmysql.WithDatabase("testdb"),
 		tcmysql.WithUsername("test"),
 		tcmysql.WithPassword("test"),
@@ -56,8 +61,11 @@ func setupReconcileCtrl(t *testing.T) *Ctrl {
 	if err := gdb.AutoMigrate(&model.HourlyUsageStat{}); err != nil {
 		t.Fatalf("auto-migrate: %v", err)
 	}
+	testGorm = gdb
 	return &Ctrl{db: db.NewTestDB(gdb)}
 }
+
+var testGorm *gorm.DB
 
 // A receipt already applied by the primary worker must not pay for another row on replay.
 func TestPrimaryPartialCannotReapplyPaidAmount(t *testing.T) {
