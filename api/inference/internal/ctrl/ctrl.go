@@ -182,6 +182,8 @@ type Ctrl struct {
 	// spmlPendingMaxAge bounds how long strict mode keeps a request parked
 	// that the spml has no audit record of (config
 	// Spml.PendingMaxAgeSeconds); past it the request is voided. 0 = never.
+	// With payout on it also bounds the park of a payable request that has
+	// no node attribution; past it that one settles unattributed.
 	spmlPendingMaxAge time.Duration
 	// spmlVerifierURL, when non-empty, is where settlement fetches the
 	// batch's final verdicts (POST {url}/v1/settlement/check) before

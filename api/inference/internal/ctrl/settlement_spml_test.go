@@ -3,6 +3,7 @@ package ctrl
 import (
 	"context"
 	"crypto/ecdsa"
+	"fmt"
 	"net/http"
 	"testing"
 	"time"
@@ -546,5 +547,27 @@ func TestResolveSpmlVerdictsAgesOutUnknownInStrictMode(t *testing.T) {
 				t.Errorf("changed = %v, recorded %q -> %q", changed, tt.recorded, tt.wantVerdict)
 			}
 		})
+	}
+}
+
+func TestHoldUnattributed(t *testing.T) {
+	now := time.Now()
+	at := func(d time.Duration) *time.Time { ts := now.Add(-d); return &ts }
+	reqs := []model.Request{
+		{RequestHash: "attributed", Fee: "100", Node: "n"},
+		{RequestHash: "young", Fee: "100", Model: model.Model{CreatedAt: at(time.Hour)}},
+		{RequestHash: "old", Fee: "100", Model: model.Model{CreatedAt: at(25 * time.Hour)}},
+		{RequestHash: "undated", Fee: "100"},
+		{RequestHash: "reject", Fee: "100", Verdict: constant.SpmlVerdictReject},
+		{RequestHash: "lost", Fee: "100", Verdict: constant.SpmlVerdictUnverifiedLost},
+		{RequestHash: "free", Fee: "0"},
+	}
+	keep, held, aged := holdUnattributed(reqs, now.Add(-24*time.Hour))
+	if got := fmt.Sprint(requestHashes(keep), held, aged); got != "[attributed old reject lost free] [young undated] [old]" {
+		t.Errorf("with a cutoff: %s", got)
+	}
+	keep, held, aged = holdUnattributed(reqs, time.Time{})
+	if got := fmt.Sprint(requestHashes(keep), held, aged); got != "[attributed reject lost free] [young old undated] []" {
+		t.Errorf("age-out off: %s", got)
 	}
 }

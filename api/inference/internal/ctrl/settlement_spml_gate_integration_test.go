@@ -15,6 +15,7 @@ import (
 
 	"github.com/0glabs/0g-serving-broker/common/tee"
 	constant "github.com/0glabs/0g-serving-broker/inference/const"
+	"github.com/0glabs/0g-serving-broker/inference/internal/db"
 	"github.com/0glabs/0g-serving-broker/inference/model"
 )
 
@@ -24,6 +25,7 @@ import (
 type gateFixture struct {
 	c       *Ctrl
 	answers map[string]spmlVerdictResult
+	down    bool // the settlement check answers 503
 	sign    func(verdict, hash string) string
 }
 
@@ -44,6 +46,10 @@ func setupGate(t *testing.T) *gateFixture {
 	f := &gateFixture{c: c, answers: map[string]spmlVerdictResult{}}
 	f.sign = func(verdict, hash string) string { return signSpmlVerdict(verdictKey, verdict, hash) }
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if f.down {
+			http.Error(w, "verdict line not on disk", http.StatusServiceUnavailable)
+			return
+		}
 		var body struct {
 			RequestHashes []string `json:"request_hashes"`
 		}
@@ -212,5 +218,119 @@ func TestGateAgesOutPendingTheSpmlLostInStrictMode(t *testing.T) {
 	f.gate(t)
 	if r := f.row(t, "old-2"); r == nil || r.SkipUntil == nil {
 		t.Errorf("old-2 with the age-out disabled: %+v; want parked", r)
+	}
+}
+
+// A row whose ZG-Node write failed has a recorded verdict but no node. With
+// the settlement check answering 503 the gate fell back to that verdict and
+// let the row settle: the accrual skipped it for want of a node, the delete
+// removed it, and the node's fee stayed in the pool with nothing to retry.
+// Such a row is now held while the attributed row beside it settles; once the
+// check answers, it gets its node, settles and accrues exactly once.
+func TestGateHoldsPayableRowWithoutNodeUntilTheCheckNamesIt(t *testing.T) {
+	f := setupGate(t)
+	if err := f.c.db.MigrateSPML(); err != nil {
+		t.Fatal(err)
+	}
+	f.c.spmlPayoutEnabled = true
+	f.c.spmlPendingMaxAge = 24 * time.Hour
+	opt := &db.SpmlPayoutOptions{}
+	clearNode := func(h string) {
+		t.Helper()
+		if err := testGorm.Model(&model.Request{}).Where("request_hash = ?", h).UpdateColumn("node", "").Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	unpark := func(h string) {
+		t.Helper()
+		if err := testGorm.Model(&model.Request{}).Where("request_hash = ?", h).
+			UpdateColumn("skip_until", time.Now().Add(-time.Second)).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	settle := func(hashes []string) {
+		t.Helper()
+		if err := f.c.db.DeleteSettledRequestsByHashes(hashes, opt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cumulative := func() string {
+		t.Helper()
+		rows, err := f.c.db.ListSpmlPayouts()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, r := range rows {
+			if r.Node == "node_0" {
+				return r.Cumulative
+			}
+		}
+		return "0"
+	}
+
+	f.seed(t, "healthy", constant.SpmlVerdictUnverified, 0)
+	f.seed(t, "nonode", constant.SpmlVerdictUnverified, 0)
+	f.seed(t, "nonode-reject", constant.SpmlVerdictReject, 0) // not payable: nothing to hold it for
+	clearNode("nonode")
+	clearNode("nonode-reject")
+
+	// The check is down: only the attributed row and the unpayable one settle.
+	f.down = true
+	got := f.gate(t)
+	if len(got) != 2 || got[0] != "healthy" || got[1] != "nonode-reject" {
+		t.Fatalf("check down: settleable = %v, want [healthy nonode-reject]", got)
+	}
+	settle(got)
+	if r := f.row(t, "nonode"); r == nil || r.SkipUntil == nil || !r.SkipUntil.After(time.Now()) {
+		t.Fatalf("nonode after the 503 round = %+v; want kept and parked", r)
+	}
+	if c := cumulative(); c != "100" {
+		t.Fatalf("cumulative after the 503 round = %s, want 100 (healthy only)", c)
+	}
+
+	// The park elapses, and the check answers again and names the node.
+	unpark("nonode")
+	f.down = false
+	f.answers["nonode"] = spmlVerdictResult{Verdict: constant.SpmlVerdictUnverified, NodeID: "node_0",
+		Sig: f.sign(constant.SpmlVerdictUnverified, "nonode")}
+	got = f.gate(t)
+	if len(got) != 1 || got[0] != "nonode" {
+		t.Fatalf("check back: settleable = %v, want [nonode]", got)
+	}
+	if r := f.row(t, "nonode"); r == nil || r.Node != "node_0" {
+		t.Fatalf("nonode after recovery = %+v; want node_0 written", r)
+	}
+	settle(got)
+	settle(got) // the receipt replayed
+	if c := cumulative(); c != "200" {
+		t.Fatalf("cumulative after recovery and a replayed receipt = %s, want 200", c)
+	}
+	if r := f.row(t, "nonode"); r != nil {
+		t.Fatalf("nonode survived its settlement: %+v", r)
+	}
+
+	// A check that answers but never names the node: held until the age-out,
+	// then settled unattributed so the user's fee is not held for good.
+	f.seed(t, "young", constant.SpmlVerdictUnverified, 23*time.Hour)
+	f.seed(t, "old", constant.SpmlVerdictUnverified, 25*time.Hour)
+	clearNode("young")
+	clearNode("old")
+	got = f.gate(t)
+	if len(got) != 1 || got[0] != "old" {
+		t.Fatalf("no node named: settleable = %v, want [old]", got)
+	}
+	settle(got)
+	if c := cumulative(); c != "200" {
+		t.Fatalf("cumulative after an unattributed settle = %s, want 200", c)
+	}
+
+	// Without payout nothing is accrued, so nothing is held.
+	if r := f.row(t, "young"); r == nil || r.SkipUntil == nil || !r.SkipUntil.After(time.Now()) {
+		t.Fatalf("young = %+v; want kept and parked", r)
+	}
+	unpark("young")
+	f.c.spmlPayoutEnabled = false
+	if got = f.gate(t); len(got) != 1 || got[0] != "young" {
+		t.Fatalf("payout off: settleable = %v, want [young]", got)
 	}
 }
