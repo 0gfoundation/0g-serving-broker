@@ -393,6 +393,18 @@ charged and the node is not paid):
 - **otherwise** (`PASS` / `UNVERIFIED` / `UNVERIFIED_LOST` / no verdict
   outside strict mode) → settle normally (fail-open).
 
+One more hold applies with `spml.payout` on, in either mode and whether the
+check answered or not. A request that would settle and be paid out but has no
+`node` (the write of its `ZG-Node` header failed, and no check has filled it
+in) is parked like a `PENDING` one: settling deletes the row, and the accrual
+skips a row without a node, so the node's fee would stay in the pool with
+nothing left to retry. The next check that answers backfills the node and the
+request settles and accrues as usual. If no check names the node by the time
+the row is older than `spml.pendingMaxAgeSeconds`, it settles unattributed
+(user charged, fee stays in the pool, no node paid), with a warning that names
+it; with the age-out at 0 it stays parked. Requests that are not payable anyway
+(`REJECT`, `UNVERIFIED_LOST`, zero fee) are not held.
+
 The final verdicts in the settlement-check results are authenticated exactly
 like the header path: each (`PASS` / `REJECT` / `UNVERIFIED` / `VOID`) carries
 a secp256k1 signature over `"spml-verdict-v1|verdict|hash"` and is only acted

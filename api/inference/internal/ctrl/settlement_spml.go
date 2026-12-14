@@ -12,6 +12,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 
 	constant "github.com/0glabs/0g-serving-broker/inference/const"
+	"github.com/0glabs/0g-serving-broker/inference/internal/db"
 	"github.com/0glabs/0g-serving-broker/inference/model"
 )
 
@@ -62,12 +63,23 @@ type spmlCheckResponse struct {
 // recorded from response headers. A request without one settles (fail-open)
 // outside strict mode; in strict mode it is parked for the round like a
 // PENDING one, since strict mode settles nothing unaudited.
+//
+// With payout on, a request that would settle and be paid out but has no
+// node attribution (the ZG-Node write failed and no settlement check has
+// filled it in) is parked the same way, in either mode: settling it deletes
+// the row, and its fee would stay in the pool with nobody to invoice for it.
+// The next successful check backfills the node. Past spml.pendingMaxAgeSeconds
+// it settles unattributed (see holdUnattributed).
 // No-op when the Spml integration is disabled.
 func (c *Ctrl) gateSettlementWithSpml(ctx context.Context, reqs []model.Request) []model.Request {
 	if !c.spmlVerdictFilter || len(reqs) == 0 {
 		return reqs
 	}
 	var expiredHashes []string
+	var cutoff time.Time // zero: the age-out is off
+	if c.spmlPendingMaxAge > 0 {
+		cutoff = time.Now().Add(-c.spmlPendingMaxAge)
+	}
 
 	if c.spmlVerifierURL != "" {
 		results, err := c.fetchSpmlVerdicts(ctx, requestHashes(reqs))
@@ -86,10 +98,6 @@ func (c *Ctrl) gateSettlementWithSpml(ctx context.Context, reqs []model.Request)
 			}
 		} else {
 			reqs = backfillNodes(reqs, results, c.db.UpdateRequestNode, c.logger.Warnf)
-			var cutoff time.Time // zero: the age-out is off
-			if c.spmlPendingMaxAge > 0 {
-				cutoff = time.Now().Add(-c.spmlPendingMaxAge)
-			}
 			var changed map[string]string
 			changed, expiredHashes = resolveSpmlVerdicts(reqs, results, c.spmlVerifierAddress, c.spmlStrictVerdict, cutoff)
 			for hash, verdict := range changed {
@@ -128,6 +136,19 @@ func (c *Ctrl) gateSettlementWithSpml(ctx context.Context, reqs []model.Request)
 
 	settleable, rejected, pendingHashes, invalidSigHashes, voidHashes := partitionSpmlRequests(reqs)
 	rejectHashes := requestHashes(rejected)
+	if c.spmlPayoutEnabled {
+		var held, aged []string
+		settleable, held, aged = holdUnattributed(settleable, cutoff)
+		if len(held) > 0 {
+			c.logger.Warnf("Spml: %d payable request(s) %v have no node attribution; parking them until a settlement check names the node (settling now would leave the fee in the pool unpaid)",
+				len(held), held)
+			pendingHashes = append(pendingHashes, held...)
+		}
+		if len(aged) > 0 {
+			c.logger.Warnf("Spml: %d request(s) %v older than spml.pendingMaxAgeSeconds (%v) and still without node attribution; settling them unattributed — the user is charged, the fee stays in the pool, no node is paid",
+				len(aged), aged, c.spmlPendingMaxAge)
+		}
+	}
 
 	// Void exactly the implicated requests, not the batch they arrived in.
 	//
@@ -189,6 +210,35 @@ func (c *Ctrl) gateSettlementWithSpml(ctx context.Context, reqs []model.Request)
 		}
 	}
 	return settleable
+}
+
+// holdUnattributed takes out of a round's settleable rows those that would be
+// paid out but name no node: the accrual skips a row without one
+// (db.PayableFee) and the settled row is then deleted, so the node's fee
+// would be lost with nothing left to retry. A held row is parked and re-gated;
+// backfillNodes fills its node from the next settlement check that answers.
+// A row created before cutoff is kept instead and reported in aged: a node the
+// spml never names does not come back, and holding the row forever would hold
+// the user's fee with it. A zero cutoff, or a row without a creation time,
+// never ages out. Rows that are not payable anyway (REJECT, UNVERIFIED_LOST,
+// zero or unparseable fee) are not held. Pure.
+func holdUnattributed(settleable []model.Request, cutoff time.Time) (keep []model.Request, held, aged []string) {
+	keep = make([]model.Request, 0, len(settleable))
+	for _, req := range settleable {
+		if req.Node == "" {
+			probe := req
+			probe.Node = "?"
+			if fee, _ := db.PayableFee(&probe); fee != nil && fee.Sign() > 0 {
+				if cutoff.IsZero() || req.CreatedAt == nil || !req.CreatedAt.Before(cutoff) {
+					held = append(held, req.RequestHash)
+					continue
+				}
+				aged = append(aged, req.RequestHash)
+			}
+		}
+		keep = append(keep, req)
+	}
+	return keep, held, aged
 }
 
 // backfillNodes fills node attribution from the settlement check for rows

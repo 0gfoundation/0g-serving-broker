@@ -1536,8 +1536,14 @@ type Config struct {
 		// is older than this (by its created_at) it is voided: deleted
 		// unsettled, the user not charged, nobody paid. A request whose audit
 		// is still running (the check answers PENDING) is never aged out.
-		// Default 86400 (24h); 0 disables the age-out. No effect without
-		// strictVerdict, where an UNKNOWN settles as UNVERIFIED_LOST.
+		// Default 86400 (24h); 0 disables the age-out. For this purpose it has
+		// no effect without strictVerdict, where an UNKNOWN settles as
+		// UNVERIFIED_LOST.
+		//
+		// With payout on it also bounds, in either mode, how long a payable
+		// request with no node attribution is parked waiting for a settlement
+		// check to name its node; past it the request settles unattributed
+		// (user charged, fee stays in the pool).
 		PendingMaxAgeSeconds int `yaml:"pendingMaxAgeSeconds"`
 		// VerifierKeyPin authenticates the TLS connection to the verifier
 		// (docs/spml-design.md §5 (TLS layer)): 0x-hex sha256 of the

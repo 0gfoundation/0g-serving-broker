@@ -86,7 +86,9 @@ func DecodeCovered(s string) ([]CoveredEntry, error) {
 // cumulative. nil fee = not invoiced, with the reason:
 //   - unparseable fee: nothing sensible to add;
 //   - no node attribution (header lost + settlement check didn't fill it):
-//     nobody can be invoiced for it;
+//     nobody can be invoiced for it. The settlement gate holds such a row
+//     until a check names the node or the row ages out
+//     (ctrl.holdUnattributed), so only an aged-out one arrives here;
 //   - verdict REJECT: settled (REJECT is advisory until the LDD thresholds
 //     are calibrated) but NOT payable — the spml's ledger refuses a REJECT
 //     hash, and refuses the whole invoice with it (seen live 2026-09-10);
