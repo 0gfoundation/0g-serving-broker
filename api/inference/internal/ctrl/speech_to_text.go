@@ -689,7 +689,9 @@ func (c *Ctrl) handleStreamingSpeechToText(ctx *gin.Context, resp *http.Response
 							clientDisconnected = true
 							c.logger.Warnf("Client disconnected during speech-to-text stream, continuing to read for billing")
 						} else {
-							c.handleBrokerError(ctx, streamErr, "write to stream")
+							if !routed {
+								c.handleBrokerError(ctx, streamErr, "write to stream")
+							}
 							return false
 						}
 					} else {

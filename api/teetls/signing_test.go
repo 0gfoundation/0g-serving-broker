@@ -320,3 +320,15 @@ func TestLineChat(t *testing.T) {
 		delete(v.Operations, "/chat/completions")
 	}
 }
+
+func TestInvalidEventCannotReleaseTerminal(t *testing.T) {
+	for _, prefix := range []string{"data:", "event: error", "data: invalid", " data: [DONE]", "\tdata: [DONE]", " event: message_stop"} {
+		t.Run(prefix, func(t *testing.T) {
+			body := verifiedBody{ReadCloser: io.NopCloser(strings.NewReader("data: {}\n\n" + prefix + "\n\ndata: [DONE]\n\n")), stream: streamDigest{operation: "/chat/completions"}, cancel: func() {}, finish: func(string, string) error { t.Fatal("unexpected publication"); return nil }}
+			out, err := io.ReadAll(&body)
+			if err == nil || string(out) != "data: {}\n\n" {
+				t.Fatalf("released invalid stream %q: %v", out, err)
+			}
+		})
+	}
+}

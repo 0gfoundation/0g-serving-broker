@@ -1052,3 +1052,29 @@ func TestRoutedExpiredImage(t *testing.T) {
 		}
 	}
 }
+
+func TestRoutedSealedFrameFailure(t *testing.T) {
+	f := newE2EEFixture(t)
+	ctx, w, _ := f.newSealedHandlerCtx(t)
+	c := f.c
+	c.Service.ProviderType = constant.ProviderTypeCentralized
+	c.Service.ProviderIdentity = "alpha"
+	c.SetUpstream(&testRoutedUpstream{})
+	reader := &terminalReader{ctx: ctx, first: "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"private\"}}]}\n\ndata: invalid\n\n"}
+	resp := &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(reader)}
+	err := c.handleChargingStreamResponse(ctx, resp, model.User{}, "0", nil, whitelistReq())
+	require.ErrorContains(t, err, "seal stream frame")
+	require.Contains(t, w.Body.String(), "data:")
+	require.NotContains(t, w.Body.String(), "private")
+	require.NotContains(t, w.Body.String(), "[DONE]")
+	for _, line := range strings.Split(w.Body.String(), "\n") {
+		if line != "" {
+			require.True(t, strings.HasPrefix(line, "data:"), "unexpected plaintext appended to sealed stream")
+		}
+	}
+	_, err = c.GetChatSignature(w.Header().Get("ZG-Res-Key"))
+	require.Error(t, err)
+	calls := c.reconciliationDB.(*mockReconciliationDB).calls
+	require.Len(t, calls, 1)
+	require.Zero(t, calls[0].OutputCount)
+}

@@ -62,6 +62,12 @@ func (d *streamDigest) endLine() {
 		d.eventOpen = false
 		return
 	}
+	// The sealed parser trims whitespace. Reject ambiguous field names
+	// so it cannot see a terminal that the evidence parser missed.
+	if trimmed := bytes.TrimSpace(line); len(trimmed) > 0 && trimmed[0] != line[0] && (bytes.HasPrefix(trimmed, []byte("data:")) || bytes.HasPrefix(trimmed, []byte("event:"))) {
+		d.invalid = true
+		return
+	}
 	if name, ok := bytes.CutPrefix(line, []byte("event:")); ok {
 		d.eventOpen = true
 		if failureEvent(string(bytes.TrimSpace(name))) {
@@ -214,6 +220,9 @@ func (b *verifiedBody) next() error {
 		return err
 	}
 	b.stream.add(line)
+	if b.stream.invalid {
+		return errors.New("invalid upstream event stream")
+	}
 	if err == io.EOF && len(line) > 0 {
 		return io.ErrUnexpectedEOF
 	}

@@ -414,7 +414,8 @@ func (c *Ctrl) handleChargingStreamResponse(ctx *gin.Context, resp *http.Respons
 
 	routed := c.upstream() != nil
 	var tail bytes.Buffer
-	var streamErr error = nil
+	var streamErr error
+	var sealFailed bool
 	var clientDisconnected bool = false
 	var silentReadBytes int64 = 0
 	const maxSilentReadBytes int64 = 10 * 1024 * 1024 // 10MB limit to prevent abuse
@@ -476,7 +477,10 @@ func (c *Ctrl) handleChargingStreamResponse(ctx *gin.Context, resp *http.Respons
 				if sErr != nil {
 					// Fail-closed: a sealed request whose frame cannot be sealed must
 					// not receive plaintext. Stop the stream.
-					c.handleBrokerError(ctx, sErr, "seal stream frame")
+					if !routed {
+						c.handleBrokerError(ctx, sErr, "seal stream frame")
+					}
+					sealFailed = true
 					streamErr = sErr
 					return false
 				}
@@ -502,7 +506,9 @@ func (c *Ctrl) handleChargingStreamResponse(ctx *gin.Context, resp *http.Respons
 						// Don't return false, continue reading
 					} else {
 						// For other errors, stop immediately
-						c.handleBrokerError(ctx, streamErr, "write to stream")
+						if !routed {
+							c.handleBrokerError(ctx, streamErr, "write to stream")
+						}
 						return false
 					}
 				} else {
@@ -523,7 +529,7 @@ func (c *Ctrl) handleChargingStreamResponse(ctx *gin.Context, resp *http.Respons
 
 	// A routed stream publishes its fingerprint only after verified EOF.
 	// Never turn an incomplete or rejected exchange into a signed, billable one.
-	if routed && (ctx.GetString(CtxKeyUpstreamCertFingerprint) == "" || (streamErr != nil && !clientDisconnected)) {
+	if routed && (sealFailed || ctx.GetString(CtxKeyUpstreamCertFingerprint) == "" || (streamErr != nil && !clientDisconnected)) {
 		if !clientDisconnected {
 			c.rejectRoutedStream(ctx)
 		}
@@ -592,7 +598,9 @@ func (c *Ctrl) handleChargingStreamResponse(ctx *gin.Context, resp *http.Respons
 			if streamErr != nil {
 				return streamErr
 			}
-			c.handleBrokerError(ctx, err, "decode and process")
+			if !routed {
+				c.handleBrokerError(ctx, err, "decode and process")
+			}
 			return err
 		}
 	}
