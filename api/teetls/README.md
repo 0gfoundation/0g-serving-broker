@@ -77,6 +77,8 @@ python3 teetls/deploy/plugins.py ../../0g-router/supply-lines/newapi/plugins /tm
 | GET /v1/proxy/videos/{id} 及其 /content | Broker 验证任务所有权。签名绑定终态状态 JSON。视频文件通过已校验的 CDN 下载，不计入这份签名。 |
 | POST /teetls/{vendor}/v1/audio/speech | 单独的 Router 服务间入口，支持直接音频或返回 URL 的插件。比对合成文本摘要，URL 插件还需匹配厂商返回的地址。签名覆盖实际回包，URL 模式不覆盖下载后的音频。 |
 
+推理入口使用固定上游路径，不透传客户端查询参数。异步图片由 Broker 在本地排队，New API 的图片接口须同步返回结果，不依赖旧翻译器的 wait=true 参数。此限制不影响 quote、鉴权和日志查询的本地参数处理。
+
 ### 视频任务
 
 - New API 使用 task_ 加 32 位字母数字，Broker 对外仅使用后 32 位以符合 Router 的长度限制。创建时 Egress 在请求厂商之前预留容量，收到响应后绑定 publicTaskId 和厂商任务 ID。轮询只允许对应厂商的精确路径。用户读取状态不会消费终态凭据，后台轮询进程在结算前绑定证据，成功写入结算结果并发布签名后再确认删除。创建和终态复用 ZG-Res-Key。

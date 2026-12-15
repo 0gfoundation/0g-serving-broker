@@ -426,6 +426,8 @@ func (c *Ctrl) ProcessHTTPRequest(ctx *gin.Context, svcType string, req *http.Re
 	}
 	var billedModel string
 	if c.upstream() != nil {
+		req.Header.Del("X-0G-Local-Job")
+		req.Header.Del("X-0G-Local-Proof-Key")
 		if job := ctx.GetString(ctxVideoID); job != "" {
 			identity = ctx.GetString(ctxVideoVendor)
 			ctx.Set(monitor.CtxKeyMetricUpstream, identity)

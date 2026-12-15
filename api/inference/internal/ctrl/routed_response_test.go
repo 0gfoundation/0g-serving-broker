@@ -661,7 +661,9 @@ func TestSyncImageTransportReconciliation(t *testing.T) {
 		c.SetUpstream(rawImageRoute{failure: err})
 		ctx := newTestGinContext()
 		ctx.Request = httptest.NewRequest("POST", "/", strings.NewReader("{}"))
+		ctx.Request.Header.Set("X-0G-Local-Job", "external")
 		require.Error(t, c.ProcessHTTPRequest(ctx, "text-to-image", ctx.Request, model.Request{IsWhitelisted: true, Upstream: "alpha", ServiceName: "text-to-image"}, "0", true))
+		require.Empty(t, ctx.Request.Header.Get("X-0G-Local-Job"))
 		if received {
 			require.Len(t, stats.calls, 1)
 			require.Zero(t, stats.calls[0].OutputCount)

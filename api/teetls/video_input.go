@@ -252,11 +252,45 @@ func videoInput(contentType string, body []byte, limit int64, format, model stri
 	}
 	// Some TokenHub poll replies contain only token totals. Broker needs
 	// seconds for its fallback, so require a duration it can read at admission.
-	if format == "vidu" || format == "pixverse" || (format == "minimax" && model != "MiniMax-H3") {
+	tokenHub := format == "vidu" || format == "pixverse" || (format == "minimax" && model != "MiniMax-H3")
+	if tokenHub {
 		seconds, err := strconv.Atoi(fmt.Sprint(fields["seconds"]))
 		if err != nil || seconds < 1 {
 			return nil, errors.New("TokenHub video requires positive seconds")
 		}
+		// Supply one explicit tier to the driver and to settlement even when
+		// the terminal payload only contains TokenHub usage totals.
+		tier := ""
+		for idx, raw := range []any{fields["size"], fields["resolution"], metadata["resolution"]} {
+			if raw == nil {
+				continue
+			}
+			value := strings.ToLower(strings.TrimSpace(fmt.Sprint(raw)))
+			if value == "" {
+				continue
+			}
+			if _, _, pixels := videospec.ParsePixelSize(value); pixels && idx == 0 {
+				continue
+			}
+			if _, e := strconv.Atoi(value); e == nil {
+				value += "p"
+			}
+			if tier != "" && tier != value {
+				return nil, errors.New("conflicting video resolution")
+			}
+			tier = value
+		}
+		if tier == "" {
+			tier = "720p"
+			if format == "minimax" {
+				tier = "768p"
+			}
+		}
+		if format == "minimax" || strings.HasSuffix(tier, "k") {
+			tier = strings.ToUpper(tier)
+		}
+		metadata["resolution"] = tier
+		delete(fields, "resolution")
 	}
 	if size, ok := fields["size"].(string); ok && size != "" {
 		if metadata["resolution"] == nil && strings.HasSuffix(strings.ToLower(size), "p") {
@@ -344,7 +378,7 @@ func videoRatio(size, format string, nearest bool) string {
 // the request bytes used for signing, recovery or forwarding.
 func (s *Shell) VideoBillingRequest(identity, model, ct string, body []byte, reserve bool) ([]byte, error) {
 	v := s.config.Vendors[identity]
-	if v.VideoFormat != "bailian" && v.VideoFormat != "seedance" {
+	if v.VideoFormat == "" {
 		return nil, nil
 	}
 	wire := v.Models[model]

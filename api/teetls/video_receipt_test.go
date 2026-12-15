@@ -228,3 +228,19 @@ func TestSeedanceDurationFallback(t *testing.T) {
 		}
 	}
 }
+
+func TestTokenHubBillingFields(t *testing.T) {
+	for _, tc := range []struct{ format, body, want string }{
+		{"vidu", `{"seconds":"05","metadata":{"resolution":"1080P"}}`, `{"seconds":5,"size":"1080p"}`},
+		{"vidu", `{"seconds":6,"resolution":"2K"}`, `{"seconds":6,"size":"2K"}`},
+		{"pixverse", `{"seconds":4}`, `{"seconds":4,"size":"720p"}`},
+		{"minimax", `{"seconds":5}`, `{"seconds":5,"size":"768P"}`},
+		{"vidu", `{"seconds":5,"size":"720p","metadata":{"resolution":"1080p"}}`, ""},
+	} {
+		s := &Shell{config: &Config{MaxBodyBytes: 4096, Vendors: map[string]Vendor{"alpha": {VideoFormat: tc.format, Models: map[string]string{"m": "wire"}}}}}
+		got, err := s.VideoBillingRequest("alpha", "m", "application/json", []byte(tc.body), false)
+		if (err != nil) != (tc.want == "") || string(got) != tc.want {
+			t.Fatal(tc, string(got), err)
+		}
+	}
+}
