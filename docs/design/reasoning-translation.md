@@ -113,6 +113,7 @@ The client's `reasoning_effort` is first normalized to a binary intent:
 ```
 none            → Off
 minimal, low, medium, high (any other non-empty value) → On
+  (minimal on a model with only an on/off switch: Off, see Open questions)
 absent / ""     → Unset  → emit nothing, upstream default stands
 ```
 
@@ -321,10 +322,13 @@ value. This is why no `defaultOn` flag is needed.
 ## Open questions
 
 - ~~Whether `none` vs `minimal` should ever differ.~~ Decided (library
-  v0.4.0): `minimal` is the lowest level of thinking, as OpenAI and OpenRouter
-  define it, uniformly: the shallowest declared level on a model that declares
-  levels, thinking on at the upstream's default depth on an on/off switch. Only
-  `none` turns thinking off. Before, both were `Off` (#557, kept in #712).
+  v0.4.1): `minimal` is the lowest level of thinking, as OpenAI and OpenRouter
+  define it: the shallowest declared level on a model that declares levels.
+  On a model with only an on/off switch it is written as off, the nearer of
+  the two to the lowest level (on at the default depth is the farthest); on
+  beside another switch that is not off (the string `"false"` and `0` count
+  as not off; a switch the broker strips first does not count) or where off
+  cannot be written. Before, both were `Off` everywhere (#557, kept in #712).
 - What `reasoning_effort: none` should do on an upstream that *cannot* disable
   thinking. Zhipu/Tencent-hosted GLM-5.3 rejects it outright (`该模型始终思考，
   不支持关闭思考；请使用 low、high 或 max`, HTTP 400) while a self-hosted vLLM

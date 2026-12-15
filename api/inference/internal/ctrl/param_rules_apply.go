@@ -26,13 +26,21 @@ import (
 // switch is still enforceMaxCompletionTokens). Nothing is refused: a value
 // the rules say the row cannot serve is forwarded as it came, as before. On a
 // row the rules do not name, everything comes from the model's config, as
-// before, with one change that reaches every row through the library:
-// reasoning_effort "minimal" is the lowest level of thinking, no longer
-// thinking off: on an on/off row it now turns thinking on at the upstream's
-// default depth, on a row with levels it is the shallowest declared level, and
-// on a row whose config declares thinkingTypes [disabled] only it is now
-// forwarded as sent (it used to become thinking.type disabled), which an
-// engine that validates reasoning_effort may refuse.
+// before, with one change that reaches every row through the library
+// (v0.4.1): reasoning_effort "minimal" is the shallowest declared level on a
+// row with levels under chat_template_kwargs (before, up to v0.6.5: thinking
+// off). On a row with only an on/off switch it stays thinking off, except
+// beside another switch that is not off (thinking.type or a
+// chat_template_kwargs switch that asks for thinking, or one in a form the
+// library does not read as off, such as the string "false" or 0; top-level
+// enable_thinking only on a broker that forwards it) and on a thinking row
+// whose types have no "disabled": there it turns thinking on (before: off,
+// or on the latter row the level forwarded as sent).
+//
+// On a row whose rules translate thinking turned off (the 0GM rows on chat),
+// a level beside the off is dropped and the off written (off wins, library
+// v0.4.1; before: the off went as sent and a level other than minimal was
+// written as thinking on). A row the rules do not name does not do this.
 //
 // The router leaves this to the broker for every request that reaches a
 // broker row, sealed or not: the broker is the only place that sees a sealed

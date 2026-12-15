@@ -35,8 +35,12 @@ Details: `max_tokens.go` in the shared library.
 
 The OpenAI input is `reasoning_effort`. It is normalized to a binary on/off intent:
 `none` → **off**; any other non-empty value (`minimal` / `low` / `medium` /
-`high` / ...) → **on** (`minimal` is the lowest level of thinking, not off,
-as OpenAI and OpenRouter define it; library v0.4.0). That intent is then written in the upstream's dialect. On
+`high` / ...) → **on**. `minimal` is the lowest level of thinking, as OpenAI
+and OpenRouter define it: the shallowest declared level where the model
+declares levels; on a model with only an on/off switch it is written as
+**off**, nearer the lowest level than the default depth (on beside another
+switch that is not off, or where off cannot be written; library v0.4.1; the
+exceptions are listed in [param-rules-apply.md](param-rules-apply.md)). That intent is then written in the upstream's dialect. On
 `chat_template_kwargs` the graded depth additionally survives when the model
 declares the levels its chat template accepts (`reasoningEffortLevels`) — see
 [reasoning-translation.md](reasoning-translation.md#graded-depth-on-chat_template_kwargs).

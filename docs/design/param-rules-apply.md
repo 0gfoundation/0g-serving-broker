@@ -25,14 +25,34 @@ the dry run) is forwarded as it came, exactly as before.
 A row the rules do not name (a model not yet public, whose rules stay out of
 the public library; a third-party provider) is handled from its config
 alone, as before. So is a 0G row on a surface the rules have no cap
-for: its cap is the config's. One change reaches every row with v0.4.0,
-named or not: `reasoning_effort: "minimal"` is the lowest level of
-thinking, not thinking off. On a row with only an on/off switch it now
-turns thinking on; on a row with levels it is the shallowest declared level;
-on a row whose config declares `thinkingTypes: [disabled]` only it is now
-forwarded as sent (it used to become `thinking.type: disabled`), which an
-engine that validates `reasoning_effort` may refuse (see
-reasoning-translation.md).
+for: its cap is the config's. One change reaches every row, named or not:
+`reasoning_effort: "minimal"` is the shallowest declared level on a row with
+levels (before, up to v0.6.5: thinking off). On a row with only an on/off
+switch it stays thinking off, with these exceptions, each a change from
+v0.6.5 (see reasoning-translation.md):
+
+- beside another switch that asks for thinking (`thinking.type: "enabled"`,
+  `chat_template_kwargs.enable_thinking` or `.thinking` true): thinking on
+  (before: off). A self-hosted broker strips top-level `enable_thinking`
+  before this step, so that one does not count there; nor do
+  `reasoning.enabled` and `reasoning.effort`, on any row;
+- beside another switch in a form the library does not read as off (the
+  string `"false"`, `0`, `thinking.type: "off"`): also thinking on (before:
+  off). Accepted 2026-12-15; such spellings are rare;
+- on a row controlled by the `thinking` object whose declared types have no
+  `disabled`: the object is written with a type the row has, so thinking on
+  (before: `reasoning_effort: "minimal"` forwarded as sent). No row today.
+
+The reverse, a `thinking` row that declares only `disabled`, forwards
+`minimal` as sent beside a switch that asks for thinking (before: written as
+`disabled`). No row today.
+
+A level sent beside thinking turned off is dropped, and the off written,
+only on rows whose rules translate the off: 0GM-1.0-35B-A3B and
+0GM-1.0-35B-A3B-SIA on chat, at the addresses the rules name (off wins,
+library v0.4.1; before: the off went as sent and a level other than
+`minimal` was written as thinking on). On any other row, a second 0GM address the rules do
+not name included, such a request is handled as before.
 
 Code: the shared library's `NormalizeWithRules` does the work (rules first,
 then the config's steps: [request-translation.md](request-translation.md)),
@@ -94,12 +114,12 @@ the two kinds the same.
   switch when both are sent. A top-level key that is not valid UTF-8 is
   written with U+FFFD in place of the bad bytes.
 
-With the built-in rules (library v0.4.0) that is, in full:
+With the built-in rules (library v0.4.1) that is, in full:
 
 | Row, endpoint | Change |
 |---|---|
 | glm-5.3, glm-5.3-flash chat | `reasoning_effort` `minimal` → `low`, `medium` → `low`, `xhigh` → `high` |
-| 0GM-1.0-35B-A3B, 0GM-1.0-35B-A3B-SIA chat | `thinking: {"type": "disabled"}` → `chat_template_kwargs.enable_thinking: false` (the engine ignores `thinking` and thinks; it reads this one) |
+| 0GM-1.0-35B-A3B, 0GM-1.0-35B-A3B-SIA chat | `thinking: {"type": "disabled"}` → `chat_template_kwargs.enable_thinking: false` (the engine ignores `thinking` and thinks; it reads this one); a level sent beside it (`reasoning_effort`, `reasoning.effort`, `chat_template_kwargs.reasoning_effort`, or `output_config.effort` where the broker forwards it) is removed (off wins, library v0.4.1: before, a level other than `minimal` was written as thinking on) |
 | 0GM-1.0-35B-A3B chat, glm-5.3 chat | `parallel_tool_calls: false` removed |
 | 0GM-1.0-35B-A3B messages | parallel tool calls turned off, in either spelling (`tool_choice.disable_parallel_tool_use: true`, or a top-level `parallel_tool_calls: false`) removed |
 | 0GM-1.0-35B-A3B-SIA chat | `seed` removed |
@@ -111,7 +131,8 @@ messages); 8192 on 0GM-1.0-35B-A3B-SIA and Unlimited-OCR (chat). These are
 the values `/v1/providers` declares. Unlimited-OCR on `/messages` (no rule
 row) keeps the config's.
 
-`TestApplyParamRules_BuiltinRows` pins this table to the built-in rules over
+(`TestPrepareHTTPRequest_ThinkingFromRules` pins the level beside the off.)
+`TestApplyParamRules_BuiltinRows` pins the rest of this table to the built-in rules over
 a list of request shapes and fails when a library upgrade changes what
 happens to those bodies. A change of a rule's verdict on a parameter outside
 the list is caught by `TestParamPlanOutcomeCellsMatchTheDesignNote` (the dry
@@ -159,8 +180,9 @@ before this change:
   `xhigh` → `high` as before.
   `minimal` changes: before this change the broker read it as thinking off
   and sent `enable_thinking: false`, which glm ignores, so the model thought
-  at its default, deepest depth; now it is sent as `low` (library v0.4.0
-  reads `minimal` as the lowest level, with or without the rules). A config
+  at its default, deepest depth; now it is sent as `low` (the library reads
+  `minimal` as the lowest level on a row with levels, with or without the
+  rules). A config
   that declares other levels than the rules (for example `low` and `high`
   without `max`) no longer moves the rules' level.
 - **The client set the native switch itself**
@@ -258,16 +280,18 @@ built-in `drop` and `rewrite` cell has these behind it:
 | glm-5.3 chat, 0GM-1.0-35B-A3B chat | `drop` | `parallel_tool_calls: false` |
 | 0GM-1.0-35B-A3B-SIA chat | `drop` | `seed` |
 | 0GM-1.0-35B-A3B messages | `drop` | parallel tool use turned off (either spelling) |
+| 0GM-1.0-35B-A3B, 0GM-1.0-35B-A3B-SIA chat | `drop` | a level (`reasoning_effort`, `reasoning.effort` or `chat_template_kwargs.reasoning_effort`) sent beside `thinking.type: "disabled"` (off wins), together with a `rewrite` |
 | 0GM-1.0-35B-A3B, 0GM-1.0-35B-A3B-SIA chat | `drop` | another member of a `thinking` object whose `type: "disabled"` was rewritten (for example `budget_tokens`): the whole object is replaced, and each other member is reported dropped, together with a `rewrite` |
 | glm-5.3, glm-5.3-flash chat | `rewrite` | `reasoning_effort` `minimal`, `medium` or `xhigh` |
 | 0GM-1.0-35B-A3B, 0GM-1.0-35B-A3B-SIA chat | `rewrite` | `thinking.type: "disabled"` |
 | glm-5.3, glm-5.3-flash chat | `skipped` | `reasoning_effort` `minimal`, `medium` or `xhigh`, sent together with a second spelling of the level or with a value the library cannot read |
-| 0GM-1.0-35B-A3B, 0GM-1.0-35B-A3B-SIA chat | `skipped` | `thinking.type: "disabled"`, sent together with a request for thinking, a native switch set on, or a value the library cannot read |
+| 0GM-1.0-35B-A3B, 0GM-1.0-35B-A3B-SIA chat | `skipped` | `thinking.type: "disabled"`, sent together with a switch that asks for thinking (`chat_template_kwargs.enable_thinking` or `chat_template_kwargs.thinking` on; top-level `enable_thinking` has been stripped; a level beside it no longer skips it, off wins), or a value the library cannot read |
 | any row with a drop or a rewrite | `unreadable` | one of that row's values above, sent together with a value the library cannot read. On 0GM-1.0-35B-A3B messages that includes parallel tool use turned off inside the sealed `tool_choice` |
 
 This is more than the dry run's counters say alone. Their `drop` cells on
 these rows have two values (`parallel_tool_calls` or `verbosity`; `seed` or
-`verbosity`); read together with this counter, which only moves when the
+`verbosity`), and on the 0GM chat rows also a level beside
+`thinking.type: "disabled"`; read together with this counter, which only moves when the
 value survived the engine-control stripping, the two are told apart.
 
 **No line.** The dry run logs nothing per request, because a line per

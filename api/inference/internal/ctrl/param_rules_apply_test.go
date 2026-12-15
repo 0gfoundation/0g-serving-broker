@@ -1010,10 +1010,46 @@ func TestPrepareHTTPRequest_ThinkingFromRules(t *testing.T) {
 		{"SIA thinking disabled", "0GM-1.0-35B-A3B-SIA", sia, nil, `"thinking":{"type":"disabled"}`,
 			`{"enable_thinking":false}`, []string{"thinking"},
 			`rules_applied_total{action=rewrite,endpoint=chat,model=0GM-1.0-35B-A3B-SIA,param=thinking.type,sealed=SEALED} 1`},
-		// minimal on an on/off row: thinking on (no rule; the config's
-		// translation reads it as the lowest level, not off).
-		{"0GM minimal thinks", "0GM-1.0-35B-A3B", ogm, nil, `"reasoning_effort":"minimal"`,
+		// minimal on an on/off row: thinking off (library v0.4.1: off is
+		// nearer the lowest level than the default depth on is; no rule, the
+		// config's translation writes it).
+		{"0GM minimal is off", "0GM-1.0-35B-A3B", ogm, nil, `"reasoning_effort":"minimal"`,
+			`{"enable_thinking":false}`, []string{"reasoning_effort"}, ``},
+		// ... but on beside a switch that asks for thinking.
+		{"0GM minimal beside thinking enabled thinks", "0GM-1.0-35B-A3B", ogm, nil, `"reasoning_effort":"minimal","thinking":{"type":"enabled"}`,
 			`{"enable_thinking":true}`, []string{"reasoning_effort"}, ``},
+		{"0GM minimal beside thinking adaptive thinks", "0GM-1.0-35B-A3B", ogm, nil, `"reasoning_effort":"minimal","thinking":{"type":"adaptive"}`,
+			`{"enable_thinking":true}`, []string{"reasoning_effort"}, ``},
+		// ... and beside a switch the library does not read as off (a
+		// change from v0.6.5, accepted 2026-12-15).
+		{"0GM minimal beside a string switch thinks", "0GM-1.0-35B-A3B", ogm, nil, `"reasoning_effort":"minimal","chat_template_kwargs":{"thinking":"false"}`,
+			`{"enable_thinking":true,"thinking":"false"}`, []string{"reasoning_effort"}, ``},
+		// Off wins (library v0.4.1): thinking turned off beside a level, on a
+		// row that translates the off: the level is dropped, the off written.
+		{"0GM thinking disabled beside a level", "0GM-1.0-35B-A3B", ogm, nil, `"thinking":{"type":"disabled"},"reasoning_effort":"high"`,
+			`{"enable_thinking":false}`, []string{"thinking", "reasoning_effort"},
+			"rules_applied_total{action=drop,endpoint=chat,model=0GM-1.0-35B-A3B,param=reasoning_effort,sealed=SEALED} 1\n" +
+				"rules_applied_total{action=rewrite,endpoint=chat,model=0GM-1.0-35B-A3B,param=thinking.type,sealed=SEALED} 1"},
+		{"SIA thinking disabled beside a level", "0GM-1.0-35B-A3B-SIA", sia, nil, `"thinking":{"type":"disabled"},"reasoning_effort":"low"`,
+			`{"enable_thinking":false}`, []string{"thinking", "reasoning_effort"},
+			"rules_applied_total{action=drop,endpoint=chat,model=0GM-1.0-35B-A3B-SIA,param=reasoning_effort,sealed=SEALED} 1\n" +
+				"rules_applied_total{action=rewrite,endpoint=chat,model=0GM-1.0-35B-A3B-SIA,param=thinking.type,sealed=SEALED} 1"},
+		{"0GM thinking disabled beside reasoning.effort", "0GM-1.0-35B-A3B", ogm, nil, `"thinking":{"type":"disabled"},"reasoning":{"effort":"high"}`,
+			`{"enable_thinking":false}`, []string{"thinking", "reasoning"},
+			"rules_applied_total{action=drop,endpoint=chat,model=0GM-1.0-35B-A3B,param=reasoning.effort,sealed=SEALED} 1\n" +
+				"rules_applied_total{action=rewrite,endpoint=chat,model=0GM-1.0-35B-A3B,param=thinking.type,sealed=SEALED} 1"},
+		// ... not beside a switch that asks for thinking: nothing wins.
+		{"0GM thinking disabled beside a level and a switch on", "0GM-1.0-35B-A3B", ogm, nil, `"thinking":{"type":"disabled"},"reasoning_effort":"high","chat_template_kwargs":{"thinking":true}`,
+			`{"enable_thinking":true,"thinking":true}`, []string{"reasoning_effort"},
+			`rules_applied_total{action=skipped,endpoint=chat,model=0GM-1.0-35B-A3B,param=thinking.type,sealed=SEALED} 1`},
+		// ... and not on a row the rules do not name (a second 0GM address is
+		// left out of them on purpose): as before.
+		{"0GM at an unnamed address, thinking disabled beside a level", "0GM-1.0-35B-A3B", "0x00000000000000000000000000000000000000Aa", nil, `"thinking":{"type":"disabled"},"reasoning_effort":"high"`,
+			`{"enable_thinking":true}`, []string{"reasoning_effort"}, ``},
+		{"0GM thinking disabled beside a template level", "0GM-1.0-35B-A3B", ogm, nil, `"thinking":{"type":"disabled"},"chat_template_kwargs":{"reasoning_effort":"high"}`,
+			`{"enable_thinking":false}`, []string{"thinking"},
+			"rules_applied_total{action=drop,endpoint=chat,model=0GM-1.0-35B-A3B,param=chat_template_kwargs.reasoning_effort,sealed=SEALED} 1\n" +
+				"rules_applied_total{action=rewrite,endpoint=chat,model=0GM-1.0-35B-A3B,param=thinking.type,sealed=SEALED} 1"},
 	} {
 		for _, sealed := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s sealed=%t", tc.name, sealed), func(t *testing.T) {

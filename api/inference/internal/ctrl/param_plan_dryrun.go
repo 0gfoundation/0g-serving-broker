@@ -241,7 +241,7 @@ func paramPlanCount(rs *paramnorm.Ruleset, body []byte, ep paramnorm.Endpoint, k
 // ASCII letters, digits and . _ : ? -), and "?" otherwise. It bounds shape and
 // length only; it does not prove the string came from the tables. What keeps
 // request content out of the label values, and their number bounded, is that
-// the library takes these strings from its fixed tables (checked for v0.4.0:
+// the library takes these strings from its fixed tables (checked for v0.4.1:
 // revisit on a library upgrade); this only stops free text should that ever
 // change.
 func tableWord(s string) string {

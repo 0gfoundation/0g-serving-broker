@@ -164,7 +164,7 @@ and the outcome of each.
 
 **The outcome still narrows the parameter, and in some cells names it.** A
 row's rules are few, so on one model and endpoint an outcome can have a
-single value behind it. With the built-in rules (library v0.4.0):
+single value behind it. With the built-in rules (library v0.4.1):
 
 | Row, endpoint | Outcome | The only value(s) behind it |
 |---|---|---|
@@ -188,12 +188,22 @@ cells have six (glm-5.3-flash chat: thinking off, or a forced `tool_choice`;
 `top_logprobs`, `n`, or `response_format` JSON). When the count for an
 outcome equals the cell's size, every value in the cell was set (`drop` +2 on
 glm-5.3 chat is both `parallel_tool_calls` and `verbosity`).
+The table is per value. One `drop` depends on two values together: on the
+0GM-1.0-35B-A3B and 0GM-1.0-35B-A3B-SIA chat rows a level
+(`reasoning_effort`, `reasoning.effort`,
+`chat_template_kwargs.reasoning_effort`, or `output_config.effort` where the
+broker forwards it) sent beside `thinking.type:
+"disabled"` is also a `drop` (off wins), always with a
+`rewrite:chat_template_kwargs`. So on those rows a `drop` next to that
+rewrite can be a level too, and `drop` +2 no longer means both values in the
+cell; it says less, not more.
 `avoid:no_rule` (more than fifty values in every cell) and
 `avoid:unreadable` do not narrow it. `TestParamPlanOutcomeCellsMatchTheDesignNote`
 pins the cell sizes to the built-in rules as `Decide` answers them value by
 value, and fails on a built-in row it does not list. It does not see outcomes
-only a whole-request plan produces (`avoid:limits`, `avoid:translate`; neither
-occurs with the v0.4.0 built-in rules): recheck those on a library upgrade.
+only a whole-request plan produces (the off-wins `drop` above;
+`avoid:limits` and `avoid:translate`, neither of which occurs with the
+v0.4.1 built-in rules): recheck those on a library upgrade.
 A request counted in `broker_requests_total` and absent from
 `broker_param_plan_requests_total`
 was not planned: among the causes are a body over 1 MiB or not a JSON
