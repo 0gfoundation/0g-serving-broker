@@ -18,7 +18,7 @@ Shell 通过 inference/cmd/server.Run 在各个实例的 providerHooks 上注入
 
 启用 PluginAccessEnv 时，Shell 启动会按 Controller 的规则核对主实例与 CONFIG_DIR 中各实例的上游。每个启用 PluginModels 的厂商名称和 Origin 必须与某个实例的 providerIdentity 和 targetUrl 成对匹配（含 modelPricing 条目）。运行时按各实例 servingUrl 的 Host 分别限制推理、模型、定价、日志和签名查询。反向代理须保留原始 Host，未知 Host 或其他实例独有的厂商会返回 404。签名需从发起请求的域名查询，两个域名即使授权同一厂商也不共享签名缓存。只配置 routes.json 不足以开放插件。模板是厂商清单，按实际服务裁剪。例如只部署 service.video.example.yaml 时可保留 bailian 的 PluginModels，删除其余未声明厂商的 PluginModels 或移除这些厂商。不要为通过校验虚构服务或价格。只用原生接口时移除 PluginAccessEnv。此检查不替代启动后核验实际 quote 和上游记录。
 
-MaxAttempts 限制在途证据数量。证据槽位耗尽时，原生同步入口和插件入口在调用 New API 前返回 HTTP 503，监控归为本地容量不足。异步入队后的证据错误通过任务状态报告。MaxVideoTasks 单独限制视频任务映射（默认沿用 MaxAttempts，上限 100000），应按保留期内累计任务数配置。出口代理在 New API 转发后、调用视频厂商前检查该上限，满时出口返回 503，外层状态码取决于 New API。
+MaxAttempts 限制在途证据数量。证据槽位耗尽时，原生同步入口和插件入口在调用 New API 前返回 HTTP 503。原生入口监控归为本地容量不足，插件入口没有逐请求归因，可查 Egress 的全局 Rejected 计数。异步入队后的证据错误通过任务状态报告。MaxVideoTasks 单独限制视频任务映射（默认沿用 MaxAttempts，上限 100000），应按保留期内累计任务数配置。出口代理在 New API 转发后、调用视频厂商前检查该上限，满时出口返回 503，外层状态码取决于 New API。
 
 ## 图片模型的 Router 版本要求
 
@@ -124,4 +124,4 @@ TeeTLS 的请求记录、钱包日报和小时对账按出口检查的厂商模�
 
 同一 Provider 的相同 Origin 只能声明一个身份。示例中的多个 TokenHub 渠道共享 Origin，按需选择一个或分别部署，不要直接把这些身份并入同一份上游声明。
 
-明文 SSE 转发或证明失败后，仍可写入时发送 stream_unverified 错误事件，不发送成功终止事件。密封流不混入明文错误，客户端按缺少认证终止帧判定截断。视频文件下载保留 Range，受 TimeoutSeconds 限制，文件本身不提供签名。Shell 健康检查等待证据 socket 和监听端口就绪后再启动依赖服务。
+明文 SSE 转发或证明失败后，仍可写入时发送 stream_unverified 错误事件，不发送成功终止事件。密封流不混入明文错误，客户端按缺少认证终止帧判定截断。视频文件下载保留 Range，受 TimeoutSeconds 限制，文件本身不提供签名。Shell 健康检查等待证据 socket 的 GET /stats 返回有效计数且 Shell 端口可连接后再启动依赖服务。
