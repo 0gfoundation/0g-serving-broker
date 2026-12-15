@@ -1099,6 +1099,7 @@ func (p *Proxy) proxyHTTPRequest(ctx *gin.Context) {
 		p.handleBrokerError(ctx, err, "validate request")
 		return
 	}
+	req.ModelName = p.ctrl.StatementModel(req.ModelName, req.Upstream, ctx.Request.Header.Get("Content-Type"), reqBody)
 	if err := p.ctrl.CreateRequest(req); err != nil {
 		p.handleBrokerError(ctx, err, "create request")
 		return

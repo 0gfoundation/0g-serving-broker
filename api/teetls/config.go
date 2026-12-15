@@ -133,7 +133,7 @@ func Load(path string) (*Config, error) {
 			}
 		}
 		for model, actual := range v.Models {
-			if model == "" || actual == "" || len(model) > 256 || len(actual) > 256 {
+			if model == "" || actual == "" || len(model) > 256 || len(actual) > 255 {
 				return nil, fmt.Errorf("invalid model for %s", name)
 			}
 		}

@@ -198,7 +198,7 @@ func (c *Ctrl) recordWhitelistedVideoPollUsage(job model.VideoPollJob, seconds i
 	c.recordWhitelistedUsage(model.Request{
 		Model:       model.Model{CreatedAt: job.CreatedAt},
 		ServiceName: "video-generation",
-		ModelName:   job.ResolvedModel,
+		ModelName:   c.StatementModel(job.ResolvedModel, upstream, job.RequestContentType, job.RequestBody),
 		Upstream:    upstream,
 	}, 0, seconds, 0, 0, rateClass)
 }

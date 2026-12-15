@@ -98,7 +98,7 @@ MaxCachedProofs 默认 65536，独立于 MaxAttempts。原生 Broker 每个控�
 
 定价接口只返回 PluginModels 授权模型、相关端点和单个线路组的倍率。PluginGroup 默认取 teetls- 加厂商名，其他组名需要显式填写，与 New API 令牌及 Router 线路组保持一致。该组必须出现在匿名定价表。
 
-每次调用记录 attempt、Router X-Request-ID（如有）、New API 请求号、签名查询键和异步任务号的 SHA-256 前 32 位十六进制摘要。缺失字段显示为 -。Router 未传入请求号时用签名查询键关联。
+Shell 推理日志记录 attempt、Router X-Request-ID（如有）、New API 请求号、签名查询键和异步图片任务号的 SHA-256 前 32 位十六进制摘要。缺失字段显示为 -。视频提交按 attempt 关联出口日志，task 为厂商标识、零字节与完整任务号拼接后的 SHA-256 前 32 位十六进制摘要。Router 未传入请求号时用签名查询键关联。
 
 仅对配置 PluginModels 的路由开放元数据接口。Router 用线路令牌访问 /api/usage/token/ 获取名称，用独立的 New API 只读管理令牌访问 /api/log/。支持按单个 request_id 或时间区间查询消费日志，区间最长 31 天，每页 100 条，最多 200 页。厂商令牌名称必须唯一且稳定，外壳缓存名称 1 分钟。为 Router 对账使用独立线路和令牌，避免混入链上服务的费用。
 
@@ -117,3 +117,9 @@ MaxCachedProofs 默认 65536，独立于 MaxAttempts。原生 Broker 每个控�
 百炼和 Seedance 未指定时长时，外壳明确发送 5 秒，预留与缺时长回退采用相同参数，按 token 计价仍以实际用量为准。视频时长统一使用 seconds，JSON 可用数字或数字字符串，multipart 使用文本字段。拒绝额外的 duration、frames 及对应的 metadata 字段。轮询记录保留时间自动取 retentionTTL 和 VideoReadySeconds 之间的较大值，以便恢复已结算任务的证明。聊天通配定价仍需在 Vendors 下列出允许的具体模型。TeeTLS 在缺少对应签名时不提供 Quote，其他入口沿用原有规则。
 
 插件目录仅发布已配置的语音或聊天入口。Router 通过 openai 发现聊天，需同时配置 /chat/completions 和 /responses、由 New API 声明两种能力，并启用 Router 的 Features.ResponsesAPI.Enabled，才能自动发现 Responses。单独配置 /responses 仍允许已授权的直接调用。
+
+### 对账与账号隔离
+
+TeeTLS 的请求记录、钱包日报和小时对账按出口检查的厂商模型名归集，包含 Seedance 名称映射和 HappyHorse 输入变体。公开模型仍决定路由和单价。变更映射前须排空任务。CONFIG_DIR 下同一厂商共享原生令牌。若需每个实例直接核对独立账单，分别部署独立的 Shell、渠道和厂商密钥。共享账号时按实际厂商账号、时区、账期汇总所有相关实例的小时对账，同一实例只计一次，按厂商模型、单位、费率档和白名单维度求和。另计使用同一厂商账号的供给线和其他调用，单实例报告只代表该实例份额。
+
+同一 Provider 的相同 Origin 只能声明一个身份。示例中的多个 TokenHub 渠道共享 Origin，按需选择一个或分别部署，不要直接把这些身份并入同一份上游声明。

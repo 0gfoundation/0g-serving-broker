@@ -21,6 +21,7 @@ import (
 
 // asyncJobParams holds everything a worker needs to process a job.
 type asyncJobParams struct {
+	RouteModel     string
 	RouterID       string
 	ProofKey       string
 	OutputPrice    string // Admission price for paid routed images, including single-model services.
@@ -208,7 +209,7 @@ func (c *Ctrl) SubmitAsyncJob(ctx *gin.Context, userAddress, svcType string, req
 		Nonce:       uuid.New().String(),
 	}
 	billingReq.RequestHash = billingReq.Nonce
-	var outputPrice string
+	var outputPrice, routeModel string
 	if c.upstream() != nil {
 		modelName := c.Service.ModelType
 		if c.Service.HasMultiModelPricing() {
@@ -227,8 +228,9 @@ func (c *Ctrl) SubmitAsyncJob(ctx *gin.Context, userAddress, svcType string, req
 			}
 			outputPrice = prices.OutputPrice
 		}
-		billingReq.ModelName = modelName
+		routeModel = modelName
 		billingReq.Upstream = c.UpstreamForModel(modelName, resolvedIdentity(ctx))
+		billingReq.ModelName = c.StatementModel(modelName, billingReq.Upstream, extractContentType(reqHeaders), plainBody)
 		billingReq.ServiceName = svcType
 		billingReq.Unit = "images"
 		if isWhitelisted {
@@ -289,6 +291,7 @@ func (c *Ctrl) SubmitAsyncJob(ctx *gin.Context, userAddress, svcType string, req
 	// Protected by asyncMu to prevent send-on-closed-channel panic
 	// if ShutdownAsync runs concurrently.
 	params := asyncJobParams{
+		RouteModel:     routeModel,
 		OutputPrice:    outputPrice,
 		ProofKey:       proofKey,
 		JobID:          jobID,
@@ -422,7 +425,7 @@ func (c *Ctrl) processAsyncJob(params asyncJobParams) {
 	targetURL := c.Service.TargetURL
 	var identity, modelName string
 	if c.upstream() != nil {
-		identity, modelName = params.BillingReq.Upstream, params.BillingReq.ModelName
+		identity, modelName = params.BillingReq.Upstream, params.RouteModel
 		targetURL = c.Service.EffectiveTargetURLFor(modelName, identity)
 	}
 	switch svcType {

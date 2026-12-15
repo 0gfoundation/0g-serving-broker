@@ -436,13 +436,9 @@ func (c *Ctrl) ProcessHTTPRequest(ctx *gin.Context, svcType string, req *http.Re
 				return err
 			}
 		}
-		billedModel = ctx.GetString(CtxKeyResolvedModel)
-		if entry := c.Service.GetModelPricingFor(billedModel, identity); entry != nil {
-			if entry.Model != config.ModelWildcard {
-				billedModel = entry.UpstreamModelFor()
-			}
-		} else if c.Service.UpstreamModel != "" {
-			billedModel = c.Service.UpstreamModel
+		billedModel = c.dispatchModel(ctx.GetString(CtxKeyResolvedModel), identity)
+		if charing && reqModel.IsWhitelisted {
+			reqModel.ModelName = c.StatementModel(reqModel.ModelName, identity, req.Header.Get("Content-Type"), body)
 		}
 	}
 	if charing && c.upstream() != nil {
@@ -1898,4 +1894,34 @@ func (c *Ctrl) checkRoutedStream(ctx *gin.Context, resp *http.Response, req mode
 	err := errors.NewHTTPError(http.StatusBadGateway, errors.New("upstream stream mode mismatch"))
 	errors.Response(ctx, err)
 	return err
+}
+
+func (c *Ctrl) dispatchModel(resolved, identity string) string {
+	if entry := c.Service.GetModelPricingFor(resolved, identity); entry != nil {
+		if entry.Model != config.ModelWildcard {
+			return entry.UpstreamModelFor()
+		}
+	} else if c.Service.UpstreamModel != "" {
+		return c.Service.UpstreamModel
+	}
+	return resolved
+}
+
+// StatementModel maps a billed model to the configured vendor statement ID.
+// Keep pricing and route selection on the original resolved model.
+func (c *Ctrl) StatementModel(requested, identity, ct string, body []byte) string {
+	route, ok := c.upstream().(interface {
+		StatementModel(string, string, string, []byte) string
+	})
+	if !ok {
+		return requested
+	}
+	_, resolved, _ := c.Service.ResolveRequestedModel(requested, identity)
+	if !c.Service.HasMultiModelPricing() {
+		resolved = c.Service.ModelType
+	}
+	if wire := route.StatementModel(identity, c.dispatchModel(resolved, identity), ct, body); wire != "" {
+		return wire
+	}
+	return requested
 }

@@ -544,7 +544,7 @@ func (c *Ctrl) videoBillingRequest(model, identity string, body []byte, ct strin
 	if route, ok := c.upstream().(interface {
 		VideoBillingRequest(string, string, string, []byte, bool) ([]byte, error)
 	}); ok {
-		projected, err := route.VideoBillingRequest(c.UpstreamForModel(model, identity), model, ct, body, reserve)
+		projected, err := route.VideoBillingRequest(c.UpstreamForModel(model, identity), c.dispatchModel(model, identity), ct, body, reserve)
 		if err != nil {
 			return body, ct, err
 		}

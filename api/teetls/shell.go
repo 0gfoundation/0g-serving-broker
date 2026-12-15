@@ -136,9 +136,7 @@ func (s *Shell) forward(req *http.Request, identity, billedModel string, publish
 		if err != nil {
 			return nil, brokererrors.NewBadRequest("%s", err.Error())
 		}
-		if vendor.VideoFormat == "bailian" && wireModel == "happyhorse-1.1" {
-			wireModel += horseVariant(payload)
-		}
+		wireModel = vendor.videoWireModel(wireModel, payload)
 	}
 	var chat string
 	if operation == "/chat/completions" && vendor.AllowConversion {
@@ -296,4 +294,26 @@ func traceID(id string) string {
 		return "-"
 	}
 	return digest([]byte(id))[:32]
+}
+
+func (v Vendor) videoWireModel(wire string, payload []byte) string {
+	if v.VideoFormat == "bailian" && wire == "happyhorse-1.1" {
+		return wire + horseVariant(payload)
+	}
+	return wire
+}
+
+// StatementModel returns the same configured model Egress requires on the
+// outbound request. For HappyHorse the input selects the billed variant.
+func (s *Shell) StatementModel(identity, model, ct string, body []byte) string {
+	v := s.config.Vendors[identity]
+	wire := v.Models[model]
+	if wire == "happyhorse-1.1" && v.VideoFormat == "bailian" {
+		payload, err := videoInput(ct, body, s.config.MaxBodyBytes, v.VideoFormat, wire)
+		if err != nil {
+			return ""
+		}
+		return v.videoWireModel(wire, payload)
+	}
+	return wire
 }

@@ -952,3 +952,33 @@ func TestRoutedStreamMode(t *testing.T) {
 		}
 	}
 }
+
+type statementRoute struct{ imageRoute }
+
+func (statementRoute) StatementModel(identity, name, _ string, _ []byte) string {
+	return identity + "-" + name
+}
+func TestStatementRollup(t *testing.T) {
+	c := newTestCtrl(newMockDB(), "https://alpha.test")
+	c.Service.Type = "text-to-image"
+	c.Service.ModelType = "image"
+	c.Service.ProviderType = constant.ProviderTypeCentralized
+	c.Service.ProviderIdentity = "alpha"
+	require.Equal(t, "image", c.StatementModel("image", "alpha", "", nil))
+	c.SetUpstream(statementRoute{})
+	stats := &mockReconciliationDB{}
+	c.reconciliationDB = stats
+	f := newE2EEFixture(t)
+	c.teeService, c.svcCache = f.c.teeService, f.c.svcCache
+	_, err := c.SubmitAsyncJob(newTestGinContext(), "user", c.Service.Type, []byte(`{"Content-Type":["application/json"]}`), []byte(`{"model":"image","prompt":"cat"}`), true, nil)
+	require.NoError(t, err)
+	params := <-c.asyncJobQueue
+	require.Equal(t, "image", params.RouteModel)
+	require.Equal(t, "alpha-image", params.BillingReq.ModelName)
+	c.processAsyncJob(params)
+	require.Len(t, stats.calls, 1)
+	require.Equal(t, "alpha-image", stats.calls[0].Model)
+	c.Service.ModelType = "doubao"
+	c.recordWhitelistedVideoPollUsage(model.VideoPollJob{ResolvedModel: "doubao", Upstream: "beta"}, 5, "")
+	require.Equal(t, "beta-doubao", stats.calls[1].Model)
+}

@@ -244,3 +244,19 @@ func TestTokenHubBillingFields(t *testing.T) {
 		}
 	}
 }
+
+func TestStatementModel(t *testing.T) {
+	s := Shell{config: &Config{MaxBodyBytes: 4096, Vendors: map[string]Vendor{
+		"alpha": {VideoFormat: "bailian", Models: map[string]string{"horse": "happyhorse-1.1"}},
+		"beta":  {VideoFormat: "seedance", Models: map[string]string{"doubao": "dreamina"}},
+	}}}
+	for _, tc := range []struct{ vendor, model, body, want string }{
+		{"alpha", "horse", "{}", "happyhorse-1.1-t2v"},
+		{"alpha", "horse", `{"input_reference":"https://cdn.test/frame.png"}`, "happyhorse-1.1-i2v"},
+		{"beta", "doubao", "{}", "dreamina"},
+	} {
+		if got := s.StatementModel(tc.vendor, tc.model, "application/json", []byte(tc.body)); got != tc.want {
+			t.Fatal(tc, got)
+		}
+	}
+}
