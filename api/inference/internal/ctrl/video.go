@@ -461,10 +461,7 @@ func (c *Ctrl) warnIfTokenBillingObservedNothing(ctx context.Context, tokens int
 func (c *Ctrl) signVideoResponse(ctx *gin.Context, reqBody, respBody []byte, chatKey string) error {
 	if c.Service.IsCentralized() {
 		c.logger.Debug("Centralized provider, signing video-generation routing proof")
-		// Video-generation rejects per-model targetUrl/providerIdentity at config
-		// load, so there is no per-model upstream override; "" falls back to the
-		// service-level providerIdentity inside signCentralizedRoutingProof.
-		return c.signCentralizedRoutingProof(reqBody, respBody, chatKey, ctx.GetString(CtxKeyUpstreamCertFingerprint), "")
+		return c.signCentralizedRoutingProof(reqBody, respBody, chatKey, ctx.GetString(CtxKeyUpstreamCertFingerprint), c.Service.EffectiveProviderIdentityFor(ctx.GetString(CtxKeyResolvedModel), resolvedIdentity(ctx)))
 	}
 	c.logger.Debug("LLM server in the same network, signing video-generation response")
 	return c.signChatWithKey(reqBody, respBody, chatKey)
@@ -567,6 +564,11 @@ func (c *Ctrl) handleVideoGenerationResponse(ctx *gin.Context, resp *http.Respon
 
 	if respFields.ID != "" {
 		if err := c.videoJobOwnerDB.CreateVideoJobOwner(respFields.ID, reqModel.UserAddress, reqModel.Upstream); err != nil {
+			if c.upstream() != nil {
+				ctx.Writer.Header().Del("ZG-Res-Key")
+				c.handleBrokerError(ctx, err, "persist video job owner and vendor")
+				return err
+			}
 			if isDuplicateKeyError(err) {
 				// Distinct from a transient DB error: ProviderJobID's uniqueIndex rejected
 				// this insert, meaning some OTHER address is already recorded as this job
@@ -813,7 +815,7 @@ func (c *Ctrl) deferVideoBillingToPoll(ctx *gin.Context, providerJobID, chatKey,
 		// to DIRECTLY has nothing shaping it — and isContractJobID above only logs, so
 		// a "?" or "../" would otherwise reach this URL. Pre-existing on main; the
 		// check that would have caught it now sits directly above.
-		PollURL:            c.Service.TargetURL + "/videos/" + escapeVendorJobID(providerJobID),
+		PollURL:            c.Service.EffectiveTargetURLFor(resolvedModel, reqModel.Upstream) + "/videos/" + escapeVendorJobID(providerJobID),
 		RequestBody:        reqBody,
 		RequestContentType: contentType,
 		OutputPrice:        outputPrice,

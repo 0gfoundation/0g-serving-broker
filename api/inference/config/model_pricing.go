@@ -39,7 +39,8 @@ const ModelWildcard = "*"
 // InputPrice/OutputPrice (neuron per token), USD entries use the USD-per-1M-token
 // fields. The two sets are mutually exclusive within a service.
 type ModelPricingEntry struct {
-	Model string `yaml:"model"` // Model identifier (e.g., "qwen3-max"), or ModelWildcard ("*")
+	outputPriceUSDPerImage string // optional routed media schema only
+	Model                  string `yaml:"model"` // Model identifier (e.g., "qwen3-max"), or ModelWildcard ("*")
 
 	// NATIVE-denominated per-token prices in neuron. Required iff the service
 	// priceDenomination is NATIVE.
@@ -126,10 +127,7 @@ type ModelPricingEntry struct {
 	// (per-image / per-video-second / per-unit-table). Empty/nil means per_token
 	// (the existing chat/STT token billing). The fee is OutputUnits × OutputPrice
 	// (the entry's price, in the service denomination); see
-	// docs/design/multimodal-billing.md. NOTE (P1, incremental): the engine and
-	// schema below are validated and unit-tested, but image/video request paths
-	// are not yet wired — loadConfig still rejects modelPricing on those service
-	// types, so a Billing block only takes effect once that wiring lands.
+	// Routed image entries use per_image. Video entries carry their own billing mode.
 	Billing *BillingConfig `yaml:"billing"`
 
 	// CacheTokenBilling optionally overrides the service-level cacheTokenBilling
@@ -993,11 +991,7 @@ func (s *Service) BuildModelPricingMap() error {
 //     request above what the sibling would have. No single scalar fixes that: the
 //     token counts are not known at admission time.
 //
-// Differing billing.mode is NOT a hazard here even though it would make the
-// numbers incomparable (neuron-per-second vs neuron-per-token): mode is
-// video-generation-only, and validateModelUpstream rejects a per-model
-// providerIdentity on video, so two entries of one video model cannot coexist —
-// they collide on (model, "") and fail config load.
+// Routed media pricing validates a common billing mode across vendors for one video model.
 //
 // What the ordering does buy is a pick that does not depend on yaml ordering, so
 // reordering the config can never silently move traffic or change what a request
@@ -1409,15 +1403,12 @@ func validateModelPricing(cfg *Config) error {
 		return nil
 	}
 	svc := &cfg.Service
-	// Per-model billing is wired only for the modalities whose request path
-	// resolves the request model before billing: chatbot + speech-to-text +
-	// embedding (token billing) and video-generation (per-effective-second
-	// billing). On other modalities the allowlist would never run and every
-	// request would silently fall back to the on-chain max price, so reject at
-	// load time.
 	switch svc.Type {
 	case constant.ServiceTypeChatbot, constant.ServiceTypeSpeechToText, constant.ServiceTypeEmbedding, constant.ServiceTypeVideoGeneration:
 	default:
+		if svc.routedMedia() && (svc.Type == constant.ServiceTypeTextToImage || svc.Type == constant.ServiceTypeImageEditing) {
+			break
+		}
 		return fmt.Errorf("invalid config: service.modelPricing is only supported for service type '%s', '%s', '%s', or '%s', got '%s'", constant.ServiceTypeChatbot, constant.ServiceTypeSpeechToText, constant.ServiceTypeEmbedding, constant.ServiceTypeVideoGeneration, svc.Type)
 	}
 	// A decentralized provider fronting several models is several engines inside
@@ -1467,6 +1458,7 @@ func validateModelPricing(cfg *Config) error {
 
 	isUSD := svc.IsUSDDenominated()
 	hasWildcard := false
+	videoModes := map[string]BillingMode{}
 	for i := range svc.ModelPricing {
 		entry := &svc.ModelPricing[i]
 		if err := validateModelPricingEntry(i, entry, svc.Type, isUSD, svc.IsCentralized()); err != nil {
@@ -1474,6 +1466,12 @@ func validateModelPricing(cfg *Config) error {
 		}
 		// The effective shape, tiers and cache discount of this model, resolved
 		// the way billing resolves them (entry first, else service level).
+		if svc.routedMedia() && svc.Type == constant.ServiceTypeVideoGeneration {
+			if mode, exists := videoModes[entry.Model]; exists && mode != entry.Billing.Mode {
+				return fmt.Errorf("incompatible billing modes for video %q", entry.Model)
+			}
+			videoModes[entry.Model] = entry.Billing.Mode
+		}
 		modality, cache := cfg.ModalityPricing, cfg.CacheTokenBilling
 		if entry.ModalityPricing != nil {
 			modality = entry.ModalityPricing
@@ -1545,7 +1543,7 @@ func validateModelPricing(cfg *Config) error {
 		if (entry.TargetURL == "") != (entry.ProviderIdentity == "") {
 			log.Printf("[CONFIG] service.modelPricing model %q sets only one of {targetUrl, providerIdentity}; the TEE routing proof and reconciliation will use the service-level value for the other — set both for a genuine per-model upstream.", entry.Model)
 		}
-		if entry.TargetURL != "" && strings.TrimRight(entry.TargetURL, "/") != strings.TrimRight(svc.TargetURL, "/") && len(entry.AdditionalSecret) == 0 {
+		if !svc.routedMedia() && entry.TargetURL != "" && strings.TrimRight(entry.TargetURL, "/") != strings.TrimRight(svc.TargetURL, "/") && len(entry.AdditionalSecret) == 0 {
 			log.Printf("[CONFIG] service.modelPricing model %q sets targetUrl %q (a different upstream) but no additionalSecret; the broker will NOT forward the service-level credential to another host — set this model's own additionalSecret or it calls the upstream unauthenticated.", entry.Model, entry.TargetURL)
 		}
 	}
@@ -1731,7 +1729,15 @@ func validateModelPricingEntry(i int, entry *ModelPricingEntry, serviceType stri
 		return fmt.Errorf("invalid config: service.modelPricing[%d].type %q must equal service.type %q (per-model modality is not yet supported)", i, entry.Type, serviceType)
 	}
 
-	if serviceType == constant.ServiceTypeVideoGeneration {
+	isImage := serviceType == constant.ServiceTypeTextToImage || serviceType == constant.ServiceTypeImageEditing
+	if !isImage && entry.outputPriceUSDPerImage != "" {
+		return fmt.Errorf("outputPriceUSDPerImage requires an image service")
+	}
+	if isImage && routedMediaEnabled.Load() && isCentralized {
+		if err := validateImageEntry(i, entry, isUSD); err != nil {
+			return err
+		}
+	} else if serviceType == constant.ServiceTypeVideoGeneration {
 		if err := validateVideoModelEntry(i, entry, isUSD); err != nil {
 			return err
 		}
@@ -1855,17 +1861,8 @@ func validateModelPricingEntry(i int, entry *ModelPricingEntry, serviceType stri
 // field. A decentralized provider's targetUrl is further confined to its own CVM
 // by validateModelPricing. Both empty is the common case and a no-op.
 func validateModelUpstream(i int, entry *ModelPricingEntry, serviceType string, isCentralized bool) error {
-	// Per-model upstream overrides are refused for video only. The video path
-	// (video.go / video_poll.go) builds its poll/content URLs from the SERVICE
-	// targetUrl and never threads the resolved model's EffectiveTargetURL /
-	// EffectiveProviderIdentity — so a per-model targetUrl here would poll the
-	// wrong host while sending the per-model secret to it (an API-key leak to a
-	// foreign host, and a job that never completes/bills), and a per-model
-	// providerIdentity would be silently dropped, mislabeling the routing proof
-	// and reconciliation (both use the service-level Service.ProviderIdentity).
-	// Reject the leaky/mislabeling combination at load rather than fail silently
-	// at runtime. Service-LEVEL targetUrl/providerIdentity for video is untouched.
-	if serviceType == constant.ServiceTypeVideoGeneration {
+	// Only the dedicated shell binds downstream reads to the stored task owner.
+	if serviceType == constant.ServiceTypeVideoGeneration && !(isCentralized && routedMediaEnabled.Load()) {
 		if entry.TargetURL != "" {
 			return fmt.Errorf("invalid config: service.modelPricing[%d].targetUrl (per-model upstream) is not supported for service type '%s' (model %q)", i, constant.ServiceTypeVideoGeneration, entry.Model)
 		}
@@ -1894,6 +1891,37 @@ func validateModelUpstream(i int, entry *ModelPricingEntry, serviceType string, 
 		if err := normalizeProviderIdentity(&entry.ProviderIdentity); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+func validateImageEntry(i int, e *ModelPricingEntry, usd bool) error {
+	invalid := fmt.Errorf("invalid service.modelPricing[%d]: image models require a per-image output price and zero input price", i)
+	if e.Model == ModelWildcard || e.OutputPriceUSDPerSecond != "" || e.InputPriceUSDPerMillionTokens != "" || e.OutputPriceUSDPerMillionTokens != "" || len(e.Tiers) > 0 || e.ModalityPricing != nil || e.CacheTokenBilling != nil {
+		return invalid
+	}
+	if e.Billing == nil {
+		e.Billing = &BillingConfig{Mode: BillingModePerImage}
+	}
+	if e.Billing.Mode != BillingModePerImage || len(e.Billing.ResolutionMultipliers) > 0 {
+		return invalid
+	}
+	if usd {
+		if e.InputPrice != "" || e.OutputPrice != "" || e.outputPriceUSDPerImage == "" {
+			return invalid
+		}
+		normalized, err := normalizeUSDPerUnitPrice(fmt.Sprintf("service.modelPricing[%d].outputPriceUSDPerImage", i), e.outputPriceUSDPerImage)
+		if err != nil {
+			return err
+		}
+		e.InputPriceUSDPerMillionTokens = "0"
+		e.OutputPriceUSDPerMillionTokens = normalized
+	} else {
+		price, ok := new(big.Int).SetString(e.OutputPrice, 10)
+		if !ok || price.Sign() < 0 || e.outputPriceUSDPerImage != "" || (e.InputPrice != "" && e.InputPrice != "0") {
+			return invalid
+		}
+		e.InputPrice = "0"
 	}
 	return nil
 }

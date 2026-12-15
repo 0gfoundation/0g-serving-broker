@@ -1,0 +1,22 @@
+{
+  "NewAPI": "http://new-api:3000",
+  "Socket": "/run/teetls/evidence.sock",
+  "MaxAttempts": 4096,
+  "TimeoutSeconds": 600,
+  "ReadySeconds": 30,
+  "MaxBodyBytes": 67108864,
+  "Vendors": {
+    "aliyun": {
+      "Origin": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+      "TokenEnv": "LINE_ALIYUN",
+      "Models": {"glm-5.2": "glm-5.2"},
+      "Operations": {"/chat/completions": "/chat/completions"}
+    },
+    "zhipu": {
+      "Origin": "https://open.bigmodel.cn/api/paas/v4",
+      "TokenEnv": "LINE_ZHIPU",
+      "Models": {"glm-5.2": "glm-5.2"},
+      "Operations": {"/chat/completions": "/chat/completions"}
+    }
+  }
+}

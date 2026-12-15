@@ -1,0 +1,245 @@
+package teetls
+
+import (
+	"bytes"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/0glabs/0g-serving-broker/common/tee"
+	"github.com/0glabs/0g-serving-broker/teetls/internal/evidence"
+)
+
+type Shell struct {
+	config  *Config
+	control evidence.Client
+	client  *http.Client
+	tokens  map[string]string
+}
+
+func NewShell(cfg *Config) (*Shell, error) {
+	tokens := make(map[string]string)
+	for name, v := range cfg.Vendors {
+		key := os.Getenv(v.TokenEnv)
+		if key == "" {
+			return nil, fmt.Errorf("missing New API credential for %s", name)
+		}
+		tokens[name] = key
+	}
+	return &Shell{config: cfg, control: evidence.Connect(cfg.Socket), tokens: tokens,
+		client: &http.Client{Timeout: cfg.timeout(), CheckRedirect: noRedirect,
+			Transport: &http.Transport{MaxIdleConnsPerHost: 128, IdleConnTimeout: time.Minute, DisableCompression: true}}}, nil
+}
+
+type verifiedBody struct {
+	io.ReadCloser
+	stream streamDigest
+	finish func(string) error
+	cancel func()
+	done   bool
+}
+
+func (b *verifiedBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	b.stream.add(p[:n])
+	if err == io.EOF && !b.done {
+		b.done = true
+		digest, complete := b.stream.finish()
+		if !complete {
+			b.cancel()
+			return n, io.ErrUnexpectedEOF
+		}
+		if verifyErr := b.finish(digest); verifyErr != nil {
+			b.cancel()
+			return n, verifyErr
+		}
+	}
+	return n, err
+}
+
+func (b *verifiedBody) Close() error {
+	if !b.done {
+		b.cancel()
+	}
+	return b.ReadCloser.Close()
+}
+
+// Forward is installed only in the dedicated shell. Publish runs after the
+// response is complete and its one-shot evidence has been verified.
+func (s *Shell) Forward(req *http.Request, identity, billedModel string, publish func(string)) (*http.Response, error) {
+	vendor, ok := s.config.Vendors[identity]
+	if !ok || req.URL.Scheme != "https" || req.URL.RawPath != "" || req.URL.User != nil {
+		return nil, errors.New("unconfigured TeeTLS route")
+	}
+	origin, _ := url.Parse(vendor.Origin)
+	operation, ok := strings.CutPrefix(req.URL.Path, origin.Path)
+	if ok && origin.Host == req.URL.Host && req.Method == http.MethodGet && vendor.Operations["/videos"] != "" {
+		return s.videoRead(req, identity, operation)
+	}
+	if operation == "/v1/messages" {
+		operation = "/messages"
+	}
+	if !ok || origin.Host != req.URL.Host || vendor.Operations[operation] == "" || req.Method != http.MethodPost {
+		return nil, errors.New("TeeTLS operation outside configured vendor")
+	}
+	if req.Body == nil {
+		return nil, errors.New("empty TeeTLS request")
+	}
+	defer req.Body.Close()
+	body, err := readBounded(req.Body, s.config.MaxBodyBytes)
+	if err != nil {
+		return nil, err
+	}
+	var originalHash string
+	if operation == "/videos" {
+		originalHash = digest(body)
+	}
+	model, err := modelFromBody(req.Header.Get("Content-Type"), body)
+	if errors.Is(err, errMissingModel) && vendor.AllowConversion && (operation == "/videos" || operation == "/audio/transcriptions" || strings.HasPrefix(operation, "/images/")) {
+		body, err = defaultMediaModel(req.Header.Get("Content-Type"), body, billedModel)
+		if err != nil || int64(len(body)) > s.config.MaxBodyBytes {
+			return nil, errors.New("cannot set default media model")
+		}
+		model, err = modelFromBody(req.Header.Get("Content-Type"), body)
+	}
+	if err != nil || model != billedModel || vendor.Models[model] == "" {
+		return nil, errors.New("unconfigured TeeTLS model")
+	}
+	var unique [16]byte
+	if _, err := rand.Read(unique[:]); err != nil {
+		return nil, err
+	}
+	id := hex.EncodeToString(unique[:])
+	audioHash, err := speechDigest(operation, req.Header.Get("Content-Type"), body)
+	if err != nil {
+		return nil, err
+	}
+	payload := body
+	wireModel := vendor.Models[model]
+	if operation == "/videos" {
+		payload, err = videoInput(req.Header.Get("Content-Type"), body, s.config.MaxBodyBytes, vendor.VideoFormat, wireModel)
+		if err != nil {
+			return nil, err
+		}
+		if vendor.VideoFormat == "bailian" && wireModel == "happyhorse-1.1" {
+			wireModel += horseVariant(payload)
+		}
+	}
+	expected := evidence.Expectation{BrokerRequestHash: originalHash, WireModel: wireModel, SpeechHash: audioHash, Vendor: identity, Model: model, Operation: operation}
+	if err := s.control.Reserve(req.Context(), id, expected); err != nil {
+		return nil, err
+	}
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			s.control.Cancel(id)
+		}
+	}()
+	target := s.config.NewAPI + "/v1" + operation
+	if path := vendor.PluginPaths[operation]; path != "" {
+		target = s.config.NewAPI + path
+	}
+	outbound, err := http.NewRequestWithContext(req.Context(), req.Method, target, bytes.NewReader(payload))
+	if err != nil {
+		return nil, err
+	}
+
+	copySelected(outbound.Header, req.Header, "Content-Type", "Accept", "Anthropic-Version", "Anthropic-Beta")
+	if operation == "/videos" {
+		outbound.Header.Set("Content-Type", "application/json")
+	}
+	outbound.Header.Set("Accept-Encoding", "identity")
+	outbound.Header.Set("Authorization", "Bearer "+s.tokens[identity])
+	outbound.Header.Set(evidence.Header, id)
+	// rc.45 submitContext exposes only Accept and Content-Type to task JS.
+	// Replace caller input, and consume this parameter inside the plugin.
+	if operation == "/videos" || vendor.InlineImage || vendor.PluginPaths[operation] != "" {
+		outbound.Header.Set("Accept", "application/json; zg-attempt="+id)
+	}
+	resp, err := s.client.Do(outbound)
+	if err != nil {
+		return nil, err
+	}
+	resp.Header.Del(tee.HeaderUpstreamCertFingerprint)
+	resp.Header.Del(tee.HeaderUpstreamCertHost)
+	resp.Header.Del(evidence.Header)
+	resp.Header.Del("ZG-Res-Key")
+	if resp.StatusCode/100 != 2 {
+		return resp, nil
+	}
+	var publicTaskID, speechURLHash string
+	var imageRecord *evidence.Record
+	finish := func(responseHash string) error {
+		var record evidence.Record
+		var err error
+		if imageRecord != nil {
+			record = *imageRecord
+		} else {
+			record, err = s.control.Take(req.Context(), id)
+		}
+		if err != nil {
+			return err
+		}
+		fp, valid := tee.NormalizeCertFingerprint(record.Fingerprint)
+		if !valid || record.Expectation != expected || !strings.EqualFold(record.Host, origin.Hostname()) || record.Status/100 != 2 || record.PublicTaskID != publicTaskID || (operation == "/audio/speech" && record.AssetHash != speechURLHash) {
+			return errors.New("TeeTLS evidence mismatch")
+		}
+		if !vendor.AllowConversion && (record.ResponseHash != responseHash || record.RequestHash != digest(body)) {
+			return errors.New("TeeTLS transformed payload outside approved policy")
+		}
+		publish(fp)
+		return nil
+	}
+	if isStream(resp.Header.Get("Content-Type")) {
+		if operation == "/videos" || vendor.InlineImage {
+			resp.Body.Close()
+			return nil, errors.New("unexpected event stream")
+		}
+		resp.Body = &verifiedBody{ReadCloser: resp.Body, finish: finish, cancel: func() { s.control.Cancel(id) }}
+		handedOff = true
+		return resp, nil
+	}
+	data, err := readBounded(resp.Body, s.config.MaxBodyBytes)
+	resp.Body.Close()
+	if err != nil {
+		return nil, err
+	}
+	if operation == "/videos" {
+		data, publicTaskID, err = taskEnvelope(data, "")
+		if err != nil {
+			return nil, err
+		}
+		resp.Header.Del("Content-Length")
+		resp.ContentLength = int64(len(data))
+		resp.StatusCode = http.StatusOK
+		resp.Status = "200 OK"
+	}
+	if operation == "/audio/speech" && vendor.PluginPaths[operation] != "" {
+		speechURLHash, err = speechAsset(data, true)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if vendor.InlineImage && operation == "/images/generations" {
+		imageRecord = new(evidence.Record)
+		data, *imageRecord, err = s.inlineImage(req.Context(), id, data)
+		if err != nil {
+			return nil, err
+		}
+		resp.ContentLength = int64(len(data))
+		resp.Header.Del("Content-Length")
+	}
+	if err = finish(digest(data)); err != nil {
+		return nil, err
+	}
+	resp.Body = io.NopCloser(bytes.NewReader(data))
+	handedOff = true
+	return resp, nil
+}

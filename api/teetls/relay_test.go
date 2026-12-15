@@ -1,0 +1,345 @@
+package teetls
+
+import (
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"fmt"
+	"github.com/0glabs/0g-serving-broker/common/tee"
+	"github.com/0glabs/0g-serving-broker/teetls/internal/evidence"
+	"io"
+	"math/big"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func must(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+type lab struct {
+	cfg   *Config
+	e     *Egress
+	shell *Shell
+	hits  map[string]*atomic.Int32
+	fp    map[string]string
+	mode  atomic.Int32
+}
+
+func certificate(t *testing.T, host string, expired bool) tls.Certificate {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	must(t, err)
+	now := time.Now()
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(now.UnixNano()), DNSNames: []string{host}, NotBefore: now.Add(-2 * time.Hour), NotAfter: now.Add(time.Hour), ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
+	if expired {
+		tmpl.NotAfter = now.Add(-time.Hour)
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	must(t, err)
+	leaf, err := x509.ParseCertificate(der)
+	must(t, err)
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key, Leaf: leaf}
+}
+func newLab(t *testing.T, real bool) *lab {
+	return newLabWithTasks(t, real, "")
+}
+func newLabWithTasks(t *testing.T, real bool, dir string) *lab {
+	t.Helper()
+	tmp, err := os.MkdirTemp("/tmp", "relay-")
+	must(t, err)
+	t.Cleanup(func() { os.RemoveAll(tmp) })
+	cfg := &Config{Socket: tmp + "/sock", TaskDirectory: tmp + "/tasks", MaxAttempts: 4096, TimeoutSeconds: 12, ReadySeconds: 30, VideoReadySeconds: 1200, MaxBodyBytes: 2 << 20, Vendors: map[string]Vendor{}}
+	l := &lab{cfg: cfg, e: NewEgress(cfg), hits: map[string]*atomic.Int32{}, fp: map[string]string{}}
+	roots := x509.NewCertPool()
+	addresses := map[string]string{}
+	tokens := map[string]string{"alpha": "line-alpha", "beta": "line-beta"}
+	if real {
+		raw, err := os.ReadFile("/tmp/lines.json")
+		must(t, err)
+		must(t, json.Unmarshal(raw, &tokens))
+	}
+	var media *Config
+	if real {
+		media, err = Load("/deploy/plugins.example.json")
+		must(t, err)
+		t.Setenv("TEETLS_TASK_KEY", strings.Repeat("ac", 32))
+		if dir != "" {
+			cfg.TaskDirectory = dir
+		}
+	}
+	for name := range tokens {
+		host := name + ".test"
+		cfg.Vendors[name] = Vendor{Origin: "https://" + host, AllowConversion: real, Models: map[string]string{"gpt-4o": "gpt-4o", "text-embedding-3-small": "text-embedding-3-small", "tts-1": "tts-1", "whisper-1": "whisper-1", "gpt-image-1": "gpt-image-1"}, Operations: map[string]string{"/messages": "/chat/completions", "/responses": "/responses", "/chat/completions": "/chat/completions", "/embeddings": "/embeddings", "/audio/speech": "/audio/speech", "/audio/transcriptions": "/audio/transcriptions", "/images/generations": "/images/generations", "/images/edits": "/images/edits"}}
+		if media != nil {
+			if v, ok := media.Vendors[name]; ok {
+				v.Origin = "https://" + host
+				v.AssetHosts = []string{host}
+				cfg.Vendors[name] = v
+			}
+		}
+		count := new(atomic.Int32)
+		l.hits[name] = count
+		cert := certificate(t, host, false)
+		roots.AddCert(cert.Leaf)
+		l.fp[name] = digest(cert.Leaf.Raw)
+		other := certificate(t, "wrong.test", false)
+		roots.AddCert(other.Leaf)
+		expired := certificate(t, host, true)
+		roots.AddCert(expired.Leaf)
+		unknown := certificate(t, host, false)
+		rotated := certificate(t, host, false)
+		roots.AddCert(rotated.Leaf)
+		l.fp[name+"2"] = digest(rotated.Leaf.Raw)
+		server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			count.Add(1)
+			if r.URL.Path == "/clip" {
+				if r.Header.Get("Authorization") != "" {
+					t.Error("credential sent to asset")
+				}
+				w.Header().Set("Content-Type", "video/mp4")
+				fmt.Fprint(w, "mock-clip")
+				return
+			}
+			if r.URL.Path == "/picture" {
+				w.Header().Set("Content-Type", "image/png")
+				w.Write([]byte("\x89PNG\r\n\x1a\nmock"))
+				return
+			}
+			if strings.Contains(r.Header.Get("Accept"), "zg-attempt") || r.Header.Get(evidence.Header) != "" || r.Header.Get(taskHeader) != "" || r.Header.Get("Authorization") != "Bearer vendor-"+name {
+				t.Errorf("%s header isolation", name)
+			}
+			mode := l.mode.Load()
+			if mode == 1 {
+				http.Redirect(w, r, "https://beta.test", 302)
+				return
+			}
+			if mode == 2 {
+				http.Error(w, "busy", 429)
+				return
+			}
+			if mode == 3 {
+				http.Error(w, "offline", 503)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set(tee.HeaderUpstreamCertFingerprint, strings.Repeat("0", 64))
+			body, _ := io.ReadAll(r.Body)
+			switch r.URL.Path {
+			case "/responses":
+				fmt.Fprint(w, `{"id":"resp_1","object":"response","status":"completed","model":"gpt-4o","output":[],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}`)
+			case "/embeddings":
+				fmt.Fprint(w, `{"object":"list","model":"text-embedding-3-small","data":[{"index":0,"object":"embedding","embedding":[1,2]}],"usage":{"prompt_tokens":1,"total_tokens":1}}`)
+			case "/audio/transcriptions":
+				fmt.Fprint(w, `{"text":"hello","usage":{"type":"duration","seconds":3}}`)
+			case "/audio/speech":
+				w.Header().Set("Content-Type", "audio/mpeg")
+				fmt.Fprint(w, "mock-audio")
+			case "/images/generations", "/images/edits":
+				fmt.Fprint(w, `{"created":1711111111,"data":[{"b64_json":"dGVzdA=="}],"usage":{"total_tokens":2,"input_tokens":1,"output_tokens":1}}`)
+			case "/chat/completions":
+				var in struct {
+					Stream   bool
+					Messages []struct{ Content string }
+				}
+				json.Unmarshal(body, &in)
+				id := name
+				if len(in.Messages) > 0 {
+					id += "-" + in.Messages[0].Content
+				}
+				if in.Stream {
+					w.Header().Set("Content-Type", "text/event-stream")
+					fmt.Fprintf(w, "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"content\":%q},\"finish_reason\":null}]}\n\n", id)
+					w.(http.Flusher).Flush()
+					if mode != 4 {
+						fmt.Fprint(w, "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2,\"total_tokens\":12}}\n\ndata: [DONE]\n\n")
+					}
+					return
+				}
+				fmt.Fprintf(w, `{"id":"chatcmpl-1","object":"chat.completion","model":"gpt-4o","choices":[{"index":0,"message":{"role":"assistant","content":%q},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}`, id)
+			default:
+				mockMedia(w, r, cfg.Vendors[name])
+			}
+		}))
+		server.TLS = &tls.Config{GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+			switch l.mode.Load() {
+			case 5:
+				return &other, nil
+			case 6:
+				return &expired, nil
+			case 7:
+				return &unknown, nil
+			case 8:
+				return &rotated, nil
+			}
+			return &cert, nil
+		}}
+		server.StartTLS()
+		t.Cleanup(server.Close)
+		addresses[host+":443"] = server.Listener.Addr().String()
+	}
+	if real {
+		must(t, l.e.tasks.restore(cfg))
+	}
+	tr := l.e.client.Transport.(*http.Transport)
+	tr.TLSClientConfig.RootCAs = roots
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		a, ok := addresses[addr]
+		if !ok {
+			return nil, fmt.Errorf("not a mock %s", addr)
+		}
+		return (&net.Dialer{}).DialContext(ctx, network, a)
+	}
+	t.Cleanup(tr.CloseIdleConnections)
+	sock, err := net.Listen("unix", cfg.Socket)
+	must(t, err)
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /video/{action}/{id}/{binding}", l.e.videoControl)
+	mux.HandleFunc("GET /video/pending", l.e.pendingVideo)
+	mux.HandleFunc("GET /content/{vendor}/{id}", l.e.videoContent)
+	mux.HandleFunc("POST /image/{id}", l.e.takeImage)
+	mux.Handle("/", l.e.store.Handler())
+	srv := &http.Server{Handler: mux}
+	go srv.Serve(sock)
+	t.Cleanup(func() { srv.Close() })
+	if real {
+		cfg.NewAPI = "http://new-api:3000"
+		ln, err := net.Listen("tcp", ":8080")
+		must(t, err)
+		h := &http.Server{Handler: l.e}
+		go h.Serve(ln)
+		t.Cleanup(func() { h.Close() })
+	} else {
+		relay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			name := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer line-")
+			r.Header.Set("Authorization", "Bearer vendor-"+name)
+			r.URL.Path = "/" + name + r.URL.Path
+			if l.mode.Load() == 9 {
+				w2 := httptest.NewRecorder()
+				l.e.ServeHTTP(w2, r)
+				fmt.Fprint(w, "swapped")
+				return
+			}
+			if l.mode.Load() == 10 {
+				r.URL.Path = "/beta/v1/chat/completions"
+			}
+			if l.mode.Load() == 11 {
+				r.Body = io.NopCloser(strings.NewReader(`{"model":"wrong"}`))
+			}
+			l.e.ServeHTTP(w, r)
+		}))
+		t.Cleanup(relay.Close)
+		cfg.NewAPI = relay.URL
+	}
+	l.shell = &Shell{config: cfg, tokens: tokens, client: &http.Client{Timeout: 15 * time.Second, CheckRedirect: noRedirect, Transport: &http.Transport{DisableCompression: true}}, control: evidence.Connect(cfg.Socket)}
+	t.Cleanup(l.shell.client.CloseIdleConnections)
+	return l
+}
+func (l *lab) send(v, op, ct string, b []byte) (int, string, string, error) {
+	r, err := http.NewRequest("POST", l.cfg.Vendors[v].Origin+op, bytes.NewReader(b))
+	if err != nil {
+		return 0, "", "", err
+	}
+	r.Header.Set("Content-Type", ct)
+	r.Header.Set(evidence.Header, "forged")
+	m, err := modelFromBody(ct, b)
+	if err != nil {
+		return 0, "", "", err
+	}
+	var fp string
+	resp, err := l.shell.Forward(r, v, m, func(f string) { fp = f })
+	if err != nil {
+		return 0, "", fp, err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(resp.Body)
+	return resp.StatusCode, string(data), fp, err
+}
+func (l *lab) chat(v, id string, stream bool) (int, string, string, error) {
+	return l.send(v, "/chat/completions", "application/json", []byte(fmt.Sprintf(`{"model":"gpt-4o","stream":%t,"messages":[{"role":"user","content":%q}]}`, stream, id)))
+}
+func (l *lab) checkChat(t *testing.T, n int, stream bool) {
+	var wg sync.WaitGroup
+	for i := range n {
+		wg.Go(func() {
+			v := []string{"alpha", "beta"}[i%2]
+			id := fmt.Sprintf("test-%04d", i)
+			code, b, fp, err := l.chat(v, id, stream)
+			if err != nil || code != 200 || fp != l.fp[v] || !strings.Contains(b, v+"-"+id) {
+				t.Errorf("%s code=%d fp=%s err=%v body=%.240s", id, code, fp, err, b)
+			}
+		})
+	}
+	wg.Wait()
+	if l.e.store.Stats().Active != 0 {
+		t.Fatal(l.e.store.Stats())
+	}
+}
+func TestTransport(t *testing.T) {
+	l := newLab(t, false)
+	for _, n := range []int{1, 10, 50, 100} {
+		l.checkChat(t, n, false)
+	}
+	l.checkChat(t, 50, true)
+	for mode := int32(1); mode <= 11; mode++ {
+		l.mode.Store(mode)
+		l.e.client.CloseIdleConnections()
+		code, b, fp, err := l.chat("alpha", "x", mode == 4)
+		if mode == 8 {
+			if fp != l.fp["alpha2"] {
+				t.Fatal("rotation", fp, err)
+			}
+			continue
+		}
+		if fp != "" || err == nil && code == 200 {
+			t.Errorf("mode %d signed invalid request: %d %q %v", mode, code, b, err)
+		}
+	}
+	if l.e.store.Stats().Active != 0 {
+		t.Fatal(l.e.store.Stats())
+	}
+}
+func TestNewAPI(t *testing.T) {
+	if os.Getenv("TEETLS_P1") != "1" {
+		t.Skip("requires isolated Docker network")
+	}
+	l := newLab(t, true)
+	l.checkChat(t, 100, false)
+	l.checkChat(t, 50, true)
+	for _, mode := range []int32{2, 3} {
+		a, b := l.hits["alpha"].Load(), l.hits["beta"].Load()
+		l.mode.Store(mode)
+		code, _, fp, _ := l.chat("alpha", "busy", false)
+		if code < 400 || fp != "" || l.hits["alpha"].Load() != a+1 || l.hits["beta"].Load() != b {
+			t.Error("retry/fallback", mode, code)
+		}
+	}
+}
+
+// This test records the trust boundary, not an integrity guarantee. Conversion
+// accepts rewrites by the measured adapter even with verified vendor TLS.
+func TestConversionBoundary(t *testing.T) {
+	l := newLab(t, false)
+	v := l.cfg.Vendors["alpha"]
+	v.AllowConversion = true
+	l.cfg.Vendors["alpha"] = v
+	l.mode.Store(9)
+	code, data, fp, err := l.chat("alpha", "original", false)
+	if err != nil || code != 200 || data != "swapped" || fp != l.fp["alpha"] {
+		t.Fatalf("conversion behavior changed: %d %q %v", code, data, err)
+	}
+}

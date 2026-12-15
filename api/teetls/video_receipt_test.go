@@ -1,0 +1,160 @@
+package teetls
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/0glabs/0g-serving-broker/teetls/internal/evidence"
+)
+
+func TestCheckpoint(t *testing.T) {
+	cfg := &Config{TaskDirectory: t.TempDir(), MaxAttempts: 2, Vendors: map[string]Vendor{"alpha": {Origin: "https://alpha.test"}}}
+	fresh := func() *videoTasks { return &videoTasks{entries: make(map[string]*videoBinding)} }
+	tasks := fresh()
+	t.Setenv("TEETLS_TASK_KEY", "")
+	if tasks.restore(cfg) == nil {
+		t.Fatal("key missing")
+	}
+	t.Setenv("TEETLS_TASK_KEY", strings.Repeat("ab", 32))
+	must(t, tasks.restore(cfg))
+	id := taskPrefix + strings.Repeat("x", 32)
+	key := taskKey("alpha", id)
+	rec := evidence.Record{Expectation: evidence.Expectation{Vendor: "alpha", Model: "m", Operation: "/videos"}, PublicTaskID: id, Fingerprint: strings.Repeat("e", 64)}
+	job := videoBinding{Expected: rec.Expectation, Upstream: "private-id", Expires: time.Now().Add(time.Hour), RouteHash: videoRouteHash(cfg.Vendors["alpha"]), Asset: "https://cdn.test/secret", Terminal: true, Receipt: &videoReceipt{Record: rec, Deadline: time.Now().Add(time.Minute)}}
+	must(t, tasks.save(key, &job))
+	file := filepath.Join(cfg.TaskDirectory, key)
+	data, err := os.ReadFile(file)
+	must(t, err)
+	for _, secret := range []string{rec.Fingerprint, job.Asset, job.Upstream} {
+		if bytes.Contains(data, []byte(secret)) {
+			t.Fatal("plaintext")
+		}
+	}
+	restart := func() { tasks = fresh(); must(t, tasks.restore(cfg)) }
+	restart()
+	bind := strings.Repeat("a", 64)
+	for range 2 {
+		got, err := tasks.receipt(key, bind, "job", false)
+		must(t, err)
+		if got != rec {
+			t.Fatal("receipt changed")
+		}
+		restart()
+	}
+	for _, ack := range []bool{false, true} {
+		if _, err := tasks.receipt(key, "wrong", "job", ack); err == nil {
+			t.Fatal("cross-binding accepted")
+		}
+	}
+	for range 2 {
+		_, err := tasks.receipt(key, bind, "", true)
+		must(t, err)
+		restart()
+	}
+	if _, err := tasks.receipt(key, bind, "job", false); err == nil {
+		t.Fatal("replayed")
+	}
+	if tasks.entries[key].Asset != job.Asset || tasks.entries[key].Receipt != nil {
+		t.Fatal("bad ack")
+	}
+	must(t, tasks.save(key, &job))
+	restart()
+	tasks.sweep(time.Now().Add(2 * time.Minute))
+	restart()
+	if tasks.entries[key].Receipt != nil {
+		t.Fatal("expired evidence")
+	}
+	tasks.sweep(time.Now().Add(25 * time.Hour))
+	restart()
+	if len(tasks.entries) != 0 {
+		t.Fatal("expired job")
+	}
+	must(t, os.WriteFile(file, data, 0600))
+	t.Setenv("TEETLS_TASK_KEY", strings.Repeat("12", 32))
+	if fresh().restore(cfg) == nil {
+		t.Fatal("wrong key")
+	}
+	t.Setenv("TEETLS_TASK_KEY", strings.Repeat("ab", 32))
+	second := filepath.Join(cfg.TaskDirectory, taskKey("beta", id))
+	must(t, os.Rename(file, second))
+	if fresh().restore(cfg) == nil {
+		t.Fatal("file exchange")
+	}
+	data[17] ^= 1
+	must(t, os.WriteFile(second, data, 0600))
+	if fresh().restore(cfg) == nil {
+		t.Fatal("corrupt")
+	}
+	tasks.disk.dir = file
+	if tasks.save(key, &job) == nil {
+		t.Fatal("write failure")
+	}
+}
+
+func TestProofRecoverySocket(t *testing.T) {
+	l := newLab(t, false)
+	t.Setenv("TEETLS_TASK_KEY", strings.Repeat("ae", 32))
+	must(t, l.e.tasks.restore(l.cfg))
+
+	id := strings.Repeat("z", 32)
+	key := taskKey("alpha", taskPrefix+id)
+	req := []byte("original")
+	exp := evidence.Expectation{Vendor: "alpha", Model: "m", Operation: "/videos", BrokerRequestHash: digest(req)}
+	job := &videoBinding{Expected: exp, Expires: time.Now().Add(time.Hour), Terminal: true, Receipt: &videoReceipt{Deadline: time.Now().Add(time.Minute), Record: evidence.Record{Expectation: exp, PublicTaskID: taskPrefix + id, ResponseHash: digest([]byte("vendor")), Fingerprint: l.fp["alpha"], Status: 200, Host: "alpha.test"}}}
+	l.e.tasks.entries[key] = job
+	p, err := l.shell.ClaimVideoProof("alpha", id, "m", "job", req, []byte("complete"))
+	must(t, err)
+	if p.Fingerprint != l.fp["alpha"] {
+		t.Fatal("fingerprint")
+	}
+	if _, err := l.shell.ClaimVideoProof("alpha", id, "m", "job", req, []byte("changed")); err == nil {
+		t.Fatal("changed result")
+	}
+	l.e.tasks.mu.Lock()
+	job.Receipt.BoundAt = time.Now().Add(-time.Minute)
+	l.e.tasks.mu.Unlock()
+	ids, err := l.shell.PendingVideo(context.Background())
+	must(t, err)
+	if len(ids) != 1 || ids[0] != "job" {
+		t.Fatal(ids)
+	}
+	must(t, p.Ack())
+	must(t, p.Ack())
+	if _, err := l.shell.ClaimVideoProof("alpha", id, "m", "job", req, []byte("complete")); err == nil {
+		t.Fatal("double claim")
+	}
+}
+
+func TestVideoRouting(t *testing.T) {
+
+	l := newLab(t, false)
+
+	v := l.cfg.Vendors["beta"]
+	v.Operations["/videos"] = "/jobs"
+	l.cfg.Vendors["beta"] = v
+	id := strings.Repeat("c", 32)
+	req := httptest.NewRequest(http.MethodGet, "https://alpha.test/videos/"+id+"/content", nil)
+	must(t, l.shell.RouteVideoRead(req, "beta", id))
+	if req.URL.Host != "beta.test" {
+		t.Fatal(req.URL)
+	}
+	envelope := []byte(`{"id":"task_` + id + `","status":"queued"}`)
+	body, wire, err := taskEnvelope(envelope, "")
+	must(t, err)
+	var parsed struct{ ID string }
+	must(t, json.Unmarshal(body, &parsed))
+	if parsed.ID != id || wire != taskPrefix+id {
+		t.Fatal(parsed, wire)
+	}
+	if _, _, err := taskEnvelope(envelope, "different"); err == nil {
+		t.Fatal("task swapped")
+	}
+}

@@ -520,6 +520,11 @@ func (p *Proxy) proxyHTTPRequest(ctx *gin.Context) {
 	}
 	reqBody = unsealed
 
+	if _, billed := constant.TargetRoute[targetPath]; billed && !p.ctrl.AllowsOperation(svcType, targetPath) {
+		ctx.Set("ignoreError", true)
+		p.handleBrokerError(ctx, errors.NewBadRequest("endpoint unavailable on this service"), "validate provider route")
+		return
+	}
 	// handle endpoints not need to be charged
 	if _, ok := constant.TargetRoute[targetPath]; !ok {
 		// Check if this is a signature endpoint with special handling (targetSeparated=false)
@@ -654,7 +659,7 @@ func (p *Proxy) proxyHTTPRequest(ctx *gin.Context) {
 					p.handleBrokerError(ctx, errors.NewBadRequest("missing video job id"), "extract video job id")
 					return
 				}
-				if err := p.ctrl.AuthorizeVideoJobAccess(jobID, userAddress); err != nil {
+				if err := p.ctrl.AuthorizeVideoRead(ctx, jobID, userAddress); err != nil {
 					ctx.Set("ignoreError", true)
 					p.handleBrokerError(ctx, err, "authorize video job access")
 					return
@@ -977,6 +982,13 @@ func (p *Proxy) proxyHTTPRequest(ctx *gin.Context) {
 		return
 	}
 
+	if (svcType == "text-to-image" || svcType == "image-editing") && p.ctrl.Service.HasMultiModelPricing() {
+		if err := p.ctrl.ResolveModelForBilling(ctx, reqBody, ctx.GetHeader("Content-Type"), userAddress); err != nil {
+			ctx.Set("ignoreError", true)
+			p.handleBrokerError(ctx, errors.NewBadRequest("%s", err.Error()), "resolve image model")
+			return
+		}
+	}
 	// Non-whitelist users: normal billing flow
 	req := model.Request{
 		UserAddress: userAddress,

@@ -14,6 +14,7 @@ import (
 	"github.com/0glabs/0g-serving-broker/common/tee"
 
 	cfg "github.com/0glabs/0g-serving-broker/inference/config"
+	"github.com/0glabs/0g-serving-broker/inference/internal/ctrl"
 )
 
 //go:generate swag fmt
@@ -26,7 +27,13 @@ import (
 //	@BasePath		/v1
 //	@in				header
 
-func Main() {
+func Main() { Run(nil, nil) }
+
+// Upstream is the optional transport supplied by a dedicated forwarder.
+type Upstream = ctrl.Upstream
+
+// Run wires the transport before any instance starts background workers.
+func Run(upstream Upstream, wrap func(http.Handler, *tee.TeeService) http.Handler) {
 	config := cfg.GetConfig()
 	logger, err := log.GetLogger(config.Logger)
 	if err != nil {
@@ -63,7 +70,10 @@ func Main() {
 		panic(err)
 	}
 
-	instances, router := startInstances(ctx, config, extras, teeService, logger)
+	instances, router := startInstances(ctx, config, extras, teeService, logger, upstream)
+	if wrap != nil {
+		router = wrap(router, teeService)
+	}
 
 	// Listen and Serve with graceful shutdown
 	port := os.Getenv("PORT")
@@ -108,12 +118,16 @@ func Main() {
 // startInstances starts the primary instance and every extra one, and returns
 // them, primary first, with the router that sends each request to its instance
 // by host. It panics on any startup failure, as startInstance does.
-func startInstances(ctx context.Context, config *cfg.Config, extras []cfg.Instance, teeService *tee.TeeService, logger log.Logger) ([]*instance, http.Handler) {
-	primary := startInstance(ctx, "", config, teeService, logger)
+func startInstances(ctx context.Context, config *cfg.Config, extras []cfg.Instance, teeService *tee.TeeService, logger log.Logger, adapters ...Upstream) ([]*instance, http.Handler) {
+	var upstream Upstream
+	if len(adapters) > 0 {
+		upstream = adapters[0]
+	}
+	primary := startInstance(ctx, "", config, teeService, logger, upstream)
 	instances := []*instance{primary}
 	router := &hostRouter{byHost: map[string]http.Handler{}, primary: primary.engine}
 	for _, extra := range extras {
-		inst := startInstance(ctx, extra.Name, extra.Config, teeService, logger)
+		inst := startInstance(ctx, extra.Name, extra.Config, teeService, logger, upstream)
 		instances = append(instances, inst)
 		host, err := cfg.ServingHost(extra.Config.Service.ServingURL)
 		if err != nil {

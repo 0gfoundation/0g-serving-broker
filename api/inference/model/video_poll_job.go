@@ -31,6 +31,8 @@ const (
 // See docs/design/video-generation-async-billing.md for the full design. One row per
 // create call that did not already carry the finished result.
 type VideoPollJob struct {
+	// Loaded from VideoJobOwner on each routed poll, never from client headers.
+	Upstream string `gorm:"-" json:"-"`
 	Model
 	ID            uint64 `gorm:"primaryKey;autoIncrement" json:"id"`
 	ProviderJobID string `gorm:"type:varchar(255);not null;index" json:"providerJobId"`

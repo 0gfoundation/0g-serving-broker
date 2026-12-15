@@ -1,0 +1,41 @@
+# Merge with a complete provider config. Prices are illustrative.
+videoPoll:
+  enabled: true
+  maxPollDuration: 20m
+service:
+  type: video-generation
+  providerType: centralized
+  providerIdentity: bailian
+  verifiability: TeeML
+  servingUrl: https://video.example
+  targetUrl: https://replace-with-workspace.example
+  model: happyhorse-1.1
+  priceDenomination: USD
+  modelPricing:
+    - model: happyhorse-1.1
+      outputPriceUSDPerSecond: "0.35"
+      billing:
+        vendor: dashscope
+        mode: per_video_second
+        resolutionMultipliers:
+          720p: 1.0
+          1080p: 1.5
+    - model: MiniMax-H3
+      providerIdentity: minimax
+      targetUrl: https://api.minimax.io
+      outputPriceUSDPerSecond: "0.40"
+      billing:
+        vendor: minimax
+        mode: per_video_second
+    - model: doubao-seedance-2-5-260628
+      providerIdentity: seedance
+      targetUrl: https://ark.ap-southeast.bytepluses.com
+      # Per completion token in per_video_token mode.
+      outputPriceUSDPerSecond: "0.00002"
+      billing:
+        vendor: seedance
+        mode: per_video_token
+        tokenPriceTiers:
+          - {resolution: 480p, multiplier: 0.5}
+          - {resolution: 720p, multiplier: 0.8}
+          - {resolution: 1080p, multiplier: 1.0}

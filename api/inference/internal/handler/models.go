@@ -703,7 +703,21 @@ func (h *Handler) GetModels(ctx *gin.Context) {
 				}
 			}
 
-			if isUSD && svc.Type == constant.ServiceTypeVideoGeneration {
+			if svc.Type == constant.ServiceTypeTextToImage || svc.Type == constant.ServiceTypeImageEditing {
+				obj.Pricing.Image = mp.OutputPrice
+				if isUSD {
+					if image, ok := h.derivePerUnitUSD("image", mp.OutputPriceUSDPerMillionTokens, mp.Model); ok {
+						obj.PricingUSD = &ModelPricingUSD{Prompt: "0", Completion: "0", Image: image}
+					}
+					if ratUSDPerOG != nil {
+						if rate, err := pricefeed.ParseUSDPerMillion(mp.OutputPriceUSDPerMillionTokens); err == nil {
+							if wei, err := pricefeed.USDPerMillionToWeiPerToken(rate, ratUSDPerOG); err == nil {
+								obj.Pricing.Image = wei.String()
+							}
+						}
+					}
+				}
+			} else if isUSD && svc.Type == constant.ServiceTypeVideoGeneration {
 				// USD video: bill unit is the effective output second, not a token.
 				// Surface the per-second USD and, when the feed is up, the
 				// rate-converted wei-per-second under `video`. Deriving the display

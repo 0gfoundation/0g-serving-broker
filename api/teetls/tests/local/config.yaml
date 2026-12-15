@@ -1,0 +1,27 @@
+network:
+  url: "http://chain:8545"
+  chainID: 31337
+  # Public Hardhat dev account #1, never fund on any public network.
+  privateKeys: ["59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d"]
+  transactionLimit: 5000000
+  gasEstimationBuffer: 100000
+contractAddress: "0x0165878A594ca255338adfa4d48449f69242Eb8F"
+# Run the 3 chat, 2 sealed and 6 negative cases in one burst locally.
+concurrencyLimit: {perUserBurst: 16}
+interval:
+  autoSettleBufferTime: 3s
+  forceSettlementProcessor: 60s
+  settlementProcessor: 10s
+settlement:
+  minSettlementFee: "0"
+service:
+  type: chatbot
+  model: gpt-4o
+  providerType: centralized
+  providerIdentity: alpha
+  verifiability: TeeML
+  targetUrl: https://alpha.test
+  servingUrl: http://runner:3080
+  modelPricing:
+    - {model: gpt-4o, providerIdentity: alpha, targetUrl: https://alpha.test, inputPrice: "1000000000", outputPrice: "2000000000"}
+    - {model: gpt-4o, providerIdentity: beta, targetUrl: https://beta.test, inputPrice: "2000000000", outputPrice: "3000000000"}

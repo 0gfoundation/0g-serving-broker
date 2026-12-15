@@ -1,0 +1,103 @@
+# Merge with the provider-deploy testnet-6-qwen-v4 compose before measuring.
+# Set TEETLS_IMAGE to the immutable image reference including @sha256:...
+services:
+  0g-serving-provider-broker:
+    image: ${TEETLS_IMAGE:?}
+    command: ["/usr/local/bin/shell"]
+    healthcheck:
+      test: ["CMD-SHELL", "test -S /run/teetls/evidence.sock && test -L /proc/1/exe && readlink /proc/1/exe | grep -q '/shell$'"]
+      start_period: 60s
+      timeout: 5s
+      interval: 15s
+      retries: 4
+    environment:
+      IMAGE_REPO: ${TEETLS_REPO:?}
+      IMAGE_DIGEST: ${TEETLS_DIGEST:?}
+      LINE_ALIYUN: ${LINE_ALIYUN:-}
+      LINE_ZHIPU: ${LINE_ZHIPU:-}
+    volumes:
+      - evidence:/run/teetls
+    networks:
+      - default
+      - db
+      - relay
+    depends_on:
+      configure:
+        condition: service_completed_successfully
+      egress:
+        condition: service_started
+
+  0g-serving-provider-event:
+    image: ${TEETLS_IMAGE:?}
+    command: ["/usr/local/bin/0g-inference-event"]
+    environment:
+      IMAGE_REPO: ${TEETLS_REPO:?}
+      IMAGE_DIGEST: ${TEETLS_DIGEST:?}
+
+  egress:
+    image: ${TEETLS_IMAGE:?}
+    command: ["/usr/local/bin/egress"]
+    environment:
+      TEETLS_TASK_KEY: ${TEETLS_TASK_KEY:-}
+    volumes:
+      - evidence:/run/teetls
+      - video-tasks:/var/lib/teetls/tasks
+    networks: [vendor, internet]
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+
+  new-api:
+    image: calciumion/new-api@sha256:6c63c7ee9cd5bf7880df3984e99dd3ef07992d7a97538cfb2719adf9d87bc3f9
+    environment:
+      SQL_DSN: postgresql://newapi:${NEWAPI_PG_PASSWORD:?}@newapi-db:5432/newapi
+      SQL_MAX_OPEN_CONNS: "40"
+      SQL_MAX_IDLE_CONNS: "10"
+      SESSION_SECRET: ${NEWAPI_SESSION_SECRET:?}
+      CRYPTO_SECRET: ${NEWAPI_CRYPTO_SECRET:?}
+      GET_MEDIA_TOKEN: "false"
+      ERROR_LOG_ENABLED: "false"
+    networks: [relay, vendor, storage]
+    depends_on:
+      newapi-db:
+        condition: service_healthy
+    restart: unless-stopped
+
+  newapi-db:
+    image: ${NEWAPI_POSTGRES_IMAGE:?}
+    environment:
+      POSTGRES_USER: newapi
+      POSTGRES_DB: newapi
+      POSTGRES_PASSWORD: ${NEWAPI_PG_PASSWORD:?}
+    networks: [storage]
+    volumes: [newapi-data:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U newapi"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  configure:
+    image: ${TEETLS_IMAGE:?}
+    command: ["/usr/local/bin/configure"]
+    networks: [relay]
+    depends_on: [new-api]
+    environment:
+      NEWAPI_URL: http://new-api:3000
+      NEWAPI_ADMIN_USER: ${NEWAPI_ADMIN_USER:?}
+      NEWAPI_ADMIN_TOKEN: ${NEWAPI_ADMIN_TOKEN:?}
+    restart: "no"
+
+networks:
+  relay:
+    internal: true
+  vendor:
+    internal: true
+  storage:
+    internal: true
+  internet: {}
+volumes:
+  evidence: {}
+  video-tasks: {}
+  newapi-data: {}

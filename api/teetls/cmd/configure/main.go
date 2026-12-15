@@ -1,0 +1,71 @@
+// Configure the dedicated New API instance and read back the retry budget.
+// Only this short-lived container needs the management token.
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"io"
+	"log"
+	"net/http"
+	"os"
+	"time"
+)
+
+type option struct {
+	Key   string `json:"key"`
+	Value string `json:"value"`
+}
+
+func options(method string) ([]option, error) {
+	endpoint := os.Getenv("NEWAPI_URL") + "/api/option/"
+	var payload []byte
+	if method == http.MethodPut {
+		payload, _ = json.Marshal(option{Key: "RetryTimes", Value: "0"})
+	}
+	req, err := http.NewRequest(method, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+os.Getenv("NEWAPI_ADMIN_TOKEN"))
+	req.Header.Set("New-Api-User", os.Getenv("NEWAPI_ADMIN_USER"))
+	client := http.Client{Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	var result struct {
+		Success bool            `json:"success"`
+		Data    json.RawMessage `json:"data"`
+	}
+	if resp.StatusCode != 200 || json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&result) != nil || !result.Success {
+		return nil, errors.New("New API options unavailable")
+	}
+	if method == http.MethodPut {
+		return nil, nil
+	}
+	var values []option
+	err = json.Unmarshal(result.Data, &values)
+	return values, err
+}
+
+func main() {
+	for attempt := 0; attempt < 30; attempt++ {
+		if _, err := options(http.MethodPut); err == nil {
+			values, err := options(http.MethodGet)
+			if err == nil {
+				for _, v := range values {
+					if v.Key == "RetryTimes" && v.Value == "0" {
+						log.Print("New API RetryTimes=0 confirmed")
+						return
+					}
+				}
+			}
+		}
+		time.Sleep(2 * time.Second)
+	}
+	log.Fatal("cannot confirm RetryTimes=0 on dedicated New API instance")
+}

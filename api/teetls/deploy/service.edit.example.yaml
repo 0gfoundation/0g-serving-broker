@@ -1,0 +1,22 @@
+# Example of the same model served by two OpenAI-compatible vendors.
+# Replace the second-editor placeholder in both this file and the route file.
+service:
+  type: image-editing
+  providerType: centralized
+  providerIdentity: openai
+  verifiability: TeeML
+  servingUrl: https://edit.example
+  targetUrl: https://api.openai.com/v1
+  model: gpt-image-1
+  priceDenomination: USD
+  modelPricing:
+    - model: gpt-image-1
+      providerIdentity: openai
+      targetUrl: https://api.openai.com/v1
+      outputPriceUSDPerImage: "0.04"
+      billing: {mode: per_image}
+    - model: gpt-image-1
+      providerIdentity: second-editor
+      targetUrl: https://replace-with-editor.example/v1
+      outputPriceUSDPerImage: "0.05"
+      billing: {mode: per_image}

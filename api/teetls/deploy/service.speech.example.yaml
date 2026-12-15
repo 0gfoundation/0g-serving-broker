@@ -1,0 +1,12 @@
+# Merge with an independent provider config. Replace placeholder native prices.
+service:
+  type: speech-to-text
+  providerType: centralized
+  providerIdentity: openai
+  verifiability: TeeML
+  servingUrl: https://stt.example
+  targetUrl: https://api.openai.com/v1
+  model: whisper-1
+  priceDenomination: NATIVE
+  inputPrice: "1000"
+  outputPrice: "0"

@@ -56,6 +56,10 @@ func (c *Ctrl) InitVideoPollScheduler(cfg config.VideoPollConfig) error {
 		c.runVideoPollCleanup(ctx)
 	}()
 
+	if u := c.upstream(); u != nil && c.Service.Type == constant.ServiceTypeVideoGeneration {
+		c.videoPollWg.Add(1)
+		go func() { defer c.videoPollWg.Done(); u.RecoverVideo(ctx, c.retryVideoProof, c.logger.Warnf) }()
+	}
 	c.videoPollEnabled.Store(true)
 	c.logger.Infof("Video-generation poll scheduler initialized: maxConcurrentPolls=%d, pollInterval=%v, maxPollDuration=%v, scanInterval=%v, cleanupInterval=%v",
 		cfg.MaxConcurrentPolls, cfg.PollInterval, cfg.MaxPollDuration, cfg.ScanInterval, cfg.CleanupInterval)
@@ -162,11 +166,7 @@ func (c *Ctrl) recordWhitelistedVideoPollUsage(job model.VideoPollJob, seconds i
 		Model:       model.Model{CreatedAt: job.CreatedAt},
 		ServiceName: "video-generation",
 		ModelName:   job.ResolvedModel,
-		// ponytail: no identity — the async poll has no request/header and the job
-		// persists only ResolvedModel (PollURL already bakes in the upstream). A
-		// same-model multi-upstream VIDEO config would attribute to the first entry
-		// here; persist the identity on VideoPollJob if that config is ever supported.
-		Upstream: c.UpstreamForModel(job.ResolvedModel, ""),
+		Upstream:    c.UpstreamForModel(job.ResolvedModel, job.Upstream),
 	}, 0, seconds, 0, 0, rateClass)
 }
 
@@ -177,6 +177,12 @@ func (c *Ctrl) recordWhitelistedVideoPollUsage(job model.VideoPollJob, seconds i
 // passed, in which case it is forced to timed_out regardless of what this poll would have
 // returned.
 func (c *Ctrl) pollVideoJob(job model.VideoPollJob) {
+	if c.upstream() != nil {
+		owner, err := c.videoJobOwnerDB.GetVideoJobOwner(job.ProviderJobID)
+		if err == nil {
+			job.Upstream = owner.Upstream
+		}
+	}
 	if time.Now().After(job.ExpiresAt) {
 		c.logger.Errorf("video poll job %d (request %s) timed out after %d attempts without reaching a terminal state; "+
 			"the provider may have delivered a video the broker never billed for — this is a reconciliation gap, not routine",
@@ -203,6 +209,14 @@ func (c *Ctrl) pollVideoJob(job model.VideoPollJob) {
 		return
 	}
 
+	if c.upstream() != nil {
+		_, _, err := c.Service.ResolveRequestedModel(job.ResolvedModel, job.Upstream)
+		if job.Upstream == "" || err != nil || c.Service.EffectiveProviderIdentityFor(job.ResolvedModel, job.Upstream) != job.Upstream {
+			c.logger.Errorf("video poll job %d: original upstream unavailable", job.ID)
+			c.rescheduleVideoPollJob(job)
+			return
+		}
+	}
 	body, respHeader, respTLS, ok := c.doVideoPollRequest(job)
 	if !ok {
 		c.rescheduleVideoPollJob(job)
@@ -212,6 +226,10 @@ func (c *Ctrl) pollVideoJob(job model.VideoPollJob) {
 	var fields videoResponseFields
 	_ = json.Unmarshal(body, &fields)
 
+	if c.upstream() != nil && (fields.ID != job.ProviderJobID || !json.Valid(body)) {
+		c.rescheduleVideoPollJob(job)
+		return
+	}
 	if fields.Status == videoStatusFailed {
 		c.logger.Infof("video poll job %d (request %s): provider reported failed", job.ID, job.RequestHash)
 		c.metrics.RecordVideoGenerationFailed()
@@ -263,8 +281,19 @@ func (c *Ctrl) pollVideoJob(job model.VideoPollJob) {
 	// ever promised — resolving anyway would meter a second loss for a request the
 	// create path already counted.
 	var upstreamCertFingerprint string
+	var ack func() error
 	if job.ChatKey != "" {
-		upstreamCertFingerprint = c.upstreamCertFingerprint(respHeader, respTLS)
+		if u := c.upstream(); u != nil {
+			var err error
+			upstreamCertFingerprint, ack, err = u.VideoEvidence(job.Upstream, job.ProviderJobID, job.ResolvedModel, job.RequestHash, job.RequestBody, body)
+			if err != nil {
+				c.logger.Warnf("video poll job %d: cannot verify terminal evidence, retrying: %v", job.ID, err)
+				c.rescheduleVideoPollJob(job)
+				return
+			}
+		} else {
+			upstreamCertFingerprint = c.upstreamCertFingerprint(respHeader, respTLS)
+		}
 	}
 
 	seconds, size, source := resolveVideoBilling(body, job.RequestBody, job.RequestContentType)
@@ -306,6 +335,9 @@ func (c *Ctrl) pollVideoJob(job model.VideoPollJob) {
 	// scheduler, so synthesize a minimal one carrying just the value captured at create
 	// time. A bare &gin.Context{} is sufficient: Get/Set only touch its Keys map.
 	pollCtx := &gin.Context{}
+	if job.Upstream != "" {
+		pollCtx.Set(CtxKeyResolvedIdentity, job.Upstream)
+	}
 	if job.ResolvedModel != "" {
 		pollCtx.Set(CtxKeyResolvedModel, job.ResolvedModel)
 	}
@@ -342,21 +374,14 @@ func (c *Ctrl) pollVideoJob(job model.VideoPollJob) {
 			return
 		}
 		if job.ChatKey != "" {
-			if err := c.signVideoPollResult(job, body, upstreamCertFingerprint); err != nil {
-				c.dropStaleVideoSignature(job, err)
-			}
+			c.publishVideoProof(job, body, upstreamCertFingerprint, ack)
 		}
 		c.recordWhitelistedVideoPollUsage(job, seconds, rateClass)
 		metricModel := job.MetricModel
 		if metricModel == "" {
 			metricModel = c.Service.ModelType
 		}
-		// Empty identity is exact here, not a fallback: validateModelUpstream
-		// REJECTS per-model targetUrl and providerIdentity on video-generation, so
-		// two entries of one video model would collide on (model, "") in
-		// BuildModelPricingMap and fail config load. A video model therefore always
-		// has exactly one upstream — the service-level identity this resolves to.
-		metricUpstream := c.UpstreamForModel(job.ResolvedModel, "")
+		metricUpstream := c.UpstreamForModel(job.ResolvedModel, job.Upstream)
 		c.metrics.RecordTokens("video-generation", metricModel, metricUpstream, 0, outputCount)
 		c.metrics.RecordWhitelistTokens("video-generation", metricModel, metricUpstream, 0, outputCount)
 		return
@@ -425,18 +450,14 @@ func (c *Ctrl) pollVideoJob(job model.VideoPollJob) {
 		// by chatKey — see signing.go) so a client verifying against ZG-Res-Key gets a
 		// signature over the job's real, final state. Note it binds the terminal poll
 		// JSON body, not the mp4 bytes served by /videos/{id}/content.
-		if err := c.signVideoPollResult(job, body, upstreamCertFingerprint); err != nil {
-			c.dropStaleVideoSignature(job, err)
-		}
+		c.publishVideoProof(job, body, upstreamCertFingerprint, ack)
 	}
 
 	metricModel := job.MetricModel
 	if metricModel == "" {
 		metricModel = c.Service.ModelType
 	}
-	// Exact, not a fallback — see the sibling site above: config validation makes
-	// a same-model multi-upstream video config unloadable.
-	metricUpstream := c.UpstreamForModel(job.ResolvedModel, "")
+	metricUpstream := c.UpstreamForModel(job.ResolvedModel, job.Upstream)
 	c.metrics.RecordTokens("video-generation", metricModel, metricUpstream, 0, outputCount)
 }
 
@@ -488,9 +509,7 @@ func (c *Ctrl) dropStaleVideoSignature(job model.VideoPollJob, cause error) {
 // proof over the real content.
 func (c *Ctrl) signVideoPollResult(job model.VideoPollJob, body []byte, upstreamCertFingerprint string) error {
 	if c.Service.IsCentralized() {
-		// Video-generation rejects per-model providerIdentity at config load, so ""
-		// falls back to the service-level identity inside the signer.
-		return c.signCentralizedRoutingProof(job.RequestBody, body, job.ChatKey, upstreamCertFingerprint, "")
+		return c.signCentralizedRoutingProof(job.RequestBody, body, job.ChatKey, upstreamCertFingerprint, job.Upstream)
 	}
 	return c.signChatWithKey(job.RequestBody, body, job.ChatKey)
 }
@@ -517,7 +536,7 @@ func (c *Ctrl) doVideoPollRequest(job model.VideoPollJob) (body []byte, respHead
 	httpReq.Header.Set("Accept-Encoding", "identity")
 	// Per-model secret keyed on the job's resolved model, so a poll to an upstream
 	// with per-model API keys uses the same key the create request used.
-	for k, v := range c.Service.EffectiveAdditionalSecret(job.ResolvedModel) {
+	for k, v := range c.Service.EffectiveAdditionalSecretFor(job.ResolvedModel, job.Upstream) {
 		httpReq.Header.Set(k, v)
 	}
 	// Last, matching the other two request builders. This is the one that actually
@@ -528,7 +547,7 @@ func (c *Ctrl) doVideoPollRequest(job model.VideoPollJob) (body []byte, respHead
 	httpReq.Header.Del(teeutil.HeaderUpstreamCertFingerprint)
 	httpReq.Header.Del(teeutil.HeaderUpstreamCertHost)
 
-	resp, err := c.httpClient.Do(httpReq)
+	resp, err := c.sendUpstream(httpReq, job.Upstream, "", nil)
 	if err != nil {
 		c.logger.Warnf("video poll job %d: poll request failed (will retry): %v", job.ID, err)
 		return nil, nil, nil, false
@@ -606,5 +625,49 @@ func (c *Ctrl) rescheduleVideoPollJob(job model.VideoPollJob) {
 	next := time.Now().Add(c.videoPollCfg.PollInterval)
 	if err := c.videoPollDB.RescheduleVideoPollJob(job.ID, job.Attempts, next); err != nil {
 		c.logger.Errorf("video poll job %d: reschedule: %v", job.ID, err)
+	}
+}
+
+func (c *Ctrl) publishVideoProof(job model.VideoPollJob, body []byte, fp string, ack func() error) {
+	if err := c.signVideoPollResult(job, body, fp); err != nil {
+		c.dropStaleVideoSignature(job, err)
+		return
+	}
+	if ack != nil {
+		if err := ack(); err != nil {
+			c.logger.Warnf("video poll job %d: proof published but acknowledgement failed: %v", job.ID, err)
+		}
+	}
+}
+
+// Recovery never updates usage or charges. The claim digest is already
+// pinned to the winning job's request and terminal bytes. A changed response
+// or another service's job cannot reclaim it.
+func (c *Ctrl) retryVideoProof(id string) {
+	job, err := c.db.GetVideoPollJobByRequestHash(id)
+	if err != nil || job.RequestHash != id || job.Status != model.VideoPollStatusCompleted || job.ChatKey == "" {
+		return
+	}
+	key, err := c.videoPollDB.GetVideoPollJobChatKey(job.ProviderJobID)
+	if err != nil || key != job.ChatKey {
+		return
+	}
+	owner, err := c.videoJobOwnerDB.GetVideoJobOwner(job.ProviderJobID)
+	if err != nil || owner.Upstream == "" {
+		return
+	}
+	job.Upstream = owner.Upstream
+	body, _, _, ok := c.doVideoPollRequest(job)
+	if !ok {
+		return
+	}
+	fp, ack, err := c.upstream().VideoEvidence(job.Upstream, job.ProviderJobID, job.ResolvedModel, id, job.RequestBody, body)
+	if err != nil {
+		return
+	}
+	if err := c.signVideoPollResult(job, body, fp); err == nil && ack != nil {
+		if err := ack(); err != nil {
+			c.logger.Warnf("video proof recovery: job %d acknowledgement failed: %v", job.ID, err)
+		}
 	}
 }

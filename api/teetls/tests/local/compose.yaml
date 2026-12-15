@@ -1,0 +1,67 @@
+name: teetls-p1
+services:
+  chain:
+    image: node:20-bookworm-slim
+    working_dir: /app
+    volumes:
+      - ${P1_BIN:?}/../contract:/app
+      - ./:/suite:ro
+    command: ["./node_modules/.bin/hardhat","node","--no-deploy","--hostname","0.0.0.0"]
+    networks: [ledger]
+  mysql:
+    image: mysql:8.0
+    environment:
+      MYSQL_ROOT_PASSWORD: ${P1_DB_PASSWORD:?}
+      MYSQL_DATABASE: provider
+      MYSQL_USER: provider
+      MYSQL_PASSWORD: ${P1_DB_PASSWORD:?}
+    networks: [ledger]
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: newapi
+      POSTGRES_PASSWORD: ${P1_DB_PASSWORD:?}
+    networks: [db]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "newapi"]
+      interval: 2s
+      retries: 20
+  new-api:
+    image: calciumion/new-api@sha256:6c63c7ee9cd5bf7880df3984e99dd3ef07992d7a97538cfb2719adf9d87bc3f9
+    environment:
+      SQL_DSN: postgresql://newapi:${P1_DB_PASSWORD:?}@db:5432/newapi
+      SQL_MAX_OPEN_CONNS: "40"
+      SQL_MAX_IDLE_CONNS: "10"
+      SESSION_SECRET: ${P1_SESSION:?}
+      CRYPTO_SECRET: ${P1_CRYPTO:?}
+      GET_MEDIA_TOKEN: "false"
+      ERROR_LOG_ENABLED: "false"
+    networks: [db, relay]
+    depends_on:
+      db:
+        condition: service_healthy
+  runner:
+    image: python:3.12-alpine
+    command: ["sleep","infinity"]
+    environment:
+      NEWAPI_URL: http://new-api:3000
+      DATABASE_DSN: provider:${P1_DB_PASSWORD:?}@tcp(mysql:3306)/provider?parseTime=true
+      CONFIG_FILE: /suite/config.yaml
+      PORT: "3080"
+      NETWORK: hardhat
+      NEWAPI_ROOT_PW: ${P1_ROOT:?}
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONPATH: /scripts
+    volumes:
+      - ${P1_BIN:?}:/bin-test:ro
+      - ./:/suite:ro
+      - ../../../../../0g-router/supply-lines/newapi/scripts:/scripts:ro
+      - ../../deploy:/deploy:ro
+    networks:
+      ledger: {}
+      relay:
+        aliases: [egress]
+networks:
+  db: {internal: true}
+  ledger: {internal: true}
+  relay: {internal: true}

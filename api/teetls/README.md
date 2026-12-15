@@ -1,0 +1,76 @@
+# TeeTLS · Broker + New API + Egress
+
+## 入口
+
+在 api 目录构建 `go build -o ./bin/ ./teetls/cmd/...`。主命令为 shell、egress 和 configure，另有 0g-inference-event、0g-validate-config 和 0g-controller 三个配套入口。部署镜像使用 `docker build -f teetls/deploy/Dockerfile -t teetls-local .`。构建前复制 routes.example.json 为实际路径配置并通过 --build-arg ROUTES=teetls/deploy/routes.json 选入镜像，只放环境变量名。不要把密钥放入构建上下文。
+
+Shell 通过 inference/cmd/server.Run 在各个实例的 providerHooks 上注入专用上游适配器。现有服务保留链上注册、API Key、账户与结算、Quote、HPKE、响应签名与签名查询。原版 Broker 启动入口不会安装适配器。单进程多实例沿用 CONFIG_DIR，每个实例有独立域名、服务类型、钱包和业务库，共享 TEE 身份。聊天、转写和 embedding 沿用原有 modelPricing 路由。TeeTLS 的 video-generation、text-to-image、image-editing 也支持同一服务内按模型和厂商分别路由和定价。一个服务仍对应一种服务类型。
+
+## 接入步骤
+
+1. 以 provider-deploy 的 testnet-6-qwen-v4 为基础。合入 deploy/service.example.yaml 的服务配置，并替换域名、模型、能力、价格和钱包。去掉单模型的 modelAliases、upstreamModel、厂商 additionalSecret。service.targetUrl 及每条 targetUrl 保留真实厂商 HTTPS 基地址，且须与 routes.json 的 Origin 一致。不要开启 targetTLSProxy。集成层内部改走 New API，真实厂商密钥只交给 New API 渠道。
+2. 按 deploy/channels.example.toml 在专用 New API 配置每个厂商独占的分组和令牌，限制每个模型只有一个目标渠道。令牌使用裸值，Shell 自动加 Bearer。New API 每次出站透传 X-0G-Proof-Request-Id。官方镜像的内网访问策略需允许本 CVM 的 egress:8080。New API 仅连内部网络，管理端和数据库不发布外部端口。按现有供给线方式预置管理员、定价、渠道、分组和插件。configure 只设置并读回系统选项 RetryTimes=0，凭证缺失或无法确认时停止启动。
+3. 使用 deploy/compose.teetls.yaml 覆盖测试网基础 Compose。确认最终合并清单中入口、事件服务、MySQL、dstack、镜像摘要、网络隔离和环境变量。部署前将镜像引用固定为批准的 digest，审核并记录完整 Compose 与插件、渠道及运行时配置。可变数据库内容不会因镜像固定而自动获得度量。启动后按现有 Provider 流程完成 signer ack 和 Gateway 部署准入。
+
+   事件服务和 Broker 读取同一份配置，覆盖文件会同步替换事件服务镜像。若另外部署控制器，使用同一 TeeTLS 镜像的 0g-controller。离线校验使用同一镜像的 0g-validate-config。三个配套入口只开启相同的配置校验规则，不读取 New API 令牌，不挂载证据 socket。原版可执行文件不会接受这些扩展。
+4. 普通请求和密封请求走原 Broker 接口。外壳发起每次 New API 请求前从本地 Unix socket 预留 128 位随机 ID。代理只为该 ID 允许一次出站，使用静态映射、实际请求模型与证书主机名校验，拒绝重定向。Shell 确认证据后将指纹交给原签名流程。证据 socket 只挂载给 Shell 和 Egress，两个进程使用相同 UID。GET /stats 只在该 socket 上提供。
+5. 普通证据默认有 4096 个槽，处理期限 600 秒，完成记录保留 30 秒。Take 立即删除，取消主动清理，五秒兜底扫描。视频提交也走普通证据通道，视频终态另行确认。
+
+## 视频证据和异常恢复
+
+只要路由表包含 /videos，Egress 就需要绝对路径 TaskDirectory、独立可写卷和稳定的 TEETLS_TASK_KEY（32 字节随机密钥的 64 位十六进制表示）。只给 Egress 下发该密钥。每个任务有一份 AES-GCM 加密文件，文件名绑定为附加认证数据。先同步临时文件，再原子替换并同步目录。启动时校验密钥和路由摘要，恢复未过期任务。旧版本没有保存指纹，升级或更换密钥、路由前需要排空任务。
+
+1. 提交时保存任务映射和请求摘要。中间状态不保留证书。成功终态出现时先保存厂商响应摘要、域名和叶证书指纹，再向 New API 返回成功。视频任务默认最多 4096 个，映射和 CDN 地址保留 24 小时。视频证据从终态开始计算 VideoReadySeconds，默认 1200 秒。
+2. 后台轮询进程通过私有 socket 领取证明。首次领取绑定厂商、任务、请求记录 ID、请求和终态响应摘要。相同绑定可重试，不同绑定拒绝。以 New API 插件作为受信任的协议转换组件，厂商原始响应和 Broker 渲染结果有各自的摘要。
+3. 结算成功的工作进程发布签名，随后发出幂等 ACK。确认后删除指纹等证据，保留已确认标记和下载映射。未领取或未确认的证据由过期扫描清理。
+4. 每 15 秒检查已领取至少 30 秒、仍未确认的任务。仅对本实例数据库中已完成的任务重新取得终态，核对绑定后补签并确认，不重复扣费。尚未结算的任务仍由正常调度器恢复。若返回字节改变、记录过期或密钥丢失，无法补签。ACK 后的签名仍使用原 Broker 缓存，Shell 重启不会从已删除的证据恢复签名。文件加密无法检测整个卷被回滚到旧快照。
+
+## 路由与转换
+
+Operations 是 Broker 路径到厂商相对路径的精确映射。普通 OpenAI 兼容渠道可自动剥离 New API 加上的 /v1 前缀。Models 是 Broker 发给 New API 的名称到真实厂商请求模型名的白名单。每个 vendor 对应一个独立的 New API token。走带别名的聊天渠道时，可以把 Broker 条目 upstreamModel 设为 model@identity，再在 Models 和 New API 配置实际映射。
+
+默认校验请求与响应的完整字节摘要，任一字节变动都会拒签。适配器重编码 JSON、Multipart、SSE 或任务插件转换协议时，需要审核转换代码与配置并为该厂商显式启用 AllowConversion。该模式信任同 CVM 的转换组件，检查关联 ID、厂商、路径、模型与已验证连接，跳过两侧字节相等检查。五段证明绑定 Broker 的收发内容。对密封请求使用原协议的密文绑定。以经过审核的最小渠道集合启用转换。
+
+## 多媒体配置
+
+在 api 目录构建与当前 Router 插件源码匹配的驱动。
+
+```sh
+python3 teetls/deploy/plugins.py ../../0g-router/supply-lines/newapi/plugins /tmp/teetls-plugins
+```
+
+构建器只写输出目录。生成六个视频驱动、两个 TTS 驱动及一个图像驱动。部署时上传并激活生成版本，保留相应插件的定价规则。给新增的 teetls-minimax-h3 设置按 seconds 计量的任务价格。插件接口或源码变更需要重新审核。channels.media.toml 是配置片段，按启用的厂商选取渠道、令牌组和模型，不要叠加 Router 的默认同名直连渠道。
+
+使用 deploy/plugins.example.json 作为媒体路由模板，也可把 Vendors 和相关顶层项合入聊天配置。替换示例域名和 AssetHosts（精确的 HTTPS CDN 主机名，不支持通配符）。deploy/compose.media.yaml 叠加在 compose.teetls.yaml 后，删除未启用的令牌行。每个 LINE_* 是对应 New API 分组令牌，NEWAPI_UPSTREAM_* 留在渠道配置中。按服务类型选择 service.video.example.yaml、service.image.example.yaml、service.edit.example.yaml 或 service.speech.example.yaml，合入完整的 Provider 配置。示例价格仅用于说明。CONFIG_DIR 中每个实例单独配置 servingUrl、钱包和业务库。相同服务类型的不同厂商可以共用一个实例。
+
+- 同一个 model 可列多次，每条 providerIdentity 不同。未填写的 providerIdentity 和 targetUrl 分别继承服务值。X-0G-Upstream 指定精确组合，未指定时按基础单价选最低的条目，价格相同时按厂商标识排序。没有跨厂商重试。相同视频模型的条目需使用同一种 billing.mode。
+- 图像使用 per_image，USD 价格写在每条 outputPriceUSDPerImage，NATIVE 使用 outputPrice，输入价为零。异步任务入队时确定厂商和单价。视频后续查询与下载使用创建时保存的厂商，忽略后续请求的厂商选择。保留原有数据库结构。
+- second-editor 是第二家兼容服务的配置占位，需要同步替换路由与服务配置中的域名，或从路由、渠道、Compose 和服务配置中删去该渠道。
+
+| Broker 接口 | 路由和证明范围 |
+|---|---|
+| POST /v1/proxy/audio/transcriptions | OpenAI 兼容 multipart 转写，复用 Broker 普通请求、流式和原来支持的密封转写。转发前比对 file 内容摘要，允许重建 multipart 边界。Whisper 按时长，token 类转写沿用 allowTokenBilledSpeechToText 开关。 |
+| POST /v1/proxy/images/generations、/images/edits | OpenAI 兼容生成和编辑，复用同步及 Broker 异步任务。TokenHub HY、Seedream 插件只使用生成接口。InlineImage 校验厂商返回的单张图 URL 与插件结果一致，通过私有 socket 领取凭据，由 Egress 无凭证下载白名单图片并交给 Shell 转成 b64_json。 |
+| POST /v1/proxy/videos | JSON 或 multipart，支持首帧 URL、图片文件，MiniMax H3 支持 input_reference.file_id。厂商插件决定具体可用的输入类型。视频沿用原来明文任务协议。 |
+| GET /v1/proxy/videos/{id} 及其 /content | Broker 验证任务所有权。签名绑定终态状态 JSON。视频文件通过已校验的 CDN 下载，不计入这份签名。 |
+| POST /teetls/{vendor}/v1/audio/speech | 单独的 Router 服务间入口，支持直接音频或返回 URL 的插件。比对合成文本摘要，URL 插件还需匹配厂商返回的地址。签名覆盖实际回包，URL 模式不覆盖下载后的音频。 |
+
+### 视频任务
+
+- New API 使用 task_ 加 32 位字母数字，Broker 对外仅使用后 32 位以符合 Router 的长度限制。创建时 Egress 在请求厂商之前预留容量，收到响应后绑定 publicTaskId 和厂商任务 ID。轮询只允许对应厂商的精确路径。用户读取状态不会消费终态凭据，后台轮询进程在结算前绑定证据，成功写入结算结果并发布签名后再确认删除。创建和终态复用 ZG-Res-Key。
+- videoPoll.enabled 必须开启。模型计费使用 Broker 的 billing 配置。HappyHorse、MiniMax H3、Seedance 2.0、2.5 的 vendor 分别对应 dashscope、minimax、seedance-2.0、seedance。Seedance 按 token 结算时配置 per_video_token 与 tokenPriceTiers。生成驱动从厂商轮询回复提取时长、分辨率与用量。Vidu、PixVerse、TokenHub MiniMax 需要请求显式提供正整数 seconds，便于厂商只返回 token 数时走 Broker 的时长回退。额外模型没有现成的预冻结规则时，不要套用其他厂商的费率或预估规则。
+- 支持的驱动和渠道以 deploy/channels.media.toml 为准。Seedance 的模型映射必须同时出现在 New API 与路由表中。HappyHorse 1.1 按输入类型选择 t2v、i2v、r2v，Shell 独立核对实际厂商模型名。AssetHosts 需要包含任务返回的视频和末帧所在主机。下载不带厂商 API 密钥，不跟随重定向。
+
+### Router 服务间接口
+
+设置 PluginAccessEnv 指向专用随机令牌变量，长度至少 32 字节，仅向授权 Router 开放。POST /teetls/{vendor}/v1/audio/speech 或 /teetls/{vendor}/v1/responses，取返回头 ZG-Res-Key，然后带相同 Bearer 凭证 GET /teetls/signature/{id}。PluginPaths 可以改写 New API 内部路径，也接受 Router 按定价表拼接的 TTS 插件前缀。可将 Router 的 line BaseURL 配为 https://入口域名/teetls/{vendor}，按需配置 New API 的只读结算凭据。
+
+服务间接口默认关闭，拒绝密封请求，沿用 Router 侧计费。此仓库的签名接口不会自动改变 Router 对 line 的验证分类，消费证明还需 Router 侧支持。这里只处理 HTTP 与 SSE，不包含 Realtime WebSocket。
+
+## 上线前
+
+按 PLAN.md 的用例核对双厂商、TLS、密文、流式结束、任务轮询、计费和缓存回收。供给线配置的 New API 与链上 Broker 不能同时对同一笔消费做上游结算。测试期间使用独立实例。回滚前撤下新路由、排空任务并保留签名查询窗口，再恢复原 Broker 的配置和镜像。
+
+## 本地联测注意事项
+
+参见 [测试环境](tests/local/README.md) 和 [实测记录](TEST_RESULTS.md)。固定版本 New API 的任务插件只能读取部分请求头。Shell 对相应插件通过受控的 Accept 参数传递本次尝试 ID，生成的插件恢复内部证明头，Egress 出站时移除内部标识。升级插件时需要一起重测。视频下载由 Shell 经私有 Unix socket 向 Egress 发起，使用已保存任务和受限 CDN 地址，不需要关闭 New API 的私网访问限制。部署模板把 New API 的 PostgreSQL 连接池限制为 40 个打开连接和 10 个空闲连接。多实例部署时按数据库总连接预算重新分配。

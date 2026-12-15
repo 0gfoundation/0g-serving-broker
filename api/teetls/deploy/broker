@@ -1,0 +1,10 @@
+#!/bin/sh
+# The existing controller runs /usr/bin/broker 0g-validate-config - via exec.
+set -eu
+case "${1:-}" in
+  0g-inference-server) app=shell ;;
+  0g-inference-event|0g-validate-config|0g-controller) app="$1" ;;
+  *) echo "Unsupported TeeTLS applet" >&2; exit 2 ;;
+esac
+shift
+exec "/usr/local/bin/$app" "$@"

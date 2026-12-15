@@ -3046,6 +3046,9 @@ func decodeConfig(data []byte, out interface{}) (ignored []IgnoredKey, err error
 	// Only unknown keys were wrong. yaml.v2 records type errors and keeps decoding
 	// (errors that abort decoding are never a TypeError), so out already holds every
 	// known field.
+	if cfg, ok := out.(*Config); ok && cfg.Service.routedMedia() {
+		return cfg.Service.decodeMediaPrices(data, ignored)
+	}
 	return ignored, nil
 }
 
@@ -3631,7 +3634,11 @@ func applyAndValidateWith(cfg *Config, raw map[string]interface{}, overrides fun
 		if cfg.Service.InputPrice != "" || cfg.Service.OutputPrice != "" {
 			return fmt.Errorf("invalid config: service.inputPrice / service.outputPrice must be empty when priceDenomination is '%s' (use the USD fields)", constant.PriceDenominationUSD)
 		}
-		if isImageType {
+		if isImageType && multiModelUSD && cfg.Service.routedMedia() {
+			if cfg.Service.OutputPriceUSDPerImage != "" || cfg.Service.OutputPriceUSDPerSecond != "" || cfg.Service.InputPriceUSDPerMillionTokens != "" || cfg.Service.OutputPriceUSDPerMillionTokens != "" {
+				return fmt.Errorf("set image prices only on modelPricing entries")
+			}
+		} else if isImageType {
 			if cfg.Service.OutputPriceUSDPerSecond != "" {
 				return fmt.Errorf("invalid config: service.outputPriceUSDPerSecond is only valid for service type '%s', got '%s'", constant.ServiceTypeVideoGeneration, cfg.Service.Type)
 			}

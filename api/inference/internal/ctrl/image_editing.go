@@ -243,9 +243,7 @@ func (c *Ctrl) handleImageEditingResponse(ctx *gin.Context, resp *http.Response,
 	case c.Service.IsCentralized():
 		fingerprint := ctx.GetString(CtxKeyUpstreamCertFingerprint)
 		c.logger.Debug("Centralized provider, signing image-editing routing proof")
-		// Image modalities reject modelPricing at config load, so "" falls back to
-		// the service-level providerIdentity inside the signer (unchanged behaviour).
-		if err := c.signCentralizedRoutingProof(sigReqBody, body, chatKey, fingerprint, ""); err != nil {
+		if err := c.signCentralizedRoutingProof(sigReqBody, body, chatKey, fingerprint, reqModel.Upstream); err != nil {
 			c.logger.Errorf("routing proof not created: %v", err)
 		}
 	case !c.Service.TargetSeparated:
@@ -266,6 +264,9 @@ func (c *Ctrl) handleImageEditingResponse(ctx *gin.Context, resp *http.Response,
 		}
 	}
 
+	if c.Service.HasMultiModelPricing() {
+		reqModel.OutputCount = billableImageCount(reqModel.OutputCount, len(images), extractErr)
+	}
 	// Skip billing for whitelisted users, but record whitelist traffic metrics and
 	// count the images into the reconciliation rollup (they hit the upstream).
 	if reqModel.IsWhitelisted {

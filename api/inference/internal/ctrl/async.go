@@ -21,6 +21,7 @@ import (
 
 // asyncJobParams holds everything a worker needs to process a job.
 type asyncJobParams struct {
+	OutputPrice    string // Snapshot at admission for per-model image billing.
 	JobID          string
 	ServiceType    string
 	RequestHeaders []byte
@@ -163,6 +164,9 @@ func (c *Ctrl) SubmitAsyncJob(ctx *gin.Context, userAddress, svcType string, req
 	// Billing reads the request the upstream will get: for a sealed job, the
 	// opened plaintext (the envelope's cleartext `n` is the same value, but the
 	// opened request is the one the profile has checked).
+	if c.upstream() != nil && svcType != c.Service.Type {
+		return "", errors.NewBadRequest("image operation outside configured service")
+	}
 	plainBody := reqBody
 	if sealed != nil {
 		plainBody = sealed.Forward
@@ -198,6 +202,30 @@ func (c *Ctrl) SubmitAsyncJob(ctx *gin.Context, userAddress, svcType string, req
 		Nonce:       uuid.New().String(),
 	}
 	billingReq.RequestHash = billingReq.Nonce
+	var outputPrice string
+	if c.upstream() != nil {
+		modelName := c.Service.ModelType
+		if c.Service.HasMultiModelPricing() {
+			if err := c.ResolveModelForBilling(ctx, plainBody, extractContentType(reqHeaders), userAddress); err != nil {
+				return "", errors.NewBadRequest("%s", err.Error())
+			}
+			modelName = ctx.GetString(CtxKeyResolvedModel)
+			if exp, ok := c.Service.ModelExpirationFor(modelName, resolvedIdentity(ctx)); ok && time.Now().After(exp) {
+				return "", errors.NewBadRequest("expired image model")
+			}
+			if !isWhitelisted {
+				prices, err := c.GetBillingPrices(ctx)
+				if err != nil {
+					return "", err
+				}
+				outputPrice = prices.OutputPrice
+			}
+		}
+		billingReq.ModelName = modelName
+		billingReq.Upstream = c.UpstreamForModel(modelName, resolvedIdentity(ctx))
+		billingReq.ServiceName = svcType
+		billingReq.Unit = "images"
+	}
 
 	if !isWhitelisted {
 		// Validate balance before any DB writes
@@ -236,6 +264,7 @@ func (c *Ctrl) SubmitAsyncJob(ctx *gin.Context, userAddress, svcType string, req
 	// Protected by asyncMu to prevent send-on-closed-channel panic
 	// if ShutdownAsync runs concurrently.
 	params := asyncJobParams{
+		OutputPrice:    outputPrice,
 		JobID:          jobID,
 		ServiceType:    svcType,
 		RequestHeaders: reqHeaders,
@@ -344,6 +373,11 @@ func (c *Ctrl) processAsyncJob(params asyncJobParams) {
 
 	// Build target URL
 	targetURL := c.Service.TargetURL
+	var identity, modelName string
+	if c.upstream() != nil {
+		identity, modelName = params.BillingReq.Upstream, params.BillingReq.ModelName
+		targetURL = c.Service.EffectiveTargetURLFor(modelName, identity)
+	}
 	switch svcType {
 	case "text-to-image":
 		targetURL += "/images/generations"
@@ -395,14 +429,7 @@ func (c *Ctrl) processAsyncJob(params asyncJobParams) {
 		httpReq.Header.Set("Content-Type", "application/json")
 	}
 
-	// Set additional secret headers if configured (overrides any stored headers).
-	// Uses the service-level map directly, NOT EffectiveAdditionalSecret: this path
-	// only serves text-to-image / image-editing (SubmitAsyncJob rejects other
-	// types), and modelPricing is rejected at config load for those service types
-	// (see validateModelPricing), so a per-model additionalSecret can never exist
-	// here — there is no resolved model to key on. If image multi-model is ever
-	// wired, plumb the resolved model in and switch to EffectiveAdditionalSecret.
-	if c.Service.AdditionalSecret != nil {
+	if c.upstream() == nil && c.Service.AdditionalSecret != nil {
 		for k, v := range c.Service.AdditionalSecret {
 			httpReq.Header.Set(k, v)
 		}
@@ -417,12 +444,21 @@ func (c *Ctrl) processAsyncJob(params asyncJobParams) {
 	httpReq.Header.Del(teeutil.HeaderUpstreamCertHost)
 
 	// Execute the request
-	resp, err := c.httpClient.Do(httpReq)
+	var evidenceFP string
+	resp, err := c.sendUpstream(httpReq, identity, modelName, func(fp string) {
+		evidenceFP = fp
+	})
 	if err != nil {
 		fail(sealedAsyncRequestErrCode(err), "provider request failed: "+err.Error())
 		return
 	}
 	defer resp.Body.Close()
+	fingerprint := func() string {
+		if c.upstream() != nil {
+			return evidenceFP
+		}
+		return c.upstreamCertFingerprint(resp.Header, resp.TLS)
+	}
 
 	if resp.StatusCode != http.StatusOK {
 		// A sealed job never reads, stores or logs the error body: a moderation
@@ -472,7 +508,7 @@ func (c *Ctrl) processAsyncJob(params asyncJobParams) {
 	// the completion write, billing — is shared.
 	var chatKey string
 	if params.Sealed != nil {
-		key, delivered, sErr := c.completeSealedAsyncJob(params, providerRespBody, c.upstreamCertFingerprint(resp.Header, resp.TLS))
+		key, delivered, sErr := c.completeSealedAsyncJob(params, providerRespBody, fingerprint())
 		if sErr != nil {
 			var se *errSealedAsync
 			if errors.As(sErr, &se) {
@@ -497,6 +533,9 @@ func (c *Ctrl) processAsyncJob(params asyncJobParams) {
 			decoded, exErr := extractB64Images(providerRespBody, int(params.BillingReq.OutputCount))
 			if exErr == nil {
 				images = decoded
+				if c.upstream() != nil {
+					params.BillingReq.OutputCount = int64(len(images))
+				}
 				extractOK = true
 			} else if clientResponseFormat == "url" {
 				// Refuse rather than pass through: provider bytes may carry LAN URLs
@@ -539,7 +578,7 @@ func (c *Ctrl) processAsyncJob(params asyncJobParams) {
 		switch {
 		case c.Service.IsCentralized():
 			chatKey = uuid.NewString()
-			if err := c.signCentralizedRoutingProof(params.RequestBody, providerRespBody, chatKey, c.upstreamCertFingerprint(resp.Header, resp.TLS), params.BillingReq.Upstream); err != nil {
+			if err := c.signCentralizedRoutingProof(params.RequestBody, providerRespBody, chatKey, fingerprint(), params.BillingReq.Upstream); err != nil {
 				c.logger.Warnf("Async job %s: routing proof not created (TEE verification unavailable): %v", jobID, err)
 				chatKey = ""
 			}
@@ -590,12 +629,20 @@ func (c *Ctrl) processAsyncJob(params asyncJobParams) {
 			fail(sealedAsyncErrBroker, "failed to store result: "+err.Error())
 			return
 		}
+		if c.upstream() != nil {
+			c.recordWhitelistedUsage(params.BillingReq, 0, params.BillingReq.OutputCount, 0, 0, "")
+		}
 		if err := c.asyncDB.UpdateAsyncJobExpiry(jobID, &expiresAt); err != nil {
 			c.logger.Warnf("Failed to update expiry for job %s (non-critical): %v", jobID, err)
 		}
 	} else {
 		// Non-whitelisted users: store result + billing in a single transaction
-		outputFeeStr, totalFeeStr, err := c.calculateAsyncJobFees(params.BillingReq, svcType)
+		var outputFeeStr, totalFeeStr string
+		if params.OutputPrice != "" {
+			outputFeeStr, totalFeeStr, err = asyncFeesAtPrice(params.BillingReq, svcType, params.OutputPrice)
+		} else {
+			outputFeeStr, totalFeeStr, err = c.calculateAsyncJobFees(params.BillingReq, svcType)
+		}
 		if err != nil {
 			c.logger.Errorf("Failed to calculate fees for async job %s, marking as failed: %v", jobID, err)
 			fail(sealedAsyncErrBroker, "failed to calculate fees: "+err.Error())
@@ -622,8 +669,11 @@ func (c *Ctrl) calculateAsyncJobFees(billingReq model.Request, svcType string) (
 	if err != nil {
 		return "", "", errors.Wrap(err, "get cached service")
 	}
+	return asyncFeesAtPrice(billingReq, svcType, service.OutputPrice)
+}
 
-	outputFee, err := util.Multiply(service.OutputPrice, billingReq.OutputCount)
+func asyncFeesAtPrice(billingReq model.Request, svcType, price string) (outputFeeStr, totalFeeStr string, err error) {
+	outputFee, err := util.Multiply(price, billingReq.OutputCount)
 	if err != nil {
 		return "", "", errors.Wrap(err, "calculate output fee")
 	}

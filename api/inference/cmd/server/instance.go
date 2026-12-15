@@ -58,7 +58,7 @@ func (i *instance) shutdown() {
 // the primary (CONFIG_FILE) instance and the extra instance's name otherwise.
 // It panics on any startup failure, as the broker always has: a provider that
 // cannot sync its service or accounts must not serve.
-func startInstance(ctx context.Context, name string, config *cfg.Config, teeService *tee.TeeService, logger log.Logger) *instance {
+func startInstance(ctx context.Context, name string, config *cfg.Config, teeService *tee.TeeService, logger log.Logger, upstream Upstream) *instance {
 	inst := &instance{config: config}
 
 	if name != "" {
@@ -162,6 +162,9 @@ func startInstance(ctx context.Context, name string, config *cfg.Config, teeServ
 	}
 
 	ctrl := ctrl.New(db, contract, config, svcCache, teeService, priceCache, logger)
+	if upstream != nil {
+		ctrl.SetUpstream(upstream)
+	}
 	ctrl.SetMetrics(metrics)
 
 	// Record the video-generation poll config and, if enabled, start the poll-to-completion

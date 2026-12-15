@@ -169,20 +169,9 @@ func (c *Ctrl) PrepareHTTPRequest(ctx *gin.Context, targetURL string, reqBody []
 		reqBody = modifiedBody
 	}
 
-	// Multi-model speech-to-text / video-generation / embedding: resolve the
-	// requested model for per-model billing and routing. STT and video post
-	// multipart/form-data (or sometimes JSON) and embedding posts JSON; none of
-	// them rewrites the body (config refuses upstreamModel/aliases off the
-	// chatbot path), so only the resolved model is recorded — GetBillingPrices
-	// (and, for video, the per-model billing shape) prices it, and the
-	// per-model targetUrl swap below routes it. Single-model providers keep
-	// billing at the configured on-chain price (resolvedModel unset).
-	//
-	// Decisions is deliberately NOT in this list: multi-model pricing for it is
-	// rejected outright at config load (validateModelPricing, model_pricing.go),
-	// so there is no resolution path to wire. Adding one without the other
-	// would silently mis-bill.
-	if (svcType == "speech-to-text" || svcType == "video-generation" || svcType == "embedding") && c.Service.HasMultiModelPricing() && len(reqBody) > 0 {
+	// Non-chat modalities retain the original model in JSON or multipart.
+	// Resolve before any rewriting, including image response-format normalization.
+	if (svcType == "speech-to-text" || svcType == "video-generation" || svcType == "text-to-image" || svcType == "image-editing" || svcType == "embedding") && c.Service.HasMultiModelPricing() && len(reqBody) > 0 {
 		userAddr, _ := ctx.Get("userAddress")
 		userAddrStr, _ := userAddr.(string)
 		if err := c.ResolveModelForBilling(ctx, reqBody, ctx.Request.Header.Get("Content-Type"), userAddrStr); err != nil {
@@ -217,9 +206,7 @@ func (c *Ctrl) PrepareHTTPRequest(ctx *gin.Context, targetURL string, reqBody []
 	// swap only the base, preserving the route/query the caller appended. Runs after
 	// model resolution so CtxKeyResolvedModel is set. No-op (base == service target)
 	// for single-upstream providers and any model without an override, so existing
-	// deployments are unaffected. Per-model targetUrl is only accepted by config
-	// validation on the multi-model modalities (chatbot/STT/embedding); on others
-	// EffectiveTargetURL returns the service target regardless.
+	// deployments are unaffected.
 	{
 		resolvedModelVal, _ := ctx.Get(CtxKeyResolvedModel)
 		resolvedModelStr, _ := resolvedModelVal.(string)
@@ -300,7 +287,7 @@ func (c *Ctrl) PrepareHTTPRequest(ctx *gin.Context, targetURL string, reqBody []
 
 	// For video-generation requests, ensure the "wait" form parameter is present.
 	// Defaults to "false" (async) since video generation is typically a long-running operation.
-	if svcType == "video-generation" && len(reqBody) > 0 {
+	if svcType == "video-generation" && len(reqBody) > 0 && c.upstream() == nil {
 		reqBody = ensureMultipartWaitField(reqBody)
 	}
 
@@ -413,7 +400,30 @@ func (c *Ctrl) ProcessHTTPRequest(ctx *gin.Context, svcType string, req *http.Re
 		return err
 	}
 
-	resp, err := c.httpClient.Do(req)
+	identity := reqModel.Upstream
+	if identity == "" {
+		identity = c.Service.ProviderIdentity
+	}
+	var billedModel string
+	if c.upstream() != nil {
+		if job := ctx.GetString(ctxVideoID); job != "" {
+			identity = ctx.GetString(ctxVideoVendor)
+			ctx.Set(monitor.CtxKeyMetricUpstream, identity)
+			if err := c.upstream().RouteVideoRead(req, identity, job); err != nil {
+				c.handleBrokerError(ctx, err, "resolve video route")
+				return err
+			}
+		}
+		billedModel = ctx.GetString(CtxKeyResolvedModel)
+		if entry := c.Service.GetModelPricingFor(billedModel, identity); entry != nil {
+			billedModel = entry.UpstreamModelFor()
+		} else if c.Service.UpstreamModel != "" {
+			billedModel = c.Service.UpstreamModel
+		}
+	}
+	resp, err := c.sendUpstream(req, identity, billedModel, func(fp string) {
+		ctx.Set(CtxKeyUpstreamCertFingerprint, fp)
+	})
 	if err != nil {
 		if strings.Contains(ctx.Request.RequestURI, "/api/event_logging/batch") {
 			// Telemetry-sink forwarding failures are fire-and-forget noise, not a
@@ -457,7 +467,7 @@ func (c *Ctrl) ProcessHTTPRequest(ctx *gin.Context, svcType string, req *http.Re
 	// and warning about it would bury the signal that actually matters — a
 	// SUCCESSFUL response whose evidence chain is broken — under ordinary client
 	// errors. Nothing is lost: a non-200 returns below without signing anyway.
-	if c.Service.IsCentralized() && resp.StatusCode == http.StatusOK {
+	if c.Service.IsCentralized() && c.upstream() == nil && resp.StatusCode == http.StatusOK {
 		if fp := c.upstreamCertFingerprint(resp.Header, resp.TLS); fp != "" {
 			ctx.Set(CtxKeyUpstreamCertFingerprint, fp)
 		}

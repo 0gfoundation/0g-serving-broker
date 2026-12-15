@@ -1,0 +1,19 @@
+# Merge with a complete provider config. The prices are illustrative.
+service:
+  type: text-to-image
+  providerType: centralized
+  providerIdentity: openai
+  verifiability: TeeML
+  servingUrl: https://images.example
+  targetUrl: https://api.openai.com/v1
+  model: gpt-image-1
+  priceDenomination: USD
+  modelPricing:
+    - model: gpt-image-1
+      outputPriceUSDPerImage: "0.04"
+      billing: {mode: per_image}
+    - model: hy-image-v3
+      providerIdentity: tokenhub-hy-image-v3
+      targetUrl: https://tokenhub-intl.tencentcloudmaas.com
+      outputPriceUSDPerImage: "0.03"
+      billing: {mode: per_image}

@@ -1,0 +1,20 @@
+# Merge with a provider config. Replace example prices and model metadata.
+service:
+  type: chatbot
+  providerType: centralized
+  providerIdentity: aliyun
+  verifiability: TeeML
+  model: glm-5.2
+  targetUrl: https://dashscope.aliyuncs.com/compatible-mode/v1
+  priceDenomination: USD
+  modelPricing:
+    - model: glm-5.2
+      providerIdentity: aliyun
+      targetUrl: https://dashscope.aliyuncs.com/compatible-mode/v1
+      inputPriceUSDPerMillionTokens: "0.50"
+      outputPriceUSDPerMillionTokens: "2.00"
+    - model: glm-5.2
+      providerIdentity: zhipu
+      targetUrl: https://open.bigmodel.cn/api/paas/v4
+      inputPriceUSDPerMillionTokens: "0.60"
+      outputPriceUSDPerMillionTokens: "2.40"

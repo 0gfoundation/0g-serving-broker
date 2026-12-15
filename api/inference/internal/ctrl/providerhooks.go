@@ -49,3 +49,45 @@ func (c *Ctrl) providerHooks() providerHooks {
 	}
 	return c.hooks
 }
+
+// Upstream supplies the optional routed transport for centralized providers.
+// Video evidence is acknowledged only after the winning worker signs the result.
+type Upstream interface {
+	Forward(*http.Request, string, string, func(string)) (*http.Response, error)
+	AllowsOperation(serviceType, path string) bool
+	RouteVideoRead(req *http.Request, identity, id string) error
+	VideoEvidence(identity, id, model, requestHash string, request, reply []byte) (fingerprint string, ack func() error, err error)
+	RecoverVideo(ctx context.Context, retry func(string), warn func(string, ...interface{}))
+}
+
+// Promote the existing hooks so request and settlement behavior is preserved.
+// No other provider type needs to implement the optional transport.
+type routedHooks struct {
+	providerHooks
+	Upstream
+}
+
+// SetUpstream is called once during startup, before starting any workers.
+func (c *Ctrl) SetUpstream(u Upstream) {
+	if !c.Service.IsCentralized() || u == nil || c.upstream() != nil {
+		panic("invalid upstream adapter installation")
+	}
+	c.hooks = routedHooks{c.providerHooks(), u}
+}
+
+func (c *Ctrl) upstream() Upstream {
+	u, _ := c.providerHooks().(Upstream)
+	return u
+}
+
+func (c *Ctrl) AllowsOperation(serviceType, path string) bool {
+	u := c.upstream()
+	return u == nil || u.AllowsOperation(serviceType, path)
+}
+
+func (c *Ctrl) sendUpstream(req *http.Request, identity, model string, publish func(string)) (*http.Response, error) {
+	if u := c.upstream(); u != nil {
+		return u.Forward(req, identity, model, publish)
+	}
+	return c.httpClient.Do(req)
+}

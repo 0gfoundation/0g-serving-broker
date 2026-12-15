@@ -1,0 +1,22 @@
+videoPoll:
+  enabled: true
+  pollInterval: 3s
+  scanInterval: 1s
+  maxPollDuration: 20m
+service:
+  type: video-generation
+  providerType: centralized
+  providerIdentity: minimax
+  verifiability: TeeML
+  servingUrl: http://runner:3080
+  targetUrl: https://minimax.test
+  model: MiniMax-H3
+  modelPricing:
+    - model: MiniMax-H3
+      outputPrice: "4000000000"
+      billing: {vendor: minimax, mode: per_video_second}
+    - model: wan3.0-video
+      providerIdentity: bailian
+      targetUrl: https://bailian.test
+      outputPrice: "5000000000"
+      billing: {vendor: dashscope, mode: per_video_second}

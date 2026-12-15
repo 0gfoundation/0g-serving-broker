@@ -3,7 +3,14 @@ package ctrl
 import (
 	"strings"
 
+	"github.com/gin-gonic/gin"
+
 	"github.com/0glabs/0g-serving-broker/common/errors"
+)
+
+const (
+	ctxVideoID     = "provider.video.id"
+	ctxVideoVendor = "provider.video.vendor"
 )
 
 // truncateAddr shortens an Ethereum address for logging (first 6 + last 4 characters),
@@ -40,6 +47,12 @@ func isDuplicateKeyError(err error) bool {
 // that doesn't match — deliberately not distinguished for the caller, since "unknown" and
 // "wrong owner" both mean the same thing here: this session may not access this job.
 func (c *Ctrl) AuthorizeVideoJobAccess(providerJobID, userAddress string) error {
+	return c.AuthorizeVideoRead(nil, providerJobID, userAddress)
+}
+
+// AuthorizeVideoRead pins subsequent reads to the original, authenticated
+// creator's upstream. A caller-supplied routing header cannot redirect a job.
+func (c *Ctrl) AuthorizeVideoRead(ctx *gin.Context, providerJobID, userAddress string) error {
 	owner, err := c.videoJobOwnerDB.GetVideoJobOwner(providerJobID)
 	if err != nil {
 		c.logger.Warnf("video job access denied for job %s: no recorded owner (%v), caller=%s", providerJobID, err, truncateAddr(userAddress))
@@ -48,6 +61,10 @@ func (c *Ctrl) AuthorizeVideoJobAccess(providerJobID, userAddress string) error 
 	if !strings.EqualFold(owner.UserAddress, userAddress) {
 		c.logger.Warnf("video job access denied for job %s: caller=%s does not match the recorded owner", providerJobID, truncateAddr(userAddress))
 		return errors.NewForbidden("you do not have permission to access this video job")
+	}
+	if ctx != nil && c.upstream() != nil {
+		ctx.Set(ctxVideoID, providerJobID)
+		ctx.Set(ctxVideoVendor, owner.Upstream)
 	}
 	return nil
 }

@@ -1,0 +1,278 @@
+package teetls
+
+import (
+	"bytes"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"mime"
+	"mime/multipart"
+	"net/http"
+	"strconv"
+	"strings"
+
+	"github.com/0glabs/0g-serving-broker/common/videospec"
+)
+
+// The upstream task drivers accept JSON. Broker retains the original request
+// for signing and settlement, including its original multipart boundary.
+func videoInput(contentType string, body []byte, limit int64, format, model string) ([]byte, error) {
+	media, params, err := mime.ParseMediaType(contentType)
+	if err != nil {
+		return nil, err
+	}
+	var fields map[string]any
+	switch media {
+	case "application/json":
+		dec := json.NewDecoder(bytes.NewReader(body))
+		dec.UseNumber()
+		if dec.Decode(&fields) != nil || fields == nil {
+			return nil, errors.New("invalid video request")
+		}
+	case "multipart/form-data":
+		fields = make(map[string]any)
+		reader := multipart.NewReader(bytes.NewReader(body), params["boundary"])
+		for {
+			part, err := reader.NextPart()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				return nil, err
+			}
+			key := part.FormName()
+			if _, duplicate := fields[key]; duplicate || key == "" {
+				return nil, errors.New("invalid video form field")
+			}
+			value, err := readBounded(part, limit)
+			if err != nil {
+				return nil, err
+			}
+			if part.FileName() != "" {
+				kind := http.DetectContentType(value)
+				if (key != "input_reference" && key != "image") || (kind != "image/png" && kind != "image/jpeg" && kind != "image/webp") {
+					return nil, errors.New("unsupported video input attachment")
+				}
+				fields[key] = "data:" + kind + ";base64," + base64.StdEncoding.EncodeToString(value)
+			} else if key == "input_reference" && bytes.HasPrefix(bytes.TrimSpace(value), []byte("{")) {
+				var reference map[string]any
+				if json.Unmarshal(value, &reference) != nil {
+					return nil, errors.New("invalid input_reference")
+				}
+				fields[key] = reference
+			} else if key == "metadata" {
+				var metadata map[string]any
+				if json.Unmarshal(value, &metadata) != nil {
+					return nil, errors.New("invalid video metadata")
+				}
+				fields[key] = metadata
+			} else {
+				fields[key] = string(value)
+			}
+		}
+	default:
+		return nil, errors.New("unsupported video content type")
+	}
+	delete(fields, "wait")
+	metadata, ok := fields["metadata"].(map[string]any)
+	if !ok && fields["metadata"] != nil {
+		return nil, errors.New("invalid video metadata")
+	}
+	if metadata == nil {
+		metadata = make(map[string]any)
+	}
+	hasFrame := false
+	if metadata["first_frame_file_id"] != nil {
+		return nil, errors.New("use input_reference.file_id")
+	}
+	if items, ok := metadata["content"].([]any); ok {
+		for _, item := range items {
+			obj, _ := item.(map[string]any)
+			if obj["role"] == "first_frame" {
+				hasFrame = true
+			}
+			for _, kind := range []string{"image_url", "video_url", "audio_url"} {
+				if obj[kind] == nil {
+					continue
+				}
+				source, _ := obj[kind].(map[string]any)
+				link, _ := source["url"].(string)
+				if !safeImage(link) && !strings.HasPrefix(link, "data:video/") && !strings.HasPrefix(link, "data:audio/") {
+					return nil, errors.New("invalid video media reference")
+				}
+			}
+		}
+	}
+	for _, name := range []string{"input_reference", "image"} {
+		ref, exists := fields[name]
+		if !exists {
+			continue
+		}
+		if hasFrame {
+			return nil, errors.New("multiple first frames")
+		}
+		hasFrame = true
+		if obj, ok := ref.(map[string]any); ok {
+			if file, ok := obj["file_id"].(string); ok && validTaskID(file) && obj["image_url"] == nil && model == "MiniMax-H3" {
+				metadata["first_frame_file_id"] = file
+				delete(fields, name)
+				continue
+			}
+			ref = obj["image_url"]
+		}
+		if obj, ok := ref.(map[string]any); ok {
+			ref = obj["url"]
+		}
+		link, ok := ref.(string)
+		if !ok || !safeImage(link) {
+			return nil, errors.New("invalid video image reference")
+		}
+		items, ok := metadata["content"].([]any)
+		if !ok && metadata["content"] != nil {
+			return nil, errors.New("invalid video content")
+		}
+		metadata["content"] = append(items, map[string]any{"type": "image_url", "role": "first_frame", "image_url": map[string]string{"url": link}})
+		delete(fields, name)
+	}
+	var spec videospec.Spec
+	switch {
+	case format == "seedance":
+		spec = videospec.Seedance
+		if hasFrame {
+			metadata["ratio"] = "adaptive"
+		}
+		if strings.Contains(model, "seedance-2-0") {
+			spec = videospec.Seedance20
+		}
+		if metadata["watermark"] == nil {
+			metadata["watermark"] = false
+		}
+	case format == "minimax" && model == "MiniMax-H3":
+		spec = videospec.MiniMax
+	case format == "bailian" && strings.HasPrefix(model, "happyhorse-"):
+		spec = videospec.DashScope
+	}
+	if spec != nil {
+		size, _ := fields["size"].(string)
+		if tier := spec.Tier(size); tier != "" {
+			if other, ok := metadata["resolution"]; ok && !strings.EqualFold(fmt.Sprint(other), tier) {
+				return nil, errors.New("conflicting video resolution")
+			}
+			metadata["resolution"] = tier
+		}
+		seconds, status := spec.NormalizeSeconds(fmt.Sprint(fields["seconds"]))
+		switch status {
+		case videospec.SecondsRejected:
+			return nil, errors.New("video duration out of range")
+		case videospec.SecondsResolved:
+			fields["seconds"] = seconds
+		case videospec.SecondsVendorDecides:
+			delete(fields, "seconds")
+		}
+	}
+	for _, key := range []string{"seed", "camera_fixed", "output_format"} {
+		value, present := fields[key]
+		if !present {
+			continue
+		}
+		if metadata[key] != nil {
+			return nil, errors.New("ambiguous video parameter")
+		}
+		if raw, ok := value.(string); ok && key != "output_format" {
+			if key == "seed" {
+				value, err = strconv.ParseInt(raw, 10, 64)
+			} else {
+				value, err = strconv.ParseBool(raw)
+			}
+			if err != nil {
+				return nil, errors.New("invalid video parameter")
+			}
+		}
+		if key == "seed" || (format == "seedance" && (key != "output_format" || !strings.Contains(model, "seedance-2-0"))) {
+			metadata[key] = value
+		}
+		delete(fields, key)
+	}
+	if s, ok := fields["seconds"].(string); ok {
+		seconds, err := strconv.Atoi(s)
+		if err != nil {
+			return nil, errors.New("invalid video seconds")
+		}
+		fields["seconds"] = seconds
+	}
+	// Some TokenHub poll replies contain only token totals. Broker needs
+	// seconds for its fallback, so require a duration it can read at admission.
+	if format == "vidu" || format == "pixverse" || (format == "minimax" && model != "MiniMax-H3") {
+		seconds, err := strconv.Atoi(fmt.Sprint(fields["seconds"]))
+		if err != nil || seconds < 1 {
+			return nil, errors.New("TokenHub video requires positive seconds")
+		}
+	}
+	if size, ok := fields["size"].(string); ok && size != "" {
+		if metadata["resolution"] == nil && strings.HasSuffix(strings.ToLower(size), "p") {
+			metadata["resolution"] = size
+		}
+		if metadata["ratio"] == nil {
+			if ratio := videoRatio(size, format, spec != nil); ratio != "" {
+				metadata["ratio"] = ratio
+			}
+		}
+	}
+	if len(metadata) > 0 {
+		fields["metadata"] = metadata
+	}
+	payload, err := json.Marshal(fields)
+	if int64(len(payload)) > limit {
+		return nil, errors.New("video request exceeds size limit")
+	}
+	return payload, err
+}
+
+func safeImage(link string) bool {
+	return strings.HasPrefix(link, "https://") || strings.HasPrefix(link, "http://") || strings.HasPrefix(link, "data:image/")
+}
+
+// Derive the expected vendor variant independently of the JS driver.
+func horseVariant(payload []byte) string {
+	var req struct {
+		Metadata struct{ Content []struct{ Role string } }
+	}
+	if json.Unmarshal(payload, &req) == nil {
+		for _, item := range req.Metadata.Content {
+			switch item.Role {
+			case "first_frame":
+				return "-i2v"
+			case "reference_image":
+				return "-r2v"
+			}
+		}
+	}
+	return "-t2v"
+}
+
+// Match the legacy translators' nearest supported ratio for pixel sizes.
+// Other drivers can enforce their own rules when there is no exact match.
+func videoRatio(size, format string, nearest bool) string {
+	w, h, ok := videospec.ParsePixelSize(size)
+	if !ok {
+		return ""
+	}
+	choices := [][2]int{{21, 9}, {16, 9}, {4, 3}, {1, 1}, {3, 4}, {9, 16}}
+	if format == "bailian" && nearest {
+		choices = append(choices, [2]int{4, 5}, [2]int{5, 4}, [2]int{9, 21})
+	}
+	target := float64(w) / float64(h)
+	distance := math.MaxFloat64
+	var result string
+	for _, r := range choices {
+		diff := math.Abs(target - float64(r[0])/float64(r[1]))
+		if diff < distance && (nearest || diff == 0) {
+			result = fmt.Sprintf("%d:%d", r[0], r[1])
+			distance = diff
+		}
+	}
+	return result
+}
