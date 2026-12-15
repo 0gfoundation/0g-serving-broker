@@ -1,5 +1,15 @@
 # TeeTLS 本地测试记录 · 2026-12-15
 
+## 第五轮修复复测
+
+基线为 883fb68b。Go 竞态、go vet、MySQL、Broker 集成和多实例回归通过。未使用真实厂商或 CVM。
+
+- TestRoutedMediaSettlement 在同一钱包的同步和异步图片任务完成前执行实际结算筛选、统计和删除，只取走已完成请求。随后两笔请求分别按 1 张和 2 张完成，合计费用 9。验证账单缺失时事务回滚、65 分钟后先清理再登记视频、旧路径维持原有行为。
+- TestRoutedAsyncWhitelistFailure、TestRoutedAsyncDataProof 验证白名单失败路径只记一次。TestRoutedVideoStorageBoundary 验证请求体和 Content-Type 的上界及超过上界的拒绝。
+- TestPluginDestinations、TestRouterProof 验证 Host 和厂商匹配，跨域名推理、定价和签名访问被拒绝。
+
+- 真实 New API、模拟 TLS 厂商的图片编辑申请 4 张、返回 1 张，原生账单为 2,000,000,000。重启 Shell 后 Hardhat 余额由 5,000,000,000,000,000,000 降至 4,999,999,998,000,000,000。
+
 ## 第四轮修复复测
 
 基线为 0a99db39。以下为本地测试，未连接真实厂商或 CVM。

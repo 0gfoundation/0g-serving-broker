@@ -91,8 +91,9 @@
 | inference/internal/ctrl/e2ee.go、signing.go、chatbot.go、speech_to_text.go | 密文绑定与嵌套证明一致，路由流结束前可查证明 | routed_response_test.go、TestLocalStreamPublished |
 | inference/config/model_pricing.go、inference/internal/ctrl/proxy.go | 实际厂商、模型、单价和指标一致 | config 测试、TestLocalBroker |
 | inference/internal/ctrl/async.go、inference/internal/handler/async.go、inference/internal/ctrl/reconciliation.go | URL 图片签名覆盖可见结果，白名单按提交小时统计 | TestRoutedURLProof |
-| teetls/cmd/shell/main.go、inference/config/model_pricing.go、controller/internal/ctrl/upstream_set.go | 插件目标身份和地址必须出现在 Controller 采集的上游集合 | TestPluginDestinations |
+| teetls/cmd/shell/main.go、inference/config/model_pricing.go、controller/internal/ctrl/upstream_set.go | 插件目标身份和地址必须出现在对应 Host 的 Provider 上游集合 | TestPluginDestinations、TestRouterProof |
 | teetls/registration.go、inference/internal/db/video_poll_job.go | 视频登记事务及按 Provider 加密恢复，不覆盖已结算金额 | TestRegistrationRecovery、TestRoutedRegistrationAtomicReplay |
+| inference/internal/db/request.go、async_job.go、inference/internal/ctrl/proxy.go | 图片交付前不结算，待恢复的视频占位行受保护，视频请求不超过持久化容量 | TestRoutedMediaSettlement、TestRoutedVideoStorageBoundary |
 | inference/internal/ctrl/video_poll.go、inference/internal/db/video_poll_job.go、video_job_owner.go | 按所有权恢复，计费幂等，签名后 ACK | TestVideoRetention、TestCheckpoint、TestLocalVideo |
 | teetls/internal/evidence/store.go、teetls/video_receipt.go、teetls/task_store.go | 单次领取，保留期覆盖结算，恢复不串任务 | TestRejectShortEgressRetention、TestProofRecoverySocket |
 | 0g-router/backend/pkg/supplyline/consume_log.go、pkg/contract、New API 任务插件 | 令牌隔离、分页查询、五段签名、任务 ID 和终态字段 | TestNewAPIReconcile、TestLocalProof、TestNewAPIVideos |

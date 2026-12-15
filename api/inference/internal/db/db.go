@@ -2,13 +2,16 @@ package db
 
 import (
 	"github.com/0glabs/0g-serving-broker/inference/config"
+	constant "github.com/0glabs/0g-serving-broker/inference/const"
 	"gorm.io/driver/mysql"
 	"gorm.io/gorm"
 	"gorm.io/gorm/schema"
 )
 
 type DB struct {
-	db *gorm.DB
+	db           *gorm.DB
+	routedImages bool
+	routedVideo  bool
 }
 
 // NewTestDB wraps an existing gorm.DB for testing.
@@ -25,5 +28,14 @@ func NewDB(conf *config.Config) (*DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &DB{db: db}, nil
+	d := &DB{db: db}
+	if conf.Service.RoutedMediaEnabled() {
+		switch conf.Service.Type {
+		case constant.ServiceTypeImageEditing, constant.ServiceTypeTextToImage:
+			d.routedImages = true
+		case constant.ServiceTypeVideoGeneration:
+			d.routedVideo = true
+		}
+	}
+	return d, nil
 }

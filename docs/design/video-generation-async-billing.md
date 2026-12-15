@@ -26,6 +26,13 @@ later. Recovery retries registration under the same provider and request hash,
 without starting a second vendor task or overwriting an existing settlement.
 Ownership checks stay closed until registration commits.
 
+The routed Shell rejects bodies larger than 16,777,215 bytes and Content-Type
+values longer than 255 bytes before submission so the original request fits
+the poll row. A registration waiting in the encrypted journal has no poll row
+yet. The paired Event process keeps zero-count video requests for at least
+25 hours (the maximum 24-hour receipt budget plus one hour for restart).
+This does not extend the poll deadline.
+
 The broker binds the receipt to the request and terminal result before billing.
 Only the winning worker publishes the proof and acknowledges the receipt.
 Recovery of a committed job retries publication without charging again. Receipt

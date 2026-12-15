@@ -44,6 +44,28 @@ type imageResponseEnvelope struct {
 	Data    []imageResponseData `json:"data"`
 }
 
+// Routed generation and editing both request b64_json. Count the
+// vendor response once, even if later signing or publication fails.
+func (c *Ctrl) checkRoutedImages(ctx *gin.Context, req model.Request, n int, decodeErr error) error {
+	if c.upstream() == nil {
+		return nil
+	}
+	if decodeErr != nil {
+		n = 0
+	}
+	if req.IsWhitelisted {
+		c.recordWhitelistedUsage(req, 0, int64(n), 0, 0, "")
+	}
+	if n > 0 {
+		return nil
+	}
+	ctx.Set(monitor.CtxKeyFailureSource, monitor.FailureSourceUpstream)
+	ctx.Writer.Header().Del("ZG-Res-Key")
+	err := errors.NewHTTPError(http.StatusBadGateway, errors.New("no usable image result"))
+	errors.Response(ctx, err)
+	return err
+}
+
 // billableImageCount returns the number of images to bill for.
 //
 // A provider may return fewer images than requested — e.g. it silently clamps
@@ -208,6 +230,9 @@ func (c *Ctrl) handleTextToImageResponse(ctx *gin.Context, resp *http.Response, 
 	// Cap at the request's declared output count so a compromised provider
 	// cannot OOM the broker by returning a giant data array.
 	images, extractErr := extractB64Images(body, int(reqModel.OutputCount))
+	if err := c.checkRoutedImages(ctx, reqModel, len(images), extractErr); err != nil {
+		return err
+	}
 
 	// Determine what the client originally asked for.
 	originalFormat, _ := ctx.Get("clientResponseFormat")
@@ -417,7 +442,9 @@ func (c *Ctrl) handleTextToImageResponse(ctx *gin.Context, resp *http.Response, 
 		metricUpstream := c.metricUpstream(ctx)
 		c.metrics.RecordTokens("text-to-image", metricModel, metricUpstream, 0, imageNum)
 		c.metrics.RecordWhitelistTokens("text-to-image", metricModel, metricUpstream, 0, imageNum)
-		c.recordWhitelistedUsage(reqModel, 0, imageNum, 0, 0, "")
+		if c.upstream() == nil {
+			c.recordWhitelistedUsage(reqModel, 0, imageNum, 0, 0, "")
+		}
 		return nil
 	}
 

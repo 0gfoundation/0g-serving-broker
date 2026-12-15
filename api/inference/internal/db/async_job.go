@@ -5,6 +5,7 @@ import (
 
 	"github.com/0glabs/0g-serving-broker/inference/model"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // CreateAsyncJob creates a new async job record.
@@ -16,6 +17,7 @@ func (d *DB) CreateAsyncJob(job model.AsyncJob) error {
 // in a single transaction. If either insert fails, both are rolled back — preventing
 // orphaned billing records that would need manual cleanup.
 func (d *DB) CreateAsyncJobWithBilling(job model.AsyncJob, req model.Request) error {
+	req = d.pendingRequest(req)
 	return d.db.Transaction(func(tx *gorm.DB) error {
 		if err := tx.Create(&req).Error; err != nil {
 			return err
@@ -107,31 +109,54 @@ func (d *DB) CompleteAsyncJobWithBilling(
 ) error {
 	return withRetry(3, func() error {
 		return d.db.Transaction(func(tx *gorm.DB) error {
-		// 1. Mark job as completed with response data
-		if err := tx.Model(&model.AsyncJob{}).
-			Where("job_id = ?", jobID).
-			Updates(map[string]interface{}{
-				"status":           string(model.AsyncJobStatusCompleted),
-				"response_body":    responseBody,
-				"response_headers": responseHeaders,
-				"error_message":    "",
-				"expires_at":       expiresAt,
-			}).Error; err != nil {
-			return err
-		}
+			// Missing rows must roll back both writes. A retry after an
+			// ambiguous commit can legitimately change zero rows in MySQL.
+			if d.routedImages {
+				var job model.AsyncJob
+				if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("status", "request_hash").Where("job_id = ?", jobID).Take(&job).Error; err != nil {
+					return err
+				}
+				if job.RequestHash != requestHash {
+					return gorm.ErrRecordNotFound
+				}
+				if job.Status == model.AsyncJobStatusCompleted {
+					return nil
+				}
+				if job.Status != model.AsyncJobStatusProcessing {
+					return gorm.ErrRecordNotFound
+				}
+			}
+			result := tx.Model(&model.AsyncJob{}).
+				Where("job_id = ?", jobID).
+				Updates(map[string]interface{}{
+					"status":           string(model.AsyncJobStatusCompleted),
+					"response_body":    responseBody,
+					"response_headers": responseHeaders,
+					"error_message":    "",
+					"expires_at":       expiresAt,
+				})
+			if result.Error != nil {
+				return result.Error
+			}
+			if d.routedImages && result.RowsAffected != 1 {
+				return gorm.ErrRecordNotFound
+			}
 
-		// 2. Update billing fees
-		if err := tx.Model(&model.Request{}).
-			Where("request_hash = ?", requestHash).
-			Updates(map[string]interface{}{
-				"output_fee":   outputFee,
-				"fee":          totalFee,
-				"output_count": outputCount,
-			}).Error; err != nil {
-			return err
-		}
+			result = tx.Model(&model.Request{}).
+				Where("request_hash = ?", requestHash).
+				Updates(map[string]interface{}{
+					"output_fee":   outputFee,
+					"fee":          totalFee,
+					"output_count": outputCount,
+				})
+			if result.Error != nil {
+				return result.Error
+			}
+			if d.routedImages && result.RowsAffected != 1 {
+				return gorm.ErrRecordNotFound
+			}
 
-		return nil
+			return nil
 		})
 	})
 }

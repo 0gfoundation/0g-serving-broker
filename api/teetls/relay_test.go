@@ -543,7 +543,7 @@ func TestEvidenceFullIsLocal(t *testing.T) {
 	v.Models["tts-1"] = "tts-1"
 	l.cfg.Vendors["alpha"] = v
 	l.shell.pluginTokens = map[string]string{"alpha": "plugin"}
-	p := &pluginHandler{shell: l.shell, secret: "line"}
+	p := &pluginHandler{allowed: map[string]bool{"alpha": true}, shell: l.shell, secret: "line"}
 	w := httptest.NewRecorder()
 	r := httptest.NewRequest("POST", "/teetls/alpha/v1/audio/speech", strings.NewReader(`{"model":"tts-1","input":"test"}`))
 	r.Header.Set("Content-Type", "application/json")

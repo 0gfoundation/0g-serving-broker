@@ -476,6 +476,12 @@ func (c *Ctrl) processAsyncJob(params asyncJobParams) {
 		return
 	}
 	defer resp.Body.Close()
+	// Whitelist traffic has no request row. A response is the first
+	// confirmation of dispatch. Record it once even if publication fails.
+	var observedImages int64
+	if params.IsWhitelisted && c.upstream() != nil {
+		defer func() { c.recordWhitelistedUsage(params.BillingReq, 0, observedImages, 0, 0, "") }()
+	}
 	fingerprint := func() string {
 		if c.upstream() != nil {
 			return evidenceFP
@@ -532,6 +538,7 @@ func (c *Ctrl) processAsyncJob(params asyncJobParams) {
 	var chatKey string
 	if params.Sealed != nil {
 		key, delivered, sErr := c.completeSealedAsyncJob(params, providerRespBody, fingerprint())
+		observedImages = delivered
 		if sErr != nil {
 			var se *errSealedAsync
 			if errors.As(sErr, &se) {
@@ -554,7 +561,12 @@ func (c *Ctrl) processAsyncJob(params asyncJobParams) {
 		)
 		if svcType == "text-to-image" || svcType == "image-editing" {
 			decoded, exErr := extractB64Images(providerRespBody, int(params.BillingReq.OutputCount))
+			if c.upstream() != nil && (exErr != nil || len(decoded) == 0) {
+				fail(sealedAsyncErrUpstream, "no usable image result")
+				return
+			}
 			if exErr == nil {
+				observedImages = int64(len(decoded))
 				images = decoded
 				if c.upstream() != nil {
 					params.BillingReq.OutputCount = int64(len(images))
@@ -667,9 +679,6 @@ func (c *Ctrl) processAsyncJob(params asyncJobParams) {
 			c.logger.Errorf("Failed to store result for async job %s, marking as failed: %v", jobID, err)
 			fail(sealedAsyncErrBroker, "failed to store result: "+err.Error())
 			return
-		}
-		if c.upstream() != nil {
-			c.recordWhitelistedUsage(params.BillingReq, 0, params.BillingReq.OutputCount, 0, 0, "")
 		}
 		if err := c.asyncDB.UpdateAsyncJobExpiry(jobID, &expiresAt); err != nil {
 			c.logger.Warnf("Failed to update expiry for job %s (non-critical): %v", jobID, err)

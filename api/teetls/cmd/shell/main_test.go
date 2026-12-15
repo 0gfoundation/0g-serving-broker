@@ -30,26 +30,26 @@ func TestPluginDestinations(t *testing.T) {
 	cfg := &teetls.Config{PluginAccessEnv: "PLUGIN", Vendors: map[string]teetls.Vendor{
 		"beta": {PluginModels: []string{"voice"}, Origin: "https://beta.test"},
 	}}
-	primary := &config.Config{Service: config.Service{ProviderIdentity: "alpha", TargetURL: "https://alpha.test"}}
-	if validatePluginDestinations(cfg, primary, nil) == nil {
+	primary := &config.Config{Service: config.Service{ServingURL: "https://a.test", ProviderIdentity: "alpha", TargetURL: "https://alpha.test"}}
+	if _, err := pluginDestinations(cfg, primary, nil); err == nil {
 		t.Fatal("undeclared vendor")
 	}
-	other := &config.Config{Service: config.Service{ProviderIdentity: "beta", TargetURL: "https://beta.test"}}
+	other := &config.Config{Service: config.Service{ServingURL: "https://b.test", ProviderIdentity: "beta", TargetURL: "https://beta.test"}}
 	extras := []config.Instance{{Config: other}}
-	if err := validatePluginDestinations(cfg, primary, extras); err != nil {
-		t.Fatal(err)
+	if hosts, err := pluginDestinations(cfg, primary, extras); err != nil || hosts["a.test"]["beta"] || !hosts["b.test"]["beta"] {
+		t.Fatal(hosts, err)
 	}
 	other.Service.ProviderIdentity = "different"
-	if validatePluginDestinations(cfg, primary, extras) == nil {
+	if _, err := pluginDestinations(cfg, primary, extras); err == nil {
 		t.Fatal("wrong identity")
 	}
 	other.Service.ProviderIdentity = "beta"
 	other.Service.TargetURL = "https://beta.test/other"
-	if validatePluginDestinations(cfg, primary, extras) == nil {
+	if _, err := pluginDestinations(cfg, primary, extras); err == nil {
 		t.Fatal("wrong base path")
 	}
 	primary.Service.ModelPricing = []config.ModelPricingEntry{{Model: "voice", ProviderIdentity: "beta", TargetURL: "https://beta.test"}}
-	if err := validatePluginDestinations(cfg, primary, nil); err != nil {
+	if _, err := pluginDestinations(cfg, primary, nil); err != nil {
 		t.Fatal(err)
 	}
 }

@@ -287,6 +287,12 @@ Two consistency details on that increment:
   broker merely *saw*; a vendor that excludes failed requests may differ — the "what counts
   as a request" caveat below.)
 
+For routed TeeTLS image generation and editing, the requested count stays
+outside the settlement row until delivery. The async worker writes the result
+and final bill in one transaction. Whitelisted async jobs contribute one
+request after an upstream response, even on subsequent publication failure.
+The rollup uses the decoded count when available and zero otherwise.
+
 ### Token sub-categories: cache, reasoning, audio
 
 `InputCount` collapses what vendors report — and price — as **three disjoint input buckets**.

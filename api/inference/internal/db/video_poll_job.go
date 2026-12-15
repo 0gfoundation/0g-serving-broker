@@ -66,7 +66,18 @@ func (d *DB) RegisterVideoJob(job model.VideoPollJob, owner, reserve string) err
 			if err := store.CreateVideoPollJob(job); err != nil {
 				return err
 			}
-			if job.IsWhitelisted || reserve == "" || reserve == "0" {
+			if job.IsWhitelisted {
+				return nil
+			}
+			if reserve == "" || reserve == "0" {
+				// No reserve update to detect a missing paid placeholder.
+				var req model.Request
+				if err := tx.Select("request_hash").Where("request_hash = ? AND user_address = ?", job.RequestHash, owner).Take(&req).Error; err != nil {
+					if errors.Is(err, gorm.ErrRecordNotFound) {
+						return ErrVideoPollJobRequestMissing
+					}
+					return err
+				}
 				return nil
 			}
 			result := tx.Model(&model.Request{}).Where("request_hash = ? AND user_address = ?", job.RequestHash, owner).Update("fee", reserve)

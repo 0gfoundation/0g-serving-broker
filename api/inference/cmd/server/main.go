@@ -33,7 +33,7 @@ func Main() { Run(nil, nil) }
 type Upstream = ctrl.Upstream
 
 // Run wires the transport before any instance starts background workers.
-func Run(upstream Upstream, wrap func(http.Handler, *tee.TeeService) http.Handler) {
+func Run(upstream Upstream, prepare func(*cfg.Config, []cfg.Instance) func(http.Handler, *tee.TeeService) http.Handler) {
 	config := cfg.GetConfig()
 	logger, err := log.GetLogger(config.Logger)
 	if err != nil {
@@ -59,6 +59,12 @@ func Run(upstream Upstream, wrap func(http.Handler, *tee.TeeService) http.Handle
 	extras, err := cfg.LoadInstances(config)
 	if err != nil {
 		panic(err)
+	}
+
+	// Validate and build routing policy from the exact instances being served.
+	var wrap func(http.Handler, *tee.TeeService) http.Handler
+	if prepare != nil {
+		wrap = prepare(config, extras)
 	}
 
 	// Advertised in the quote reply, which is where a gateway learns it may bind

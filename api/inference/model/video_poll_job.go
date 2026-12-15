@@ -24,6 +24,9 @@ const (
 	VideoPollStatusTimedOut VideoPollStatus = "timed_out"
 )
 
+// MaxVideoPollRequestBytes is the byte capacity of RequestBody's MEDIUMBLOB.
+const MaxVideoPollRequestBytes = 1<<24 - 1
+
 // VideoPollJob tracks a single POST /videos call that returned a non-terminal
 // (queued/in_progress) status, so the broker's background scheduler can poll it to
 // completion and bill the actual delivered duration instead of the requested one.

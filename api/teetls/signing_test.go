@@ -30,7 +30,7 @@ func TestRouterProof(t *testing.T) {
 	key, err := crypto.GenerateKey()
 	must(t, err)
 	signer := &tee.TeeService{ProviderSigner: key, Address: crypto.PubkeyToAddress(key.PublicKey)}
-	handler := l.shell.WithPluginRoutes(http.NotFoundHandler(), signer)
+	handler := l.shell.WithPluginRoutes(http.NotFoundHandler(), signer, map[string]map[string]bool{"example.com": {"alpha": true}, "second.test": {"beta": true}})
 	call := func(method, target, auth, body string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(method, target, strings.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
@@ -56,7 +56,16 @@ func TestRouterProof(t *testing.T) {
 	if call("GET", target, "", "").Code != 401 {
 		t.Fatal("signature visible")
 	}
-	proof := call("GET", target, secret, "")
+	for _, host := range []string{"second.test", "unknown.test"} {
+		base := "https://" + host
+		if call("POST", base+path, secret, raw).Code != 404 ||
+			call("GET", base+target, secret, "").Code != 404 ||
+			call("GET", base+"/teetls/alpha/api/pricing", secret, "").Code != 404 ||
+			l.hits["alpha"].Load() != hits {
+			t.Fatal("plugin scope leaked to", host)
+		}
+	}
+	proof := call("GET", "https://EXAMPLE.COM.:443"+target, secret, "")
 	data, err := io.ReadAll(proof.Body)
 	must(t, err)
 	var sig struct{ Text, Signature string }
@@ -120,7 +129,7 @@ func checkLogs(t *testing.T, l *lab, admin string, live bool) {
 	l.cfg.Vendors["alpha"] = v
 	key, err := crypto.GenerateKey()
 	must(t, err)
-	p := &pluginHandler{shell: l.shell, secret: "line", signer: &tee.TeeService{ProviderSigner: key, Address: crypto.PubkeyToAddress(key.PublicKey)}, proofs: make(map[string]cachedProof)}
+	p := &pluginHandler{allowed: map[string]bool{"alpha": true}, shell: l.shell, secret: "line", signer: &tee.TeeService{ProviderSigner: key, Address: crypto.PubkeyToAddress(key.PublicKey)}, proofs: make(map[string]cachedProof)}
 	check := func(path, auth string, status int) string {
 		req := httptest.NewRequest("GET", "/teetls/alpha/api/"+path, nil)
 		req.Header.Set("Authorization", auth)

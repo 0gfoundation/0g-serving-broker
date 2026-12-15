@@ -1,0 +1,85 @@
+//go:build integration
+
+package db
+
+import (
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
+
+	"github.com/0glabs/0g-serving-broker/inference/model"
+)
+
+func TestRoutedMediaSettlement(t *testing.T) {
+	d := setupTestDB(t)
+	migrateVideoPollTables(t, d)
+	require.NoError(t, d.db.AutoMigrate(&model.AsyncJob{}, &model.VideoJobOwner{}, &model.User{}, &model.DailyStat{}, &model.HourlyUsageStat{}))
+	d.routedImages = true
+	req := func(id string) model.Request {
+		return model.Request{RequestHash: id, Nonce: id, UserAddress: "owner", ServiceName: "image-editing", ModelName: "image", Upstream: "alpha", Unit: "images", InputFee: "0", Fee: "0", OutputCount: 4}
+	}
+	// Freeze both workers before delivery and run Event's real selection and
+	// deletion between admission and completion for the same wallet.
+	require.NoError(t, d.CreateRequest(req("ready")))
+	require.NoError(t, d.UpdateRequestFeesAndCount("ready", "3", "3", 1))
+	require.NoError(t, d.CreateRequest(req("sync")))
+	job := model.AsyncJob{JobID: "job", RequestHash: "async", Status: model.AsyncJobStatusProcessing, OutputCount: 4, UserAddress: "owner", ServiceType: "image-editing"}
+	require.NoError(t, d.CreateAsyncJobWithBilling(job, req("async")))
+	backdateRequestCreatedAt(t, d, "async", time.Now().Add(-26*time.Hour))
+	require.NoError(t, d.PruneRequest(time.Hour))
+	opts := model.RequestListOptions{ExcludeZeroOutput: true}
+	rows, _, err := d.ListRequest(opts)
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	require.Equal(t, "ready", rows[0].RequestHash)
+	require.NoError(t, d.AccumulateAndDeleteRequests([]*model.Request{&rows[0]}, AccumulateOptions{ServiceType: "image-editing"}))
+	for _, id := range []string{"sync", "async"} {
+		r, err := d.GetRequest(id)
+		require.NoError(t, err)
+		require.Zero(t, r.OutputCount)
+	}
+	require.NoError(t, d.UpdateRequestFeesAndCount("sync", "3", "3", 1))
+	expires := time.Now().Add(time.Hour)
+	require.NoError(t, d.CompleteAsyncJobWithBilling("job", []byte("{}"), nil, &expires, "async", "6", "6", 2))
+	rows, fee, err := d.ListRequest(opts)
+	require.NoError(t, err)
+	require.Len(t, rows, 2)
+	require.Equal(t, "9", fee.String())
+	require.ErrorIs(t, d.UpdateRequestFeesAndCount("missing", "3", "3", 1), gorm.ErrRecordNotFound)
+	job.JobID, job.RequestHash = "missing", "missing"
+	require.NoError(t, d.CreateAsyncJob(job))
+	require.ErrorIs(t, d.CompleteAsyncJobWithBilling("missing", []byte("{}"), nil, &expires, "missing", "6", "6", 2), gorm.ErrRecordNotFound)
+	stillPending, err := d.GetAsyncJob("missing")
+	require.NoError(t, err)
+	require.Equal(t, model.AsyncJobStatusProcessing, stillPending.Status)
+
+	d.routedImages = false
+	d.routedVideo = true
+	seedVideoRequest(t, d, "video")
+	now := time.Now()
+	backdateRequestCreatedAt(t, d, "video", now.Add(-65*time.Minute))
+	require.NoError(t, d.PruneRequest(time.Hour))
+	video := newVideoPollJob("video", model.VideoPollStatusPending, now, now.Add(55*time.Minute))
+	video.ChatKey, video.Upstream = "key", "alpha"
+	missing := video
+	missing.RequestHash = "absent"
+	require.ErrorIs(t, d.RegisterVideoJob(missing, "0xUser", "0"), ErrVideoPollJobRequestMissing)
+	require.NoError(t, d.RegisterVideoJob(video, "0xUser", "7"))
+	r, err := d.GetRequest("video")
+	require.NoError(t, err)
+	require.Equal(t, "7", r.Fee)
+
+	// Unrouted databases retain the previous insert and prune behavior.
+	d.routedVideo = false
+	require.NoError(t, d.CreateRequest(req("legacy")))
+	r, err = d.GetRequest("legacy")
+	require.NoError(t, err)
+	require.EqualValues(t, 4, r.OutputCount)
+	seedVideoRequest(t, d, "legacy-old")
+	backdateRequestCreatedAt(t, d, "legacy-old", now.Add(-65*time.Minute))
+	require.NoError(t, d.PruneRequest(time.Hour))
+	_, err = d.GetRequest("legacy-old")
+	require.ErrorIs(t, err, gorm.ErrRecordNotFound)
+}

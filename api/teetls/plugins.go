@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -25,6 +26,7 @@ import (
 // Plugin routes are reserved for a trusted Router charging its own ledger.
 // They don't register as a native Compute service or consume a user's escrow.
 type pluginHandler struct {
+	allowed   map[string]bool
 	shell     *Shell
 	signer    *tee.TeeService
 	secret    string
@@ -41,7 +43,7 @@ type cachedProof struct {
 	expires time.Time
 }
 
-func (s *Shell) WithPluginRoutes(broker http.Handler, signer *tee.TeeService) http.Handler {
+func (s *Shell) WithPluginRoutes(broker http.Handler, signer *tee.TeeService, hosts map[string]map[string]bool) http.Handler {
 	if s.config.PluginAccessEnv == "" {
 		return broker
 	}
@@ -49,10 +51,26 @@ func (s *Shell) WithPluginRoutes(broker http.Handler, signer *tee.TeeService) ht
 	if len(secret) < 32 {
 		panic("TeeTLS plugin access token missing or too short")
 	}
-	plugins := &pluginHandler{shell: s, signer: signer, secret: secret, proofs: make(map[string]cachedProof)}
+	handlers := make(map[string]*pluginHandler, len(hosts))
+	for host, allowed := range hosts {
+		if len(allowed) > 0 {
+			handlers[host] = &pluginHandler{shell: s, signer: signer, secret: secret, allowed: allowed, proofs: make(map[string]cachedProof)}
+		}
+	}
 	mux := http.NewServeMux()
 	mux.Handle("/", broker)
-	mux.Handle("/teetls/", plugins)
+	mux.HandleFunc("/teetls/", func(w http.ResponseWriter, r *http.Request) {
+		host := r.Host
+		if h, _, err := net.SplitHostPort(host); err == nil {
+			host = h
+		}
+		handler := handlers[strings.ToLower(strings.TrimSuffix(host, "."))]
+		if handler == nil {
+			http.NotFound(w, r)
+			return
+		}
+		handler.ServeHTTP(w, r)
+	})
 	return mux
 }
 
@@ -60,6 +78,7 @@ func (p *pluginHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	path := strings.TrimPrefix(r.URL.Path, "/teetls/")
 	vendor, suffix, _ := strings.Cut(path, "/")
 	channel, exists := p.shell.config.Vendors[vendor]
+	exists = exists && p.allowed[vendor]
 	if r.Method == http.MethodGet && exists && len(channel.PluginModels) > 0 && (suffix == "api/usage/token/" || suffix == "api/pricing" || suffix == "api/log/" || suffix == "v1/models") {
 		p.metadata(w, r, vendor, suffix)
 		return

@@ -267,7 +267,7 @@ func (c *Ctrl) completeSealedAsyncJob(params asyncJobParams, providerResp []byte
 	}
 	job, err := c.asyncDB.GetAsyncJob(jobID)
 	if err != nil {
-		return "", 0, &errSealedAsync{sealedAsyncErrBroker, "read job row: " + err.Error()}
+		return "", int64(len(images)), &errSealedAsync{sealedAsyncErrBroker, "read job row: " + err.Error()}
 	}
 	createdAt := time.Now()
 	if job.CreatedAt != nil {
@@ -275,14 +275,14 @@ func (c *Ctrl) completeSealedAsyncJob(params asyncJobParams, providerResp []byte
 	}
 	res, err := sealAsyncImageResult(params.Sealed, jobID, createdAt, time.Now(), providerResp, len(images))
 	if err != nil {
-		return "", 0, &errSealedAsync{sealedAsyncErrBroker, err.Error()}
+		return "", int64(len(images)), &errSealedAsync{sealedAsyncErrBroker, err.Error()}
 	}
 	if err := c.asyncDB.StoreSealedAsyncResult(jobID, res.frame, res.ciphertext); err != nil {
-		return "", 0, &errSealedAsync{sealedAsyncErrBroker, "store sealed result: " + err.Error()}
+		return "", int64(len(images)), &errSealedAsync{sealedAsyncErrBroker, "store sealed result: " + err.Error()}
 	}
 	chatKey = c.signSealedAsyncResult(jobID, params.ProofKey, params.Sealed, res, fingerprint, params.BillingReq.Upstream)
 	if c.upstream() != nil && chatKey == "" {
-		return "", 0, &errSealedAsync{sealedAsyncErrBroker, "routing proof unavailable"}
+		return "", int64(len(images)), &errSealedAsync{sealedAsyncErrBroker, "routing proof unavailable"}
 	}
 	return chatKey, int64(len(images)), nil
 }

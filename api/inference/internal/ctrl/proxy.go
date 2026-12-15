@@ -30,6 +30,14 @@ import (
 )
 
 func (c *Ctrl) PrepareHTTPRequest(ctx *gin.Context, targetURL string, reqBody []byte, svcType string) (*http.Request, error) {
+	// The exact request bytes must fit video_poll_job.request_body
+	// (MySQL MEDIUMBLOB) and its MIME header must fit request_content_type
+	// before the vendor can accept a billable job.
+	if c.upstream() != nil && svcType == constant.ServiceTypeVideoGeneration && (len(reqBody) > model.MaxVideoPollRequestBytes || len(ctx.GetHeader("Content-Type")) > 255) {
+		ctx.Set("ignoreError", true)
+		ctx.Set(monitor.CtxKeyFailureSource, monitor.FailureSourceClient)
+		return nil, errors.NewHTTPError(http.StatusRequestEntityTooLarge, fmt.Errorf("video request exceeds storage limits (body %d bytes, Content-Type 255 bytes)", model.MaxVideoPollRequestBytes))
+	}
 	// For chatbot requests with body (e.g., /chat/completions), ensure stream_options is set for stream requests
 	// Skip for requests without body (e.g., GET /models)
 	if svcType == "chatbot" && len(reqBody) > 0 {

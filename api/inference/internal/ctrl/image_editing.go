@@ -177,6 +177,9 @@ func (c *Ctrl) handleImageEditingResponse(ctx *gin.Context, resp *http.Response,
 	}
 
 	images, extractErr := extractB64Images(body, int(reqModel.OutputCount))
+	if err := c.checkRoutedImages(ctx, reqModel, len(images), extractErr); err != nil {
+		return err
+	}
 
 	originalFormat, _ := ctx.Get("clientResponseFormat")
 	wantURL := originalFormat == "url"
@@ -279,7 +282,9 @@ func (c *Ctrl) handleImageEditingResponse(ctx *gin.Context, resp *http.Response,
 		metricUpstream := c.metricUpstream(ctx)
 		c.metrics.RecordTokens("image-editing", metricModel, metricUpstream, 0, reqModel.OutputCount)
 		c.metrics.RecordWhitelistTokens("image-editing", metricModel, metricUpstream, 0, reqModel.OutputCount)
-		c.recordWhitelistedUsage(reqModel, 0, reqModel.OutputCount, 0, 0, "")
+		if c.upstream() == nil {
+			c.recordWhitelistedUsage(reqModel, 0, reqModel.OutputCount, 0, 0, "")
+		}
 		return nil
 	}
 

@@ -15,6 +15,10 @@ func EnableRoutedMedia() { routedMediaEnabled.Store(true) }
 
 func (s *Service) routedMedia() bool { return s.IsCentralized() && routedMediaEnabled.Load() }
 
+// RoutedMediaEnabled lets the dedicated broker and its separate settlement
+// process select the same persistence rules without installing a transport.
+func (s *Service) RoutedMediaEnabled() bool { return s.routedMedia() }
+
 // Keep the default YAML schema unchanged, including diagnostics for unknown
 // keys. Only the extended reader recognizes per-model image prices. Reuse the
 // strict decoder to reject duplicate fields and malformed prices.

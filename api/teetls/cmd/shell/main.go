@@ -5,10 +5,12 @@ package main
 import (
 	"fmt"
 	"log"
+	"net/http"
 	"os"
 	"time"
 
 	"github.com/0glabs/0g-serving-broker/common/attest"
+	"github.com/0glabs/0g-serving-broker/common/tee"
 	"github.com/0glabs/0g-serving-broker/inference/cmd/server"
 	"github.com/0glabs/0g-serving-broker/inference/config"
 	"github.com/0glabs/0g-serving-broker/teetls"
@@ -25,54 +27,67 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	primary := config.GetConfig()
-	extras, err := config.LoadInstances(primary)
-	if err != nil {
-		log.Fatal(err)
-	}
-	video := primary.Service.Type == "video-generation"
-	validate(cfg, primary.Service, primary.VideoPoll)
-	for _, instance := range extras {
-		video = video || instance.Config.Service.Type == "video-generation"
-		validate(cfg, instance.Config.Service, instance.Config.VideoPoll)
-	}
-	if video {
-		if err := shell.EnableRegistrationRecovery(); err != nil {
+	server.Run(shell, func(primary *config.Config, extras []config.Instance) func(http.Handler, *tee.TeeService) http.Handler {
+		video := primary.Service.Type == "video-generation"
+		validate(cfg, primary.Service, primary.VideoPoll)
+		for _, instance := range extras {
+			video = video || instance.Config.Service.Type == "video-generation"
+			validate(cfg, instance.Config.Service, instance.Config.VideoPoll)
+		}
+		if video {
+			if err := shell.EnableRegistrationRecovery(); err != nil {
+				log.Fatal(err)
+			}
+		}
+		hosts, err := pluginDestinations(cfg, primary, extras)
+		if err != nil {
 			log.Fatal(err)
 		}
-	}
-	if err := validatePluginDestinations(cfg, primary, extras); err != nil {
-		log.Fatal(err)
-	}
-	server.Run(shell, shell.WithPluginRoutes)
+		return func(broker http.Handler, signer *tee.TeeService) http.Handler {
+			return shell.WithPluginRoutes(broker, signer, hosts)
+		}
+	})
 }
 
-// The plugin handler is process-wide. Only expose destinations represented
-// in the same identity/URL set the controller builds for this process.
-func validatePluginDestinations(cfg *teetls.Config, primary *config.Config, extras []config.Instance) error {
+// Validate the union for startup, but authorize each host separately.
+func pluginDestinations(cfg *teetls.Config, primary *config.Config, extras []config.Instance) (map[string]map[string]bool, error) {
 	if cfg.PluginAccessEnv == "" {
-		return nil
+		return nil, nil
 	}
-	declared := make(map[[2]string]bool)
+	hosts := make(map[string]map[string]bool)
+	declared := make(map[string]bool)
 	for _, inst := range append([]config.Instance{{Config: primary}}, extras...) {
-		candidates := config.UpstreamCandidates(&inst.Config.Service)
+		svc := &inst.Config.Service
+		host, err := config.ServingHost(svc.ServingURL)
+		if err != nil {
+			return nil, err
+		}
+		if _, found := hosts[host]; found {
+			return nil, fmt.Errorf("duplicate plugin host %q", host)
+		}
+		allowed := make(map[string]bool)
+		hosts[host] = allowed
+		candidates := config.UpstreamCandidates(svc)
 		members, err := attest.UpstreamsFromCandidates(candidates)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		if _, err := attest.RenderUpstreamSet(members); err != nil {
-			return err
+		if _, err = attest.RenderUpstreamSet(members); err != nil {
+			return nil, err
 		}
 		for _, c := range candidates {
-			declared[[2]string{c.Identity, c.URL}] = true
+			if v, ok := cfg.Vendors[c.Identity]; ok && v.Origin == c.URL && len(v.PluginModels) > 0 {
+				allowed[c.Identity] = true
+				declared[c.Identity] = true
+			}
 		}
 	}
 	for name, v := range cfg.Vendors {
-		if len(v.PluginModels) > 0 && !declared[[2]string{name, v.Origin}] {
-			return fmt.Errorf("plugin %q origin %q is absent from the declared upstream set", name, v.Origin)
+		if len(v.PluginModels) > 0 && !declared[name] {
+			return nil, fmt.Errorf("plugin %q origin %q is absent from the declared upstream set", name, v.Origin)
 		}
 	}
-	return nil
+	return hosts, nil
 }
 
 func validate(cfg *teetls.Config, svc config.Service, poll config.VideoPollConfig) {

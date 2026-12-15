@@ -291,7 +291,8 @@ func TestRoutedImageCountAndSignerFailure(t *testing.T) {
 		err := c.handleImageEditingResponse(ctx, imageReply(), model.User{}, "100", nil, model.Request{OutputCount: 4, IsWhitelisted: true, ServiceName: "image-editing"})
 		if fail {
 			require.Error(t, err)
-			require.Empty(t, stats.calls)
+			require.Len(t, stats.calls, 1)
+			require.EqualValues(t, 1, stats.calls[0].OutputCount)
 			require.Empty(t, w.Header().Get("ZG-Res-Key"))
 			require.NotContains(t, w.Body.String(), "b64_json")
 		} else {
@@ -409,7 +410,7 @@ func (r rawImageRoute) Forward(_ *http.Request, _, _ string, publish func(string
 	return resp, nil
 }
 func TestRoutedAsyncDataProof(t *testing.T) {
-	for _, data := range []string{"invalid", ` { "data" : [{"b64_json":"YWJj","revised_prompt":"<a&b>"}] }
+	for _, data := range []string{"invalid", `{"data":[{"url":"https://example.com/"}]}`, ` { "data" : [{"b64_json":"YWJj","revised_prompt":"<a&b>"}] }
 `} {
 		store := newMockDB()
 		c := newTestCtrl(store, "https://alpha.test")
@@ -426,11 +427,16 @@ func TestRoutedAsyncDataProof(t *testing.T) {
 		c.processAsyncJob(<-c.asyncJobQueue)
 		job, err := store.GetAsyncJob(id)
 		require.NoError(t, err)
-		if data == "invalid" {
+		stats := c.reconciliationDB.(*mockReconciliationDB)
+		require.Len(t, stats.calls, 1)
+		require.EqualValues(t, 1, stats.calls[0].RequestCount)
+		if !strings.Contains(data, "b64_json") {
+			require.Zero(t, stats.calls[0].OutputCount)
 			require.Equal(t, model.AsyncJobStatusFailed, job.Status)
 			continue
 		}
 		require.Equal(t, model.AsyncJobStatusCompleted, job.Status, job.ErrorMessage)
+		require.EqualValues(t, 1, stats.calls[0].OutputCount)
 		var headers map[string][]string
 		require.NoError(t, json.Unmarshal(job.ResponseHeaders, &headers))
 		sig, err := c.GetChatSignature(headers["ZG-Res-Key"][0])
@@ -439,5 +445,79 @@ func TestRoutedAsyncDataProof(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, expected, job.ResponseBody)
 		require.Equal(t, sha256Hex(expected), strings.Split(sig.Text, ":")[1])
+	}
+}
+
+func TestRoutedVideoStorageBoundary(t *testing.T) {
+	c := newTestCtrl(newMockDB(), "https://alpha.test")
+	c.Service.Type = constant.ServiceTypeVideoGeneration
+	c.Service.ProviderType = constant.ProviderTypeCentralized
+	c.Service.ModelType = "video"
+	route := &testRoutedUpstream{}
+	c.SetUpstream(route)
+	body := make([]byte, model.MaxVideoPollRequestBytes+1)
+	for _, tc := range []struct {
+		size, header int
+		ok           bool
+	}{
+		{len(body) - 1, 255, true}, {len(body), 16, false}, {1024, 256, false},
+	} {
+		ctx := newTestGinContext()
+		ctx.Request.Header.Set("Content-Type", strings.Repeat("a", tc.header))
+		req, err := c.PrepareHTTPRequest(ctx, "https://alpha.test/videos", body[:tc.size], c.Service.Type)
+		if tc.ok {
+			require.NoError(t, err)
+			require.NotNil(t, req)
+			continue
+		}
+		require.Nil(t, req)
+		require.Error(t, err)
+		brokererrors.Response(ctx, err)
+		require.Equal(t, http.StatusRequestEntityTooLarge, ctx.Writer.Status())
+		require.Equal(t, monitor.FailureSourceClient, ctx.GetString(monitor.CtxKeyFailureSource))
+	}
+	require.False(t, route.called)
+}
+
+func TestRoutedAsyncWhitelistFailure(t *testing.T) {
+	for _, kind := range []string{"image-editing", "text-to-image"} {
+		for _, failure := range []string{"url", "sign", "store"} {
+			t.Run(kind+"/"+failure, func(t *testing.T) {
+				store := newMockDB()
+				c := newTestCtrl(store, "https://alpha.test")
+				f := newE2EEFixture(t)
+				c.teeService, c.svcCache = f.c.teeService, f.c.svcCache
+				c.Service.Type = kind
+				c.Service.ModelType = "image"
+				c.Service.ProviderType = constant.ProviderTypeCentralized
+				c.Service.ProviderIdentity = "alpha"
+				data, format, want := testImageReply, "b64_json", 1
+				if failure == "url" {
+					data, format, want = `{"data":[{"url":"https://bad.test"}]}`, "url", 0
+				}
+				if failure == "sign" {
+					c.teeService.ProviderSigner = nil
+				}
+				c.SetUpstream(rawImageRoute{data: data})
+				stats := &mockReconciliationDB{}
+				c.reconciliationDB = stats
+				id, err := c.SubmitAsyncJob(newTestGinContext(), "user", kind, []byte(`{"Content-Type":["application/json"]}`), []byte(`{"model":"image","n":4,"prompt":"cat","response_format":"`+format+`"}`), true, nil)
+				require.NoError(t, err)
+				params := <-c.asyncJobQueue
+				received := time.Now().UTC().Add(-2 * time.Hour)
+				params.BillingReq.CreatedAt = &received
+				if failure == "store" {
+					c.asyncDB = &countingMockDB{inner: store, callCount: new(int32), failUpdateOnCall: 2}
+				}
+				c.processAsyncJob(params)
+				job, err := store.GetAsyncJob(id)
+				require.NoError(t, err)
+				require.Equal(t, model.AsyncJobStatusFailed, job.Status)
+				require.Len(t, stats.calls, 1)
+				require.EqualValues(t, 1, stats.calls[0].RequestCount)
+				require.EqualValues(t, want, stats.calls[0].OutputCount)
+				require.Equal(t, received.Truncate(time.Hour), stats.calls[0].Hour)
+			})
+		}
 	}
 }

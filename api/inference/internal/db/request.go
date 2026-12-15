@@ -113,9 +113,29 @@ func (d *DB) UpdateOutputFee(requestHash, userAddress, outputFee, fee, unsettled
 	})
 }
 
+// Requested image count is an admission bound, not evidence of delivery.
+// Only the copy inserted in the ledger is cleared. The worker still needs n.
+func (d *DB) pendingRequest(req model.Request) model.Request {
+	if d.routedImages {
+		req.OutputCount = 0
+	}
+	return req
+}
+
 // UpdateRequestFeesAndCount updates the request's output fee, total fee, and output count
 // This is the optimized version that also updates count fields for efficient aggregation
 func (d *DB) UpdateRequestFeesAndCount(requestHash, outputFee, fee string, outputCount int64) error {
+	if d.routedImages {
+		result := d.db.Model(&model.Request{}).Where("request_hash = ?", requestHash).
+			Updates(map[string]any{"output_fee": outputFee, "fee": fee, "output_count": outputCount})
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected != 1 {
+			return gorm.ErrRecordNotFound
+		}
+		return nil
+	}
 	return d.db.
 		Where(&model.Request{
 			RequestHash: requestHash,
@@ -212,6 +232,7 @@ func (d *DB) UpdateRequestVerdict(requestHash, verdict string) error {
 }
 
 func (d *DB) CreateRequest(req model.Request) error {
+	req = d.pendingRequest(req)
 	if err := d.db.Create(&req).Error; err != nil {
 		return err
 	}
@@ -246,6 +267,14 @@ func (d *DB) PruneRequest(pruneThreshold time.Duration) error {
 	if pruneThreshold <= 0 {
 		return nil
 	}
+	// Before registration commits, a routed video can exist only in the
+	// Shell journal. Its full submit + polling + recovery budget is capped
+	// at 24h by the Shell. Event cannot see that journal. Give it an
+	// additional hour for restart ordering. Keep long-running synchronous
+	// images safe for their maximum 24h transport timeout as well.
+	if d.routedVideo || d.routedImages {
+		pruneThreshold = max(pruneThreshold, 25*time.Hour)
+	}
 	cutoffTime := time.Now().Add(-pruneThreshold)
 	activeVideoPollRequests := d.db.Model(&model.VideoPollJob{}).
 		Select("request_hash").
@@ -253,7 +282,12 @@ func (d *DB) PruneRequest(pruneThreshold time.Duration) error {
 			model.VideoPollStatusPending,
 			model.VideoPollStatusPolling,
 		})
-	return d.db.Where("input_count = 0 AND output_count = 0 AND created_at <= ?", cutoffTime).
+	query := d.db
+	if d.routedImages {
+		active := d.db.Model(&model.AsyncJob{}).Select("request_hash").Where("status IN ?", []model.AsyncJobStatus{model.AsyncJobStatusPending, model.AsyncJobStatusProcessing})
+		query = query.Where("request_hash NOT IN (?)", active)
+	}
+	return query.Where("input_count = 0 AND output_count = 0 AND created_at <= ?", cutoffTime).
 		Where("request_hash NOT IN (?)", activeVideoPollRequests).
 		Delete(&model.Request{}).Error
 }

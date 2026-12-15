@@ -16,9 +16,15 @@ Shell 通过 inference/cmd/server.Run 在各个实例的 providerHooks 上注入
 4. 普通请求和密封请求走原 Broker 接口。外壳发起每次 New API 请求前从本地 Unix socket 预留 128 位随机 ID。代理只为该 ID 允许一次出站，使用静态映射、实际请求模型与证书主机名校验，拒绝重定向。Shell 确认证据后将指纹交给原签名流程。证据 socket 只挂载给 Shell 和 Egress，两个进程使用相同 UID。GET /stats 只在该 socket 上提供。
 5. 普通证据默认有 4096 个槽，处理期限 600 秒，完成记录保留 30 秒。Take 立即删除，取消主动清理，五秒兜底扫描。视频提交也走普通证据通道，视频终态另行确认。
 
-启用 PluginAccessEnv 时，Shell 启动会按 Controller 的规则核对主实例与 CONFIG_DIR 中各实例的上游。每个启用 PluginModels 的厂商名称和 Origin 必须与某个实例的 providerIdentity 和 targetUrl 成对匹配（含 modelPricing 条目）。只配置 routes.json 不足以开放插件。模板是厂商清单，按实际服务裁剪。例如只部署 service.video.example.yaml 时可保留 bailian 的 PluginModels，删除其余未声明厂商的 PluginModels 或移除这些厂商。不要为通过校验虚构服务或价格。只用原生接口时移除 PluginAccessEnv。此检查不替代启动后核验实际 quote 和上游记录。
+启用 PluginAccessEnv 时，Shell 启动会按 Controller 的规则核对主实例与 CONFIG_DIR 中各实例的上游。每个启用 PluginModels 的厂商名称和 Origin 必须与某个实例的 providerIdentity 和 targetUrl 成对匹配（含 modelPricing 条目）。运行时按各实例 servingUrl 的 Host 分别限制推理、模型、定价、日志和签名查询。反向代理须保留原始 Host，未知 Host 或其他实例独有的厂商会返回 404。签名需从发起请求的域名查询，两个域名即使授权同一厂商也不共享签名缓存。只配置 routes.json 不足以开放插件。模板是厂商清单，按实际服务裁剪。例如只部署 service.video.example.yaml 时可保留 bailian 的 PluginModels，删除其余未声明厂商的 PluginModels 或移除这些厂商。不要为通过校验虚构服务或价格。只用原生接口时移除 PluginAccessEnv。此检查不替代启动后核验实际 quote 和上游记录。
 
 MaxAttempts 耗尽时，原生同步入口和插件入口在调用 New API 前返回 HTTP 503，监控归为本地容量不足。异步入队后的证据错误通过任务状态报告。
+
+## 媒体计费与清理
+
+- TeeTLS 图片生成和编辑将申请张数保留在请求上下文或异步任务中。持久化账单在收到实际图片前保持零用量，结算不会提前取走。同步请求和异步任务只接受可解码的 b64_json 图片。格式异常或无图片时失败，不按申请张数收费。白名单异步任务收到上游 HTTP 响应后记一次对账，无法解析时记零张，可解析时即便后续签名或存储失败也记录实际张数。
+- Shell 和 Event 必须使用配套版本。TeeTLS 视频和图片的零用量记录至少保留 25 小时，覆盖最长 24 小时的处理窗口和 1 小时重启余量。进行中的异步图片任务、已登记待轮询的视频继续独立保护。清理延迟不延长推理、证据或结算期限。升级前排空旧版任务，旧版已写入的申请张数不会自动修复。
+- 视频 POST 的原始请求体（含 multipart 边界）不得超过 16,777,215 字节，Content-Type 最长 255 字节。超过限制将在发往 New API 前返回 HTTP 413。配置更大的 MaxBodyBytes 不会扩大数据库字段。
 
 ## 视频证据和异常恢复
 
@@ -77,7 +83,7 @@ python3 teetls/deploy/plugins.py ../../0g-router/supply-lines/newapi/plugins /tm
 
 设置 PluginAccessEnv 指向专用随机令牌变量，长度至少 32 字节，仅向授权 Router 开放。POST /teetls/{vendor}/v1/audio/speech 或 /teetls/{vendor}/v1/responses，取返回头 ZG-Res-Key，然后带相同 Bearer 凭证 GET /teetls/signature/{id}。PluginPaths 可以改写 New API 内部路径，也接受 Router 按定价表拼接的 TTS 插件前缀。可将 Router 的 line BaseURL 配为 https://入口域名/teetls/{vendor}，按需配置 New API 的只读结算凭据。
 
-MaxCachedProofs 默认 65536，独立于 MaxAttempts。原生 Broker 每个控制器和插件入口分别计容。请求转发或异步入队前预占签名槽位，失败释放，成功保存 20 分钟（原生入口可用正数 chatCacheExpiration 调整）。满时立即返回 503。按峰值并发和 20 分钟内成功请求数规划容量。
+MaxCachedProofs 默认 65536，独立于 MaxAttempts。原生 Broker 每个控制器和每个插件域名分别计容。请求转发或异步入队前预占签名槽位，失败释放，成功保存 20 分钟（原生入口可用正数 chatCacheExpiration 调整）。满时立即返回 503。按峰值并发和 20 分钟内成功请求数规划容量。
 
 同步非流式请求在发送成功响应前发布证明，异步图片签名失败记为任务失败。视频是例外。厂商已接受且轮询任务已落库时，创建签名失败返回 HTTP 202、ZG-Proof-Status: pending 和任务 ID，不返回 ZG-Res-Key。继续查询原任务并验证终态证明，避免重复提交。提交、轮询和下载分别记录本地调用标识，提交标识取请求 ID 摘要，不向厂商传递内部标识。
 
