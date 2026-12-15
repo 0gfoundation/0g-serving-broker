@@ -189,11 +189,17 @@ func (c *Ctrl) runVideoPollCleanup(ctx context.Context) {
 // video to the upstream it actually hit, not the service-level identity; Unit is deliberately
 // left for recordWhitelistedUsage's own DefaultBillingUnitForService fallback.
 func (c *Ctrl) recordWhitelistedVideoPollUsage(job model.VideoPollJob, seconds int64, rateClass string) {
+	upstream := job.Upstream
+	// Use the admitted owner even after a configuration change. Legacy
+	// jobs without a routed transport still resolve the model as before.
+	if c.upstream() == nil {
+		upstream = c.UpstreamForModel(job.ResolvedModel, job.Upstream)
+	}
 	c.recordWhitelistedUsage(model.Request{
 		Model:       model.Model{CreatedAt: job.CreatedAt},
 		ServiceName: "video-generation",
 		ModelName:   job.ResolvedModel,
-		Upstream:    c.UpstreamForModel(job.ResolvedModel, job.Upstream),
+		Upstream:    upstream,
 	}, 0, seconds, 0, 0, rateClass)
 }
 
@@ -220,7 +226,18 @@ func (c *Ctrl) videoRouteAvailable(job model.VideoPollJob) bool {
 func (c *Ctrl) pollVideoJob(job model.VideoPollJob) {
 	if c.upstream() != nil {
 		owner, err := c.videoJobOwnerDB.GetVideoJobOwner(job.ProviderJobID)
-		if err == nil {
+		if err != nil || owner.Upstream == "" {
+			c.logger.Errorf("video poll job %d: admitted upstream unavailable: %v", job.ID, err)
+			// An expired paid job releases its reserve without using the owner.
+			// For whitelist timeouts retry the lookup before the one-shot rollup.
+			if !time.Now().After(job.ExpiresAt) || (job.IsWhitelisted && time.Since(job.ExpiresAt) < config.VideoJobOwnerRetention) {
+				c.rescheduleVideoPollJob(job)
+				return
+			}
+			// After the owner retention window a missing mapping may be permanent.
+			// Keep the request visible without attributing it to another vendor.
+			job.Upstream = "unknown"
+		} else {
 			job.Upstream = owner.Upstream
 		}
 	}

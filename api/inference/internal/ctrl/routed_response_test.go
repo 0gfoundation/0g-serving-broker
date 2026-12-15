@@ -851,3 +851,50 @@ func TestRoutedIncompleteUsage(t *testing.T) {
 		}
 	}
 }
+
+type recoveredOwner struct{ *mockVideoJobOwnerDB }
+
+func (r recoveredOwner) GetVideoJobOwner(id string) (model.VideoJobOwner, error) {
+	return model.VideoJobOwner{ProviderJobID: id, Upstream: "beta"}, r.getErr
+}
+func TestRoutedTimeoutOwner(t *testing.T) {
+	store := newMockVideoPollDB()
+	c := newTestVideoPollCtrlWithSigning(t, store, "")
+	c.Service.ProviderType = constant.ProviderTypeCentralized
+	c.Service.ProviderIdentity = "alpha"
+	c.SetUpstream(&retainedRoute{})
+	owner := recoveredOwner{newMockVideoJobOwnerDB()}
+	c.videoJobOwnerDB = owner
+	owner.getErr = errors.New("temporarily unavailable")
+	stats := c.reconciliationDB.(*mockReconciliationDB)
+	job := newPendingJob(1, "")
+	job.IsWhitelisted = true
+	job.ExpiresAt = time.Now().Add(-time.Minute)
+	store.jobs[1] = &job
+	c.pollVideoJob(job)
+	require.Empty(t, stats.calls)
+	require.Equal(t, 1, store.rescheduleCalled)
+	owner.getErr = nil
+	job.Status = model.VideoPollStatusPolling
+	c.pollVideoJob(job)
+	require.Len(t, stats.calls, 1)
+	require.Equal(t, "beta", stats.calls[0].Upstream)
+	require.Zero(t, stats.calls[0].OutputCount)
+}
+
+func TestRoutedExpiredOwner(t *testing.T) {
+	store := newMockVideoPollDB()
+	c := newTestVideoPollCtrlWithSigning(t, store, "")
+	c.Service.ProviderType = constant.ProviderTypeCentralized
+	c.Service.ProviderIdentity = "alpha"
+	c.SetUpstream(&retainedRoute{})
+	c.videoJobOwnerDB = newMockVideoJobOwnerDB()
+	job := newPendingJob(1, "")
+	job.IsWhitelisted = true
+	job.ExpiresAt = time.Now().Add(-config.VideoJobOwnerRetention - time.Hour)
+	store.jobs[1] = &job
+	c.pollVideoJob(job)
+	calls := c.reconciliationDB.(*mockReconciliationDB).calls
+	require.Len(t, calls, 1)
+	require.Equal(t, "unknown", calls[0].Upstream)
+}
