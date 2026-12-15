@@ -112,6 +112,6 @@ MaxCachedProofs 默认 65536，独立于 MaxAttempts。原生 Broker 每个控�
 
 ### 预留费用与证明保留
 
-视频时长统一使用 seconds，JSON 可用数字或数字字符串，multipart 使用文本字段。拒绝额外的 duration、frames 及对应的 metadata 字段。轮询记录保留时间自动取 retentionTTL 和 VideoReadySeconds 之间的较大值，以便恢复已结算任务的证明。聊天通配定价仍需在 Vendors 下列出允许的具体模型。TeeTLS 在缺少对应签名时不提供 Quote，其他入口沿用原有规则。
+百炼和 Seedance 未指定时长时，外壳明确发送 5 秒，预留与缺时长回退采用相同参数，按 token 计价仍以实际用量为准。视频时长统一使用 seconds，JSON 可用数字或数字字符串，multipart 使用文本字段。拒绝额外的 duration、frames 及对应的 metadata 字段。轮询记录保留时间自动取 retentionTTL 和 VideoReadySeconds 之间的较大值，以便恢复已结算任务的证明。聊天通配定价仍需在 Vendors 下列出允许的具体模型。TeeTLS 在缺少对应签名时不提供 Quote，其他入口沿用原有规则。
 
 插件目录仅发布已配置的语音或聊天入口。Router 通过 openai 发现聊天，需同时配置 /chat/completions 和 /responses 并由 New API 声明两种能力，才能自动发现 Responses。单独配置 /responses 仍允许已授权的直接调用。

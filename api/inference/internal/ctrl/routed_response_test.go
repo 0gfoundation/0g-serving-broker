@@ -166,6 +166,16 @@ func TestRoutedURLProof(t *testing.T) {
 					require.NoError(t, json.Unmarshal(job.ResponseHeaders, &headers))
 					key = headers["ZG-Res-Key"][0]
 					body = job.ResponseBody
+					require.NotContains(t, string(body), id)
+					_, lookupErr := c.GetImage(id, 0)
+					require.Error(t, lookupErr)
+					var result struct{ Data []struct{ URL string } }
+					require.NoError(t, json.Unmarshal(body, &result))
+					require.Len(t, result.Data, 1)
+					handle := strings.TrimSuffix(strings.TrimPrefix(result.Data[0].URL, "https://broker.test/v1/proxy/images/"), "/0")
+					img, getErr := c.GetImage(handle, 0)
+					require.NoError(t, getErr)
+					require.NotEmpty(t, img)
 					require.Len(t, stats.calls, 1)
 					require.Equal(t, received.Truncate(time.Hour), stats.calls[0].Hour)
 				} else {
@@ -527,6 +537,11 @@ func TestRoutedAsyncWhitelistFailure(t *testing.T) {
 				if failure == "url" {
 					data, format, want = `{"data":[{"url":"https://bad.test"}]}`, "url", 0
 				}
+				if failure == "sign" || failure == "store" {
+					format = "url"
+					c.Service.ServingURL = "https://broker.test"
+					require.NoError(t, c.SetupImageStoreForTest(t.TempDir()))
+				}
 				if failure == "sign" {
 					c.teeService.ProviderSigner = nil
 				}
@@ -550,6 +565,10 @@ func TestRoutedAsyncWhitelistFailure(t *testing.T) {
 					c.asyncDB = &countingMockDB{inner: store, callCount: new(int32), failUpdateOnCall: 2}
 				}
 				c.processAsyncJob(params)
+				if failure == "sign" || failure == "store" {
+					_, lookupErr := c.GetImage(id, 0)
+					require.Error(t, lookupErr)
+				}
 				_, cached := c.svcCache.Get(c.chatCacheKey(params.ProofKey))
 				require.False(t, cached)
 				job, err := store.GetAsyncJob(id)

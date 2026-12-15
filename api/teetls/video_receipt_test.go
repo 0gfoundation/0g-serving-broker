@@ -210,3 +210,21 @@ func TestBailianProjection(t *testing.T) {
 		}
 	}
 }
+
+func TestSeedanceDurationFallback(t *testing.T) {
+	wire := "doubao-seedance-2-5-260628"
+	s := &Shell{config: &Config{MaxBodyBytes: 4096, Vendors: map[string]Vendor{"alpha": {VideoFormat: "seedance", Models: map[string]string{"seed": wire}}}}}
+	raw := []byte(`{"model":"seed","prompt":"cat"}`)
+	payload, err := videoInput("application/json", raw, 4096, "seedance", wire)
+	must(t, err)
+	if !bytes.Contains(payload, []byte(`"seconds":5`)) {
+		t.Fatal(string(payload))
+	}
+	for _, reserve := range []bool{true, false} {
+		projected, err := s.VideoBillingRequest("alpha", "seed", "application/json", raw, reserve)
+		must(t, err)
+		if !bytes.Contains(projected, []byte(`"seconds":5`)) {
+			t.Fatal(string(projected))
+		}
+	}
+}

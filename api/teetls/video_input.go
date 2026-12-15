@@ -268,11 +268,12 @@ func videoInput(contentType string, body []byte, limit int64, format, model stri
 			}
 		}
 	}
+	// Set a concrete duration on the wire so token-only poll replies
+	// can still be finalized with the same duration used at admission.
+	if (format == "bailian" || format == "seedance") && fields["seconds"] == nil {
+		fields["seconds"] = 5
+	}
 	if format == "bailian" {
-		// Mirror the Bailian driver's defaults explicitly on the wire.
-		if fields["seconds"] == nil {
-			fields["seconds"] = 5
-		}
 		tier := "1080P"
 		if value := metadata["resolution"]; value != nil {
 			tier = strings.TrimSuffix(strings.ToUpper(strings.TrimSpace(fmt.Sprint(value))), "P") + "P"
@@ -343,7 +344,7 @@ func videoRatio(size, format string, nearest bool) string {
 // the request bytes used for signing, recovery or forwarding.
 func (s *Shell) VideoBillingRequest(identity, model, ct string, body []byte, reserve bool) ([]byte, error) {
 	v := s.config.Vendors[identity]
-	if v.VideoFormat != "bailian" {
+	if v.VideoFormat != "bailian" && v.VideoFormat != "seedance" {
 		return nil, nil
 	}
 	wire := v.Models[model]

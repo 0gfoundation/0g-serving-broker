@@ -615,8 +615,8 @@ func (c *Ctrl) processAsyncJob(params asyncJobParams) {
 		}
 
 		// If the caller asked for response_format=url, persist decoded images locally
-		// and rewrite data[].b64_json → data[].url. jobID doubles as the chatKey —
-		// /v1/proxy/images/{jobID}/{i} resolves to the stored bytes. Store / build
+		// and rewrite data[].b64_json → data[].url. Routed jobs use a fresh handle
+		// disclosed only in the completed result. Legacy URLs retain jobID. Store / build
 		// failures fall back to b64 (safe — body is confirmed b64 above).
 		if clientResponseFormat == "url" && extractOK {
 			// Fail-closed when store is nil: silently storing b64 violates the
@@ -626,9 +626,13 @@ func (c *Ctrl) processAsyncJob(params asyncJobParams) {
 				fail(sealedAsyncErrBroker, "response_format=url requested but image store is disabled")
 				return
 			}
-			if stErr := c.imageStore.store(jobID, images); stErr != nil {
+			imageKey := jobID
+			if c.upstream() != nil {
+				imageKey = uuid.NewString()
+			}
+			if stErr := c.imageStore.store(imageKey, images); stErr != nil {
 				c.logger.Warnf("Async job %s: store images failed, returning b64: %v", jobID, stErr)
-			} else if rewritten, bErr := buildURLResponse(providerRespBody, jobID, len(images), c.Service.ServingURL); bErr != nil {
+			} else if rewritten, bErr := buildURLResponse(providerRespBody, imageKey, len(images), c.Service.ServingURL); bErr != nil {
 				c.logger.Warnf("Async job %s: build URL response failed, returning b64: %v", jobID, bErr)
 			} else {
 				respBody = rewritten
