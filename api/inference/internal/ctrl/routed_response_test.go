@@ -1020,3 +1020,35 @@ func TestRoutedContentRange(t *testing.T) {
 		require.Empty(t, ctx.GetString(monitor.CtxKeyFailureSource))
 	}
 }
+
+func TestRoutedExpiredImage(t *testing.T) {
+	info := &config.ModelInfo{Name: "expired", Description: "retired model", ContextLength: 1, Architecture: &config.ModelArchitecture{Modality: "text->image", InputModalities: []string{"text"}, OutputModalities: []string{"image"}}, SupportedParameters: []string{"n"}, ExpirationDate: "2000-01-01T00:00:00Z"}
+	require.NoError(t, info.Validate("text-to-image"))
+	for _, multi := range []bool{false, true} {
+		c := newTestCtrl(newMockDB(), "https://alpha.test")
+		c.Service.Type = "text-to-image"
+		c.Service.ModelType = "image"
+		c.Service.ProviderType = constant.ProviderTypeCentralized
+		c.Service.ProviderIdentity = "alpha"
+		c.SetUpstream(imageRoute{})
+		if multi {
+			c.Service.ModelPricing = []config.ModelPricingEntry{{Model: "image", ProviderIdentity: "beta", ModelInfo: info, OutputPrice: "2"}, {Model: "image", ProviderIdentity: "alpha", OutputPrice: "1"}}
+			require.NoError(t, c.Service.BuildModelPricingMap())
+		} else {
+			c.Service.ModelInfo = info
+		}
+		for _, white := range []bool{false, true} {
+			ctx := newTestGinContext()
+			if multi {
+				ctx.Request.Header.Set("X-0G-Upstream", "beta")
+			}
+			_, err := c.SubmitAsyncJob(ctx, "user", c.Service.Type, []byte(`{"Content-Type":["application/json"]}`), []byte(`{"model":"image","prompt":"cat"}`), white, nil)
+			require.Error(t, err)
+			brokererrors.Response(ctx, brokererrors.Wrap(err, "submit async job"))
+			require.Equal(t, http.StatusGone, ctx.Writer.Status())
+			require.Equal(t, "no-store", ctx.Writer.Header().Get("Cache-Control"))
+			require.Equal(t, monitor.RejectionModelExpired, ctx.GetString(monitor.CtxKeyRejectionReason))
+			require.Empty(t, c.asyncJobQueue)
+		}
+	}
+}

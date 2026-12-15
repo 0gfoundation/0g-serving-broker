@@ -17,6 +17,7 @@ import (
 	teeutil "github.com/0glabs/0g-serving-broker/common/tee"
 	"github.com/0glabs/0g-serving-broker/common/util"
 	"github.com/0glabs/0g-serving-broker/inference/model"
+	"github.com/0glabs/0g-serving-broker/inference/monitor"
 )
 
 // asyncJobParams holds everything a worker needs to process a job.
@@ -217,9 +218,13 @@ func (c *Ctrl) SubmitAsyncJob(ctx *gin.Context, userAddress, svcType string, req
 				return "", errors.NewBadRequest("%s", err.Error())
 			}
 			modelName = ctx.GetString(CtxKeyResolvedModel)
-			if exp, ok := c.Service.ModelExpirationFor(modelName, resolvedIdentity(ctx)); ok && time.Now().After(exp) {
-				return "", errors.NewBadRequest("expired image model")
-			}
+		}
+		if exp, ok := c.Service.ModelExpirationFor(modelName, resolvedIdentity(ctx)); ok && time.Now().After(exp) {
+			ctx.Set("ignoreError", true)
+			ctx.Set(monitor.CtxKeyRejectionReason, monitor.RejectionModelExpired)
+			c.metrics.RecordRejection(monitor.RejectionModelExpired)
+			ctx.Header("Cache-Control", "no-store")
+			return "", errors.NewHTTPError(http.StatusGone, errors.New("expired image model"))
 		}
 		if !isWhitelisted {
 			prices, err := c.GetBillingPrices(ctx)
