@@ -707,3 +707,35 @@ func TestVideoWildcardOwner(t *testing.T) {
 	job.Upstream = "alpha"
 	require.False(t, c.videoRouteAvailable(job))
 }
+
+func (u *pendingRoute) Forward(_ *http.Request, _, _ string, publish func(string)) (*http.Response, error) {
+	publish(strings.Repeat("a", 64))
+	reply := imageReply()
+	reply.Body = io.NopCloser(strings.NewReader(`{"id":"task123","status":"queued"}`))
+	return reply, nil
+}
+
+func TestPaidVideoRegistrationOutage(t *testing.T) {
+	store := newMockVideoPollDB()
+	store.errOnCreate = errors.New("registration database offline")
+	c := newTestVideoPollCtrlWithSigning(t, store, "https://alpha.test")
+	c.contract = &providercontract.ProviderContract{ProviderAddress: "provider"}
+	c.videoPollEnabled.Store(true)
+	c.Service.ProviderType = constant.ProviderTypeCentralized
+	c.Service.ProviderIdentity = "alpha"
+	c.Service.Type = constant.ServiceTypeVideoGeneration
+	route := new(pendingRoute)
+	c.SetUpstream(route)
+	w := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(w)
+	ctx.Request = httptest.NewRequest("POST", "/videos", strings.NewReader(`{"model":"m","seconds":5}`))
+	ctx.Set(CtxKeyResolvedModel, "m")
+	ctx.Set(CtxKeyVideoReserveFee, "5")
+	req := model.Request{RequestHash: "paid", UserAddress: "owner", Upstream: "alpha"}
+	require.NoError(t, c.ProcessHTTPRequest(ctx, c.Service.Type, ctx.Request, req, "1", true))
+	require.Equal(t, 202, w.Code)
+	require.Equal(t, "pending", w.Header().Get("ZG-Registration-Status"))
+	require.Contains(t, w.Body.String(), "task123")
+	require.Equal(t, "paid", route.job.RequestHash)
+	require.False(t, route.job.IsWhitelisted)
+}

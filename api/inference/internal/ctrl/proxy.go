@@ -569,7 +569,9 @@ func (c *Ctrl) ProcessHTTPRequest(ctx *gin.Context, svcType string, req *http.Re
 	// sub-account with — including a not-yet-acknowledged one under test,
 	// where nothing ever opens it. The result of the lookup was discarded
 	// here in any case; `account` below carries only the address.
-	if !reqModel.IsWhitelisted {
+	// Paid routed videos already passed the account gate before dispatch.
+	// A second DB lookup after acceptance would bypass registration recovery.
+	if !reqModel.IsWhitelisted && !(c.upstream() != nil && svcType == constant.ServiceTypeVideoGeneration) {
 		if _, err = c.GetOrCreateAccount(ctx, reqModel.UserAddress); err != nil {
 			c.handleBrokerError(ctx, err, "")
 			return err
