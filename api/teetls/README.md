@@ -82,7 +82,7 @@ python3 teetls/deploy/plugins.py ../../0g-router/supply-lines/newapi/plugins /tm
 ### 视频任务
 
 - New API 使用 task_ 加 32 位字母数字，Broker 对外仅使用后 32 位以符合 Router 的长度限制。创建时 Egress 在请求厂商之前预留容量，收到响应后绑定 publicTaskId 和厂商任务 ID。轮询只允许对应厂商的精确路径。用户读取状态不会消费终态凭据，后台轮询进程在结算前绑定证据，成功写入结算结果并发布签名后再确认删除。创建和终态复用 ZG-Res-Key。
-- videoPoll.enabled 必须开启。模型计费使用 Broker 的 billing 配置。HappyHorse、MiniMax H3、Seedance 2.0、2.5 的 vendor 分别对应 dashscope、minimax、seedance-2.0、seedance。Seedance 按 token 结算时配置 per_video_token 与 tokenPriceTiers。生成驱动从厂商轮询回复提取时长、分辨率与用量。Vidu、PixVerse、TokenHub MiniMax 需要请求显式提供正整数 seconds，便于厂商只返回 token 数时走 Broker 的时长回退。额外模型没有现成的预冻结规则时，不要套用其他厂商的费率或预估规则。
+- videoPoll.enabled 必须开启。maxPollDuration 必须大于 pollInterval 与 scanInterval 之和，并为厂商生成和调度延迟留足时间。下载按所有权授权，不等待计费。任务在最后一次轮询与超时之间完成时，可能已可下载但未入账。超时释放预留，不追扣，需对照厂商账单核查。模型计费使用 Broker 的 billing 配置。HappyHorse、MiniMax H3、Seedance 2.0、2.5 的 vendor 分别对应 dashscope、minimax、seedance-2.0、seedance。Seedance 按 token 结算时配置 per_video_token 与 tokenPriceTiers。生成驱动从厂商轮询回复提取时长、分辨率与用量。Vidu、PixVerse、TokenHub MiniMax 需要请求显式提供正整数 seconds，便于厂商只返回 token 数时走 Broker 的时长回退。额外模型没有现成的预冻结规则时，不要套用其他厂商的费率或预估规则。
 - Seedance 2.0、2.5 仅按输出时长预留费用。Shell 在调用 New API 前拒绝视频参考输入，仍允许文本和图片参考。更新部署时需重新生成并加载 Seedance 插件（.teetls.3），以优先使用厂商 content.resolution 进行对账。
 - 支持的驱动和渠道以 deploy/channels.media.toml 为准。Seedance 的模型映射必须同时出现在 New API 与路由表中。HappyHorse 1.1 按输入类型选择 t2v、i2v、r2v，Shell 独立核对实际厂商模型名。AssetHosts 需要包含任务返回的视频和末帧所在主机。下载不带厂商 API 密钥，不跟随重定向。
 

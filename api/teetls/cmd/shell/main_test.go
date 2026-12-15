@@ -13,7 +13,7 @@ func TestVideoRetention(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	poll := config.VideoPollConfig{Enabled: true, MaxPollDuration: 20 * time.Minute, ScanInterval: 5 * time.Second, LeaseWindow: 90 * time.Second}
+	poll := config.VideoPollConfig{Enabled: true, PollInterval: 10 * time.Second, MaxPollDuration: 20 * time.Minute, ScanInterval: 5 * time.Second, LeaseWindow: 90 * time.Second}
 	if err := validateRetention(cfg, poll); err != nil {
 		t.Fatal(err)
 	}
@@ -51,5 +51,16 @@ func TestPluginDestinations(t *testing.T) {
 	primary.Service.ModelPricing = []config.ModelPricingEntry{{Model: "voice", ProviderIdentity: "beta", TargetURL: "https://beta.test"}}
 	if _, err := pluginDestinations(cfg, primary, nil); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestVideoFirstPollWindow(t *testing.T) {
+	cfg := &teetls.Config{TimeoutSeconds: 60, VideoReadySeconds: 3600}
+	poll := config.VideoPollConfig{Enabled: true, PollInterval: 10 * time.Second, ScanInterval: 5 * time.Second, LeaseWindow: 90 * time.Second}
+	for _, seconds := range []int{5, 10, 14, 15, 16} {
+		poll.MaxPollDuration = time.Duration(seconds) * time.Second
+		if (validateRetention(cfg, poll) == nil) != (seconds > 15) {
+			t.Errorf("unexpected first poll window: %ds", seconds)
+		}
 	}
 }

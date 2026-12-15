@@ -144,6 +144,11 @@ func validateRetention(cfg *teetls.Config, poll config.VideoPollConfig) error {
 	if !poll.Enabled {
 		return fmt.Errorf("TeeTLS video requires videoPoll.enabled")
 	}
+	// Newly registered jobs first become eligible after PollInterval.
+	// Allow a full scanner tick before the unconditional timeout check.
+	if poll.PollInterval <= 0 || poll.MaxPollDuration <= poll.PollInterval || poll.MaxPollDuration-poll.PollInterval <= poll.ScanInterval {
+		return fmt.Errorf("videoPoll.maxPollDuration must exceed pollInterval + scanInterval to allow the first poll")
+	}
 	remaining := time.Duration(cfg.VideoReadySeconds) * time.Second
 	for _, window := range []time.Duration{time.Duration(cfg.TimeoutSeconds) * time.Second, poll.MaxPollDuration, poll.LeaseWindow, poll.ScanInterval, time.Minute} {
 		if window <= 0 || window > remaining {
