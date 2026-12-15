@@ -8,6 +8,7 @@ import (
 	paramnorm "github.com/0gfoundation/0g-param-normalization"
 
 	"github.com/0glabs/0g-serving-broker/common/errors"
+	"github.com/0glabs/0g-serving-broker/inference/config"
 )
 
 // The request-parameter handling for a chat request (output-token cap,
@@ -122,8 +123,9 @@ var stepErrorPrefix = map[paramnorm.Step]string{
 }
 
 // logParamChanges writes the lines the broker has always logged for these
-// rewrites (names, and for a cap that found no room its size and the
-// prompt's estimate; never a value the client chose).
+// rewrites: names; for a cap that found no room its size and the prompt's
+// estimate; and for the request profile the values it dropped or would drop,
+// which these lines have always quoted.
 func (c *Ctrl) logParamChanges(res paramnorm.Result, profile, model string) {
 	var dropped []string
 	for _, ch := range res.Applied {
@@ -173,6 +175,11 @@ func (c *Ctrl) noteCapMismatch(row *paramnorm.Row, key paramnorm.RowKey, surface
 		return
 	}
 	label := c.boundedModelLabel(key.Model, true)
+	if label == config.ModelWildcard {
+		// The row is the one the client's model string named: its cap would
+		// say which (see noteRulesMatch).
+		return
+	}
 	if _, seen := capMismatchSeen.LoadOrStore(label+"\x00"+surface, true); seen {
 		return
 	}
@@ -210,6 +217,16 @@ func (c *Ctrl) noteRulesMatch(res paramnorm.RulesResult, key paramnorm.RowKey, s
 	if _, seen := rulesMatchSeen.LoadOrStore(label+"\x00"+surface, true); seen {
 		return
 	}
-	named := res.Rules != paramnorm.RulesNone
-	c.logger.Infof("param rules: model %q (%s) at this broker's address is named by the built-in rules: %v", label, ep, named)
+	// A row whose cap came from the rules is named even when its plan came
+	// back without it (not reached with a valid key; kept consistent with
+	// noteCapMismatch).
+	named := res.Rules != paramnorm.RulesNone || res.CapFromRules
+	if label == config.ModelWildcard {
+		// Every model admitted through the wildcard entry shares this label,
+		// and its own name is the client's string: whether the rules name
+		// one is about that request, so it is not said.
+		c.logger.Infof("param rules: model %q (%s): models admitted through the wildcard entry are matched by their own names; not reported", label, ep)
+		return
+	}
+	c.logger.Infof("param rules: model %q (%s) on this broker's row is named by the built-in rules: %v", label, ep, named)
 }

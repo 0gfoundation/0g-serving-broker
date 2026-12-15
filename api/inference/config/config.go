@@ -923,9 +923,11 @@ type Service struct {
 	// one copy of the cap). maxCompletionTokens is then not what is enforced
 	// but what /v1/models advertises (and config load still requires it, as
 	// below), and must be kept equal to the rules' limit by hand: when the two
-	// differ the broker logs it once per model and surface, and enforces the
-	// rules'. A model with no modelInfo (no declared max_tokens spelling) gets
-	// no cap, from the rules either. Elsewhere, as below.
+	// differ the broker enforces the rules', and says so once per model and
+	// surface on the first request there while enforceMaxCompletionTokens is
+	// on (with it off nothing is capped and nothing is said). A model with no
+	// modelInfo (no declared max_tokens spelling) gets no cap, from the rules
+	// either. Elsewhere, as below.
 	//
 	// No-op unless the resolved model declares a positive maxCompletionTokens.
 	// Off by default: turning it on changes what reaches the upstream, and a

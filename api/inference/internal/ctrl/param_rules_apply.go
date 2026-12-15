@@ -1,11 +1,13 @@
 package ctrl
 
 import (
+	"encoding/json"
 	"strings"
 	"sync"
 
 	paramnorm "github.com/0gfoundation/0g-param-normalization"
 
+	"github.com/0glabs/0g-serving-broker/inference/config"
 	"github.com/0glabs/0g-serving-broker/inference/monitor"
 )
 
@@ -18,15 +20,19 @@ import (
 // leave out) is removed, a value they translate is rewritten (a reasoning
 // level the row does not have to the one it has, a thinking-off switch the
 // engine ignores to the one it reads), and the output cap is the rules' limit
-// for the row (K26: the rules are the one copy of what the row accepts and of
+// for the row (on a model with modelInfo that declares a max_tokens spelling;
+// a model without one is not capped, as before) (K26: the rules are the one copy of what the row accepts and of
 // its levels and cap; how thinking is written still comes from the config; the
 // switch is still enforceMaxCompletionTokens). Nothing is refused: a value
 // the rules say the row cannot serve is forwarded as it came, as before. On a
 // row the rules do not name, everything comes from the model's config, as
 // before, with one change that reaches every row through the library:
-// reasoning_effort "minimal" is the lowest level of thinking, so it now turns
-// thinking on (it used to turn it off): at the upstream's default depth on an
-// on/off row, at the shallowest declared level on a row with levels.
+// reasoning_effort "minimal" is the lowest level of thinking, no longer
+// thinking off: on an on/off row it now turns thinking on at the upstream's
+// default depth, on a row with levels it is the shallowest declared level, and
+// on a row whose config declares thinkingTypes [disabled] only it is now
+// forwarded as sent (it used to become thinking.type disabled), which an
+// engine that validates reasoning_effort may refuse.
 //
 // The router leaves this to the broker for every request that reaches a
 // broker row, sealed or not: the broker is the only place that sees a sealed
@@ -77,7 +83,7 @@ var paramRulesPanicOnce, paramRulesApplyErrorOnce sync.Once
 // handled from its config alone) when they do not parse: compiled-in data
 // the library tests, so not expected; said once per process.
 func (c *Ctrl) builtinRulesForRow() *paramnorm.Ruleset {
-	rs, err := paramnorm.BuiltinRuleset()
+	rs, err := builtinParamRules()
 	if err != nil {
 		paramRulesApplyErrorOnce.Do(func() {
 			c.logger.Errorf("param rules are not carried out: built-in rules do not parse: %v", err)
@@ -194,4 +200,98 @@ func ruleParamName(param string) string {
 		}
 	}
 	return "other"
+}
+
+// builtinRuleRows is the model and address of each row the built-in rules
+// name, read from the compiled-in data (the library has no listing).
+var builtinRuleRows = sync.OnceValue(func() []builtinRuleRow {
+	var raw struct {
+		Rows []builtinRuleRow `json:"rows"`
+	}
+	if json.Unmarshal(paramnorm.BuiltinRules(), &raw) != nil {
+		return nil // builtinRulesForRow says why, on the first request
+	}
+	return raw.Rows
+})
+
+type builtinRuleRow struct {
+	Model    string `json:"model"`
+	Address  string `json:"address"`
+	Identity string `json:"identity"`
+}
+
+// rulesNameMismatches lists, for a self-hosted broker, each model it serves
+// by name that the built-in rules almost name: the same model at another
+// address (a staging or moved deployment), or the same name in another letter
+// case (rule data matches the model exactly). Such a row is handled from its
+// config alone, and nothing else would say so. A forwarding broker's rows are
+// named by identity, which the built-in rules do not use: nothing to compare.
+func (c *Ctrl) rulesNameMismatches(rows []builtinRuleRow) []string {
+	if c.Service.IsForwarder() {
+		return nil
+	}
+	served := map[string]struct{}{c.Service.ModelType: {}}
+	for _, e := range c.Service.ModelPricing {
+		if e.Model != config.ModelWildcard {
+			served[e.Model] = struct{}{}
+		}
+	}
+	addr := ""
+	if c.contract != nil {
+		addr = strings.ToLower(c.contract.ProviderAddress)
+	}
+	seen := map[string]struct{}{}
+	var out []string
+	say := func(line string) {
+		if _, dup := seen[line]; !dup {
+			seen[line] = struct{}{}
+			out = append(out, line)
+		}
+	}
+	for m := range served {
+		if m == "" {
+			continue
+		}
+		// A model the rules name at this broker's address is named: another
+		// row for it elsewhere says nothing about this one.
+		namedHere := false
+		for _, r := range rows {
+			if r.Identity == "" && r.Model == m && addr != "" && strings.ToLower(r.Address) == addr {
+				namedHere = true
+			}
+		}
+		for _, r := range rows {
+			// Neither guard changes anything on today's built-in data (no
+			// identity rows, lowercase addresses); they keep a later version
+			// from warning about a row that names a forwarder, or about a
+			// checksum-case address that does match.
+			if r.Identity != "" {
+				continue
+			}
+			switch {
+			case r.Model == m && addr != "" && !namedHere && strings.ToLower(r.Address) != addr:
+				say("param rules: model " + quote(m) + " is in the built-in rules at address " + shortAddress(r.Address) + ", not this broker's " + shortAddress(addr) + ": if this is a 0G row, the built-in rules do not name it")
+			case r.Model != m && strings.EqualFold(r.Model, m):
+				say("param rules: model " + quote(m) + " is " + quote(r.Model) + " in the built-in rules (rule data matches the name exactly): if this is a 0G row, the built-in rules do not name it")
+			}
+		}
+	}
+	return out
+}
+
+func quote(s string) string { b, _ := json.Marshal(s); return string(b) }
+
+// shortAddress is an address as logs write it: its first and last four hex digits.
+func shortAddress(a string) string {
+	if len(a) <= 12 {
+		return a
+	}
+	return a[:6] + "…" + a[len(a)-4:]
+}
+
+// warnRulesNameMismatches says, at startup, what rulesNameMismatches finds.
+func (c *Ctrl) warnRulesNameMismatches() {
+	for _, line := range c.rulesNameMismatches(builtinRuleRows()) {
+		c.logger.Warnf("%s", line)
+	}
 }

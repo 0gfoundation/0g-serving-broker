@@ -448,6 +448,8 @@ func New(
 		spml.apply(p, cfg, logger)
 	}
 
+	p.warnRulesNameMismatches()
+
 	return p
 }
 

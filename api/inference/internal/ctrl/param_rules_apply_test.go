@@ -23,6 +23,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/0glabs/0g-serving-broker/inference/config"
+	constant "github.com/0glabs/0g-serving-broker/inference/const"
 	providercontract "github.com/0glabs/0g-serving-broker/inference/internal/contract"
 	"github.com/0glabs/0g-serving-broker/inference/monitor"
 )
@@ -406,7 +407,7 @@ func TestApplyParamRules_RowWithoutRules(t *testing.T) {
 	big := append([]byte(`{"model":"some-model","verbosity":"low","messages":[{"role":"user","content":"`),
 		append(bytes.Repeat([]byte("a"), paramPlanMaxBody), []byte(`"}]}`)...)...)
 	bc, _, bctx, breg := rowCtrl(t, "some-model", "0x00000000000000000000000000000000000000Aa", false, "/v1/chat/completions", big)
-	if out := bc.normalizeForTest(bctx, big, ""); !bytes.Equal(out, big) {
+	if out := bc.normalizeMustForward(t, bctx, big, ""); !bytes.Equal(out, big) {
 		t.Fatalf("rewritten")
 	}
 	if s := appliedSeries(t, breg); len(s) != 0 || planned != 0 {
@@ -416,7 +417,7 @@ func TestApplyParamRules_RowWithoutRules(t *testing.T) {
 	// planned either (the library checks the row, address included).
 	other := []byte(`{"model":"glm-5.3",` + applyMsg + `,"reasoning_effort":"medium"}`)
 	oc, _, octx, oreg := rowCtrl(t, "glm-5.3", "0x00000000000000000000000000000000000000Aa", false, "/v1/chat/completions", other)
-	if out := oc.normalizeForTest(octx, other, ""); !bytes.Equal(out, other) || planned != 0 {
+	if out := oc.normalizeMustForward(t, octx, other, ""); !bytes.Equal(out, other) || planned != 0 {
 		t.Fatalf("same model at another address: out %s, planned %d", out, planned)
 	}
 	if s := appliedSeries(t, oreg); len(s) != 0 {
@@ -425,7 +426,7 @@ func TestApplyParamRules_RowWithoutRules(t *testing.T) {
 
 	body := []byte(`{"model":"some-model",` + applyMsg + `,"verbosity":"low","seed":1,"parallel_tool_calls":false,"reasoning_effort":"medium"}`)
 	c, logs, ctx, reg := rowCtrl(t, "some-model", "0x00000000000000000000000000000000000000Aa", false, "/v1/chat/completions", body)
-	if out := c.normalizeForTest(ctx, body, ""); !bytes.Equal(out, body) {
+	if out := c.normalizeMustForward(t, ctx, body, ""); !bytes.Equal(out, body) {
 		t.Fatalf("a row without rules was rewritten: %s", out)
 	}
 	if s, l := appliedSeries(t, reg), appliedLines(logs); len(s) != 0 || len(l) != 0 {
@@ -521,9 +522,13 @@ func TestApplyParamRules_WithoutMonitoring(t *testing.T) {
 }
 
 // A panic or an error while carrying the rules out must not reach the
-// request: the library leaves the body as it came and reports it (its own
-// tests cover the recovery); here it is counted every time, a panic is said
-// once and nothing of the value, and an error's message goes nowhere.
+// request: the library leaves the body as it came and reports it. This test
+// stubs NormalizeWithRules, so it checks only the broker's side (counted every
+// time, a panic said once and nothing of the value, an error's message going
+// nowhere); the recovery itself, including that a panic keeps the rules' cap,
+// is the library's (TestNormalizeWithRulesFailure,
+// TestNormalizeWithRulesPanicOutsidePlan, TestNormalizeWithRulesApplyFails),
+// to rerun on each library upgrade.
 func TestApplyParamRules_FailuresDoNotReachTheRequest(t *testing.T) {
 	paramRulesPanicOnce = sync.Once{}
 	t.Cleanup(func() { paramRulesPanicOnce = sync.Once{} })
@@ -534,7 +539,7 @@ func TestApplyParamRules_FailuresDoNotReachTheRequest(t *testing.T) {
 	})
 	c, logs, ctx, reg := planTestCtrl(t, false, "/v1/chat/completions", body)
 	for i := 0; i < 2; i++ {
-		if out := c.normalizeForTest(ctx, body, ""); !bytes.Equal(out, body) {
+		if out := c.normalizeMustForward(t, ctx, body, ""); !bytes.Equal(out, body) {
 			t.Fatalf("after a panic the body is not the one that came: %s", out)
 		}
 	}
@@ -549,7 +554,7 @@ func TestApplyParamRules_FailuresDoNotReachTheRequest(t *testing.T) {
 		return paramnorm.RulesResult{Result: paramnorm.Result{Body: req.Body}, Rules: paramnorm.RulesFailed, RulesErr: errors.New("bad " + string(body))}, nil
 	})
 	c, logs2, ctx, reg := planTestCtrl(t, false, "/v1/chat/completions", body)
-	if out := c.normalizeForTest(ctx, body, ""); !bytes.Equal(out, body) {
+	if out := c.normalizeMustForward(t, ctx, body, ""); !bytes.Equal(out, body) {
 		t.Fatalf("after an error the body is not the one that came: %s", out)
 	}
 	if s := appliedSeries(t, reg); len(s) != 1 || s[0] != `plan_errors_total{kind=apply} 1` {
@@ -895,12 +900,12 @@ func TestApplyParamRules_UnnamedRowsLogNothing(t *testing.T) {
 	c.contract = &providercontract.ProviderContract{ProviderAddress: planTestAddress}
 	logs := &captureLogger{Logger: testLogger()}
 	c.logger = logs
-	if out := c.normalizeForTest(planTestCtx(false, "/v1/chat/completions", body), body, "zzclient-model"); !bytes.Equal(out, body) {
+	if out := c.normalizeMustForward(t, planTestCtx(false, "/v1/chat/completions", body), body, "zzclient-model"); !bytes.Equal(out, body) {
 		t.Fatalf("rewritten: %s", out)
 	}
 	c.contract = &providercontract.ProviderContract{}
 	flash := []byte(`{"model":"glm-5.3-flash",` + applyMsg + `,"verbosity":"low"}`)
-	if out := c.normalizeForTest(planTestCtx(false, "/v1/chat/completions", flash), flash, "glm-5.3-flash"); !bytes.Equal(out, flash) {
+	if out := c.normalizeMustForward(t, planTestCtx(false, "/v1/chat/completions", flash), flash, "glm-5.3-flash"); !bytes.Equal(out, flash) {
 		t.Fatalf("a row without an address was rewritten: %s", out)
 	}
 	if l := logs.all(); len(l) != 0 {
@@ -916,6 +921,18 @@ func (c *Ctrl) normalizeForTest(ctx *gin.Context, body []byte, model string) []b
 	out, err := c.normalizeParams(body, model, resolvedIdentity(ctx), apiFormatForPath(ctx.Request.URL.Path), sealed == true)
 	if err != nil {
 		return body
+	}
+	return out
+}
+
+// normalizeMustForward is normalizeForTest for a request that must not be
+// refused: an error fails the test instead of reading as "the body as it came".
+func (c *Ctrl) normalizeMustForward(t *testing.T, ctx *gin.Context, body []byte, model string) []byte {
+	t.Helper()
+	sealed, _ := ctx.Get(CtxKeyE2EESealed)
+	out, err := c.normalizeParams(body, model, resolvedIdentity(ctx), apiFormatForPath(ctx.Request.URL.Path), sealed == true)
+	if err != nil {
+		t.Fatalf("the request was refused: %v", err)
 	}
 	return out
 }
@@ -1268,6 +1285,266 @@ func TestPrepareHTTPRequest_RulesCapSpellingsAndMessages(t *testing.T) {
 		}
 		if got := forwardBody(t, c, ctx, "/v1/messages", body); string(got["max_tokens"]) != want {
 			t.Errorf("glm messages, enforce %v: %s, want %s", enforce, got["max_tokens"], want)
+		}
+	}
+}
+
+// A failure in the rules part says nothing about whether they name the row:
+// nothing is logged and nothing is remembered, so the next request that gets
+// through says it, once.
+func TestNormalizeParams_RulesMatchNotSaidOnFailure(t *testing.T) {
+	const glm = "0xd179f4526064846de9a9e9d93683af75cb72e503"
+	rulesMatchSeen = sync.Map{}
+	t.Cleanup(func() { rulesMatchSeen = sync.Map{} })
+	body := []byte(`{"model":"glm-5.3",` + applyMsg + `}`)
+	matchLines := func(logs *captureLogger) (out []string) {
+		for _, l := range logs.raw() {
+			if strings.Contains(l, rulesMatchLine) {
+				out = append(out, l)
+			}
+		}
+		return out
+	}
+	real := normalizeWithRulesFn
+	hookRules(t, func(req paramnorm.Request, rs *paramnorm.Ruleset, key paramnorm.RowKey, row *paramnorm.Row, opts paramnorm.Options) (paramnorm.RulesResult, error) {
+		res, err := real(req, rs, key, row, opts)
+		res.Rules, res.RuleChanges, res.RuleSkipped = paramnorm.RulesFailed, nil, nil
+		return res, err
+	})
+	for i := 0; i < 2; i++ {
+		c, logs, ctx, _ := rowCtrl(t, "glm-5.3", glm, false, "/v1/chat/completions", body)
+		c.normalizeForTest(ctx, body, "")
+		if l := matchLines(logs); len(l) != 0 {
+			t.Fatalf("failed rules part: logged %q", l)
+		}
+	}
+	normalizeWithRulesFn = real
+	c, logs, ctx, _ := rowCtrl(t, "glm-5.3", glm, false, "/v1/chat/completions", body)
+	c.normalizeForTest(ctx, body, "")
+	if l := matchLines(logs); len(l) != 1 || !strings.HasSuffix(l[0], "named by the built-in rules: true") {
+		t.Errorf("first request after the failures: %q", l)
+	}
+}
+
+// On a wildcard deployment every model admitted through the wildcard entry
+// shares the label "*": one line says so, about the first, and never names
+// the client's string.
+func TestNormalizeParams_RulesMatchWildcardSaidOnce(t *testing.T) {
+	rulesMatchSeen = sync.Map{}
+	t.Cleanup(func() { rulesMatchSeen = sync.Map{} })
+	var lines []string
+	for _, m := range []string{"glm-5.3-flash", "client-chosen-name"} {
+		c := newTestCtrlForReasoningMultiModel(t, nil, map[string][]string{config.ModelWildcard: nil})
+		c.contract = &providercontract.ProviderContract{ProviderAddress: planTestAddress}
+		logs := &captureLogger{Logger: testLogger()}
+		c.logger = logs
+		body := []byte(`{"model":"` + m + `",` + applyMsg + `}`)
+		c.normalizeForTest(planTestCtx(false, "/v1/chat/completions", body), body, m)
+		for _, l := range logs.raw() {
+			if strings.Contains(l, "param rules: model") {
+				lines = append(lines, l)
+			}
+		}
+	}
+	if len(lines) != 1 || !strings.Contains(lines[0], "admitted through the wildcard entry") || !strings.HasSuffix(lines[0], "not reported") || strings.Contains(lines[0], "glm-5.3-flash") || strings.Contains(lines[0], "client-chosen-name") {
+		t.Errorf("wildcard lines %q", lines)
+	}
+}
+
+// At startup a self-hosted broker says which of its models the built-in rules
+// almost name: the model at another address, or in another letter case. A
+// model the rules name exactly at this address, one they do not know, the
+// wildcard entry and a forwarding broker say nothing.
+func TestRulesNameMismatches(t *testing.T) {
+	const glm = "0xD179F4526064846dE9a9E9D93683AF75CB72E503"
+	const other = "0x1111111111111111111111111111111111111111"
+	ctrl := func(addr string, svc config.Service) *Ctrl {
+		if len(svc.ModelPricing) > 0 {
+			if err := svc.BuildModelPricingMap(); err != nil {
+				t.Fatalf("BuildModelPricingMap: %v", err)
+			}
+		}
+		c := &Ctrl{Service: svc, logger: testLogger()}
+		if addr != "" {
+			c.contract = &providercontract.ProviderContract{ProviderAddress: addr}
+		}
+		return c
+	}
+	for _, tc := range []struct {
+		name string
+		c    *Ctrl
+		want []string
+	}{
+		{"named exactly at this address", ctrl(glm, config.Service{Type: "chatbot", ModelType: "glm-5.3"}), nil},
+		{"at another address", ctrl(other, config.Service{Type: "chatbot", ModelType: "glm-5.3"}), []string{`model "glm-5.3" is in the built-in rules at address 0xd179…e503, not this broker's 0x1111…1111`}},
+		{"another letter case", ctrl(glm, config.Service{Type: "chatbot", ModelType: "GLM-5.3"}), []string{`model "GLM-5.3" is "glm-5.3" in the built-in rules`}},
+		{"a model the rules do not know", ctrl(glm, config.Service{Type: "chatbot", ModelType: "some-model"}), nil},
+		{"no contract: the address is not compared", ctrl("", config.Service{Type: "chatbot", ModelType: "glm-5.3"}), nil},
+		{"pricing entries and the wildcard", ctrl(other, config.Service{Type: "chatbot", ModelType: "some-model", ModelPricing: []config.ModelPricingEntry{{Model: "0GM-1.0-35B-A3B"}, {Model: config.ModelWildcard}}}),
+			[]string{`model "0GM-1.0-35B-A3B" is in the built-in rules at address`}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := tc.c.rulesNameMismatches(builtinRuleRows())
+			if len(got) != len(tc.want) {
+				t.Fatalf("got %q, want %d lines like %q", got, len(tc.want), tc.want)
+			}
+			for i, w := range tc.want {
+				if !strings.Contains(got[i], w) || !strings.HasSuffix(got[i], "if this is a 0G row, the built-in rules do not name it") {
+					t.Errorf("line %d: %q, want it to contain %q", i, got[i], w)
+				}
+			}
+		})
+	}
+	// A forwarding broker's rows are named by identity: nothing compared.
+	fwd := ctrl(other, config.Service{Type: "chatbot", ModelType: "glm-5.3", ProviderType: constant.ProviderTypeCentralized})
+	if !fwd.Service.IsForwarder() {
+		t.Fatal("test config is not a forwarder")
+	}
+	if got := fwd.rulesNameMismatches(builtinRuleRows()); got != nil {
+		t.Errorf("forwarder: %q", got)
+	}
+}
+
+// New says the mismatches at startup.
+func TestNew_WarnsRulesNameMismatches(t *testing.T) {
+	logs := &captureLogger{Logger: testLogger()}
+	cfg := &config.Config{}
+	cfg.Service = config.Service{Type: "chatbot", ModelType: "GLM-5.3"}
+	New(nil, nil, cfg, nil, nil, nil, logs)
+	var warned []string
+	for _, l := range logs.raw() {
+		if strings.HasPrefix(l, "WARN ") && strings.Contains(l, "in the built-in rules") {
+			warned = append(warned, l)
+		}
+	}
+	if len(warned) != 1 || !strings.Contains(warned[0], `"GLM-5.3" is "glm-5.3"`) {
+		t.Errorf("startup warnings %q", warned)
+	}
+}
+
+// A surface with no parameter rules (here an image request on a chatbot row)
+// says nothing about whether the rules name the row.
+func TestNormalizeParams_RulesMatchNotSaidOffChatSurfaces(t *testing.T) {
+	const glm = "0xd179f4526064846de9a9e9d93683af75cb72e503"
+	rulesMatchSeen = sync.Map{}
+	t.Cleanup(func() { rulesMatchSeen = sync.Map{} })
+	body := []byte(`{"model":"glm-5.3",` + applyMsg + `}`)
+	c, logs, _, _ := rowCtrl(t, "glm-5.3", glm, false, "/v1/chat/completions", body)
+	c.noteRulesMatch(paramnorm.RulesResult{Rules: paramnorm.RulesNone}, c.paramRowKey("glm-5.3", ""), "not-a-chat-surface")
+	for _, l := range logs.raw() {
+		if strings.Contains(l, rulesMatchLine) {
+			t.Errorf("logged %q", l)
+		}
+	}
+}
+
+// With rows written by hand: an address in checksum case matches this
+// broker's, and a row named by identity (a forwarder's) is never compared.
+func TestRulesNameMismatches_HandWrittenRows(t *testing.T) {
+	const addr = "0xD179F4526064846dE9a9E9D93683AF75CB72E503"
+	c := &Ctrl{Service: config.Service{Type: "chatbot", ModelType: "glm-5.3"}, logger: testLogger(),
+		contract: &providercontract.ProviderContract{ProviderAddress: "0xd179f4526064846de9a9e9d93683af75cb72e503"}}
+	if got := c.rulesNameMismatches([]builtinRuleRow{{Model: "glm-5.3", Address: addr}}); got != nil {
+		t.Errorf("checksum-case address: %q", got)
+	}
+	if got := c.rulesNameMismatches([]builtinRuleRow{{Model: "glm-5.3", Address: "0x1111111111111111111111111111111111111111", Identity: "someone"}}); got != nil {
+		t.Errorf("identity row: %q", got)
+	}
+	// The model also at another address: this broker's row is still named.
+	if got := c.rulesNameMismatches([]builtinRuleRow{{Model: "glm-5.3", Address: "0x1111111111111111111111111111111111111111"}, {Model: "glm-5.3", Address: addr}}); got != nil {
+		t.Errorf("model at two addresses, one this broker's: %q", got)
+	}
+	// An identity row at this address does not name this broker's own row:
+	// the same model at another address is still said.
+	if got := c.rulesNameMismatches([]builtinRuleRow{{Model: "glm-5.3", Address: addr, Identity: "someone"}, {Model: "glm-5.3", Address: "0x1111111111111111111111111111111111111111"}}); len(got) != 1 {
+		t.Errorf("identity row here, plain row elsewhere: %q", got)
+	}
+}
+
+// On a wildcard deployment the cap line is not written: its row is the one
+// the client's model string named, and the cap would say which.
+func TestNoteCapMismatch_NotOnWildcard(t *testing.T) {
+	capMismatchSeen = sync.Map{}
+	t.Cleanup(func() { capMismatchSeen = sync.Map{} })
+	const glm = "0xd179f4526064846de9a9e9d93683af75cb72e503"
+	c := newTestCtrlForReasoningMultiModel(t, nil, map[string][]string{config.ModelWildcard: {"max_tokens"}})
+	c.contract = &providercontract.ProviderContract{ProviderAddress: glm}
+	c.Service.EnforceMaxCompletionTokens = true
+	logs := &captureLogger{Logger: testLogger()}
+	c.logger = logs
+	body := []byte(`{"model":"glm-5.3",` + applyMsg + `,"max_tokens":100000}`)
+	out := c.normalizeMustForward(t, planTestCtx(false, "/v1/chat/completions", body), body, "glm-5.3")
+	if !bytes.Contains(out, []byte(`"max_tokens":32768`)) {
+		t.Fatalf("the rules' cap was not applied, so the line is not reached: %s", out)
+	}
+	for _, l := range logs.raw() {
+		if strings.Contains(l, "differs from the built-in rules' cap") {
+			t.Errorf("logged %q", l)
+		}
+	}
+}
+
+// A first request the rules could not read whole (here one over the size they
+// plan) still shows that they name the row: the line says true.
+func TestNormalizeParams_RulesMatchFromTooLarge(t *testing.T) {
+	const glm = "0xd179f4526064846de9a9e9d93683af75cb72e503"
+	rulesMatchSeen = sync.Map{}
+	t.Cleanup(func() { rulesMatchSeen = sync.Map{} })
+	big := []byte(`{"model":"glm-5.3","messages":[{"role":"user","content":"` + strings.Repeat("a", paramnorm.MaxRulesBody) + `"}]}`)
+	c, logs, ctx, _ := rowCtrl(t, "glm-5.3", glm, false, "/v1/chat/completions", big)
+	c.normalizeMustForward(t, ctx, big, "")
+	var lines []string
+	for _, l := range logs.raw() {
+		if strings.Contains(l, rulesMatchLine) {
+			lines = append(lines, l)
+		}
+	}
+	if len(lines) != 1 || !strings.HasSuffix(lines[0], "named by the built-in rules: true") {
+		t.Errorf("too large first: %q", lines)
+	}
+}
+
+// Built-in rules that do not parse: said once, the row is handled from its
+// config, and no rules-match line is written (whether they name it is not
+// known).
+func TestBuiltinRulesDoNotParse(t *testing.T) {
+	const glm = "0xd179f4526064846de9a9e9d93683af75cb72e503"
+	rulesMatchSeen = sync.Map{}
+	orig := builtinParamRules
+	t.Cleanup(func() { builtinParamRules = orig; rulesMatchSeen = sync.Map{}; paramRulesApplyErrorOnce = sync.Once{} })
+	builtinParamRules = func() (*paramnorm.Ruleset, error) { return nil, errors.New("broken rules") }
+	paramRulesApplyErrorOnce = sync.Once{}
+	body := []byte(`{"model":"glm-5.3",` + applyMsg + `,"reasoning_effort":"medium"}`)
+	var all []string
+	for i := 0; i < 2; i++ {
+		c, logs, ctx, _ := rowCtrl(t, "glm-5.3", glm, false, "/v1/chat/completions", body)
+		c.normalizeMustForward(t, ctx, body, "")
+		all = append(all, logs.raw()...)
+	}
+	var said, matched int
+	for _, l := range all {
+		if strings.Contains(l, "built-in rules do not parse") {
+			said++
+		}
+		if strings.Contains(l, rulesMatchLine) {
+			matched++
+		}
+	}
+	if said != 1 || matched != 0 {
+		t.Errorf("parse error said %d times, rules-match lines %d: %q", said, matched, all)
+	}
+}
+
+func TestShortAddress(t *testing.T) {
+	for in, want := range map[string]string{
+		"0xd179f4526064846de9a9e9d93683af75cb72e503": "0xd179…e503",
+		"0x1234567890":  "0x1234567890",
+		"0x1234567890a": "0x1234…890a",
+		"0x123":         "0x123",
+		"":              "",
+	} {
+		if got := shortAddress(in); got != want {
+			t.Errorf("shortAddress(%q) = %q, want %q", in, got, want)
 		}
 	}
 }

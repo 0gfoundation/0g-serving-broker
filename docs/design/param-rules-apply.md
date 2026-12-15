@@ -27,8 +27,12 @@ the public library; a third-party provider) is handled from its config
 alone, as before. So is a 0G row on a surface the rules have no cap
 for: its cap is the config's. One change reaches every row with v0.4.0,
 named or not: `reasoning_effort: "minimal"` is the lowest level of
-thinking, not thinking off, so on a row with only an on/off switch it now
-turns thinking on (see reasoning-translation.md).
+thinking, not thinking off. On a row with only an on/off switch it now
+turns thinking on; on a row with levels it is the shallowest declared level;
+on a row whose config declares `thinkingTypes: [disabled]` only it is now
+forwarded as sent (it used to become `thinking.type: disabled`), which an
+engine that validates `reasoning_effort` may refuse (see
+reasoning-translation.md).
 
 Code: the shared library's `NormalizeWithRules` does the work (rules first,
 then the config's steps: [request-translation.md](request-translation.md)),
@@ -217,6 +221,13 @@ row is handled from its config.
 | `model` | this row's model as a bounded label, as in the dry run |
 | `param` | the parameter's name in the library's table. **Empty for a request that arrived sealed**, and for `unreadable` and `too_large` |
 | `action` | `drop`, `rewrite`, `skipped` (a translation this step did not carry out), `unreadable` (the row's rules named a drop or a translation for the request, and a value the library cannot read stopped every change), `too_large` (body over 1 MiB, on a row the built-in rules name) |
+
+A request the config's steps (output cap, `max_tokens` spelling, reasoning
+translation, request profile) refuse has no `drop`, `rewrite` or `skipped`
+counted: the broker answers it with an error and nothing of it is forwarded. What the rules part itself ran into
+(`too_large`, `unreadable`, a failure in `broker_param_plan_errors_total`)
+is still counted. A request refused after these steps (by the engine or the
+upstream) is counted: the changes reached it.
 
 One increment per series for a request: once per parameter and action, and
 for a request that arrived sealed, whose names are not recorded, once per

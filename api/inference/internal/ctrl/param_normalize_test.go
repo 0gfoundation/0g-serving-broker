@@ -198,6 +198,38 @@ func TestNormalizeParams_Reasoning_ThinkingTypesPerIdentity(t *testing.T) {
 	}
 }
 
+// The same, through the forward path: the upstream the router named in its
+// header reaches normalizeParams.
+func TestPrepareHTTPRequest_ThinkingTypesPerIdentity(t *testing.T) {
+	params := []string{"reasoning_effort", "thinking"}
+	svc := config.Service{
+		Type:      "chatbot",
+		ModelType: "default-model",
+		ModelPricing: []config.ModelPricingEntry{
+			{Model: "minimax-m3", ProviderIdentity: "minimax", InputPrice: "1", OutputPrice: "2",
+				ModelInfo: &config.ModelInfo{SupportedParameters: params, ThinkingTypes: []string{"adaptive", "disabled"}}},
+			{Model: "minimax-m3", ProviderIdentity: "other", InputPrice: "3", OutputPrice: "4",
+				ModelInfo: &config.ModelInfo{SupportedParameters: params}},
+		},
+	}
+	if err := svc.BuildModelPricingMap(); err != nil {
+		t.Fatalf("BuildModelPricingMap: %v", err)
+	}
+	c := &Ctrl{Service: svc, logger: testLogger(), whitelistUsers: make(map[string]struct{})}
+	body := []byte(`{"model":"minimax-m3","reasoning_effort":"high","messages":[]}`)
+	for identity, want := range map[string]string{"minimax": `"adaptive"`, "other": `"enabled"`} {
+		ctx := planTestCtx(false, "/v1/chat/completions", body)
+		// The router names the upstream in this header; the allowlist check
+		// inside PrepareHTTPRequest resolves the entry from it.
+		ctx.Request.Header.Set(config.UpstreamIdentityHeader, identity)
+		got := forwardBody(t, c, ctx, "/v1/chat/completions", body)
+		var th map[string]json.RawMessage
+		if err := json.Unmarshal(got["thinking"], &th); err != nil || string(th["type"]) != want {
+			t.Errorf("%s: thinking = %s, want type %s", identity, got["thinking"], want)
+		}
+	}
+}
+
 // decodeBodyMap unmarshals a translated body and fails the test on bad JSON.
 func decodeBodyMap(t *testing.T, b []byte) map[string]interface{} {
 	t.Helper()

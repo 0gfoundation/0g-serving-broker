@@ -61,12 +61,11 @@ import (
 // count.
 const paramPlanMaxBody = 1 << 20
 
-// builtinParamRules parses the library's built-in rules once. They are
-// compiled-in data and the library tests that they parse; an error here is
+// builtinParamRules is the library's built-in rules, parsed once per process
+// by the library and shared with carrying them out (builtinRulesForRow). They
+// are compiled-in data and the library tests that they parse; an error here is
 // reported once and the dry run stays off.
-var builtinParamRules = sync.OnceValues(func() (*paramnorm.Ruleset, error) {
-	return paramnorm.ParseRules(paramnorm.BuiltinRules())
-})
+var builtinParamRules = paramnorm.BuiltinRuleset
 
 // paramPlanEndpoint maps the API surface a request arrived on to the library's
 // endpoint. Only the two chat surfaces have parameter rules.

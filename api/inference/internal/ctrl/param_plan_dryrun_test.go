@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -337,7 +338,7 @@ func (l *captureLogger) all() []string {
 	defer l.mu.Unlock()
 	var out []string
 	for _, s := range l.lines {
-		if !strings.Contains(s, rulesMatchLine) {
+		if !onceOnlyRulesLine.MatchString(s) {
 			out = append(out, s)
 		}
 	}
@@ -352,6 +353,12 @@ func (l *captureLogger) raw() []string {
 }
 
 const rulesMatchLine = "param rules: model "
+
+// onceOnlyRulesLine matches the lines noteRulesMatch writes once per model and
+// surface, and nothing else: all() leaves them out, so a "logs nothing per
+// request" check still sees any other line, including one with the same
+// prefix.
+var onceOnlyRulesLine = regexp.MustCompile(`^INFO param rules: model "[^"]*" \((chat|messages)\)(: models admitted through the wildcard entry are matched by their own names; not reported| on this broker's row is named by the built-in rules: (true|false))$`)
 
 func (l *captureLogger) planLines() []string {
 	l.mu.Lock()
