@@ -1078,3 +1078,39 @@ func TestRoutedSealedFrameFailure(t *testing.T) {
 	require.Len(t, calls, 1)
 	require.Zero(t, calls[0].OutputCount)
 }
+
+func TestRoutedImageReserve(t *testing.T) {
+	c := newTestCtrl(newMockDB(), "https://alpha.test")
+	c.Service.ProviderType = constant.ProviderTypeCentralized
+	c.Service.ModelPricing = []config.ModelPricingEntry{{Model: "image", ProviderIdentity: "alpha", OutputPrice: "100"}, {Model: "image", ProviderIdentity: "beta", OutputPrice: "200"}}
+	require.NoError(t, c.Service.BuildModelPricingMap())
+	ctx := newTestGinContext()
+	ctx.Set(CtxKeyResolvedModel, "image")
+	ctx.Set(CtxKeyResolvedIdentity, "beta")
+	req := model.Request{ServiceName: "text-to-image", OutputCount: 3, InputFee: "0"}
+	_, hold, err := c.ImageReserve(ctx, req)
+	require.NoError(t, err)
+	require.Empty(t, hold)
+	c.SetUpstream(imageRoute{})
+	for _, kind := range []string{"image-editing", "text-to-image"} {
+		req.ServiceName = kind
+		price, hold, err := c.ImageReserve(ctx, req)
+		require.NoError(t, err)
+		require.Equal(t, "200", price)
+		require.Equal(t, "600", hold)
+	}
+	unlock := c.LockImageAdmission("0xAB")
+	acquired := make(chan struct{})
+	go func() { defer c.LockImageAdmission("0xab")(); close(acquired) }()
+	select {
+	case <-acquired:
+		t.Fatal("concurrent reserve passed the same wallet")
+	case <-time.After(20 * time.Millisecond):
+	}
+	unlock()
+	select {
+	case <-acquired:
+	case <-time.After(time.Second):
+		t.Fatal("admission remained locked")
+	}
+}

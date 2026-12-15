@@ -79,6 +79,12 @@ func startInstance(ctx context.Context, name string, config *cfg.Config, teeServ
 		panic(err)
 	}
 
+	// Only the owning Shell performs restart recovery, never Event.
+	if upstream != nil {
+		if err := db.ReleaseAbandonedImageReserves(); err != nil {
+			panic(err)
+		}
+	}
 	engine := gin.New()
 	inst.engine = engine
 

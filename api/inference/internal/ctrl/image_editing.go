@@ -231,6 +231,9 @@ func (c *Ctrl) handleImageEditingResponse(ctx *gin.Context, resp *http.Response,
 			return c.proofFailure(ctx, err)
 		}
 	}
+	if err := c.commitRoutedImage(ctx, reqModel, outputPrice, chatKey, int64(len(images))); err != nil {
+		return err
+	}
 	if _, writeErr := ctx.Writer.Write(clientBody); writeErr != nil {
 		if c.isClientDisconnectError(writeErr) {
 			// Matches handleTextToImageResponse: downstream middleware keys off
@@ -291,23 +294,25 @@ func (c *Ctrl) handleImageEditingResponse(ctx *gin.Context, resp *http.Response,
 	// Get image count from request model (stored during preprocessing)
 	imageNum := reqModel.OutputCount
 
-	// Calculate output fee: image count × price per image
-	outputFee, err := util.Multiply(outputPrice, imageNum)
-	if err != nil {
-		return errors.Wrap(err, "calculate output fee for image editing")
-	}
+	if c.upstream() == nil {
+		// Calculate output fee: image count × price per image
+		outputFee, err := util.Multiply(outputPrice, imageNum)
+		if err != nil {
+			return errors.Wrap(err, "calculate output fee for image editing")
+		}
 
-	// Calculate total fee: input fee + output fee
-	totalFee, err := util.Add(reqModel.InputFee, outputFee.String())
-	if err != nil {
-		return errors.Wrap(err, "calculate total fee for image editing")
-	}
+		// Calculate total fee: input fee + output fee
+		totalFee, err := util.Add(reqModel.InputFee, outputFee.String())
+		if err != nil {
+			return errors.Wrap(err, "calculate total fee for image editing")
+		}
 
-	// Update database with request fees and count
-	if err := c.db.UpdateRequestFeesAndCount(reqModel.RequestHash, outputFee.String(), totalFee.String(), imageNum); err != nil {
-		return errors.Wrap(err, "update request fees and count in database")
-	}
+		// Update database with request fees and count
+		if err := c.db.UpdateRequestFeesAndCount(reqModel.RequestHash, outputFee.String(), totalFee.String(), imageNum); err != nil {
+			return errors.Wrap(err, "update request fees and count in database")
+		}
 
+	}
 	c.metrics.RecordTokens("image-editing", c.metricModel(ctx), c.metricUpstream(ctx), 0, imageNum)
 
 	// Update IPM limiter with actual image consumption

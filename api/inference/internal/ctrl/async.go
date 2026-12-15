@@ -226,13 +226,6 @@ func (c *Ctrl) SubmitAsyncJob(ctx *gin.Context, userAddress, svcType string, req
 			ctx.Header("Cache-Control", "no-store")
 			return "", errors.NewHTTPError(http.StatusGone, errors.New("expired image model"))
 		}
-		if !isWhitelisted {
-			prices, err := c.GetBillingPrices(ctx)
-			if err != nil {
-				return "", err
-			}
-			outputPrice = prices.OutputPrice
-		}
 		routeModel = modelName
 		billingReq.Upstream = c.UpstreamForModel(modelName, resolvedIdentity(ctx))
 		billingReq.ModelName = c.StatementModel(modelName, billingReq.Upstream, extractContentType(reqHeaders), plainBody)
@@ -244,6 +237,14 @@ func (c *Ctrl) SubmitAsyncJob(ctx *gin.Context, userAddress, svcType string, req
 	}
 
 	if !isWhitelisted {
+		if c.upstream() != nil {
+			outputPrice, expectedInputFee, err = c.ImageReserve(ctx, billingReq)
+			if err != nil {
+				return "", err
+			}
+			billingReq.Fee = expectedInputFee
+			defer c.LockImageAdmission(userAddress)()
+		}
 		// Validate balance before any DB writes
 		if err := c.ValidateRequestWithEstimatedFee(ctx, billingReq, expectedInputFee); err != nil {
 			return "", err
@@ -349,6 +350,9 @@ func (c *Ctrl) GetAsyncJob(jobID string) (model.AsyncJob, error) {
 // processAsyncJob is called by a worker goroutine to execute a single job.
 func (c *Ctrl) processAsyncJob(params asyncJobParams) {
 	if params.ProofKey != "" {
+		if !params.IsWhitelisted && params.BillingReq.Fee != "" && params.BillingReq.Fee != "0" {
+			defer c.ReleaseImageReserve(params.BillingReq.RequestHash)
+		}
 		defer c.releaseProof(params.ProofKey)
 	}
 	jobID := params.JobID

@@ -1087,22 +1087,41 @@ func (p *Proxy) proxyHTTPRequest(ctx *gin.Context) {
 		req.ModelName = string(r[:255])
 	}
 
-	p.logger.Debugf("request saved: %v", req)
-	if err := p.ctrl.ValidateRequestWithEstimatedFee(ctx, req, expectedInputFee); err != nil {
-		// The billing/validation gate is where "high RPS, zero revenue" requests
-		// silently die: ValidateRequestWithEstimatedFee sets ignoreError on the
-		// user-caused paths (insufficient balance, not acknowledged, account not
-		// exist), so handleBrokerError logs nothing. Record the classified reason
-		// it stashed in the context (defaulting to upstream_error for unclassified
-		// server-side failures) so these rejections are observable again.
-		p.reject(ctx, rejectionReasonFromContext(ctx), userAddress)
-		p.handleBrokerError(ctx, err, "validate request")
+	imagePrice, hold, err := p.ctrl.ImageReserve(ctx, req)
+	if err != nil {
+		p.handleBrokerError(ctx, err, "get image reserve")
 		return
 	}
-	req.ModelName = p.ctrl.StatementModel(req.ModelName, req.Upstream, ctx.Request.Header.Get("Content-Type"), reqBody)
-	if err := p.ctrl.CreateRequest(req); err != nil {
-		p.handleBrokerError(ctx, err, "create request")
+	admitted := func() bool {
+		if imagePrice != "" {
+			defer p.ctrl.LockImageAdmission(userAddress)()
+			req.Fee, expectedInputFee = hold, hold
+		}
+		p.logger.Debugf("request saved: %v", req)
+		if err := p.ctrl.ValidateRequestWithEstimatedFee(ctx, req, expectedInputFee); err != nil {
+			// The billing/validation gate is where "high RPS, zero revenue" requests
+			// silently die: ValidateRequestWithEstimatedFee sets ignoreError on the
+			// user-caused paths (insufficient balance, not acknowledged, account not
+			// exist), so handleBrokerError logs nothing. Record the classified reason
+			// it stashed in the context (defaulting to upstream_error for unclassified
+			// server-side failures) so these rejections are observable again.
+			p.reject(ctx, rejectionReasonFromContext(ctx), userAddress)
+			p.handleBrokerError(ctx, err, "validate request")
+			return false
+		}
+		req.ModelName = p.ctrl.StatementModel(req.ModelName, req.Upstream, ctx.Request.Header.Get("Content-Type"), reqBody)
+		if err := p.ctrl.CreateRequest(req); err != nil {
+			p.handleBrokerError(ctx, err, "create request")
+			return false
+		}
+
+		return true
+	}()
+	if !admitted {
 		return
+	}
+	if imagePrice != "" {
+		defer p.ctrl.ReleaseImageReserve(req.RequestHash)
 	}
 
 	httpReq, err := p.ctrl.PrepareHTTPRequest(ctx, targetURL, reqBody, svcType)
@@ -1111,14 +1130,16 @@ func (p *Proxy) proxyHTTPRequest(ctx *gin.Context) {
 		return
 	}
 
-	// Get billing prices (model-specific for multi-model, on-chain for single-model)
-	prices, err := p.ctrl.GetBillingPrices(ctx)
-	if err != nil {
-		p.handleBrokerError(ctx, err, "get billing prices for request processing")
-		return
+	outputPrice := imagePrice
+	if outputPrice == "" {
+		prices, err := p.ctrl.GetBillingPrices(ctx)
+		if err != nil {
+			p.handleBrokerError(ctx, err, "get billing prices for request processing")
+			return
+		}
+		outputPrice = prices.OutputPrice
 	}
-
-	if err := p.ctrl.ProcessHTTPRequest(ctx, svcType, httpReq, req, prices.OutputPrice, true); err != nil {
+	if err := p.ctrl.ProcessHTTPRequest(ctx, svcType, httpReq, req, outputPrice, true); err != nil {
 		p.logger.Errorf("process http request failed: %v", err)
 	}
 }

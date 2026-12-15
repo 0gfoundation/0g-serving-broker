@@ -395,6 +395,9 @@ func (c *Ctrl) handleTextToImageResponse(ctx *gin.Context, resp *http.Response, 
 			return c.proofFailure(ctx, err)
 		}
 	}
+	if err := c.commitRoutedImage(ctx, reqModel, outputPrice, chatKey, imageNum); err != nil {
+		return err
+	}
 	if _, writeErr := ctx.Writer.Write(outBody); writeErr != nil {
 		if c.isClientDisconnectError(writeErr) {
 			ctx.Set("ignoreError", true)
@@ -451,16 +454,18 @@ func (c *Ctrl) handleTextToImageResponse(ctx *gin.Context, resp *http.Response, 
 		return nil
 	}
 
-	// Calculate output fee: imageNum × price per image
-	outputFee, err := util.Multiply(outputPrice, imageNum)
-	if err != nil {
-		return errors.Wrap(err, "calculate output fee based on imageNum")
-	}
+	if c.upstream() == nil {
+		// Calculate output fee: imageNum × price per image
+		outputFee, err := util.Multiply(outputPrice, imageNum)
+		if err != nil {
+			return errors.Wrap(err, "calculate output fee based on imageNum")
+		}
 
-	if err := c.db.UpdateRequestFeesAndCount(reqModel.RequestHash, outputFee.String(), outputFee.String(), imageNum); err != nil {
-		return errors.Wrap(err, "update request fees and count in database")
-	}
+		if err := c.db.UpdateRequestFeesAndCount(reqModel.RequestHash, outputFee.String(), outputFee.String(), imageNum); err != nil {
+			return errors.Wrap(err, "update request fees and count in database")
+		}
 
+	}
 	c.metrics.RecordTokens("text-to-image", c.metricModel(ctx), c.metricUpstream(ctx), 0, imageNum)
 
 	// Update IPM limiter with actual image consumption

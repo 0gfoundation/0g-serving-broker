@@ -66,7 +66,7 @@ python3 teetls/deploy/plugins.py ../../0g-router/supply-lines/newapi/plugins /tm
 使用 deploy/plugins.example.json 作为媒体路由模板，也可把 Vendors 和相关顶层项合入聊天配置。替换示例域名和 AssetHosts（精确的 HTTPS CDN 主机名，不支持通配符）。deploy/compose.media.yaml 叠加在 compose.teetls.yaml 后，删除未启用的令牌行。TokenEnv 指向原生 Broker 的 New API 令牌。启用 PluginAccessEnv 时，每个带 PluginModels 的厂商还必须设置 PluginTokenEnv（示例 LINE_*_ROUTER），指向另一枚独立命名的令牌。两枚令牌可授权同一厂商渠道。各厂商、各入口之间复用令牌会导致启动失败。NEWAPI_UPSTREAM_* 留在渠道配置中。按服务类型选择 service.video.example.yaml、service.image.example.yaml、service.edit.example.yaml 或 service.speech.example.yaml，合入完整的 Provider 配置。示例价格仅用于说明。CONFIG_DIR 中每个实例单独配置 servingUrl、钱包和业务库。相同服务类型的不同厂商可以共用一个实例。
 
 - 同一个 model 可列多次，每条 providerIdentity 不同。未填写的 providerIdentity 和 targetUrl 分别继承服务值。X-0G-Upstream 指定精确组合，未指定时按基础单价选最低的条目，价格相同时按厂商标识排序。没有跨厂商重试。相同视频模型的条目需使用同一种 billing.mode。
-- 图像使用 per_image，USD 价格写在每条 outputPriceUSDPerImage，NATIVE 使用 outputPrice，输入价为零。异步任务入队时确定厂商和单价，白名单用量按提交时间归入 UTC 小时。明文图片使用 URL 返回时，同步证明绑定实际返回的 JSON 字节，异步证明绑定查询结果中 data 字段的原始 JSON 对象，不含外层任务元数据。下载文件内容不包含在 URL 证明中。视频后续查询与下载使用创建时保存的厂商，忽略后续请求的厂商选择。保留原有数据库结构。
+- 图像使用 per_image，USD 价格写在每条 outputPriceUSDPerImage，NATIVE 使用 outputPrice，输入价为零。付费请求在准入时固定厂商和单价，按申请张数预留，成功按实际张数结算，失败释放。每个业务库只运行一个 Shell 实例，同一钱包的同步和异步请求在该进程内串行执行余额检查和预留写入。重启会释放旧进程未完成的图片预留。白名单用量按提交时间归入 UTC 小时。明文图片使用 URL 返回时，同步证明绑定实际返回的 JSON 字节，异步证明绑定查询结果中 data 字段的原始 JSON 对象，不含外层任务元数据。下载文件内容不包含在 URL 证明中。视频后续查询与下载使用创建时保存的厂商，忽略后续请求的厂商选择。保留原有数据库结构。
 - second-editor 是第二家兼容服务的配置占位，需要同步替换路由与服务配置中的域名，或从路由、渠道、Compose 和服务配置中删去该渠道。
 
 | Broker 接口 | 路由和证明范围 |

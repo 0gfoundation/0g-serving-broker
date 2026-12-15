@@ -353,3 +353,22 @@ func (d *DB) DeleteRequestsByHashes(requestHashes []string) error {
 
 	return d.db.Where("request_hash IN ?", requestHashes).Delete(&model.Request{}).Error
 }
+
+// A completed image has positive output_count. This condition also protects
+// an ambiguous completion commit from a subsequent deferred release.
+func (d *DB) pendingImageReserves() *gorm.DB {
+	return d.db.Model(&model.Request{}).Where("service_name IN ? AND processed = ? AND input_count = 0 AND output_count = 0 AND fee <> ?", []string{"text-to-image", "image-editing"}, false, "0")
+}
+
+func (d *DB) ReleaseImageReserve(hash string) error {
+	return d.pendingImageReserves().Where("request_hash = ?", hash).Update("fee", "0").Error
+}
+
+// ReleaseAbandonedImageReserves runs before a restarted instance accepts
+// requests. No worker from its previous in-memory queue can still deliver.
+func (d *DB) ReleaseAbandonedImageReserves() error {
+	if !d.routedImages {
+		return nil
+	}
+	return d.pendingImageReserves().Update("fee", "0").Error
+}

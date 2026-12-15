@@ -106,3 +106,35 @@ func TestRoutedImageQueue(t *testing.T) {
 	require.True(t, job.ExpiresAt.After(time.Now()))
 	require.Equal(t, model.AsyncJobStatusCompleted, job.Status)
 }
+
+func TestRoutedImageHold(t *testing.T) {
+	d := setupTestDB(t)
+	migrateVideoPollTables(t, d)
+	require.NoError(t, d.db.AutoMigrate(&model.AsyncJob{}, &model.User{}))
+	d.routedImages = true
+	req := func(id string) model.Request {
+		return model.Request{RequestHash: id, Nonce: id, UserAddress: "owner", ServiceName: "text-to-image", Unit: "images", InputFee: "0", Fee: "30", OutputCount: 3}
+	}
+	total := func(want string) {
+		fee, err := d.CalculateUnsettledFee("owner")
+		require.NoError(t, err)
+		require.Equal(t, want, fee.String())
+	}
+	require.NoError(t, d.CreateRequest(req("sync")))
+	job := model.AsyncJob{JobID: "image", RequestHash: "async", Status: model.AsyncJobStatusProcessing, OutputCount: 3, UserAddress: "owner", ServiceType: "text-to-image"}
+	require.NoError(t, d.CreateAsyncJobWithBilling(job, req("async")))
+	total("60")
+	rows, _, err := d.ListRequest(model.RequestListOptions{ExcludeZeroOutput: true})
+	require.NoError(t, err)
+	require.Empty(t, rows)
+	require.NoError(t, d.ReleaseImageReserve("sync"))
+	total("30")
+	exp := time.Now().Add(time.Hour)
+	require.NoError(t, d.CompleteAsyncJobWithBilling("image", []byte("{}"), nil, &exp, "async", "10", "10", 1))
+	require.NoError(t, d.ReleaseImageReserve("async"))
+	total("10")
+	require.NoError(t, d.CreateRequest(req("crash")))
+	total("40")
+	require.NoError(t, d.ReleaseAbandonedImageReserves())
+	total("10")
+}
