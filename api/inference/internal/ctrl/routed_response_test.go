@@ -900,3 +900,53 @@ func TestRoutedExpiredOwner(t *testing.T) {
 	require.Len(t, calls, 1)
 	require.Equal(t, "unknown", calls[0].Upstream)
 }
+
+func TestVideoReplayDigest(t *testing.T) {
+	c := newE2EEFixture(t).c
+	c.Service.ProviderType = constant.ProviderTypeCentralized
+	c.SetUpstream(&retainedRoute{})
+	final := `{"id":"task","status":"completed"}`
+	for _, signed := range []string{`{"id":"task","status":"queued"}`, final} {
+		ctx := newTestGinContext()
+		ctx.Set(CtxKeyReplayResKey, "key")
+		require.NoError(t, c.cacheProof(c.chatCacheKey("key"), ChatSignature{Text: "req:" + sha256Hex([]byte(signed)) + ":centralized:alpha:cert"}))
+		resp := imageReply()
+		resp.Body = io.NopCloser(strings.NewReader(final))
+		require.NoError(t, c.handleResponse(ctx, resp))
+		require.Equal(t, signed == final, ctx.Writer.Header().Get("ZG-Res-Key") == "key")
+	}
+}
+func TestRoutedStreamMode(t *testing.T) {
+	for _, kind := range []string{"chatbot", "speech-to-text"} {
+		for _, want := range []bool{true, false} {
+			c := newE2EEFixture(t).c
+			c.Service.ProviderType = constant.ProviderTypeCentralized
+			c.SetUpstream(&retainedRoute{})
+			stats := &mockReconciliationDB{}
+			c.reconciliationDB = stats
+			ctx := newTestGinContext()
+			resp := imageReply()
+			req := model.Request{IsWhitelisted: true, ServiceName: kind}
+			raw := []byte("{}")
+			if !want {
+				resp.Header.Set("Content-Type", "text/event-stream; charset=utf-8")
+			} else {
+				raw = []byte(`{"stream":true}`)
+			}
+			var err error
+			if kind == "chatbot" {
+				err = c.handleChatbotResponse(ctx, resp, model.User{}, "0", raw, req)
+			} else {
+				if want {
+					ctx.Request.Header.Set("Content-Type", "multipart/form-data; boundary=b")
+					raw = []byte("--b\r\nContent-Disposition: form-data; name=\"stream\"\r\n\r\ntrue\r\n--b--\r\n")
+				}
+				err = c.handleSpeechToTextResponse(ctx, resp, model.User{}, "0", raw, req)
+			}
+			require.Error(t, err)
+			require.Equal(t, 502, ctx.Writer.Status())
+			require.Len(t, stats.calls, 1)
+			require.Zero(t, stats.calls[0].InputCount)
+		}
+	}
+}

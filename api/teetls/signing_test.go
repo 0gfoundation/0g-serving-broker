@@ -302,6 +302,14 @@ func TestLineChat(t *testing.T) {
 			t.Fatal(op, w.Code, w.Body.String())
 		}
 	}
+	req := httptest.NewRequest("POST", "/teetls/alpha/v1/responses", strings.NewReader(`{"model":"gpt-4o","input":"hello","stream":true}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+secret)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != 502 || w.Header().Get("ZG-Res-Key") != "" {
+		t.Fatal(w.Code, w.Body.String())
+	}
 	catalog := []byte(`{"success":true,"data":[{"model_name":"gpt-4o","enable_groups":["all"],"supported_endpoint_types":["openai","anthropic","openai-response"]}],"group_ratio":{"teetls-alpha":1}}`)
 	for _, want := range []string{`"supported_endpoint_types":["openai","openai-response"]`, `"data":[]`} {
 		got, err := linePricing(catalog, "alpha", v)

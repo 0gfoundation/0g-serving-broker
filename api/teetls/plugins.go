@@ -158,6 +158,16 @@ func (p *pluginHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(resp.StatusCode)
 		return
 	}
+	if op == "/chat/completions" || op == "/responses" {
+		var requested bool
+		if fields["stream"] != nil {
+			_ = json.Unmarshal(fields["stream"], &requested)
+		}
+		if requested != isStream(resp.Header.Get("Content-Type")) {
+			http.Error(w, "upstream stream mode mismatch", 502)
+			return
+		}
+	}
 	copySelected(w.Header(), resp.Header, "Content-Type", "X-Oneapi-Request-Id")
 	w.Header().Set("ZG-Res-Key", id)
 	stream := isStream(resp.Header.Get("Content-Type"))

@@ -578,7 +578,7 @@ func (c *Ctrl) ProcessHTTPRequest(ctx *gin.Context, svcType string, req *http.Re
 	// the same reason; staging it before would have made "the broker's handle wins"
 	// incidental rather than true. The caller stages it only for an authorized,
 	// completed video STATUS poll — see proxy.handleAuthRequiredRoute.
-	if chatKey := ctx.GetString(CtxKeyReplayResKey); chatKey != "" {
+	if chatKey := ctx.GetString(CtxKeyReplayResKey); chatKey != "" && c.upstream() == nil {
 		ctx.Writer.Header().Set("ZG-Res-Key", chatKey)
 	}
 
@@ -876,6 +876,18 @@ func (c *Ctrl) handleResponse(ctx *gin.Context, resp *http.Response) error {
 	// chat key to derive a stable replacement id from.
 	if sanitized, changed := c.sanitizeResponseBody(clientBody, ""); changed {
 		clientBody = sanitized
+	}
+	// A completed database row can precede publication of the final proof.
+	// Never replay the create-time handle for a different response body.
+	if key := ctx.GetString(CtxKeyReplayResKey); key != "" && c.upstream() != nil {
+		ctx.Writer.Header().Del("ZG-Res-Key")
+		if sig, err := c.GetChatSignature(key); err == nil {
+			parts := strings.Split(sig.Text, ":")
+			var video videoResponseFields
+			if len(parts) == 5 && parts[1] == sha256Hex(clientBody) && json.Unmarshal(clientBody, &video) == nil && video.Status == videoStatusCompleted {
+				ctx.Writer.Header().Set("ZG-Res-Key", key)
+			}
+		}
 	}
 	if _, err := ctx.Writer.Write(clientBody); err != nil {
 		c.handleBrokerError(ctx, err, "write response body")
@@ -1868,4 +1880,22 @@ func (c *Ctrl) recordModelMismatch(userAddr, requestModel string) {
 				userAddr, requestModel, blockedUntil.Format("2006-01-02 15:04:05"))
 		}
 	}
+}
+
+// Stream verification must agree with the handler that consumes the body.
+func (c *Ctrl) checkRoutedStream(ctx *gin.Context, resp *http.Response, req model.Request, want bool) error {
+	if c.upstream() == nil {
+		return nil
+	}
+	media := strings.TrimSpace(strings.SplitN(resp.Header.Get("Content-Type"), ";", 2)[0])
+	if strings.EqualFold(media, "text/event-stream") == want {
+		return nil
+	}
+	if req.IsWhitelisted {
+		c.recordWhitelistedUsage(req, 0, 0, 0, 0, "")
+	}
+	ctx.Set(monitor.CtxKeyFailureSource, monitor.FailureSourceUpstream)
+	err := errors.NewHTTPError(http.StatusBadGateway, errors.New("upstream stream mode mismatch"))
+	errors.Response(ctx, err)
+	return err
 }

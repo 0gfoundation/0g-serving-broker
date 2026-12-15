@@ -474,7 +474,7 @@ func (c *Ctrl) routingProofOverHashes(requestSha256, responseSha256, tlsFingerpr
 		if tlsFingerprint != "" {
 			c.metrics.RecordRoutingProofSkipped(monitor.RoutingProofSkipSignError)
 		}
-		return nil, fmt.Errorf("no usable upstream TLS certificate fingerprint for centralized provider routing proof (response and billing are unaffected)")
+		return nil, fmt.Errorf("no usable upstream TLS certificate fingerprint for centralized provider routing proof")
 	}
 	tlsFingerprint = normalized
 

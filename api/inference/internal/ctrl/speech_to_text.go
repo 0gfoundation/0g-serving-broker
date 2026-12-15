@@ -256,6 +256,9 @@ func (c *Ctrl) handleSpeechToTextResponse(ctx *gin.Context, resp *http.Response,
 	_, e2eeSealed := e2eeSealedRequest(ctx)
 	isStream := !e2eeSealed && c.isSpeechToTextStream(ctx, reqBody)
 
+	if err := c.checkRoutedStream(ctx, resp, reqModel, isStream); err != nil {
+		return err
+	}
 	if !isStream {
 		return c.handleNonStreamingSpeechToText(ctx, resp, reqBody, reqModel)
 	} else {
