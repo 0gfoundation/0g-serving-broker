@@ -1,6 +1,7 @@
 services:
   0g-serving-provider-broker:
     environment:
+      TEETLS_REGISTRATION_KEY: ${TEETLS_REGISTRATION_KEY:-}
       TEETLS_ROUTER_SECRET: ${TEETLS_ROUTER_SECRET:?}
       LINE_TOKENHUB: ${LINE_TOKENHUB:?}
       LINE_TOKENHUB_ROUTER: ${LINE_TOKENHUB_ROUTER:?}
@@ -18,6 +19,10 @@ services:
       LINE_TOKENHUB_HY_IMAGE_V3: ${LINE_TOKENHUB_HY_IMAGE_V3:?}
       LINE_TOKENHUB_HY_IMAGE_V3_5_PREVIEW: ${LINE_TOKENHUB_HY_IMAGE_V3_5_PREVIEW:?}
       LINE_TOKENHUB_SEEDREAM_IMAGE_V5_5: ${LINE_TOKENHUB_SEEDREAM_IMAGE_V5_5:?}
+    volumes:
+      - video-registrations:/var/lib/teetls/registrations
   egress:
     environment:
       TEETLS_TASK_KEY: ${TEETLS_TASK_KEY:?}
+volumes:
+  video-registrations: {}

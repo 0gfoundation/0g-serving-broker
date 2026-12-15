@@ -58,6 +58,24 @@ func (c *Ctrl) InitVideoPollScheduler(cfg config.VideoPollConfig) error {
 	}()
 
 	if u := c.upstream(); u != nil && c.Service.Type == constant.ServiceTypeVideoGeneration {
+		if journal, ok := u.(videoJournal); ok {
+			c.videoPollWg.Add(1)
+			go func() {
+				defer c.videoPollWg.Done()
+				ticker := time.NewTicker(cfg.ScanInterval)
+				defer ticker.Stop()
+				for {
+					if err := journal.ReplayRegistrations(ctx, c.ProviderAddress(), c.videoPollDB.RegisterVideoJob); err != nil && ctx.Err() == nil {
+						c.logger.Errorf("video registration recovery: %v", err)
+					}
+					select {
+					case <-ctx.Done():
+						return
+					case <-ticker.C:
+					}
+				}
+			}()
+		}
 		c.videoPollWg.Add(1)
 		go func() { defer c.videoPollWg.Done(); u.RecoverVideo(ctx, c.retryVideoProof, c.logger.Warnf) }()
 	}
@@ -97,6 +115,11 @@ func (c *Ctrl) videoPollBaseCtx() context.Context {
 		return c.videoPollCtx
 	}
 	return context.Background()
+}
+
+type videoJournal interface {
+	SaveRegistration(provider string, job model.VideoPollJob, owner, reserve string) error
+	ReplayRegistrations(ctx context.Context, provider string, register func(model.VideoPollJob, string, string) error) error
 }
 
 func (c *Ctrl) runVideoPollScanner(ctx context.Context) {
@@ -157,8 +180,8 @@ func (c *Ctrl) runVideoPollCleanup(ctx context.Context) {
 // whitelisted traffic creates no Request row — so this reconstructs the minimal model.Request
 // recordWhitelistedUsage needs from the job row itself: ModelName from ResolvedModel (empty is
 // fine — recordWhitelistedUsage falls back to c.Service.ModelType) and CreatedAt from the job's
-// own creation time (its bucket hour IS the original request's, since the job is created in
-// the same call that received the request). Upstream is resolved per-model from ResolvedModel
+// timestamp (routed jobs carry the original request's receive time).
+// Upstream is resolved per-model from ResolvedModel
 // (matching the synchronous proxy.go path) so a multi-upstream provider attributes a whitelisted
 // video to the upstream it actually hit, not the service-level identity; Unit is deliberately
 // left for recordWhitelistedUsage's own DefaultBillingUnitForService fallback.

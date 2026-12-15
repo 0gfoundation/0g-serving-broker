@@ -8,6 +8,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/0glabs/0g-serving-broker/common/attest"
 	"github.com/0glabs/0g-serving-broker/inference/cmd/server"
 	"github.com/0glabs/0g-serving-broker/inference/config"
 	"github.com/0glabs/0g-serving-broker/teetls"
@@ -29,11 +30,49 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	video := primary.Service.Type == "video-generation"
 	validate(cfg, primary.Service, primary.VideoPoll)
 	for _, instance := range extras {
+		video = video || instance.Config.Service.Type == "video-generation"
 		validate(cfg, instance.Config.Service, instance.Config.VideoPoll)
 	}
+	if video {
+		if err := shell.EnableRegistrationRecovery(); err != nil {
+			log.Fatal(err)
+		}
+	}
+	if err := validatePluginDestinations(cfg, primary, extras); err != nil {
+		log.Fatal(err)
+	}
 	server.Run(shell, shell.WithPluginRoutes)
+}
+
+// The plugin handler is process-wide. Only expose destinations represented
+// in the same identity/URL set the controller builds for this process.
+func validatePluginDestinations(cfg *teetls.Config, primary *config.Config, extras []config.Instance) error {
+	if cfg.PluginAccessEnv == "" {
+		return nil
+	}
+	declared := make(map[[2]string]bool)
+	for _, inst := range append([]config.Instance{{Config: primary}}, extras...) {
+		candidates := config.UpstreamCandidates(&inst.Config.Service)
+		members, err := attest.UpstreamsFromCandidates(candidates)
+		if err != nil {
+			return err
+		}
+		if _, err := attest.RenderUpstreamSet(members); err != nil {
+			return err
+		}
+		for _, c := range candidates {
+			declared[[2]string{c.Identity, c.URL}] = true
+		}
+	}
+	for name, v := range cfg.Vendors {
+		if len(v.PluginModels) > 0 && !declared[[2]string{name, v.Origin}] {
+			return fmt.Errorf("plugin %q origin %q is absent from the declared upstream set", name, v.Origin)
+		}
+	}
+	return nil
 }
 
 func validate(cfg *teetls.Config, svc config.Service, poll config.VideoPollConfig) {

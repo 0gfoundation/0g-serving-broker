@@ -16,7 +16,15 @@ Shell 通过 inference/cmd/server.Run 在各个实例的 providerHooks 上注入
 4. 普通请求和密封请求走原 Broker 接口。外壳发起每次 New API 请求前从本地 Unix socket 预留 128 位随机 ID。代理只为该 ID 允许一次出站，使用静态映射、实际请求模型与证书主机名校验，拒绝重定向。Shell 确认证据后将指纹交给原签名流程。证据 socket 只挂载给 Shell 和 Egress，两个进程使用相同 UID。GET /stats 只在该 socket 上提供。
 5. 普通证据默认有 4096 个槽，处理期限 600 秒，完成记录保留 30 秒。Take 立即删除，取消主动清理，五秒兜底扫描。视频提交也走普通证据通道，视频终态另行确认。
 
+启用 PluginAccessEnv 时，Shell 启动会按 Controller 的规则核对主实例与 CONFIG_DIR 中各实例的上游。每个启用 PluginModels 的厂商名称和 Origin 必须与某个实例的 providerIdentity 和 targetUrl 成对匹配（含 modelPricing 条目）。只配置 routes.json 不足以开放插件。模板是厂商清单，按实际服务裁剪。例如只部署 service.video.example.yaml 时可保留 bailian 的 PluginModels，删除其余未声明厂商的 PluginModels 或移除这些厂商。不要为通过校验虚构服务或价格。只用原生接口时移除 PluginAccessEnv。此检查不替代启动后核验实际 quote 和上游记录。
+
+MaxAttempts 耗尽时，原生同步入口和插件入口在调用 New API 前返回 HTTP 503，监控归为本地容量不足。异步入队后的证据错误通过任务状态报告。
+
 ## 视频证据和异常恢复
+
+视频实例还需要给 Shell 单独设置 TEETLS_REGISTRATION_KEY（稳定的 32 字节随机密钥，64 位十六进制），挂载独立可写持久卷到 /var/lib/teetls/registrations，可通过 TEETLS_REGISTRATION_DIR 修改目录。不要与 Egress 共用密钥或卷。compose.media.yaml 提供挂载示例。
+
+厂商受理后，Shell 在同一事务中登记所有权、轮询任务和适用的费用预留。白名单任务按原始接收小时对账。数据库暂时不可用且重试失败时，Shell 将任务参数、请求体、所有者和预留金额加密保存，返回 HTTP 202、ZG-Registration-Status: pending 和任务 ID。请保留 ID 并稍后查询，避免重新提交。恢复前无法验证所有权，查询可能暂时被拒绝。启动时及每个 scanInterval 按 Provider 回放，成功即删除恢复文件，不重新调用厂商，不延长原有截止时间。冲突或无法保存恢复记录时返回脱敏 500。恢复目录专用，文件数上限为 MaxAttempts。监控日志、待恢复文件和剩余磁盘，排空后再换密钥或升级。厂商受理到本地持久化之间的进程崩溃、持久卷丢失或超过结算期限仍需人工对账。
 
 只要路由表包含 /videos，Egress 就需要绝对路径 TaskDirectory、独立可写卷和稳定的 TEETLS_TASK_KEY（32 字节随机密钥的 64 位十六进制表示）。只给 Egress 下发该密钥。每个任务有一份 AES-GCM 加密文件，文件名绑定为附加认证数据。先同步临时文件，再原子替换并同步目录。启动时校验密钥和路由摘要，恢复未过期任务。旧版本没有保存指纹，升级或更换密钥、路由前需要排空任务。
 

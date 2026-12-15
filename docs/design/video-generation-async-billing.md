@@ -17,6 +17,15 @@ polls New API, checks ownership and alone decides user billing. The public
 handle is the 32-character suffix of New API’s task ID. Egress persists its
 vendor mapping, asset addresses and terminal TLS receipt on an encrypted volume.
 
+For routed submissions only, one database transaction inserts the owner and
+poll job and applies the in-flight reserve. The job carries the original receive
+time for whitelisted reconciliation. If the database is unavailable and the
+Shell saves an encrypted recovery record, HTTP 202 and
+`ZG-Registration-Status: pending` tell the caller to retain the ID and poll
+later. Recovery retries registration under the same provider and request hash,
+without starting a second vendor task or overwriting an existing settlement.
+Ownership checks stay closed until registration commits.
+
 The broker binds the receipt to the request and terminal result before billing.
 Only the winning worker publishes the proof and acknowledges the receipt.
 Recovery of a committed job retries publication without charging again. Receipt

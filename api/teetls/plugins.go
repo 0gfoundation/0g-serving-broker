@@ -119,8 +119,8 @@ func (p *pluginHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var fp string
 	resp, err := p.shell.forward(request, vendor, model, func(value string) { fp = value }, p.shell.pluginTokens[vendor])
 	if err != nil {
-		if e, ok := err.(interface{ Status() int }); ok && e.Status() == 400 {
-			http.Error(w, err.Error(), 400)
+		if e, ok := err.(interface{ Status() int }); ok && (e.Status() == 400 || e.Status() == 503) {
+			http.Error(w, err.Error(), e.Status())
 			return
 		}
 		http.Error(w, "upstream evidence unavailable", 502)

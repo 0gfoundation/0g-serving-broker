@@ -114,8 +114,12 @@ func (t *videoTasks) save(key string, entry *videoBinding) error {
 	if err != nil {
 		return err
 	}
-	sealed := t.disk.box.Seal(nil, nil, data, []byte(key))
-	tmp, err := os.CreateTemp(t.disk.dir, ".pending-")
+	return t.disk.write(key, data)
+}
+
+func (d *taskDisk) write(key string, data []byte) error {
+	sealed := d.box.Seal(nil, nil, data, []byte(key))
+	tmp, err := os.CreateTemp(d.dir, ".pending-")
 	if err != nil {
 		return err
 	}
@@ -130,10 +134,10 @@ func (t *videoTasks) save(key string, entry *videoBinding) error {
 	if closeErr != nil {
 		return closeErr
 	}
-	if err := os.Rename(tmp.Name(), filepath.Join(t.disk.dir, key)); err != nil {
+	if err := os.Rename(tmp.Name(), filepath.Join(d.dir, key)); err != nil {
 		return err
 	}
-	dir, err := os.Open(t.disk.dir)
+	dir, err := os.Open(d.dir)
 	if err != nil {
 		return err
 	}

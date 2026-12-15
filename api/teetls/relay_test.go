@@ -527,3 +527,29 @@ func TestInvalidVideoOptionsAreClientErrors(t *testing.T) {
 		t.Fatal("expected local validation error", err)
 	}
 }
+
+func TestEvidenceFullIsLocal(t *testing.T) {
+	l := newLab(t, false)
+	for i := range l.cfg.MaxAttempts {
+		must(t, l.e.store.Reserve(fmt.Sprintf("%032x", i), evidence.Expectation{}))
+	}
+	_, _, _, err := l.chat("alpha", "busy", false)
+	if e, ok := err.(interface{ Status() int }); !ok || e.Status() != 503 {
+		t.Fatal(err)
+	}
+	v := l.cfg.Vendors["alpha"]
+	v.PluginModels = []string{"tts-1"}
+	v.Operations["/audio/speech"] = "/audio/speech"
+	v.Models["tts-1"] = "tts-1"
+	l.cfg.Vendors["alpha"] = v
+	l.shell.pluginTokens = map[string]string{"alpha": "plugin"}
+	p := &pluginHandler{shell: l.shell, secret: "line"}
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest("POST", "/teetls/alpha/v1/audio/speech", strings.NewReader(`{"model":"tts-1","input":"test"}`))
+	r.Header.Set("Content-Type", "application/json")
+	r.Header.Set("Authorization", "Bearer line")
+	p.ServeHTTP(w, r)
+	if w.Code != 503 || p.reserved != 0 || l.hits["alpha"].Load() != 0 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+}

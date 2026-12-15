@@ -12,7 +12,9 @@ proof as an incomplete exchange.
 
 For plaintext URL image responses, verify the hash of the JSON delivered after
 URL rewriting. For asynchronous jobs use the raw JSON value of the poll
-response’s `data` field, excluding the job wrapper. A URL proof covers the
+response’s `data` field, excluding the job wrapper. For unsealed asynchronous
+images, the worker applies the poll encoder's JSON compaction and escaping
+before signing and storing the result. A URL proof covers the
 returned reference. It does not authenticate bytes fetched later from that URL.
 
 For routed synchronous non-streaming responses the broker publishes the

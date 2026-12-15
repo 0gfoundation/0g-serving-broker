@@ -2,7 +2,9 @@ package ctrl
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -10,8 +12,11 @@ import (
 	"testing"
 	"time"
 
+	brokererrors "github.com/0glabs/0g-serving-broker/common/errors"
 	constant "github.com/0glabs/0g-serving-broker/inference/const"
+	providercontract "github.com/0glabs/0g-serving-broker/inference/internal/contract"
 	"github.com/0glabs/0g-serving-broker/inference/model"
+	"github.com/0glabs/0g-serving-broker/inference/monitor"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
@@ -313,9 +318,126 @@ func TestAcceptedVideoSurvivesSignerFailure(t *testing.T) {
 	ctx.Set(CtxKeyUpstreamCertFingerprint, strings.Repeat("a", 64))
 	reply := imageReply()
 	reply.Body = io.NopCloser(strings.NewReader(`{"id":"task123","status":"queued"}`))
-	require.NoError(t, c.handleVideoGenerationResponse(ctx, reply, model.User{}, "1", nil, model.Request{IsWhitelisted: true, Upstream: "alpha"}))
+	received := time.Now().UTC().Add(-2 * time.Hour)
+	require.NoError(t, c.handleVideoGenerationResponse(ctx, reply, model.User{}, "1", nil, model.Request{Model: model.Model{CreatedAt: &received}, IsWhitelisted: true, Upstream: "alpha"}))
+	stats := &mockReconciliationDB{}
+	c.reconciliationDB = stats
+	c.recordWhitelistedVideoPollUsage(store.get(1), 3, "")
+	require.Equal(t, received.Truncate(time.Hour), stats.calls[0].Hour)
 	require.Equal(t, 202, w.Code)
 	require.Empty(t, w.Header().Get("ZG-Res-Key"))
 	require.Equal(t, "pending", w.Header().Get("ZG-Proof-Status"))
 	require.NotEmpty(t, store.get(1).ChatKey)
+}
+
+type busyRoute struct{ Upstream }
+
+func (busyRoute) Forward(*http.Request, string, string, func(string)) (*http.Response, error) {
+	return nil, brokererrors.NewServiceUnavailable("local evidence capacity exhausted")
+}
+func TestRoutedEvidenceCapacity(t *testing.T) {
+	c := newE2EEFixture(t).c
+	c.Service.ProviderType = constant.ProviderTypeCentralized
+	c.SetUpstream(busyRoute{})
+	ctx := newTestGinContext()
+	require.Error(t, c.ProcessHTTPRequest(ctx, "chatbot", ctx.Request, model.Request{}, "0", true))
+	require.Equal(t, 503, ctx.Writer.Status())
+	require.Equal(t, monitor.FailureSourceBroker, ctx.GetString(monitor.CtxKeyFailureSource))
+}
+
+type pendingRoute struct {
+	Upstream
+	job model.VideoPollJob
+	err error
+}
+
+func (u *pendingRoute) SaveRegistration(_ string, j model.VideoPollJob, _, _ string) error {
+	u.job = j
+	return u.err
+}
+func (*pendingRoute) ReplayRegistrations(context.Context, string, func(model.VideoPollJob, string, string) error) error {
+	return nil
+}
+func TestRoutedVideoPending(t *testing.T) {
+	for _, fail := range []bool{true, false} {
+		store := newMockVideoPollDB()
+		store.errOnCreate = errors.New("private DB detail")
+		c := newTestVideoPollCtrlWithSigning(t, store, "https://alpha.test")
+		c.contract = &providercontract.ProviderContract{ProviderAddress: "provider"}
+		c.videoPollEnabled.Store(true)
+		c.Service.ProviderType = constant.ProviderTypeCentralized
+		c.Service.ProviderIdentity = "alpha"
+		c.Service.Type = "video-generation"
+		stats := &mockReconciliationDB{}
+		c.reconciliationDB = stats
+		route := new(pendingRoute)
+		if fail {
+			route.err = errors.New("cannot save")
+		}
+		c.SetUpstream(route)
+		w := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(w)
+		ctx.Request = httptest.NewRequest("POST", "/", nil)
+		ctx.Set(CtxKeyUpstreamCertFingerprint, strings.Repeat("a", 64))
+		reply := imageReply()
+		reply.Body = io.NopCloser(strings.NewReader(`{"id":"task123","status":"queued"}`))
+		err := c.handleVideoGenerationResponse(ctx, reply, model.User{}, "1", nil, model.Request{RequestHash: "hash", UserAddress: "owner", IsWhitelisted: true, Upstream: "alpha"})
+		require.Equal(t, "task123", route.job.ProviderJobID)
+		require.NotContains(t, w.Body.String(), "private DB detail")
+		if fail {
+			require.Error(t, err)
+			require.Equal(t, 500, w.Code)
+			require.Len(t, stats.calls, 1)
+		} else {
+			require.NoError(t, err)
+			require.Equal(t, 202, w.Code)
+			require.Equal(t, "pending", w.Header().Get("ZG-Registration-Status"))
+			require.Empty(t, stats.calls)
+		}
+	}
+}
+
+type rawImageRoute struct {
+	Upstream
+	data string
+}
+
+func (r rawImageRoute) Forward(_ *http.Request, _, _ string, publish func(string)) (*http.Response, error) {
+	publish(strings.Repeat("a", 64))
+	resp := imageReply()
+	resp.Body = io.NopCloser(strings.NewReader(r.data))
+	return resp, nil
+}
+func TestRoutedAsyncDataProof(t *testing.T) {
+	for _, data := range []string{"invalid", ` { "data" : [{"b64_json":"YWJj","revised_prompt":"<a&b>"}] }
+`} {
+		store := newMockDB()
+		c := newTestCtrl(store, "https://alpha.test")
+		f := newE2EEFixture(t)
+		c.teeService, c.svcCache = f.c.teeService, f.c.svcCache
+		c.Service.Type = "text-to-image"
+		c.Service.ModelType = "image"
+		c.Service.ProviderType = constant.ProviderTypeCentralized
+		c.Service.ProviderIdentity = "alpha"
+		c.SetUpstream(rawImageRoute{data: data})
+		c.reconciliationDB = &mockReconciliationDB{}
+		id, err := c.SubmitAsyncJob(newTestGinContext(), "user", c.Service.Type, []byte(`{"Content-Type":["application/json"]}`), []byte(`{"model":"image","prompt":"cat","response_format":"b64_json"}`), true, nil)
+		require.NoError(t, err)
+		c.processAsyncJob(<-c.asyncJobQueue)
+		job, err := store.GetAsyncJob(id)
+		require.NoError(t, err)
+		if data == "invalid" {
+			require.Equal(t, model.AsyncJobStatusFailed, job.Status)
+			continue
+		}
+		require.Equal(t, model.AsyncJobStatusCompleted, job.Status, job.ErrorMessage)
+		var headers map[string][]string
+		require.NoError(t, json.Unmarshal(job.ResponseHeaders, &headers))
+		sig, err := c.GetChatSignature(headers["ZG-Res-Key"][0])
+		require.NoError(t, err)
+		expected, err := json.Marshal(json.RawMessage(data))
+		require.NoError(t, err)
+		require.Equal(t, expected, job.ResponseBody)
+		require.Equal(t, sha256Hex(expected), strings.Split(sig.Text, ":")[1])
+	}
 }

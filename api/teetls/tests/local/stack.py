@@ -16,6 +16,8 @@ for name in ('alpha','beta'):
                          Models={'gpt-4o':'gpt-4o'},Operations={'/chat/completions':'/chat/completions'})
 config = dict(NewAPI=os.environ['NEWAPI_URL'],Socket='/tmp/p1.sock',Vendors=vendors)
 if os.getenv("VIDEO") == "1":
+    os.environ["TEETLS_REGISTRATION_KEY"] = "bc"*32
+    os.environ["TEETLS_REGISTRATION_DIR"] = "/tmp/registrations"
     media = json.loads(Path("/deploy/plugins.example.json").read_text())
     config["TaskDirectory"] = "/tmp/tasks"
     for name in ("minimax","bailian"):

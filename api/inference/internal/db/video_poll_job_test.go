@@ -839,3 +839,37 @@ func TestVideoPollJob_InFlightReserveLifecycle(t *testing.T) {
 		}
 	})
 }
+
+func TestRoutedRegistrationAtomicReplay(t *testing.T) {
+	d := setupTestDB(t)
+	migrateVideoPollTables(t, d)
+	if err := d.db.AutoMigrate(&model.VideoJobOwner{}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	job := newVideoPollJob("reg", model.VideoPollStatusPending, now, now.Add(time.Hour))
+	job.ChatKey, job.Upstream = "key", "alpha"
+	if err := d.RegisterVideoJob(job, "0xUser", "7"); !errors.Is(err, ErrVideoPollJobRequestMissing) {
+		t.Fatal(err)
+	}
+	if _, err := d.GetVideoJobOwner(job.ProviderJobID); !errors.Is(err, gorm.ErrRecordNotFound) {
+		t.Fatal("orphan owner", err)
+	}
+	if _, err := d.GetVideoPollJobByRequestHash(job.RequestHash); !errors.Is(err, gorm.ErrRecordNotFound) {
+		t.Fatal("orphan job", err)
+	}
+	seedVideoRequest(t, d, job.RequestHash)
+	if err := d.RegisterVideoJob(job, "0xUser", "7"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.RegisterVideoJob(job, "0xUser", "11"); err != nil {
+		t.Fatal(err)
+	}
+	var req model.Request
+	if err := d.db.Where("request_hash = ?", job.RequestHash).First(&req).Error; err != nil || req.Fee != "7" {
+		t.Fatal("reserve changed", err, req.Fee)
+	}
+	if err := d.RegisterVideoJob(job, "other", "9"); err == nil {
+		t.Fatal("accepted conflicting owner")
+	}
+}

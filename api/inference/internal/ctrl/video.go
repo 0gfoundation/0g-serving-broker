@@ -17,6 +17,7 @@ import (
 	"github.com/0glabs/0g-serving-broker/common/util"
 	"github.com/0glabs/0g-serving-broker/inference/config"
 	constant "github.com/0glabs/0g-serving-broker/inference/const"
+	"github.com/0glabs/0g-serving-broker/inference/internal/db"
 	"github.com/0glabs/0g-serving-broker/inference/model"
 	"github.com/0glabs/0g-serving-broker/inference/monitor"
 )
@@ -540,7 +541,8 @@ func (c *Ctrl) handleVideoGenerationResponse(ctx *gin.Context, resp *http.Respon
 	// sync-completed or deferred-to-poll, whitelisted or paying, even a create response that
 	// itself reports failed. Best-effort: a failure here has no response error to propagate to
 	// (the client hasn't received anything yet, but this function still returns the response
-	// normally below) — log loudly instead, since under AuthorizeVideoJobAccess's fail-closed
+	// normally below) for legacy providers only. Routed jobs require durable
+	// registration. Under AuthorizeVideoJobAccess's fail-closed
 	// default a write failure here silently locks the job's own creator out of checking its
 	// status later, not just an attacker.
 	// The id the broker publishes is a contract, not the vendor's choice: consumers
@@ -561,11 +563,12 @@ func (c *Ctrl) handleVideoGenerationResponse(ctx *gin.Context, resp *http.Respon
 			truncateForLog([]byte(respFields.ID), 80), maxContractJobIDLen)
 	}
 
-	if respFields.ID != "" {
+	// Routed queued jobs register ownership and billing in one transaction below.
+	if respFields.ID != "" && !(c.upstream() != nil && billingAction == videoActionDeferToPoll) {
 		if err := c.videoJobOwnerDB.CreateVideoJobOwner(respFields.ID, reqModel.UserAddress, reqModel.Upstream); err != nil {
 			if c.upstream() != nil {
 				ctx.Writer.Header().Del("ZG-Res-Key")
-				c.handleBrokerError(ctx, err, "persist video job owner and vendor")
+				c.handleBrokerError(ctx, errors.Internal(err), "persist video job owner and vendor")
 				return err
 			}
 			if isDuplicateKeyError(err) {
@@ -592,6 +595,10 @@ func (c *Ctrl) handleVideoGenerationResponse(ctx *gin.Context, resp *http.Respon
 			ctx.Writer.Header().Del("ZG-Res-Key")
 			c.handleBrokerError(ctx, errors.Internal(err), "persist video poll job")
 			return err
+		}
+		if ctx.GetBool("videoRegistrationPending") {
+			ctx.Writer.Header().Set("ZG-Registration-Status", "pending")
+			ctx.Status(http.StatusAccepted)
 		}
 		if signErr != nil {
 			c.logger.Errorf("accepted video task without create proof: %v", signErr)
@@ -845,6 +852,31 @@ func (c *Ctrl) deferVideoBillingToPoll(ctx *gin.Context, providerJobID, chatKey,
 		NextPollAt:         now.Add(pollInterval),
 		ExpiresAt:          now.Add(maxPollDuration),
 	}
+	if u := c.upstream(); u != nil {
+		job.Upstream = reqModel.Upstream
+		if job.IsWhitelisted {
+			job.CreatedAt = reqModel.CreatedAt
+		}
+		reserve := ctx.GetString(CtxKeyVideoReserveFee)
+		if err := c.videoPollDB.RegisterVideoJob(job, reqModel.UserAddress, reserve); err != nil {
+			if journal, ok := u.(videoJournal); ok && !errors.Is(err, db.ErrVideoRegistrationConflict) {
+				if saveErr := journal.SaveRegistration(c.ProviderAddress(), job, reqModel.UserAddress, reserve); saveErr == nil {
+					c.logger.Errorf("video registration pending recovery for request %s: %v", job.RequestHash, err)
+					ctx.Set("videoRegistrationPending", true)
+					return nil
+				} else {
+					c.logger.Errorf("video registration recovery unavailable for request %s: %v", job.RequestHash, saveErr)
+				}
+			}
+			c.dropUnpollableVideoSignature(chatKey, "video registration failed", true)
+			c.metrics.RecordVideoBillingSkipped()
+			if job.IsWhitelisted {
+				c.recordWhitelistedUsage(reqModel, 0, 0, 0, 0, "")
+			}
+			return errors.Wrap(err, "register video task")
+		}
+		return nil
+	}
 	if err := c.videoPollDB.CreateVideoPollJob(job); err != nil {
 		// Same "loud + metered, not silent" precedent as the empty-ID case above: a
 		// transient DB error here means this request is unbilled with no other capture.
@@ -868,7 +900,8 @@ func (c *Ctrl) deferVideoBillingToPoll(ctx *gin.Context, providerJobID, chatKey,
 // from one wallet all read the same balance and all pass. The gate then only
 // guarantees "this wallet can afford ONE clip", not what it has in flight.
 //
-// ONE write site, deliberately, and it is here: after CreateVideoPollJob
+// Routed jobs reserve inside RegisterVideoJob. For legacy jobs the write
+// happens here, after CreateVideoPollJob
 // succeeded. That makes the reserve's lifetime identical to the poll job's, which
 // is the invariant that keeps it releasable —
 //

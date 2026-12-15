@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/0glabs/0g-serving-broker/inference/model"
+	"github.com/go-sql-driver/mysql"
 	"gorm.io/gorm"
 )
 
@@ -28,6 +29,56 @@ var ErrVideoPollJobRequestMissing = errors.New("video poll job's linked request 
 // create call returns a non-terminal (queued/in_progress) status.
 func (d *DB) CreateVideoPollJob(job model.VideoPollJob) error {
 	return d.db.Create(&job).Error
+}
+
+var ErrVideoRegistrationConflict = errors.New("conflicting video registration")
+
+// RegisterVideoJob commits ownership, polling and the in-flight fee together.
+// A retry after an ambiguous COMMIT must never overwrite a terminal fee.
+func (d *DB) RegisterVideoJob(job model.VideoPollJob, owner, reserve string) error {
+	if job.RequestHash == "" || job.ProviderJobID == "" || owner == "" || job.Upstream == "" || job.ChatKey == "" {
+		return errors.New("missing video registration identity")
+	}
+	return withRetryUnless(3, func() error {
+		return d.db.Transaction(func(tx *gorm.DB) error {
+			store := &DB{db: tx}
+			existing, err := store.GetVideoPollJobByRequestHash(job.RequestHash)
+			if err == nil {
+				row, err := store.GetVideoJobOwner(job.ProviderJobID)
+				if err != nil {
+					return err
+				}
+				if existing.RequestHash != job.RequestHash || existing.ProviderJobID != job.ProviderJobID || existing.ChatKey != job.ChatKey || row.UserAddress != owner || row.Upstream != job.Upstream {
+					return ErrVideoRegistrationConflict
+				}
+				return nil
+			}
+			if !errors.Is(err, gorm.ErrRecordNotFound) {
+				return err
+			}
+			if err := store.CreateVideoJobOwner(job.ProviderJobID, owner, job.Upstream); err != nil {
+				var driverErr *mysql.MySQLError
+				if errors.Is(err, gorm.ErrDuplicatedKey) || (errors.As(err, &driverErr) && driverErr.Number == 1062) {
+					return ErrVideoRegistrationConflict
+				}
+				return err
+			}
+			if err := store.CreateVideoPollJob(job); err != nil {
+				return err
+			}
+			if job.IsWhitelisted || reserve == "" || reserve == "0" {
+				return nil
+			}
+			result := tx.Model(&model.Request{}).Where("request_hash = ? AND user_address = ?", job.RequestHash, owner).Update("fee", reserve)
+			if result.Error != nil {
+				return result.Error
+			}
+			if result.RowsAffected != 1 {
+				return ErrVideoPollJobRequestMissing
+			}
+			return nil
+		})
+	}, ErrVideoRegistrationConflict, ErrVideoPollJobRequestMissing)
 }
 
 // withRetryUnless behaves like withRetry (same attempt count and backoff), except it returns

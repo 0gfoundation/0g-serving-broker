@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	brokererrors "github.com/0glabs/0g-serving-broker/common/errors"
@@ -19,11 +20,13 @@ import (
 )
 
 type Shell struct {
-	config       *Config
-	control      evidence.Client
-	client       *http.Client
-	tokens       map[string]string
-	pluginTokens map[string]string
+	registrationMu sync.Mutex
+	registrations  *taskDisk
+	config         *Config
+	control        evidence.Client
+	client         *http.Client
+	tokens         map[string]string
+	pluginTokens   map[string]string
 }
 
 func NewShell(cfg *Config) (*Shell, error) {
@@ -139,6 +142,9 @@ func (s *Shell) forward(req *http.Request, identity, billedModel string, publish
 		expected.VideoReadySeconds = s.config.VideoReadySeconds
 	}
 	if err := s.control.Reserve(req.Context(), id, expected); err != nil {
+		if errors.Is(err, evidence.ErrFull) {
+			return nil, brokererrors.NewServiceUnavailable("local evidence capacity exhausted")
+		}
 		return nil, err
 	}
 	handedOff := false

@@ -439,6 +439,11 @@ func (c *Ctrl) ProcessHTTPRequest(ctx *gin.Context, svcType string, req *http.Re
 		ctx.Set(CtxKeyUpstreamCertFingerprint, fp)
 	})
 	if err != nil {
+		if e, ok := err.(*errors.HTTPError); c.upstream() != nil && ok && e.Status() == http.StatusServiceUnavailable {
+			ctx.Set(monitor.CtxKeyFailureSource, monitor.FailureSourceBroker)
+			errors.Response(ctx, e)
+			return err
+		}
 		if e, ok := err.(*errors.HTTPError); c.upstream() != nil && ok && e.Status() == http.StatusBadRequest {
 			ctx.Set("ignoreError", true)
 			ctx.Set(monitor.CtxKeyFailureSource, monitor.FailureSourceClient)
@@ -835,6 +840,9 @@ func (c *Ctrl) addNoCacheHeaders(ctx *gin.Context) {
 func (c *Ctrl) addExposeHeaders(ctx *gin.Context) {
 	// Set 'Access-Control-Expose-Headers' for CORS
 	exposeHeaders := []string{"Provider", "content-encoding", "ZG-Res-Key"}
+	if c.upstream() != nil && c.Service.Type == constant.ServiceTypeVideoGeneration {
+		exposeHeaders = append(exposeHeaders, "ZG-Registration-Status", "ZG-Proof-Status")
+	}
 	existing := ctx.Writer.Header().Get("Access-Control-Expose-Headers")
 	var newHeaders string
 	if existing != "" {

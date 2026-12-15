@@ -475,6 +475,23 @@ func TestGetAsyncJob_Processing(t *testing.T) {
 	}
 }
 
+func TestRoutedPollDataBytes(t *testing.T) {
+	now := time.Now()
+	stored, err := json.Marshal(json.RawMessage(` { "data" : [{"b64_json":"YWJj","revised_prompt":"<a&b>"}] }
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := newTestHandler(&mockAsyncCtrl{asyncEnabled: true, sessionUser: "user", getJobResult: model.AsyncJob{
+		Model: model.Model{CreatedAt: &now, UpdatedAt: &now}, UserAddress: "user", JobID: "job", Status: model.AsyncJobStatusCompleted, ResponseBody: stored,
+	}})
+	w := getAsyncJobRequest(h, "job")
+	var poll struct{ Data json.RawMessage }
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &poll) != nil || !bytes.Equal(stored, poll.Data) {
+		t.Fatal(w.Code, w.Body.String())
+	}
+}
+
 func TestGetAsyncJob_Completed_WithValidJSON(t *testing.T) {
 	now := time.Now()
 	providerResp := `{"created":1234567890,"data":[{"b64_json":"iVBOR=="}]}`

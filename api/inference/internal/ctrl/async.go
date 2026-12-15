@@ -589,6 +589,16 @@ func (c *Ctrl) processAsyncJob(params asyncJobParams) {
 			}
 		}
 
+		// The poll handler embeds data as json.RawMessage inside a JSON
+		// envelope. Sign and persist the bytes that encoding will emit.
+		if c.upstream() != nil {
+			respBody, err = json.Marshal(json.RawMessage(respBody))
+			if err != nil {
+				fail(sealedAsyncErrUpstream, "invalid image result JSON")
+				return
+			}
+		}
+
 		// TEE response signing — mirrors the sync path in text_to_image.go /
 		// image_editing.go. Dispatch on the trust model:
 		//   - Centralized: routing proof binds the TLS fingerprint to req/resp

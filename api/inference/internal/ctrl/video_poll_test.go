@@ -81,6 +81,10 @@ func (m *mockVideoPollDB) GetVideoPollJobChatKey(providerJobID string) (string, 
 	return "", nil
 }
 
+func (m *mockVideoPollDB) RegisterVideoJob(job model.VideoPollJob, owner, reserve string) error {
+	return m.CreateVideoPollJob(job)
+}
+
 func (m *mockVideoPollDB) CreateVideoPollJob(job model.VideoPollJob) error {
 	if m.errOnCreate != nil {
 		return m.errOnCreate

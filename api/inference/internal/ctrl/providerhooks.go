@@ -81,8 +81,10 @@ func (c *Ctrl) SetUpstream(u Upstream) {
 }
 
 func (c *Ctrl) upstream() Upstream {
-	u, _ := c.providerHooks().(Upstream)
-	return u
+	// Return the concrete transport so optional capabilities (such as
+	// durable registration recovery) survive the providerHooks wrapper.
+	routed, _ := c.hooks.(routedHooks)
+	return routed.Upstream
 }
 
 func (c *Ctrl) AllowsOperation(serviceType, path string) bool {

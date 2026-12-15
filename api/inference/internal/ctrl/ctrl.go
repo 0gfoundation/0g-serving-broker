@@ -44,6 +44,7 @@ type asyncDB interface {
 // mock implementation. See docs/design/video-generation-async-billing.md.
 type videoPollDB interface {
 	CreateVideoPollJob(job model.VideoPollJob) error
+	RegisterVideoJob(job model.VideoPollJob, owner, reserve string) error
 	// GetVideoPollJobChatKey returns the signature-lookup handle for a COMPLETED
 	// video job, or "" when there is none safe to hand back. Read on the video
 	// STATUS passthrough only, so the handle can be replayed — see

@@ -1,5 +1,15 @@
 # TeeTLS 本地测试记录 · 2026-12-15
 
+## 第四轮修复复测
+
+基线为 0a99db39。以下为本地测试，未连接真实厂商或 CVM。
+
+- TestPluginDestinations 检查未声明的厂商、身份和路径不符、额外实例及 modelPricing。此处只覆盖配置约束，不能证明真实 RTMR3 记录已生成。
+- TestRoutedAsyncDataProof 覆盖含空白及特殊字符的异步图片签名和无效 JSON。TestRoutedPollDataBytes 单独经 Gin 轮询接口核对 data 字节。
+- TestRoutedRegistrationAtomicReplay 使用 MySQL 检查登记失败时所有权和任务一起回滚、重放保留原费用、错误所有者被拒绝。TestRoutedVideoPending 覆盖持久化降级和双重失败。TestRegistrationRecovery 验证加密、容量、换错密钥、重启、按 Provider 隔离和失败重试。白名单模拟跨小时验证接收时间。
+- TestEvidenceFullIsLocal 和 TestRoutedEvidenceCapacity 验证本地证据满时返回 503，未请求厂商，原生错误来源为 broker。
+- 真实 New API 与模拟 MiniMax、百炼完成提交、重建 Egress、轮询、下载及 Router 验签。Hardhat 余额从 5,000,000,000,000,000,000 降至 4,999,999,955,000,000,000，共扣 45,000,000,000。数据库故障恢复通过单元和事务测试单独验证。Go 竞态、go vet、Broker 集成与多实例回归通过。
+
 ## 第三轮修复复测
 
 基线为 5fa19033。使用真实 New API、模拟 TLS 厂商、MySQL 和本地 Hardhat。未使用真实厂商或 CVM。
