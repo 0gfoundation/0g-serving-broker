@@ -71,7 +71,7 @@ python3 teetls/deploy/plugins.py ../../0g-router/supply-lines/newapi/plugins /tm
 
 | Broker 接口 | 路由和证明范围 |
 |---|---|
-| POST /v1/proxy/audio/transcriptions | OpenAI 兼容 multipart 转写，复用 Broker 普通请求、流式和原来支持的密封转写。转发前比对 file 内容摘要，允许重建 multipart 边界。Whisper 按时长，token 类转写沿用 allowTokenBilledSpeechToText 开关。 |
+| POST /v1/proxy/audio/transcriptions | OpenAI 兼容 multipart 转写，复用 Broker 普通请求、流式和原来支持的密封转写。转发前比对 file 内容摘要，允许重建 multipart 边界。非流式纯文本请求在内部改用带用量的 JSON（Whisper 使用 verbose_json），返回纯文本并按原请求和可见文本签名。付费请求缺失可用的计量信息时拒签，流式请求不发送成功结束事件。Whisper 按时长，token 类转写沿用 allowTokenBilledSpeechToText 开关。 |
 | POST /v1/proxy/images/generations、/images/edits | OpenAI 兼容生成和编辑，复用同步及 Broker 异步任务。TokenHub HY、Seedream 插件只使用生成接口。InlineImage 校验厂商返回的单张图 URL 与插件结果一致，通过私有 socket 领取凭据，由 Egress 无凭证下载白名单图片并交给 Shell 转成 b64_json。 |
 | POST /v1/proxy/videos | JSON 或 multipart，支持首帧 URL、图片文件，MiniMax H3 支持 input_reference.file_id。厂商插件决定具体可用的输入类型。视频沿用原来明文任务协议。 |
 | GET /v1/proxy/videos/{id} 及其 /content | Broker 验证任务所有权。签名绑定终态状态 JSON。视频文件通过已校验的 CDN 下载，不计入这份签名。 |

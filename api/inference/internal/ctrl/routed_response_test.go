@@ -1114,3 +1114,36 @@ func TestRoutedImageReserve(t *testing.T) {
 		t.Fatal("admission remained locked")
 	}
 }
+
+func TestRoutedUnmeteredSpeech(t *testing.T) {
+	for _, stream := range []bool{true, false} {
+		f := newE2EEFixture(t)
+		c := f.c
+		c.Service.ProviderType = constant.ProviderTypeCentralized
+		c.Service.Type = "speech-to-text"
+		c.Service.ProviderIdentity = "alpha"
+		c.SetUpstream(&testRoutedUpstream{})
+		w := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(&closeNotifyRecorder{ResponseRecorder: w, closed: make(chan bool, 1)})
+		ctx.Request = httptest.NewRequest("POST", "/", nil)
+		ctx.Set(CtxKeyUpstreamCertFingerprint, strings.Repeat("a", 64))
+		resp := imageReply()
+		resp.Body = io.NopCloser(strings.NewReader("Hello there"))
+		var err error
+		if stream {
+			resp.Body = io.NopCloser(strings.NewReader("data: {\"type\":\"transcript.text.done\",\"text\":\"Hello there\"}\n\n"))
+			err = c.handleStreamingSpeechToText(ctx, resp, nil, model.Request{})
+		} else {
+			err = c.handleNonStreamingSpeechToText(ctx, resp, nil, model.Request{})
+		}
+		require.Error(t, err)
+		require.NotContains(t, w.Body.String(), "Hello there")
+		if stream {
+			require.Contains(t, w.Body.String(), "stream_unverified")
+		} else {
+			require.Equal(t, 502, w.Code)
+		}
+		_, err = c.GetChatSignature(w.Header().Get("ZG-Res-Key"))
+		require.Error(t, err)
+	}
+}

@@ -465,6 +465,12 @@ func (c *Ctrl) ProcessHTTPRequest(ctx *gin.Context, svcType string, req *http.Re
 		defer c.releaseProof(id)
 		ctx.Set(reservedProofKey, id)
 		req.Header.Set("X-0G-Local-Proof-Key", id)
+		if svcType == "speech-to-text" {
+			if err := c.prepareMeteredTranscript(ctx, req, body, billedModel); err != nil {
+				c.handleBrokerError(ctx, err, "prepare metered transcription")
+				return err
+			}
+		}
 	}
 	resp, err := c.sendUpstream(req, identity, billedModel, func(fp string) {
 		ctx.Set(CtxKeyUpstreamCertFingerprint, fp)
@@ -1581,6 +1587,10 @@ func (c *Ctrl) acceptedModelIDs() []string {
 // SetBoundary so the outgoing boundary string matches the original header;
 // part headers are preserved byte-for-byte as the reader saw them.
 func rewriteMultipartResponseFormat(body []byte, contentType string) (originalFormat string, modified []byte, err error) {
+	return setMultipartResponseFormat(body, contentType, "b64_json")
+}
+
+func setMultipartResponseFormat(body []byte, contentType, format string) (originalFormat string, modified []byte, err error) {
 	_, params, parseErr := mime.ParseMediaType(contentType)
 	if parseErr != nil {
 		return "", body, fmt.Errorf("multipart: parse content-type %q: %w", contentType, parseErr)
@@ -1615,13 +1625,13 @@ func rewriteMultipartResponseFormat(body []byte, contentType string) (originalFo
 		if part.FormName() == "response_format" {
 			foundResponseFormat = true
 			originalFormat = string(partBody)
-			partBody = []byte("b64_json")
+			partBody = []byte(format)
 		}
 		parts = append(parts, preservedPart{header: part.Header, body: partBody})
 	}
 
-	// Fast path: already b64_json — no writer needed, forward unchanged.
-	if foundResponseFormat && originalFormat == "b64_json" {
+	// Fast path: already in the requested format — no writer needed, forward unchanged.
+	if foundResponseFormat && originalFormat == format {
 		return originalFormat, body, nil
 	}
 
@@ -1646,7 +1656,7 @@ func rewriteMultipartResponseFormat(body []byte, contentType string) (originalFo
 		if cErr != nil {
 			return "", body, fmt.Errorf("multipart: create response_format part: %w", cErr)
 		}
-		if _, wErr := w.Write([]byte("b64_json")); wErr != nil {
+		if _, wErr := w.Write([]byte(format)); wErr != nil {
 			return "", body, fmt.Errorf("multipart: write response_format part: %w", wErr)
 		}
 		// Broker default is b64_json for both JSON and multipart when the

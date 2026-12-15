@@ -237,6 +237,44 @@ type SpeechToTextStreamChunk struct {
 	Usage *SpeechToTextUsage `json:"usage,omitempty"`
 }
 
+const routedTextTranscript = "routed.transcription.text"
+
+// Keep the original multipart bytes for signing. Only the upstream copy
+// requests a metered JSON response instead of unmetered plain text.
+func (c *Ctrl) prepareMeteredTranscript(ctx *gin.Context, req *http.Request, body []byte, billedModel string) error {
+	ct := req.Header.Get("Content-Type")
+	if multipartFormField(body, ct, "response_format") != "text" || c.isSpeechToTextStream(ctx, body) {
+		return nil
+	}
+	if _, sealed := e2eeSealedRequest(ctx); sealed {
+		return errors.NewBadRequest("sealed transcription requires JSON")
+	}
+	format := "json"
+	if strings.Contains(strings.ToLower(billedModel), "whisper") {
+		format = "verbose_json"
+	}
+	_, out, err := setMultipartResponseFormat(body, ct, format)
+	if err != nil {
+		return errors.NewBadRequest("invalid transcription form")
+	}
+	req.Body = io.NopCloser(bytes.NewReader(out))
+	req.ContentLength = int64(len(out))
+	req.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(out)), nil }
+	ctx.Set(routedTextTranscript, true)
+	return nil
+}
+
+func transcriptUsage(body []byte) *SpeechToTextUsage {
+	var transcript SpeechToTextResponse
+	if json.Unmarshal(body, &transcript) == nil {
+		return effectiveUsage(&transcript)
+	}
+	if seconds, ok := subtitleDurationSeconds(string(body)); ok {
+		return &SpeechToTextUsage{Type: "duration", Seconds: flexFloat64(seconds)}
+	}
+	return nil
+}
+
 // handleSpeechToTextResponse handles speech-to-text transcription response
 func (c *Ctrl) handleSpeechToTextResponse(ctx *gin.Context, resp *http.Response, _ model.User, _ string, reqBody []byte, reqModel model.Request) error {
 	// A SEALED request is non-streaming by protocol — SPEC §5.3.3 defines no
@@ -365,18 +403,29 @@ func (c *Ctrl) handleNonStreamingSpeechToText(ctx *gin.Context, resp *http.Respo
 	routedWhitelist := reqModel.IsWhitelisted && c.upstream() != nil
 	if routedWhitelist {
 		defer func() {
-			var transcript SpeechToTextResponse
-			var usage *SpeechToTextUsage
-			if json.Unmarshal(body, &transcript) == nil {
-				usage = effectiveUsage(&transcript)
-			} else if seconds, ok := subtitleDurationSeconds(string(body)); ok {
-				usage = &SpeechToTextUsage{Type: "duration", Seconds: flexFloat64(seconds)}
-			}
+			usage := transcriptUsage(body)
 			c.recordWhitelistUsageMetrics(usage, c.metricModel(ctx), c.metricUpstream(ctx))
 			c.recordWhitelistedSTT(reqModel, usage)
 		}()
 	}
 
+	// Never sign or deliver an unpriced transcript on a paid routed call.
+	var plain *string
+	if c.upstream() != nil {
+		if ctx.GetBool(routedTextTranscript) {
+			var result struct{ Text *string }
+			if json.Unmarshal(body, &result) == nil {
+				plain = result.Text
+			}
+		}
+		if (ctx.GetBool(routedTextTranscript) && plain == nil) || (!reqModel.IsWhitelisted && !hasBillableUsage(transcriptUsage(body))) {
+			ctx.Writer.Header().Del("ZG-Res-Key")
+			ctx.Set(monitor.CtxKeyFailureSource, monitor.FailureSourceUpstream)
+			err := errors.NewHTTPError(http.StatusBadGateway, errors.New("missing transcription result or usage"))
+			errors.Response(ctx, err)
+			return err
+		}
+	}
 	// E2EE (SPEC §7.3): if the request arrived sealed, seal the transcript before
 	// forwarding. `body` stays PLAINTEXT below — billing reads the duration out of
 	// it, and §7.3 requires that quantity to be cleartext anyway, so the sealed
@@ -472,6 +521,10 @@ func (c *Ctrl) handleNonStreamingSpeechToText(ctx *gin.Context, resp *http.Respo
 		signedEarly = true
 	}
 
+	if plain != nil && !e2eeSealed {
+		outBody = []byte(*plain)
+		ctx.Writer.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	}
 	if c.upstream() != nil && !signedEarly {
 		if err := c.signCentralizedRoutingProof(reqBody, outBody, chatKey, ctx.GetString(CtxKeyUpstreamCertFingerprint), reqModel.Upstream); err != nil {
 			return c.proofFailure(ctx, err)
@@ -731,6 +784,10 @@ func (c *Ctrl) handleStreamingSpeechToText(ctx *gin.Context, resp *http.Response
 		return fmt.Errorf("stream ended without verified upstream evidence")
 	}
 
+	if routed && !reqModel.IsWhitelisted && !hasBillableUsage(usage) {
+		c.rejectRoutedStream(ctx)
+		return errors.New("missing terminal transcription usage")
+	}
 	// Sign response if needed. Same condition as the header above, or the key
 	// would resolve to nothing.
 	//
@@ -913,6 +970,13 @@ func (c *Ctrl) billGatedTokenSTT(ctx context.Context, usage *SpeechToTextUsage, 
 			"Flip the config flag to silence this warning after reviewing the analytics trade-off. request=%s",
 		usage.InputTokens, usage.OutputTokens, requestHash,
 	)
+	if c.upstream() != nil && c.Service.HasMultiModelPricing() {
+		prices, err := c.GetBillingPrices(ctx)
+		if err != nil {
+			return err
+		}
+		return c.billSpeechToTextByTokensCore(ctx, usage, prices.InputPrice, prices.OutputPrice, requestHash)
+	}
 	service, err := c.GetCachedService(ctx)
 	if err != nil {
 		return errors.Wrap(err, "get cached service for gated token-stt billing")
