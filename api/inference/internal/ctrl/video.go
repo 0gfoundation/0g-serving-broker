@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/google/uuid"
 
 	"github.com/0glabs/0g-serving-broker/common/errors"
 	"github.com/0glabs/0g-serving-broker/common/util"
@@ -483,7 +482,7 @@ func (c *Ctrl) handleVideoGenerationResponse(ctx *gin.Context, resp *http.Respon
 	// captured: without it signVideoResponse refuses (correctly), and advertising
 	// anyway would hand the client a key that can only 404. The fingerprint is
 	// resolved before dispatch (ProcessHTTPRequest), so the answer is known here.
-	chatKey := uuid.NewString()
+	chatKey := responseKey(ctx)
 	signs := !c.Service.TargetSeparated ||
 		(c.Service.IsCentralized() && ctx.GetString(CtxKeyUpstreamCertFingerprint) != "")
 	if signs {
@@ -584,6 +583,25 @@ func (c *Ctrl) handleVideoGenerationResponse(ctx *gin.Context, resp *http.Respon
 		}
 	}
 
+	// A vendor has already accepted this task. Preserve its billing job even
+	// when the signer or the downstream connection fails. A 202 with no
+	// proof handle asks the client to poll the accepted task, never resubmit.
+	if c.upstream() != nil && billingAction == videoActionDeferToPoll {
+		signErr := c.signVideoResponse(ctx, reqBody, body, chatKey)
+		if err := c.deferVideoBillingToPoll(ctx, respFields.ID, chatKey, outputPrice, ctx.Request.Header.Get("Content-Type"), reqBody, reqModel); err != nil {
+			ctx.Writer.Header().Del("ZG-Res-Key")
+			c.handleBrokerError(ctx, errors.Internal(err), "persist video poll job")
+			return err
+		}
+		if signErr != nil {
+			c.logger.Errorf("accepted video task without create proof: %v", signErr)
+			ctx.Writer.Header().Del("ZG-Res-Key")
+			ctx.Writer.Header().Set("ZG-Proof-Status", "pending")
+			ctx.Status(http.StatusAccepted)
+		}
+		_, err := ctx.Writer.Write(body)
+		return err
+	}
 	if _, err := ctx.Writer.Write(body); err != nil {
 		c.handleBrokerError(ctx, err, "write video generation response")
 		return err

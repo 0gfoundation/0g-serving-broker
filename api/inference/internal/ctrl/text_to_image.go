@@ -12,7 +12,6 @@ import (
 
 	"github.com/0gfoundation/0g-pc-e2ee/protocol/proof"
 	"github.com/gin-gonic/gin"
-	"github.com/google/uuid"
 
 	"github.com/0glabs/0g-serving-broker/common/errors"
 	"github.com/0glabs/0g-serving-broker/common/middleware"
@@ -174,7 +173,7 @@ func (c *Ctrl) handleTextToImageResponse(ctx *gin.Context, resp *http.Response, 
 	// E2EE sealed is the third case (mirroring handleChargingResponse): the broker
 	// TEE always signs the §8 ciphertext binding, so the client can fetch the
 	// signature even from a TargetSeparated provider.
-	chatKey := uuid.NewString()
+	chatKey := responseKey(ctx)
 	_, e2eeSealed := e2eeSealedRequest(ctx)
 	if !c.Service.TargetSeparated || c.Service.IsCentralized() || e2eeSealed {
 		ctx.Writer.Header().Set("ZG-Res-Key", chatKey)
@@ -363,6 +362,11 @@ func (c *Ctrl) handleTextToImageResponse(ctx *gin.Context, resp *http.Response, 
 	}
 
 	// Attempt to return image to client. If client disconnected, continue to billing.
+	if c.upstream() != nil && !e2eeSealed {
+		if err := c.signCentralizedRoutingProof(sigReqBody, clientBody, chatKey, ctx.GetString(CtxKeyUpstreamCertFingerprint), reqModel.Upstream); err != nil {
+			return c.proofFailure(ctx, err)
+		}
+	}
 	if _, writeErr := ctx.Writer.Write(outBody); writeErr != nil {
 		if c.isClientDisconnectError(writeErr) {
 			ctx.Set("ignoreError", true)
@@ -385,10 +389,11 @@ func (c *Ctrl) handleTextToImageResponse(ctx *gin.Context, resp *http.Response, 
 	//     the broker does not duplicate.
 	switch {
 	case e2eeSealed:
+	case c.upstream() != nil: // already published
 	case c.Service.IsCentralized():
 		fingerprint := ctx.GetString(CtxKeyUpstreamCertFingerprint)
 		c.logger.Debug("Centralized provider, signing text-to-image routing proof")
-		if err := c.signCentralizedRoutingProof(sigReqBody, c.imageProofBody(body, clientBody), chatKey, fingerprint, reqModel.Upstream); err != nil {
+		if err := c.signCentralizedRoutingProof(sigReqBody, body, chatKey, fingerprint, reqModel.Upstream); err != nil {
 			c.logger.Errorf("routing proof not created: %v", err)
 		}
 	case !c.Service.TargetSeparated:

@@ -13,27 +13,46 @@ import (
 	"strings"
 	"time"
 
+	brokererrors "github.com/0glabs/0g-serving-broker/common/errors"
 	"github.com/0glabs/0g-serving-broker/common/tee"
 	"github.com/0glabs/0g-serving-broker/teetls/internal/evidence"
 )
 
 type Shell struct {
-	config  *Config
-	control evidence.Client
-	client  *http.Client
-	tokens  map[string]string
+	config       *Config
+	control      evidence.Client
+	client       *http.Client
+	tokens       map[string]string
+	pluginTokens map[string]string
 }
 
 func NewShell(cfg *Config) (*Shell, error) {
 	tokens := make(map[string]string)
+	plugins := make(map[string]string)
+	used := make(map[string]bool)
+	register := func(key string) bool {
+		id := strings.TrimPrefix(strings.TrimSpace(key), "sk-")
+		if id == "" || used[id] {
+			return false
+		}
+		used[id] = true
+		return true
+	}
 	for name, v := range cfg.Vendors {
 		key := os.Getenv(v.TokenEnv)
-		if key == "" {
-			return nil, fmt.Errorf("missing New API credential for %s", name)
+		if !register(key) {
+			return nil, fmt.Errorf("missing or reused New API credential for %s", name)
 		}
 		tokens[name] = key
+		if cfg.PluginAccessEnv != "" && len(v.PluginModels) > 0 {
+			plugin := os.Getenv(v.PluginTokenEnv)
+			if !register(plugin) {
+				return nil, fmt.Errorf("missing or reused plugin credential for %s", name)
+			}
+			plugins[name] = plugin
+		}
 	}
-	return &Shell{config: cfg, control: evidence.Connect(cfg.Socket), tokens: tokens,
+	return &Shell{config: cfg, control: evidence.Connect(cfg.Socket), tokens: tokens, pluginTokens: plugins,
 		client: &http.Client{Timeout: cfg.timeout(), CheckRedirect: noRedirect,
 			Transport: &http.Transport{MaxIdleConnsPerHost: 128, IdleConnTimeout: time.Minute, DisableCompression: true}}}, nil
 }
@@ -41,6 +60,12 @@ func NewShell(cfg *Config) (*Shell, error) {
 // Forward is installed only in the dedicated shell. Publish runs after the
 // response is complete and its one-shot evidence has been verified.
 func (s *Shell) Forward(req *http.Request, identity, billedModel string, publish func(string)) (*http.Response, error) {
+	return s.forward(req, identity, billedModel, publish, s.tokens[identity])
+}
+func (s *Shell) forward(req *http.Request, identity, billedModel string, publish func(string), token string) (*http.Response, error) {
+	if token == "" {
+		return nil, errors.New("missing route credential")
+	}
 	vendor, ok := s.config.Vendors[identity]
 	if !ok || req.URL.Scheme != "https" || req.URL.RawPath != "" || req.URL.User != nil {
 		return nil, errors.New("unconfigured TeeTLS route")
@@ -76,7 +101,10 @@ func (s *Shell) Forward(req *http.Request, identity, billedModel string, publish
 		}
 		model, err = modelFromBody(req.Header.Get("Content-Type"), body)
 	}
-	if err != nil || model != billedModel || vendor.Models[model] == "" {
+	if err != nil || model != billedModel {
+		return nil, brokererrors.NewBadRequest("invalid or mismatched request model")
+	}
+	if vendor.Models[model] == "" {
 		return nil, errors.New("unconfigured TeeTLS model")
 	}
 	var unique [16]byte
@@ -86,14 +114,14 @@ func (s *Shell) Forward(req *http.Request, identity, billedModel string, publish
 	id := hex.EncodeToString(unique[:])
 	audioHash, err := speechDigest(operation, req.Header.Get("Content-Type"), body)
 	if err != nil {
-		return nil, err
+		return nil, brokererrors.NewBadRequest("invalid audio payload")
 	}
 	payload := body
 	wireModel := vendor.Models[model]
 	if operation == "/videos" {
 		payload, err = videoInput(req.Header.Get("Content-Type"), body, s.config.MaxBodyBytes, vendor.VideoFormat, wireModel)
 		if err != nil {
-			return nil, err
+			return nil, brokererrors.NewBadRequest("%s", err.Error())
 		}
 		if vendor.VideoFormat == "bailian" && wireModel == "happyhorse-1.1" {
 			wireModel += horseVariant(payload)
@@ -103,7 +131,7 @@ func (s *Shell) Forward(req *http.Request, identity, billedModel string, publish
 	if operation == "/chat/completions" && vendor.AllowConversion {
 		chat, err = chatHash(body, "messages")
 		if err != nil {
-			return nil, err
+			return nil, brokererrors.NewBadRequest("invalid chat payload")
 		}
 	}
 	expected := evidence.Expectation{ChatHash: chat, BrokerRequestHash: originalHash, WireModel: wireModel, SpeechHash: audioHash, Vendor: identity, Model: model, Operation: operation}
@@ -133,7 +161,7 @@ func (s *Shell) Forward(req *http.Request, identity, billedModel string, publish
 		outbound.Header.Set("Content-Type", "application/json")
 	}
 	outbound.Header.Set("Accept-Encoding", "identity")
-	outbound.Header.Set("Authorization", "Bearer "+s.tokens[identity])
+	outbound.Header.Set("Authorization", "Bearer "+token)
 	outbound.Header.Set(evidence.Header, id)
 	// rc.45 submitContext exposes only Accept and Content-Type to task JS.
 	// Replace caller input, and consume this parameter inside the plugin.
@@ -230,3 +258,5 @@ func (s *Shell) Forward(req *http.Request, identity, billedModel string, publish
 	handedOff = true
 	return resp, nil
 }
+
+func (s *Shell) NativeProofLimit() int { return s.config.MaxCachedProofs }

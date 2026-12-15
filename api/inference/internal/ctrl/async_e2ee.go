@@ -220,7 +220,7 @@ func AssembleSealedAsyncFrame(stored, ciphertext []byte) ([]byte, error) {
 // Returns "" when signing fails: like the plaintext async path, a missing
 // signature is not fatal. The receiver authenticates a sealed result by the
 // binding its context is keyed with (SPEC §7.5.1), not by §8.
-func (c *Ctrl) signSealedAsyncResult(jobID string, req *SealedAsyncRequest, res *sealedAsyncResult, fingerprint, providerIdentity string) string {
+func (c *Ctrl) signSealedAsyncResult(jobID, chatKey string, req *SealedAsyncRequest, res *sealedAsyncResult, fingerprint, providerIdentity string) string {
 	text := proof.SignedTextE2EEFromHashes(req.ReqBindHash, res.respBindHash)
 	var buildRouting func() *RoutingProof
 	if c.Service.IsCentralized() {
@@ -233,7 +233,9 @@ func (c *Ctrl) signSealedAsyncResult(jobID string, req *SealedAsyncRequest, res 
 			return routing
 		}
 	}
-	chatKey := uuid.NewString()
+	if chatKey == "" {
+		chatKey = uuid.NewString()
+	}
 	if err := c.signChatE2EE(text, chatKey, buildRouting); err != nil {
 		c.logger.Warnf("Async job %s: §8 signature not created: %v", jobID, err)
 		return ""
@@ -278,6 +280,9 @@ func (c *Ctrl) completeSealedAsyncJob(params asyncJobParams, providerResp []byte
 	if err := c.asyncDB.StoreSealedAsyncResult(jobID, res.frame, res.ciphertext); err != nil {
 		return "", 0, &errSealedAsync{sealedAsyncErrBroker, "store sealed result: " + err.Error()}
 	}
-	chatKey = c.signSealedAsyncResult(jobID, params.Sealed, res, fingerprint, params.BillingReq.Upstream)
+	chatKey = c.signSealedAsyncResult(jobID, params.ProofKey, params.Sealed, res, fingerprint, params.BillingReq.Upstream)
+	if c.upstream() != nil && chatKey == "" {
+		return "", 0, &errSealedAsync{sealedAsyncErrBroker, "routing proof unavailable"}
+	}
 	return chatKey, int64(len(images)), nil
 }

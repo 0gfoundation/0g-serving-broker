@@ -33,12 +33,14 @@ func must(t *testing.T, err error) {
 }
 
 type lab struct {
-	cfg   *Config
-	e     *Egress
-	shell *Shell
-	hits  map[string]*atomic.Int32
-	fp    map[string]string
-	mode  atomic.Int32
+	cfg     *Config
+	e       *Egress
+	shell   *Shell
+	hits    map[string]*atomic.Int32
+	fp      map[string]string
+	mode    atomic.Int32
+	ordinal atomic.Int32
+	swap    [2]chan string
 }
 
 func certificate(t *testing.T, host string, expired bool) tls.Certificate {
@@ -65,6 +67,7 @@ func newLabWithTasks(t *testing.T, real bool, dir string) *lab {
 	t.Cleanup(func() { os.RemoveAll(tmp) })
 	cfg := &Config{Socket: tmp + "/sock", TaskDirectory: tmp + "/tasks", MaxAttempts: 4096, TimeoutSeconds: 12, ReadySeconds: 30, VideoReadySeconds: 3600, MaxBodyBytes: 2 << 20, Vendors: map[string]Vendor{}}
 	l := &lab{cfg: cfg, e: NewEgress(cfg), hits: map[string]*atomic.Int32{}, fp: map[string]string{}}
+	l.swap = [2]chan string{make(chan string, 1), make(chan string, 1)}
 	roots := x509.NewCertPool()
 	addresses := map[string]string{}
 	tokens := map[string]string{"alpha": "line-alpha", "beta": "line-beta"}
@@ -145,6 +148,15 @@ func newLabWithTasks(t *testing.T, real bool, dir string) *lab {
 			case "/embeddings":
 				fmt.Fprint(w, `{"object":"list","model":"text-embedding-3-small","data":[{"index":0,"object":"embedding","embedding":[1,2]}],"usage":{"prompt_tokens":1,"total_tokens":1}}`)
 			case "/audio/transcriptions":
+				if mode == 17 || mode == 18 {
+					w.Header().Set("Content-Type", "text/event-stream")
+					usage := `{"type":"duration","seconds":12.5}`
+					if mode == 18 {
+						usage = `{"type":"tokens","input_tokens":18,"output_tokens":0,"total_tokens":18}`
+					}
+					fmt.Fprintf(w, "data: {\"type\":\"transcript.text.done\",\"text\":\"sample\",\"usage\":%s}\n\n", usage)
+					return
+				}
 				fmt.Fprint(w, `{"text":"hello","usage":{"type":"duration","seconds":3}}`)
 			case "/audio/speech":
 				w.Header().Set("Content-Type", "audio/mpeg")
@@ -160,6 +172,9 @@ func newLabWithTasks(t *testing.T, real bool, dir string) *lab {
 				id := name
 				if len(in.Messages) > 0 {
 					id += "-" + in.Messages[0].Content
+				}
+				if mode == 15 || mode == 16 {
+					id = fmt.Sprintf("reply-%d", l.ordinal.Add(1))
 				}
 				if in.Stream {
 					w.Header().Set("Content-Type", "text/event-stream")
@@ -241,8 +256,28 @@ func newLabWithTasks(t *testing.T, real bool, dir string) *lab {
 	} else {
 		relay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			name := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer line-")
+			name = strings.TrimSuffix(name, "-router")
 			r.Header.Set("Authorization", "Bearer vendor-"+name)
 			r.URL.Path = "/" + name + r.URL.Path
+			if l.mode.Load() == 16 {
+				out := httptest.NewRecorder()
+				l.e.ServeHTTP(out, r)
+				own := out.Body.String()
+				i := 0
+				if strings.Contains(own, "reply-2") {
+					i = 1
+				}
+				l.swap[i] <- own
+				select {
+				case other := <-l.swap[1-i]:
+					w.Header().Set("Content-Type", out.Header().Get("Content-Type"))
+					_, _ = io.WriteString(w, other)
+				case <-time.After(3 * time.Second):
+					t.Error("second successful reply missing")
+					w.WriteHeader(500)
+				}
+				return
+			}
 			if l.mode.Load() == 12 {
 				r.Body = io.NopCloser(strings.NewReader(`{"model":"gpt-4o","messages":[{"role":"user","content":"changed"}]}`))
 			}
@@ -264,7 +299,12 @@ func newLabWithTasks(t *testing.T, real bool, dir string) *lab {
 		t.Cleanup(relay.Close)
 		cfg.NewAPI = relay.URL
 	}
-	l.shell = &Shell{config: cfg, tokens: tokens, client: &http.Client{Timeout: 15 * time.Second, CheckRedirect: noRedirect, Transport: &http.Transport{DisableCompression: true}}, control: evidence.Connect(cfg.Socket)}
+	l.shell = &Shell{config: cfg, tokens: tokens, pluginTokens: map[string]string{"alpha": "line-alpha-router"}, client: &http.Client{Timeout: 15 * time.Second, CheckRedirect: noRedirect, Transport: &http.Transport{DisableCompression: true}}, control: evidence.Connect(cfg.Socket)}
+	if real {
+		plugin, err := os.ReadFile("/tmp/router-line")
+		must(t, err)
+		l.shell.pluginTokens["alpha"] = string(plugin)
+	}
 	t.Cleanup(l.shell.client.CloseIdleConnections)
 	return l
 }
@@ -420,5 +460,70 @@ func TestChatExample(t *testing.T) {
 		if !v.AllowConversion || v.Operations["/chat/completions"] != "/chat/completions" {
 			t.Fatal("incompatible New API chat policy")
 		}
+	}
+}
+
+func TestConcurrentIdenticalRequests(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		for _, swap := range []bool{false, true} {
+			t.Run(fmt.Sprintf("stream=%v/swap=%v", stream, swap), func(t *testing.T) {
+				l := newLab(t, false)
+				v := l.cfg.Vendors["alpha"]
+				v.AllowConversion = true
+				l.cfg.Vendors["alpha"] = v
+				if swap {
+					l.mode.Store(16)
+				} else {
+					l.mode.Store(15)
+				}
+				var wg sync.WaitGroup
+				for range 2 {
+					wg.Go(func() {
+						code, body, fp, err := l.chat("alpha", "identical", stream)
+						if swap {
+							if err == nil || fp != "" || strings.Contains(body, "[DONE]") {
+								t.Error("crossed replies verified")
+							}
+						} else if err != nil || code != 200 || fp != l.fp["alpha"] || !strings.Contains(body, "reply-") {
+							t.Error("valid response lost", err)
+						}
+					})
+				}
+				wg.Wait()
+				if l.ordinal.Load() != 2 || l.e.store.Stats().Active != 0 {
+					t.Fatal("did not exercise two distinct completions")
+				}
+			})
+		}
+	}
+}
+
+func TestIndependentLineCredentials(t *testing.T) {
+	cfg := &Config{PluginAccessEnv: "ACCESS", Vendors: map[string]Vendor{"alpha": {TokenEnv: "NATIVE", PluginTokenEnv: "PLUGIN", PluginModels: []string{"tts-1"}}}}
+	t.Setenv("NATIVE", "sk-test")
+	for _, token := range []string{"", "test", "sk-test"} {
+		t.Setenv("PLUGIN", token)
+		if _, err := NewShell(cfg); err == nil {
+			t.Fatal("accepted missing or reused plugin credential")
+		}
+	}
+	t.Setenv("PLUGIN", "sk-separate")
+	s, err := NewShell(cfg)
+	must(t, err)
+	if s.pluginTokens["alpha"] == s.tokens["alpha"] {
+		t.Fatal("mixed credentials")
+	}
+}
+
+func TestInvalidVideoOptionsAreClientErrors(t *testing.T) {
+	l := newLab(t, false)
+	v := l.cfg.Vendors["alpha"]
+	v.VideoFormat = "minimax"
+	v.Operations["/videos"] = "/jobs"
+	v.Models["MiniMax-H3"] = "MiniMax-H3"
+	l.cfg.Vendors["alpha"] = v
+	_, _, _, err := l.send("alpha", "/videos", "application/json", []byte(`{"model":"MiniMax-H3","prompt":"hi","seconds":6,"seed":1}`))
+	if e, ok := err.(interface{ Status() int }); !ok || e.Status() != 400 || l.hits["alpha"].Load() != 0 {
+		t.Fatal("expected local validation error", err)
 	}
 }

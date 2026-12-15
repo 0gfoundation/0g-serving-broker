@@ -204,3 +204,118 @@ func TestRoutedChatRequestProof(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, strings.HasPrefix(sig.Text, sha256Hex(original)+":"+sha256Hex(w.Body.Bytes())+":"))
 }
+
+type oneSlotRoute struct{ testRoutedUpstream }
+
+func (*oneSlotRoute) NativeProofLimit() int { return 1 }
+
+func TestRoutedProofCapacity(t *testing.T) {
+	c := newE2EEFixture(t).c
+	c.Service.ProviderType = constant.ProviderTypeCentralized
+	c.chatCacheExpiration = -1
+	route := &oneSlotRoute{}
+	c.SetUpstream(route)
+	key, err := c.reserveProof()
+	require.NoError(t, err)
+	ctx := newTestGinContext()
+	require.Error(t, c.ProcessHTTPRequest(ctx, "chatbot", ctx.Request, model.Request{}, "0", true))
+	require.Equal(t, 503, ctx.Writer.Status())
+	require.False(t, route.called)
+	c.releaseProof(key)
+	id, err := c.reserveProof()
+	require.NoError(t, err)
+	require.NoError(t, c.cacheProof(c.chatCacheKey(id), ChatSignature{Text: "queued"}))
+	c.releaseProof(id)
+	_, expiry, found := c.svcCache.GetWithExpiration(c.chatCacheKey(id))
+	require.True(t, found)
+	require.True(t, expiry.After(time.Now()))
+	_, err = c.reserveProof()
+	require.Error(t, err)
+	require.NoError(t, c.cacheProof(c.chatCacheKey(id), ChatSignature{Text: "terminal"}))
+	require.Error(t, c.cacheProof("other", ChatSignature{}))
+	c.svcCache.Delete(c.chatCacheKey(id))
+	_, err = c.reserveProof()
+	require.NoError(t, err)
+}
+
+func TestRoutedSTTUsage(t *testing.T) {
+	for _, tc := range []struct {
+		raw, unit     string
+		input, output int64
+	}{
+		{`{"type":"duration","seconds":12.5}`, "seconds", 13, 0},
+		{`{"type":"tokens","input_tokens":18,"output_tokens":3,"total_tokens":21}`, "tokens", 18, 3},
+	} {
+		t.Run(tc.unit, func(t *testing.T) {
+			c := newE2EEFixture(t).c
+			stats := &mockReconciliationDB{}
+			c.reconciliationDB = stats
+			c.Service.ProviderType = constant.ProviderTypeCentralized
+			c.Service.ProviderIdentity = "alpha"
+			c.Service.Type = "speech-to-text"
+			c.SetUpstream(&testRoutedUpstream{})
+			ctx, _ := gin.CreateTestContext(&closeNotifyRecorder{ResponseRecorder: httptest.NewRecorder(), closed: make(chan bool, 1)})
+			ctx.Request = httptest.NewRequest("POST", "/", nil)
+			r := &terminalReader{ctx: ctx, final: "data: {\"type\":\"transcript.text.done\",\"usage\":" + tc.raw + "}\n\n"}
+			resp := &http.Response{Body: io.NopCloser(r), Header: http.Header{}, StatusCode: 200}
+			require.NoError(t, c.handleStreamingSpeechToText(ctx, resp, nil, model.Request{IsWhitelisted: true, ServiceName: "speech-to-text"}))
+			require.Len(t, stats.calls, 1)
+			require.Equal(t, tc.unit, stats.calls[0].Unit)
+			require.Equal(t, tc.input, stats.calls[0].InputCount)
+			require.Equal(t, tc.output, stats.calls[0].OutputCount)
+		})
+	}
+}
+
+func TestRoutedImageCountAndSignerFailure(t *testing.T) {
+	for _, fail := range []bool{true, false} {
+		c := newE2EEFixture(t).c
+		c.Service.ProviderType = constant.ProviderTypeCentralized
+		c.Service.ProviderIdentity = "alpha"
+		c.Service.Type = "image-editing"
+		c.SetUpstream(&testRoutedUpstream{})
+		stats := &mockReconciliationDB{}
+		c.reconciliationDB = stats
+		if fail {
+			c.teeService.ProviderSigner = nil
+		}
+		w := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(w)
+		ctx.Request = httptest.NewRequest("POST", "/", nil)
+		ctx.Set(CtxKeyUpstreamCertFingerprint, strings.Repeat("a", 64))
+		err := c.handleImageEditingResponse(ctx, imageReply(), model.User{}, "100", nil, model.Request{OutputCount: 4, IsWhitelisted: true, ServiceName: "image-editing"})
+		if fail {
+			require.Error(t, err)
+			require.Empty(t, stats.calls)
+			require.Empty(t, w.Header().Get("ZG-Res-Key"))
+			require.NotContains(t, w.Body.String(), "b64_json")
+		} else {
+			require.NoError(t, err)
+			require.Len(t, stats.calls, 1)
+			require.Equal(t, int64(1), stats.calls[0].OutputCount)
+		}
+	}
+}
+
+func TestAcceptedVideoSurvivesSignerFailure(t *testing.T) {
+	store := newMockVideoPollDB()
+	c := newTestVideoPollCtrlWithSigning(t, store, "https://alpha.test")
+	c.videoJobOwnerDB = newMockVideoJobOwnerDB()
+	c.videoPollEnabled.Store(true)
+	c.Service.ProviderType = constant.ProviderTypeCentralized
+	c.Service.ProviderIdentity = "alpha"
+	c.Service.Type = "video-generation"
+	c.SetUpstream(&testRoutedUpstream{})
+	c.teeService.ProviderSigner = nil
+	w := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(w)
+	ctx.Request = httptest.NewRequest("POST", "/", nil)
+	ctx.Set(CtxKeyUpstreamCertFingerprint, strings.Repeat("a", 64))
+	reply := imageReply()
+	reply.Body = io.NopCloser(strings.NewReader(`{"id":"task123","status":"queued"}`))
+	require.NoError(t, c.handleVideoGenerationResponse(ctx, reply, model.User{}, "1", nil, model.Request{IsWhitelisted: true, Upstream: "alpha"}))
+	require.Equal(t, 202, w.Code)
+	require.Empty(t, w.Header().Get("ZG-Res-Key"))
+	require.Equal(t, "pending", w.Header().Get("ZG-Proof-Status"))
+	require.NotEmpty(t, store.get(1).ChatKey)
+}

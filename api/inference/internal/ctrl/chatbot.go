@@ -14,8 +14,6 @@ import (
 	"compress/flate"
 	"compress/gzip"
 
-	"github.com/google/uuid"
-
 	"github.com/andybalholm/brotli"
 	"github.com/gin-gonic/gin"
 
@@ -248,7 +246,7 @@ func (c *Ctrl) handleChargingResponse(ctx *gin.Context, resp *http.Response, acc
 
 	c.providerHooks().onChargedResponse(resp, reqModel)
 
-	chatKey := uuid.NewString()
+	chatKey := responseKey(ctx)
 
 	// Set ZG-Res-Key for broker-signed responses:
 	// - Decentralized: when LLM is in same network (!TargetSeparated)
@@ -329,6 +327,9 @@ func (c *Ctrl) handleChargingResponse(ctx *gin.Context, resp *http.Response, acc
 		// A signing failure here is a broker fault (signChatE2EE/signChatWithKey
 		// only fail when crypto.Sign does, i.e. a bad ProviderSigner), so surface
 		// it as 500, not the errors.Response default of 400.
+		if c.upstream() != nil {
+			ctx.Writer.Header().Del("ZG-Res-Key")
+		}
 		c.handleBrokerError(ctx, errors.Internal(err), "sign response")
 		return err
 	}
@@ -371,7 +372,7 @@ func (c *Ctrl) handleChargingStreamResponse(ctx *gin.Context, resp *http.Respons
 		c.logger.Warnf("streaming response has Content-Encoding %q despite identity request; SSE leak sanitization may be skipped", resp.Header.Get("Content-Encoding"))
 	}
 
-	chatKey := uuid.NewString()
+	chatKey := responseKey(ctx)
 
 	// Set ZG-Res-Key for broker-signed responses (see handleChargingResponse for details)
 	_, e2eeSealed := e2eeSealedRequest(ctx)
@@ -684,6 +685,9 @@ func (c *Ctrl) signChatResponse(ctx context.Context, reqBody, signData []byte, c
 		// An empty text means a degenerate sealed response with nothing to attest
 		// (e.g. an empty stream) — skip caching rather than sign a zero binding.
 		if e2eeSignedText == "" {
+			if c.upstream() != nil {
+				return fmt.Errorf("missing ciphertext binding")
+			}
 			c.logger.Warn("E2EE sealed request produced no signable content; skipping §8 signature")
 			return nil
 		}
@@ -741,10 +745,13 @@ func (c *Ctrl) signChatResponse(ctx context.Context, reqBody, signData []byte, c
 		// fingerprint captured on the upstream request (available before the flush).
 		fingerprint := c.upstreamCertFingerprintFromCtx(ctx)
 		c.logger.Debug("Centralized provider, signing routing proof")
-		// Signing failure is non-fatal: without a cached signature the SDK gets a
+		// Legacy signing failure is non-fatal: without a cached signature the SDK gets a
 		// 404 on /v1/proxy/signature/{chatID}, which is more honest than a
 		// TEE-signed proof that lacks TLS evidence — don't block the response on it.
 		if err := c.signCentralizedRoutingProof(reqBody, signData, chatKey, fingerprint, providerIdentity); err != nil {
+			if c.upstream() != nil {
+				return err
+			}
 			c.logger.Errorf("routing proof not created: %v", err)
 		}
 		return nil

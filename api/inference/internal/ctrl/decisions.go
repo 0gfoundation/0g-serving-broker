@@ -7,8 +7,6 @@ import (
 	"net/http"
 	"unicode/utf8"
 
-	"github.com/google/uuid"
-
 	"github.com/0gfoundation/0g-pc-e2ee/protocol/proof"
 	"github.com/0glabs/0g-serving-broker/common/errors"
 	"github.com/0glabs/0g-serving-broker/common/util"
@@ -53,7 +51,7 @@ type DecisionsUsage struct {
 func (c *Ctrl) handleDecisionsResponse(ctx *gin.Context, resp *http.Response, _ model.User, _ string, reqBody []byte, reqModel model.Request) error {
 	defer resp.Body.Close()
 
-	chatKey := uuid.NewString()
+	chatKey := responseKey(ctx)
 	// A sealed turn always gets the handle: the sealed path below signs §8 on
 	// every topology, and an E2EE client refuses a response it cannot verify.
 	_, e2eeSealed := e2eeSealedRequest(ctx)
@@ -161,6 +159,9 @@ func (c *Ctrl) handleDecisionsResponse(ctx *gin.Context, resp *http.Response, _ 
 		case c.Service.IsCentralized():
 			fingerprint := ctx.GetString(CtxKeyUpstreamCertFingerprint)
 			if err := c.signCentralizedRoutingProof(reqBody, body, chatKey, fingerprint, ""); err != nil {
+				if c.upstream() != nil {
+					return c.proofFailure(ctx, err)
+				}
 				c.logger.Errorf("routing proof not created for decisions %s: %v", chatKey, err)
 			}
 		case !c.Service.TargetSeparated:

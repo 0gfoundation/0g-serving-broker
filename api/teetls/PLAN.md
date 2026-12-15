@@ -46,7 +46,7 @@
 ## 5. P3 · 外壳身份与逐请求签名
 
 - 复用 common/tee/tee.go 和 phala.go，启动建立 signer 与 X25519 密钥，调用 SyncQuote 获取 dstack TDX quote。按现有客户端支持 legacy 和 §4.2 版，返回原始 quote 字节及匹配的 ZG-Quote-Signature。新版 report_data 绑定加密公钥、signer 和版本。v2 状态证明只有在真实生成并被要求时开放。对照现有能力声明，未实现的 resp-bind 等能力不得宣告。Phala CPU 实例不声明 GPU 推理证明。
-- 验证方核验 TDX、OS 度量、启动事件及 Compose、允许的签名者和密钥绑定。明确入口 TLS 证书证明、Provider quote、厂商 TLS 路由证明三种用途。quote 在启动和轮换时准备，按现有缓存策略读取。轮换时原子切换密钥与 quote，旧请求持有一致快照，旧 key_id 返回兼容的 409。
+- 验证方核验 TDX、OS 度量、启动事件及 Compose、允许的签名者和密钥绑定。明确入口 TLS 证书证明、Provider quote、厂商 TLS 路由证明三种用途。本版本只支持重启轮换。先摘流，排空请求和任务并保留证明查询窗口，再重启并核验新 quote、密钥绑定和链上 signer，确认后恢复流量。密钥发生变化时，客户端遇到旧 key_id 的 409 需重新验证身份并加密。
 - 同步模式先完整检查上游成功、身份与证据，外壳按兼容格式签署请求摘要、响应摘要、centralized、实际厂商、叶证书指纹。普通路径以外壳边界约定的字节为准，流式使用与旧 Broker 一致的帧规则。记录并区分外壳 attempt_id、Router request ID、New API request ID、响应 chatID 和任务 ID。对外查询使用消费者已知的标识，避免并发或跨请求误取。
 - 已签证明独立有界 TTL 缓存，允许 Router 或 Gateway 重查。完成证明发布后再结束响应。流式已输出时出现故障，用协议允许的错误结束并标记未验证，禁止成功签名。明确已有五段格式不单独绑定随机 ID，若需要强防重放，应另定兼容版本与验方联调。
 

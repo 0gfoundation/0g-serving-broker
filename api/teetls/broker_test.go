@@ -2,10 +2,12 @@ package teetls
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"os"
 	"strings"
@@ -419,5 +421,55 @@ func TestLocalStreamPublished(t *testing.T) {
 	want := strings.Join([]string{digest([]byte(raw)), digest([]byte(body.String())), "centralized", "alpha", l.fp["alpha"]}, ":")
 	if !strings.Contains(body.String(), "[DONE]") || sig.Text != want {
 		t.Fatalf("stream proof %q, want %q, status %d", sig.Text, want, resp.StatusCode)
+	}
+}
+
+func TestLocalMediaBilling(t *testing.T) {
+	kind := os.Getenv("MEDIA_BILLING")
+	if os.Getenv("TEETLS_P1") != "1" || (kind != "speech" && kind != "edit") {
+		t.Skip("isolated media billing only")
+	}
+	l := newLab(t, true)
+	must(t, os.Symlink(l.cfg.Socket, "/tmp/p1.sock"))
+	t.Cleanup(func() { os.Remove("/tmp/p1.sock") })
+	client := http.Client{Timeout: 20 * time.Second}
+	for _, mode := range []int32{17, 18} {
+		l.mode.Store(mode)
+		var b bytes.Buffer
+		w := multipart.NewWriter(&b)
+		op := "/audio/transcriptions"
+		if kind == "speech" {
+			must(t, w.WriteField("model", "whisper-1"))
+			must(t, w.WriteField("stream", "true"))
+			f, err := w.CreateFormFile("file", "sample.wav")
+			must(t, err)
+			_, err = f.Write(wav())
+			must(t, err)
+		} else {
+			op = "/images/edits"
+			must(t, w.WriteField("model", "gpt-image-1"))
+			must(t, w.WriteField("prompt", "test"))
+			must(t, w.WriteField("n", "4"))
+			f, err := w.CreateFormFile("image", "sample.png")
+			must(t, err)
+			_, err = f.Write([]byte("\x89PNG\r\n\x1a\nmock"))
+			must(t, err)
+		}
+		must(t, w.Close())
+		req, err := http.NewRequest("POST", "http://localhost:3080/v1/proxy"+op, &b)
+		must(t, err)
+		req.Header.Set("Authorization", localBearer(t))
+		req.Header.Set("Content-Type", w.FormDataContentType())
+		resp, err := client.Do(req)
+		must(t, err)
+		data, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		must(t, err)
+		if resp.StatusCode != 200 || resp.Header.Get("ZG-Res-Key") == "" || len(data) == 0 {
+			t.Fatalf("media status %d %.150s", resp.StatusCode, data)
+		}
+		if kind == "edit" {
+			break
+		}
 	}
 }

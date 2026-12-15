@@ -86,15 +86,15 @@ func TestRouterProof(t *testing.T) {
 
 func TestReconciliation(t *testing.T) {
 	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/usage/token/" && r.Header.Get("Authorization") == "Bearer line-alpha" {
-			fmt.Fprint(w, `{"code":true,"data":{"name":"alpha","private":123}}`)
+		if r.URL.Path == "/api/usage/token/" && r.Header.Get("Authorization") == "Bearer line-alpha-router" {
+			fmt.Fprint(w, `{"code":true,"data":{"name":"alpha-router","private":123}}`)
 			return
 		}
-		if r.URL.Path != "/api/log/" || r.Header.Get("Authorization") != "Bearer admin" || r.URL.Query().Get("token_name") != "alpha" {
+		if r.URL.Path != "/api/log/" || r.Header.Get("Authorization") != "Bearer admin" || r.URL.Query().Get("token_name") != "alpha-router" {
 			w.WriteHeader(403)
 			return
 		}
-		name := "alpha"
+		name := "alpha-router"
 		if r.URL.Query().Get("request_id") == "wrong" {
 			name = "beta"
 		}
@@ -118,7 +118,9 @@ func checkLogs(t *testing.T, l *lab, admin string, live bool) {
 	v := l.cfg.Vendors["alpha"]
 	v.PluginModels = []string{"tts-1"}
 	l.cfg.Vendors["alpha"] = v
-	p := &pluginHandler{shell: l.shell, secret: "line"}
+	key, err := crypto.GenerateKey()
+	must(t, err)
+	p := &pluginHandler{shell: l.shell, secret: "line", signer: &tee.TeeService{ProviderSigner: key, Address: crypto.PubkeyToAddress(key.PublicKey)}, proofs: make(map[string]cachedProof)}
 	check := func(path, auth string, status int) string {
 		req := httptest.NewRequest("GET", "/teetls/alpha/api/"+path, nil)
 		req.Header.Set("Authorization", auth)
@@ -131,21 +133,95 @@ func checkLogs(t *testing.T, l *lab, admin string, live bool) {
 	}
 	check("usage/token/", "", 401)
 	name := check("usage/token/", "Bearer line", 200)
-	if !strings.Contains(name, `"name":"alpha"`) || strings.Contains(name, "private") {
+	if !strings.Contains(name, `"name":"alpha-router"`) || strings.Contains(name, "private") {
 		t.Fatal("invalid token metadata")
 	}
 	byID := "log/?type=2&p=1&page_size=10&request_id="
-	check(byID+"test", admin, 200)
+	if live {
+		checkLiveCharges(t, p, check, admin)
+	} else {
+		check(byID+"test", admin, 200)
+	}
 	if !live {
 		check(byID+"wrong", admin, 502)
 	}
-	query := fmt.Sprintf("log/?type=2&p=1&page_size=100&token_name=alpha&start_timestamp=%d&end_timestamp=%d", time.Now().Unix()-3600, time.Now().Unix()+30)
+	query := fmt.Sprintf("log/?type=2&p=1&page_size=100&token_name=alpha-router&start_timestamp=%d&end_timestamp=%d", time.Now().Unix()-3600, time.Now().Unix()+30)
 	data := check(query, admin, 200)
-	if live && !strings.Contains(data, `"token_name":"alpha"`) {
+	if live && !strings.Contains(data, `"token_name":"alpha-router"`) {
 		t.Fatal("no recorded alpha usage")
 	}
 	check(strings.Replace(query, "p=1", "p=2", 1), admin, 200)
 	check(query+"&p=2", admin, 400)
 	check(strings.Replace(query, "alpha", "beta", 1), admin, 400)
 	check(query, "", 401)
+}
+
+func checkLiveCharges(t *testing.T, p *pluginHandler, check func(string, string, int) string, admin string) {
+	t.Helper()
+	start := time.Now().Unix() - 1
+	expected := map[string]bool{}
+	var sample string
+	for range 101 {
+		req := httptest.NewRequest("POST", "/teetls/alpha/v1/audio/speech", strings.NewReader(`{"model":"tts-1","input":"hello","voice":"alloy"}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer line")
+		w := httptest.NewRecorder()
+		p.ServeHTTP(w, req)
+		id := w.Header().Get("X-Oneapi-Request-Id")
+		if w.Code != 200 || id == "" || expected[id] {
+			t.Fatalf("invalid plugin charge response: %d after %d calls", w.Code, len(expected))
+		}
+		expected[id] = true
+		sample = id
+	}
+	// An independently billed native call must not appear on either page.
+	req := httptest.NewRequest("POST", "https://alpha.test/chat/completions", strings.NewReader(`{"model":"gpt-4o","messages":[{"role":"user","content":"native"}]}`))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := p.shell.Forward(req, "alpha", "gpt-4o", func(string) {})
+	must(t, err)
+	resp.Body.Close()
+	native := resp.Header.Get("X-Oneapi-Request-Id")
+	if resp.StatusCode != 200 || native == "" {
+		t.Fatal("missing native control request")
+	}
+	type item struct {
+		ID    string `json:"request_id"`
+		Quota int64  `json:"quota"`
+	}
+	page := func(q string) []item {
+		var logs struct{ Data struct{ Items []item } }
+		must(t, json.Unmarshal([]byte(check("log/?type=2&"+q, admin, 200)), &logs))
+		return logs.Data.Items
+	}
+	byID := "p=1&page_size=10&request_id="
+	for deadline := time.Now().Add(10 * time.Second); ; {
+		rows := page(byID + sample)
+		if len(rows) == 1 && rows[0].ID == sample && rows[0].Quota > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("missing or incorrect request charge: %d rows", len(rows))
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	if len(page(byID+native)) != 0 {
+		t.Fatal("native request billed to Router line")
+	}
+	seen := make(map[string]bool)
+	for n := 1; n <= 5; n++ {
+		rows := page(fmt.Sprintf("p=%d&page_size=100&token_name=alpha-router&start_timestamp=%d&end_timestamp=%d", n, start, time.Now().Unix()+30))
+		for _, r := range rows {
+			if r.ID == native || seen[r.ID] || r.ID == "" || r.Quota <= 0 {
+				t.Fatal("mixed, repeated, or invalid charge")
+			}
+			seen[r.ID] = true
+			delete(expected, r.ID)
+		}
+		if len(rows) < 100 {
+			break
+		}
+	}
+	if len(expected) != 0 {
+		t.Fatalf("missing %d charges", len(expected))
+	}
 }

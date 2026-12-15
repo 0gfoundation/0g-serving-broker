@@ -426,10 +426,25 @@ func (c *Ctrl) ProcessHTTPRequest(ctx *gin.Context, svcType string, req *http.Re
 			billedModel = c.Service.UpstreamModel
 		}
 	}
+	if charing && c.upstream() != nil {
+		id, err := c.reserveProof()
+		if err != nil {
+			errors.Response(ctx, err)
+			return err
+		}
+		defer c.releaseProof(id)
+		ctx.Set(reservedProofKey, id)
+	}
 	resp, err := c.sendUpstream(req, identity, billedModel, func(fp string) {
 		ctx.Set(CtxKeyUpstreamCertFingerprint, fp)
 	})
 	if err != nil {
+		if e, ok := err.(*errors.HTTPError); c.upstream() != nil && ok && e.Status() == http.StatusBadRequest {
+			ctx.Set("ignoreError", true)
+			ctx.Set(monitor.CtxKeyFailureSource, monitor.FailureSourceClient)
+			errors.Response(ctx, e)
+			return err
+		}
 		if strings.Contains(ctx.Request.RequestURI, "/api/event_logging/batch") {
 			// Telemetry-sink forwarding failures are fire-and-forget noise, not a
 			// fault worth paging on. Suppress the log and flag them client-caused

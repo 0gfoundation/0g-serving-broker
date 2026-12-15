@@ -2,9 +2,12 @@ package teetls
 
 import (
 	"bytes"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -135,6 +138,7 @@ func (e *Egress) videoCreated(w http.ResponseWriter, r *http.Request, resp *http
 		http.Error(w, "task binding unavailable", 503)
 		return false
 	}
+	log.Printf("teetls video hop=submit vendor=%s task=%s attempt=%s", record.Vendor, key, digest([]byte(id))[:32])
 	entry := &videoBinding{Upstream: result.id, Expires: time.Now().Add(24 * time.Hour), Expected: record.Expectation, RouteHash: videoRouteHash(vendor)}
 	if err := e.tasks.save(key, entry); err != nil {
 		e.tasks.mu.Unlock()
@@ -188,6 +192,18 @@ func (e *Egress) videoFetch(w http.ResponseWriter, r *http.Request, name string,
 		w.WriteHeader(405)
 		return
 	}
+	// Public task IDs join the lifecycle. Each vendor poll or asset fetch
+	// gets its own local attempt ID. Do not send it or the task key to a CDN.
+	var nonce [16]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		w.WriteHeader(500)
+		return
+	}
+	hop := "poll"
+	if content {
+		hop = "download"
+	}
+	log.Printf("teetls video hop=%s vendor=%s task=%s attempt=%s", hop, name, key, hex.EncodeToString(nonce[:]))
 	req, err := http.NewRequestWithContext(r.Context(), r.Method, target, nil)
 	if err != nil {
 		http.Error(w, "bad task target", 502)

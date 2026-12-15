@@ -21,7 +21,8 @@ import (
 
 // asyncJobParams holds everything a worker needs to process a job.
 type asyncJobParams struct {
-	OutputPrice    string // Snapshot at admission for per-model image billing.
+	ProofKey       string
+	OutputPrice    string // Admission price for paid routed images, including single-model services.
 	JobID          string
 	ServiceType    string
 	RequestHeaders []byte
@@ -214,13 +215,13 @@ func (c *Ctrl) SubmitAsyncJob(ctx *gin.Context, userAddress, svcType string, req
 			if exp, ok := c.Service.ModelExpirationFor(modelName, resolvedIdentity(ctx)); ok && time.Now().After(exp) {
 				return "", errors.NewBadRequest("expired image model")
 			}
-			if !isWhitelisted {
-				prices, err := c.GetBillingPrices(ctx)
-				if err != nil {
-					return "", err
-				}
-				outputPrice = prices.OutputPrice
+		}
+		if !isWhitelisted {
+			prices, err := c.GetBillingPrices(ctx)
+			if err != nil {
+				return "", err
 			}
+			outputPrice = prices.OutputPrice
 		}
 		billingReq.ModelName = modelName
 		billingReq.Upstream = c.UpstreamForModel(modelName, resolvedIdentity(ctx))
@@ -238,6 +239,19 @@ func (c *Ctrl) SubmitAsyncJob(ctx *gin.Context, userAddress, svcType string, req
 		}
 	}
 
+	var proofKey string
+	queued := false
+	if c.upstream() != nil {
+		proofKey, err = c.reserveProof()
+		if err != nil {
+			return "", err
+		}
+		defer func() {
+			if !queued {
+				c.releaseProof(proofKey)
+			}
+		}()
+	}
 	// Persist the async job (and billing request atomically if non-whitelisted)
 	now := time.Now()
 	expiresAt := now.Add(c.asyncResultTTL)
@@ -269,6 +283,7 @@ func (c *Ctrl) SubmitAsyncJob(ctx *gin.Context, userAddress, svcType string, req
 	// if ShutdownAsync runs concurrently.
 	params := asyncJobParams{
 		OutputPrice:    outputPrice,
+		ProofKey:       proofKey,
 		JobID:          jobID,
 		ServiceType:    svcType,
 		RequestHeaders: reqHeaders,
@@ -285,6 +300,7 @@ func (c *Ctrl) SubmitAsyncJob(ctx *gin.Context, userAddress, svcType string, req
 	} else {
 		select {
 		case c.asyncJobQueue <- params:
+			queued = true
 			// Enqueued successfully
 		default:
 			enqueueErr = errors.New("async job queue is full, please try again later")
@@ -314,6 +330,9 @@ func (c *Ctrl) GetAsyncJob(jobID string) (model.AsyncJob, error) {
 
 // processAsyncJob is called by a worker goroutine to execute a single job.
 func (c *Ctrl) processAsyncJob(params asyncJobParams) {
+	if params.ProofKey != "" {
+		defer c.releaseProof(params.ProofKey)
+	}
 	jobID := params.JobID
 	svcType := params.ServiceType
 	reqBody := params.RequestBody
@@ -580,8 +599,15 @@ func (c *Ctrl) processAsyncJob(params asyncJobParams) {
 		// Routed proofs bind the result object the client retrieves in data.
 		switch {
 		case c.Service.IsCentralized():
-			chatKey = uuid.NewString()
+			chatKey = params.ProofKey
+			if chatKey == "" {
+				chatKey = uuid.NewString()
+			}
 			if err := c.signCentralizedRoutingProof(params.RequestBody, c.imageProofBody(providerRespBody, respBody), chatKey, fingerprint(), params.BillingReq.Upstream); err != nil {
+				if c.upstream() != nil {
+					fail(sealedAsyncErrBroker, "routing proof unavailable")
+					return
+				}
 				c.logger.Warnf("Async job %s: routing proof not created (TEE verification unavailable): %v", jobID, err)
 				chatKey = ""
 			}

@@ -104,3 +104,12 @@ for g in groups:
         key=key["key"]
     keys[g.removeprefix("teetls-")]="sk-"+key.removeprefix("sk-")
 Path("/tmp/lines.json").write_text(json.dumps(keys))
+
+# Same channel, separate metering identity for Router traffic.
+if not any(t["name"]=="alpha-router" for t in tokens):
+    api("token/","POST",dict(name="alpha-router",group="alpha",unlimited_quota=True,expired_time=-1,remain_quota=0))
+tok = next(t for t in api("token/?p=1&size=100")["items"] if t["name"]=="alpha-router")
+key = api(f"token/{tok['id']}/key","POST")
+if isinstance(key,dict):
+    key=key["key"]
+Path("/tmp/router-line").write_text("sk-"+key.removeprefix("sk-"))

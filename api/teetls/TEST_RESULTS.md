@@ -1,5 +1,13 @@
 # TeeTLS 本地测试记录 · 2026-12-15
 
+## 第三轮修复复测
+
+基线为 5fa19033。使用真实 New API、模拟 TLS 厂商、MySQL 和本地 Hardhat。未使用真实厂商或 CVM。
+
+- TestNewAPIReconcile 通过插件入口发送 101 笔请求，穿插一笔原生请求，逐笔核对分页日志的请求 ID 和费用，原生请求未混入插件账单。
+- 聊天扣款 94,000,000,000，两笔视频扣款 45,000,000,000。重建 Egress 后可查询、下载并通过 Router 回放验证。
+- TestLocalMediaBilling 暂停 Event 后核对 MySQL。12.5 秒按 13 秒入账 13,000,000,000，18 个输入 token 入账 18,000,000,000。编辑申请 4 张实际返回 1 张，入账 2,000,000,000。这三笔仅核对入账，未做链上结算。
+
 ## 第二轮规格修复复测
 
 基线为 440ed334。Go 竞态回归、inference/integration_test 和 cmd/server 的 MySQL 集成回归、TeeTLS 与控制器 go vet 通过。

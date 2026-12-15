@@ -6,6 +6,7 @@
     "tokenhub": {
       "Origin": "https://tokenhub-intl.tencentcloudmaas.com",
       "TokenEnv": "LINE_TOKENHUB",
+      "PluginTokenEnv": "LINE_TOKENHUB_ROUTER",
       "PluginModels": [
         "eleven_v4",
         "eleven_v4_turbo",
@@ -47,6 +48,7 @@
     "bailian": {
       "Origin": "https://replace-with-workspace.example",
       "TokenEnv": "LINE_BAILIAN",
+      "PluginTokenEnv": "LINE_BAILIAN_ROUTER",
       "PluginModels": [
         "qwen-audio-3.1-tts-plus"
       ],
@@ -147,6 +149,7 @@
     "minimax-tts": {
       "Origin": "https://tokenhub-intl.tencentcloudmaas.com",
       "TokenEnv": "LINE_MINIMAX_TTS",
+      "PluginTokenEnv": "LINE_MINIMAX_TTS_ROUTER",
       "AllowConversion": true,
       "Models": {
         "minimax-speech-2.8-hd": "minimax-speech-2.8-hd",
@@ -171,6 +174,7 @@
     "openai": {
       "Origin": "https://api.openai.com/v1",
       "TokenEnv": "LINE_OPENAI",
+      "PluginTokenEnv": "LINE_OPENAI_ROUTER",
       "AllowConversion": true,
       "Models": {
         "whisper-1": "whisper-1",

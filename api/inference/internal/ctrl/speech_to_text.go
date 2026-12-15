@@ -18,7 +18,6 @@ import (
 	"github.com/0gfoundation/0g-pc-e2ee/protocol/proof"
 	"github.com/andybalholm/brotli"
 	"github.com/gin-gonic/gin"
-	"github.com/google/uuid"
 
 	"github.com/0glabs/0g-serving-broker/common/errors"
 	"github.com/0glabs/0g-serving-broker/common/middleware"
@@ -268,7 +267,7 @@ func (c *Ctrl) handleSpeechToTextResponse(ctx *gin.Context, resp *http.Response,
 func (c *Ctrl) handleNonStreamingSpeechToText(ctx *gin.Context, resp *http.Response, reqBody []byte, reqModel model.Request) error {
 	defer resp.Body.Close()
 
-	chatKey := uuid.NewString()
+	chatKey := responseKey(ctx)
 
 	// ZG-Res-Key is emitted when the broker is the one that signs: in-network,
 	// centralized, OR sealed. The sealed arm is not a special case — it is the
@@ -453,6 +452,12 @@ func (c *Ctrl) handleNonStreamingSpeechToText(ctx *gin.Context, resp *http.Respo
 		signedEarly = true
 	}
 
+	if c.upstream() != nil && !signedEarly {
+		if err := c.signCentralizedRoutingProof(reqBody, outBody, chatKey, ctx.GetString(CtxKeyUpstreamCertFingerprint), reqModel.Upstream); err != nil {
+			return c.proofFailure(ctx, err)
+		}
+		signedEarly = true
+	}
 	// Attempt to write raw response to client. If client disconnected, continue to billing.
 	if _, writeErr := ctx.Writer.Write(outBody); writeErr != nil {
 		if c.isClientDisconnectError(writeErr) {
@@ -578,7 +583,7 @@ func (c *Ctrl) sanitizeSTTStreamLine(ctx *gin.Context, line []byte) []byte {
 func (c *Ctrl) handleStreamingSpeechToText(ctx *gin.Context, resp *http.Response, reqBody []byte, reqModel model.Request) error {
 	defer resp.Body.Close()
 
-	chatKey := uuid.NewString()
+	chatKey := responseKey(ctx)
 
 	// Same three-way gate as the non-streaming path above and as chat's own
 	// streaming path (chatbot.go). A sealed request never reaches this handler —
@@ -622,7 +627,11 @@ func (c *Ctrl) handleStreamingSpeechToText(ctx *gin.Context, resp *http.Response
 
 			// Parse JSON chunk
 			var chunk SpeechToTextStreamChunk
-			if err := json.Unmarshal(line, &chunk); err == nil {
+			payload := line
+			if routed {
+				payload = bytes.TrimSpace(bytes.TrimPrefix(line, []byte("data:")))
+			}
+			if err := json.Unmarshal(payload, &chunk); err == nil {
 				// Check if this is the final chunk with usage info
 				if chunk.Type == "transcript.text.done" && chunk.Usage != nil {
 					usage = chunk.Usage
@@ -673,7 +682,7 @@ func (c *Ctrl) handleStreamingSpeechToText(ctx *gin.Context, resp *http.Response
 			}
 
 			// Check if stream is done
-			if chunk.Type == "transcript.text.done" {
+			if !routed && chunk.Type == "transcript.text.done" {
 				return false
 			}
 		}

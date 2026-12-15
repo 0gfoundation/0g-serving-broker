@@ -45,7 +45,7 @@ python3 teetls/deploy/plugins.py ../../0g-router/supply-lines/newapi/plugins /tm
 
 构建器只写输出目录。生成六个视频驱动、两个 TTS 驱动及一个图像驱动。部署时上传并激活生成版本，保留相应插件的定价规则。给新增的 teetls-minimax-h3 设置按 seconds 计量的任务价格。插件接口或源码变更需要重新审核。channels.media.toml 是配置片段，按启用的厂商选取渠道、令牌组和模型，不要叠加 Router 的默认同名直连渠道。
 
-使用 deploy/plugins.example.json 作为媒体路由模板，也可把 Vendors 和相关顶层项合入聊天配置。替换示例域名和 AssetHosts（精确的 HTTPS CDN 主机名，不支持通配符）。deploy/compose.media.yaml 叠加在 compose.teetls.yaml 后，删除未启用的令牌行。每个 LINE_* 是对应 New API 分组令牌，NEWAPI_UPSTREAM_* 留在渠道配置中。按服务类型选择 service.video.example.yaml、service.image.example.yaml、service.edit.example.yaml 或 service.speech.example.yaml，合入完整的 Provider 配置。示例价格仅用于说明。CONFIG_DIR 中每个实例单独配置 servingUrl、钱包和业务库。相同服务类型的不同厂商可以共用一个实例。
+使用 deploy/plugins.example.json 作为媒体路由模板，也可把 Vendors 和相关顶层项合入聊天配置。替换示例域名和 AssetHosts（精确的 HTTPS CDN 主机名，不支持通配符）。deploy/compose.media.yaml 叠加在 compose.teetls.yaml 后，删除未启用的令牌行。TokenEnv 指向原生 Broker 的 New API 令牌。启用 PluginAccessEnv 时，每个带 PluginModels 的厂商还必须设置 PluginTokenEnv（示例 LINE_*_ROUTER），指向另一枚独立命名的令牌。两枚令牌可授权同一厂商渠道。各厂商、各入口之间复用令牌会导致启动失败。NEWAPI_UPSTREAM_* 留在渠道配置中。按服务类型选择 service.video.example.yaml、service.image.example.yaml、service.edit.example.yaml 或 service.speech.example.yaml，合入完整的 Provider 配置。示例价格仅用于说明。CONFIG_DIR 中每个实例单独配置 servingUrl、钱包和业务库。相同服务类型的不同厂商可以共用一个实例。
 
 - 同一个 model 可列多次，每条 providerIdentity 不同。未填写的 providerIdentity 和 targetUrl 分别继承服务值。X-0G-Upstream 指定精确组合，未指定时按基础单价选最低的条目，价格相同时按厂商标识排序。没有跨厂商重试。相同视频模型的条目需使用同一种 billing.mode。
 - 图像使用 per_image，USD 价格写在每条 outputPriceUSDPerImage，NATIVE 使用 outputPrice，输入价为零。异步任务入队时确定厂商和单价，白名单用量按提交时间归入 UTC 小时。明文图片使用 URL 返回时，同步证明绑定实际返回的 JSON 字节，异步证明绑定查询结果中 data 字段的原始 JSON 对象，不含外层任务元数据。下载文件内容不包含在 URL 证明中。视频后续查询与下载使用创建时保存的厂商，忽略后续请求的厂商选择。保留原有数据库结构。
@@ -69,7 +69,11 @@ python3 teetls/deploy/plugins.py ../../0g-router/supply-lines/newapi/plugins /tm
 
 设置 PluginAccessEnv 指向专用随机令牌变量，长度至少 32 字节，仅向授权 Router 开放。POST /teetls/{vendor}/v1/audio/speech 或 /teetls/{vendor}/v1/responses，取返回头 ZG-Res-Key，然后带相同 Bearer 凭证 GET /teetls/signature/{id}。PluginPaths 可以改写 New API 内部路径，也接受 Router 按定价表拼接的 TTS 插件前缀。可将 Router 的 line BaseURL 配为 https://入口域名/teetls/{vendor}，按需配置 New API 的只读结算凭据。
 
-MaxCachedProofs 默认 65536，独立于 MaxAttempts。服务间请求在调用 New API 前预占一个签名槽位，失败释放，成功保存 20 分钟。满时立即返回 503。按峰值并发和 20 分钟内成功请求数规划容量。
+MaxCachedProofs 默认 65536，独立于 MaxAttempts。原生 Broker 每个控制器和插件入口分别计容。请求转发或异步入队前预占签名槽位，失败释放，成功保存 20 分钟（原生入口可用正数 chatCacheExpiration 调整）。满时立即返回 503。按峰值并发和 20 分钟内成功请求数规划容量。
+
+同步非流式请求在发送成功响应前发布证明，异步图片签名失败记为任务失败。视频是例外。厂商已接受且轮询任务已落库时，创建签名失败返回 HTTP 202、ZG-Proof-Status: pending 和任务 ID，不返回 ZG-Res-Key。继续查询原任务并验证终态证明，避免重复提交。提交、轮询和下载分别记录本地调用标识，提交标识取请求 ID 摘要，不向厂商传递内部标识。
+
+密钥轮换需摘流、排空任务并等待签名查询窗口结束，随后重启、重新验证 quote 和链上 signer 再接流。当前不支持进程内热轮换。
 
 仅对配置 PluginModels 的路由开放元数据接口。Router 用线路令牌访问 /api/usage/token/ 获取名称，用独立的 New API 只读管理令牌访问 /api/log/。支持按单个 request_id 或时间区间查询消费日志，区间最长 31 天，每页 100 条，最多 200 页。厂商令牌名称必须唯一且稳定，外壳缓存名称 1 分钟。为 Router 对账使用独立线路和令牌，避免混入链上服务的费用。
 

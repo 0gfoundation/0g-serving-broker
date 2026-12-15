@@ -15,6 +15,13 @@ URL rewriting. For asynchronous jobs use the raw JSON value of the poll
 response’s `data` field, excluding the job wrapper. A URL proof covers the
 returned reference. It does not authenticate bytes fetched later from that URL.
 
+For routed synchronous non-streaming responses the broker publishes the
+signature before delivering success. A failed asynchronous image proof fails
+the job. For an already accepted video with a persisted poll job, a failed
+create signature yields HTTP 202 with `ZG-Proof-Status: pending` and no
+`ZG-Res-Key`. Keep the task ID and poll for the terminal proof. Resubmitting
+can create another billable task.
+
 ## The problem it solves
 
 A `centralized` provider's TEE routing proof is the broker's answer to "how do I know

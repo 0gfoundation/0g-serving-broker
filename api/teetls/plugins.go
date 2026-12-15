@@ -117,8 +117,12 @@ func (p *pluginHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	request.URL, _ = url.Parse(channel.Origin + op)
 	request.Body = io.NopCloser(bytes.NewReader(data))
 	var fp string
-	resp, err := p.shell.Forward(request, vendor, model, func(value string) { fp = value })
+	resp, err := p.shell.forward(request, vendor, model, func(value string) { fp = value }, p.shell.pluginTokens[vendor])
 	if err != nil {
+		if e, ok := err.(interface{ Status() int }); ok && e.Status() == 400 {
+			http.Error(w, err.Error(), 400)
+			return
+		}
 		http.Error(w, "upstream evidence unavailable", 502)
 		return
 	}
@@ -198,7 +202,7 @@ func (p *pluginHandler) metadata(w http.ResponseWriter, r *http.Request, vendor,
 			w.WriteHeader(401)
 			return
 		}
-		auth = "Bearer " + p.shell.tokens[vendor]
+		auth = "Bearer " + p.shell.pluginTokens[vendor]
 		if path == "api/usage/token/" {
 			name, err := p.tokenName(r, vendor)
 			if err != nil {
@@ -363,7 +367,7 @@ func (p *pluginHandler) tokenName(r *http.Request, vendor string) (string, error
 	if err != nil {
 		return "", err
 	}
-	req.Header.Set("Authorization", "Bearer "+p.shell.tokens[vendor])
+	req.Header.Set("Authorization", "Bearer "+p.shell.pluginTokens[vendor])
 	resp, err := p.shell.client.Do(req)
 	if err != nil {
 		return "", err

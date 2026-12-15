@@ -66,6 +66,18 @@ keys=$(labcompose exec -T mysql sh -c 'MYSQL_PWD=$MYSQL_PASSWORD mysql -N -uprov
 labcompose exec -T -e LOCAL_KEYS="$keys" runner /bin-test/router.test -test.run '^TestLocalProof$' -test.v
 sleep 85
 labcompose exec -T chain node /suite/fund.cjs --check
+# 可选，在视频结算完成后切换到媒体计费测试。暂停 Event 以保留账单。
+labcompose exec -T runner killall -TERM 0g-inference-event
+for kind in speech edit; do
+  labcompose exec -T runner killall -TERM shell
+  sleep 3
+  labcompose exec -T -e MEDIA_BILLING="$kind" runner python /suite/stack.py
+  sleep 10
+  labcompose exec -T chain node /suite/fund.cjs --ack
+  labcompose exec -T -e MEDIA_BILLING="$kind" -e TEETLS_P1=1 runner /bin-test/lab.test -test.run '^TestLocalMediaBilling$' -test.v
+  labcompose exec -T mysql sh -c 'MYSQL_PWD=$MYSQL_PASSWORD mysql -uprovider provider -e "SELECT model_name,unit,input_count,output_count,fee FROM request WHERE fee>0"'
+done
+# speech 预期 13 秒、18 输入 token，edit 预期 1 张。每次切换前记录结果。
 labcompose stop
 ```
 

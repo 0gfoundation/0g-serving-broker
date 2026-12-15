@@ -218,11 +218,13 @@ func (c *Ctrl) signChatE2EE(text, chatKey string, buildRouting func() *RoutingPr
 	}
 	if buildRouting != nil {
 		chatSignature.RoutingProof = buildRouting()
+		if c.upstream() != nil && chatSignature.RoutingProof == nil {
+			return fmt.Errorf("missing required routing proof")
+		}
 	}
 	key := c.chatCacheKey(chatKey)
 	c.logger.Debugf("e2ee chat signature key: %v", key)
-	c.svcCache.Set(key, chatSignature, c.chatCacheExpiration)
-	return nil
+	return c.cacheProof(key, chatSignature)
 }
 
 // signChatWithKey signs sha256(reqBody):sha256(respData) and caches the result
@@ -252,8 +254,7 @@ func (c *Ctrl) signChatWithKey(reqBody, respData []byte, chatKey string) error {
 
 	key := c.chatCacheKey(chatKey)
 	c.logger.Debugf("key: %v, chat signature: %v", key, chatSignature)
-	c.svcCache.Set(key, chatSignature, c.chatCacheExpiration)
-	return nil
+	return c.cacheProof(key, chatSignature)
 }
 
 // signImageResponse creates a TEE signature for image generation / editing
@@ -299,8 +300,7 @@ func (c *Ctrl) signImageResponse(reqBody []byte, images [][]byte, chatKey string
 
 	key := c.chatCacheKey(chatKey)
 	c.logger.Debugf("image signature key: %v, sig: %v", key, chatSignature)
-	c.svcCache.Set(key, chatSignature, c.chatCacheExpiration)
-	return nil
+	return c.cacheProof(key, chatSignature)
 }
 
 // signCentralizedRoutingProof creates a TEE-signed routing proof for centralized
@@ -339,8 +339,7 @@ func (c *Ctrl) signCentralizedRoutingProof(reqBody, respData []byte, chatKey, tl
 
 	key := c.chatCacheKey(chatKey)
 	c.logger.Debugf("key: %v, centralized chat signature: %v", key, chatSignature)
-	c.svcCache.Set(key, chatSignature, c.chatCacheExpiration)
-	return nil
+	return c.cacheProof(key, chatSignature)
 }
 
 // buildCentralizedRoutingProof assembles and signs the routing proof without

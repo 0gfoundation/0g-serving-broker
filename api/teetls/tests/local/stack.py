@@ -25,9 +25,31 @@ if os.getenv("VIDEO") == "1":
     cfg=Path("/suite/config.yaml").read_text().split("service:")[0]+Path("/suite/video.yaml").read_text()
     Path("/tmp/video.yaml").write_text(cfg)
     os.environ["CONFIG_FILE"]="/tmp/video.yaml"
+billing = os.getenv("MEDIA_BILLING")
+if billing:
+    kind, model, path = {
+        "speech": ("speech-to-text","whisper-1","/audio/transcriptions"),
+        "edit": ("image-editing","gpt-image-1","/images/edits"),
+    }[billing]
+    vendors["alpha"].update(Models={model:model},Operations={path:path})
+    price_in,price_out = ("1000000000","0") if billing=="speech" else ("0","2000000000")
+    cfg = Path("/suite/config.yaml").read_text().split("service:")[0]+f"""allowTokenBilledSpeechToText: true
+service:
+  type: {kind}
+  model: {model}
+  providerType: centralized
+  providerIdentity: alpha
+  verifiability: TeeML
+  targetUrl: https://alpha.test
+  servingUrl: http://runner:3080
+  inputPrice: "{price_in}"
+  outputPrice: "{price_out}"
+"""
+    Path("/tmp/media.yaml").write_text(cfg)
+    os.environ["CONFIG_FILE"]="/tmp/media.yaml"
 Path('/tmp/routes.json').write_text(json.dumps(config))
 os.environ['ZG_TEETLS_CONFIG']='/tmp/routes.json'
-for app in ('shell','0g-inference-event'):
+for app in (('shell',) if billing else ('shell','0g-inference-event')):
     with open('/tmp/'+app+'.log','w') as f:
         proc = subprocess.Popen(['/bin-test/'+app],stdout=f,stderr=f)
     if app == 'shell':

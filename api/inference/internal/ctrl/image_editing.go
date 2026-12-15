@@ -12,7 +12,6 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin"
-	"github.com/google/uuid"
 
 	"github.com/0glabs/0g-serving-broker/common/errors"
 	"github.com/0glabs/0g-serving-broker/common/middleware"
@@ -144,7 +143,7 @@ func (c *Ctrl) handleImageEditingResponse(ctx *gin.Context, resp *http.Response,
 	// signature-lookup handle) is only advertised when the response is signed. A
 	// standard/TargetSeparated provider produces no signature, so advertising it
 	// would point clients at a signature endpoint that only 404s.
-	chatKey := uuid.NewString()
+	chatKey := responseKey(ctx)
 	if !c.Service.TargetSeparated || c.Service.IsCentralized() {
 		ctx.Writer.Header().Set("ZG-Res-Key", chatKey)
 	}
@@ -224,6 +223,11 @@ func (c *Ctrl) handleImageEditingResponse(ctx *gin.Context, resp *http.Response,
 		}
 	}
 
+	if c.upstream() != nil {
+		if err := c.signCentralizedRoutingProof(sigReqBody, clientBody, chatKey, ctx.GetString(CtxKeyUpstreamCertFingerprint), reqModel.Upstream); err != nil {
+			return c.proofFailure(ctx, err)
+		}
+	}
 	if _, writeErr := ctx.Writer.Write(clientBody); writeErr != nil {
 		if c.isClientDisconnectError(writeErr) {
 			// Matches handleTextToImageResponse: downstream middleware keys off
@@ -240,10 +244,11 @@ func (c *Ctrl) handleImageEditingResponse(ctx *gin.Context, resp *http.Response,
 
 	// TEE signing — see handleTextToImageResponse for trust-model rationale.
 	switch {
+	case c.upstream() != nil: // already published
 	case c.Service.IsCentralized():
 		fingerprint := ctx.GetString(CtxKeyUpstreamCertFingerprint)
 		c.logger.Debug("Centralized provider, signing image-editing routing proof")
-		if err := c.signCentralizedRoutingProof(sigReqBody, c.imageProofBody(body, clientBody), chatKey, fingerprint, reqModel.Upstream); err != nil {
+		if err := c.signCentralizedRoutingProof(sigReqBody, body, chatKey, fingerprint, reqModel.Upstream); err != nil {
 			c.logger.Errorf("routing proof not created: %v", err)
 		}
 	case !c.Service.TargetSeparated:
@@ -264,7 +269,7 @@ func (c *Ctrl) handleImageEditingResponse(ctx *gin.Context, resp *http.Response,
 		}
 	}
 
-	if c.Service.HasMultiModelPricing() {
+	if c.upstream() != nil || c.Service.HasMultiModelPricing() {
 		reqModel.OutputCount = billableImageCount(reqModel.OutputCount, len(images), extractErr)
 	}
 	// Skip billing for whitelisted users, but record whitelist traffic metrics and

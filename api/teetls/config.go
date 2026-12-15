@@ -43,6 +43,7 @@ type Vendor struct {
 	// Paths relative to the New API origin, for native plugin routes.
 	PluginPaths      map[string]string
 	PluginModels     []string
+	PluginTokenEnv   string
 	VideoPollPrefix  string
 	VideoSubmitPaths []string
 	AssetHosts       []string
@@ -87,6 +88,9 @@ func Load(path string) (*Config, error) {
 			origin.Hostname() == "" || net.ParseIP(origin.Hostname()) != nil || origin.Fragment != "" || origin.RawQuery != "" ||
 			strings.TrimSuffix(v.Origin, "/") != v.Origin || v.TokenEnv == "" || len(v.Models) == 0 || len(v.Operations) == 0 {
 			return nil, fmt.Errorf("invalid TeeTLS vendor %q", name)
+		}
+		if cfg.PluginAccessEnv != "" && len(v.PluginModels) > 0 && (v.PluginTokenEnv == "" || v.PluginTokenEnv == v.TokenEnv) {
+			return nil, fmt.Errorf("separate PluginTokenEnv required for %s", name)
 		}
 		for _, model := range v.PluginModels {
 			if v.Models[model] == "" {
