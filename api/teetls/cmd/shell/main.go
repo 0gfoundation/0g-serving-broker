@@ -3,8 +3,10 @@
 package main
 
 import (
+	"fmt"
 	"log"
 	"os"
+	"time"
 
 	"github.com/0glabs/0g-serving-broker/inference/cmd/server"
 	"github.com/0glabs/0g-serving-broker/inference/config"
@@ -27,19 +29,21 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	validate(cfg, primary.Service, primary.VideoPoll.Enabled)
+	validate(cfg, primary.Service, primary.VideoPoll)
 	for _, instance := range extras {
-		validate(cfg, instance.Config.Service, instance.Config.VideoPoll.Enabled)
+		validate(cfg, instance.Config.Service, instance.Config.VideoPoll)
 	}
 	server.Run(shell, shell.WithPluginRoutes)
 }
 
-func validate(cfg *teetls.Config, svc config.Service, poll bool) {
+func validate(cfg *teetls.Config, svc config.Service, poll config.VideoPollConfig) {
 	if !svc.IsCentralized() || svc.TargetTLSProxy {
 		log.Fatal("TeeTLS shell requires centralized providers with HTTPS targets")
 	}
-	if svc.Type == "video-generation" && !poll {
-		log.Fatal("TeeTLS video requires videoPoll.enabled")
+	if svc.Type == "video-generation" {
+		if err := validateRetention(cfg, poll); err != nil {
+			log.Fatal(err)
+		}
 	}
 	check := func(identity, base, model string) {
 		v, ok := cfg.Vendors[identity]
@@ -65,4 +69,21 @@ func validate(cfg *teetls.Config, svc config.Service, poll bool) {
 		}
 		check(identity, base, entry.UpstreamModelFor())
 	}
+}
+
+// Egress can observe completion before the broker has persisted the poll job.
+// Leave room for the submit timeout, a reclaimed lease and the proof recovery
+// worker (30s minimum claim age, 15s scan interval) within the task lifetime.
+func validateRetention(cfg *teetls.Config, poll config.VideoPollConfig) error {
+	if !poll.Enabled {
+		return fmt.Errorf("TeeTLS video requires videoPoll.enabled")
+	}
+	remaining := time.Duration(cfg.VideoReadySeconds) * time.Second
+	for _, window := range []time.Duration{time.Duration(cfg.TimeoutSeconds) * time.Second, poll.MaxPollDuration, poll.LeaseWindow, poll.ScanInterval, time.Minute} {
+		if window <= 0 || window > remaining {
+			return fmt.Errorf("VideoReadySeconds (%d) must cover TimeoutSeconds + maxPollDuration + leaseWindow + scanInterval + 1m recovery", cfg.VideoReadySeconds)
+		}
+		remaining -= window
+	}
+	return nil
 }

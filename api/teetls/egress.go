@@ -60,6 +60,11 @@ func (e *Egress) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			e.store.Cancel(id)
 		}
 	}()
+	// Refuse mismatched deployments before the vendor can charge for a task.
+	if exp.Operation == "/videos" && exp.VideoReadySeconds > e.config.VideoReadySeconds {
+		http.Error(w, "video receipt retention too short", 503)
+		return
+	}
 	// OpenAI channels append /v1 to the internal base. The public Origin
 	// already includes the vendor-specific version prefix (e.g. /paas/v4).
 	if "/"+path == "/v1"+route.Operations[exp.Operation] {

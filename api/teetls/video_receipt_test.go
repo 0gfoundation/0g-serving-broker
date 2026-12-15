@@ -162,3 +162,17 @@ func TestVideoRouting(t *testing.T) {
 		t.Fatal("task swapped")
 	}
 }
+
+func TestRejectShortEgressRetention(t *testing.T) {
+	l := newLab(t, false)
+	id := strings.Repeat("b", 32)
+	expected := evidence.Expectation{Vendor: "alpha", Operation: "/videos", Model: "m", VideoReadySeconds: l.cfg.VideoReadySeconds + 1}
+	must(t, l.e.store.Reserve(id, expected))
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest("POST", "/alpha/videos", nil)
+	req.Header.Set(evidence.Header, id)
+	l.e.ServeHTTP(w, req)
+	if w.Code != 503 || l.hits["alpha"].Load() != 0 || l.e.store.Stats().Active != 0 {
+		t.Fatal("short receipt lifetime allowed or leaked a reservation", w.Code)
+	}
+}

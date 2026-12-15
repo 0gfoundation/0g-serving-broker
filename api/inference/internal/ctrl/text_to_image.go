@@ -388,7 +388,7 @@ func (c *Ctrl) handleTextToImageResponse(ctx *gin.Context, resp *http.Response, 
 	case c.Service.IsCentralized():
 		fingerprint := ctx.GetString(CtxKeyUpstreamCertFingerprint)
 		c.logger.Debug("Centralized provider, signing text-to-image routing proof")
-		if err := c.signCentralizedRoutingProof(sigReqBody, body, chatKey, fingerprint, reqModel.Upstream); err != nil {
+		if err := c.signCentralizedRoutingProof(sigReqBody, c.imageProofBody(body, clientBody), chatKey, fingerprint, reqModel.Upstream); err != nil {
 			c.logger.Errorf("routing proof not created: %v", err)
 		}
 	case !c.Service.TargetSeparated:

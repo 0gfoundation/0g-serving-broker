@@ -60,7 +60,7 @@ func Load(path string) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	cfg := &Config{MaxAttempts: 4096, MaxCachedProofs: 65536, TimeoutSeconds: 600, ReadySeconds: 30, VideoReadySeconds: 1200, MaxBodyBytes: 64 << 20,
+	cfg := &Config{MaxAttempts: 4096, MaxCachedProofs: 65536, TimeoutSeconds: 600, ReadySeconds: 30, VideoReadySeconds: 3600, MaxBodyBytes: 64 << 20,
 		Socket: "/run/teetls/evidence.sock", Listen: ":8080"}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()

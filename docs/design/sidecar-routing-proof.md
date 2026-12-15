@@ -1,5 +1,20 @@
 # TEE Routing Proof Through a Protocol-Translation Sidecar
 
+## TeeTLS routed transport
+
+The dedicated Shell uses the private Egress socket for verified TLS evidence.
+The header-based translator rules below apply to the older sidecar integration.
+For routed chat and transcription streams, the broker waits for verified EOF
+and caches the proof before releasing the terminal event. Sealed chat publishes
+the ciphertext binding and nested routing proof together. Readers may already
+have partial output when verification fails. Treat a missing terminal event or
+proof as an incomplete exchange.
+
+For plaintext URL image responses, verify the hash of the JSON delivered after
+URL rewriting. For asynchronous jobs use the raw JSON value of the poll
+response’s `data` field, excluding the job wrapper. A URL proof covers the
+returned reference. It does not authenticate bytes fetched later from that URL.
+
 ## The problem it solves
 
 A `centralized` provider's TEE routing proof is the broker's answer to "how do I know

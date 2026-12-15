@@ -63,7 +63,7 @@ func newLabWithTasks(t *testing.T, real bool, dir string) *lab {
 	tmp, err := os.MkdirTemp("/tmp", "relay-")
 	must(t, err)
 	t.Cleanup(func() { os.RemoveAll(tmp) })
-	cfg := &Config{Socket: tmp + "/sock", TaskDirectory: tmp + "/tasks", MaxAttempts: 4096, TimeoutSeconds: 12, ReadySeconds: 30, VideoReadySeconds: 1200, MaxBodyBytes: 2 << 20, Vendors: map[string]Vendor{}}
+	cfg := &Config{Socket: tmp + "/sock", TaskDirectory: tmp + "/tasks", MaxAttempts: 4096, TimeoutSeconds: 12, ReadySeconds: 30, VideoReadySeconds: 3600, MaxBodyBytes: 2 << 20, Vendors: map[string]Vendor{}}
 	l := &lab{cfg: cfg, e: NewEgress(cfg), hits: map[string]*atomic.Int32{}, fp: map[string]string{}}
 	roots := x509.NewCertPool()
 	addresses := map[string]string{}

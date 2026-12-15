@@ -9,6 +9,7 @@ import (
 	"github.com/ethereum/go-ethereum/accounts"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/gin-gonic/gin"
 	"github.com/gowebpki/jcs"
 
 	"github.com/0gfoundation/0g-pc-e2ee/protocol/proof"
@@ -505,4 +506,33 @@ func (c *Ctrl) routingProofOverHashes(requestSha256, responseSha256, tlsFingerpr
 		ProviderIdentity:    providerIdentity,
 		TLSCertFingerprint:  tlsFingerprint,
 	}, nil
+}
+
+// publishRoutedStream requires both proofs for a sealed stream. Never let a
+// successful end marker race the cache write or escape on a signer failure.
+func (c *Ctrl) publishRoutedStream(ctx *gin.Context, request, response []byte, key, text, identity string, tail []byte) error {
+	fp := ctx.GetString(CtxKeyUpstreamCertFingerprint)
+	if _, sealed := e2eeSealedRequest(ctx); sealed {
+		if text == "" {
+			return fmt.Errorf("missing sealed stream binding")
+		}
+		routing, err := c.buildSealedRoutingProof(text, fp, identity)
+		if err != nil {
+			return err
+		}
+		if err = c.signChatE2EE(text, key, func() *RoutingProof { return routing }); err != nil {
+			return err
+		}
+	} else if err := c.signCentralizedRoutingProof(request, response, key, fp, identity); err != nil {
+		return err
+	}
+	if len(tail) > 0 {
+		if _, err := ctx.Writer.Write(tail); err != nil {
+			// A failed downstream write cannot undo completed, verified upstream usage.
+			c.logger.Warnf("write signed stream tail: %v", err)
+		} else {
+			ctx.Writer.Flush()
+		}
+	}
+	return nil
 }

@@ -20,7 +20,7 @@ Shell 通过 inference/cmd/server.Run 在各个实例的 providerHooks 上注入
 
 只要路由表包含 /videos，Egress 就需要绝对路径 TaskDirectory、独立可写卷和稳定的 TEETLS_TASK_KEY（32 字节随机密钥的 64 位十六进制表示）。只给 Egress 下发该密钥。每个任务有一份 AES-GCM 加密文件，文件名绑定为附加认证数据。先同步临时文件，再原子替换并同步目录。启动时校验密钥和路由摘要，恢复未过期任务。旧版本没有保存指纹，升级或更换密钥、路由前需要排空任务。
 
-1. 提交时保存任务映射和请求摘要。中间状态不保留证书。成功终态出现时先保存厂商响应摘要、域名和叶证书指纹，再向 New API 返回成功。视频任务默认最多 4096 个，映射和 CDN 地址保留 24 小时。视频证据从终态开始计算 VideoReadySeconds，默认 1200 秒。
+1. 提交时保存任务映射和请求摘要。中间状态不保留证书。成功终态出现时先保存厂商响应摘要、域名和叶证书指纹，再向 New API 返回成功。视频任务默认最多 4096 个，映射和 CDN 地址保留 24 小时。视频证据从终态开始计算 VideoReadySeconds，默认 3600 秒，最大 86400 秒。每个视频实例启动时要求保留期至少覆盖 TimeoutSeconds + maxPollDuration + leaseWindow + scanInterval + 60 秒。最后一分钟留给补签扫描。升级前排空旧任务，删除显式的短配置或调高它，Shell 和 Egress 使用同一份配置。若 Egress 的保留期更短，提交会在请求厂商前被拒绝。证据保留不会延长 Broker 的任务结算截止时间。
 2. 后台轮询进程通过私有 socket 领取证明。首次领取绑定厂商、任务、请求记录 ID、请求和终态响应摘要。相同绑定可重试，不同绑定拒绝。以 New API 插件作为受信任的协议转换组件，厂商原始响应和 Broker 渲染结果有各自的摘要。
 3. 结算成功的工作进程发布签名，随后发出幂等 ACK。确认后删除指纹等证据，保留已确认标记和下载映射。未领取或未确认的证据由过期扫描清理。
 4. 每 15 秒检查已领取至少 30 秒、仍未确认的任务。仅对本实例数据库中已完成的任务重新取得终态，核对绑定后补签并确认，不重复扣费。尚未结算的任务仍由正常调度器恢复。若返回字节改变、记录过期或密钥丢失，无法补签。ACK 后的签名仍使用原 Broker 缓存，Shell 重启不会从已删除的证据恢复签名。文件加密无法检测整个卷被回滚到旧快照。
@@ -29,9 +29,9 @@ Shell 通过 inference/cmd/server.Run 在各个实例的 providerHooks 上注入
 
 Operations 是 Broker 路径到厂商相对路径的精确映射。普通 OpenAI 兼容渠道可自动剥离 New API 加上的 /v1 前缀。Models 是 Broker 发给 New API 的名称到真实厂商请求模型名的白名单。每个 vendor 对应一个独立的 New API token。走带别名的聊天渠道时，可以把 Broker 条目 upstreamModel 设为 model@identity，再在 Models 和 New API 配置实际映射。
 
-默认校验请求与响应的完整字节摘要，任一字节变动都会拒签。适配器重编码 JSON、Multipart、SSE 或任务插件转换协议时，需要审核转换代码与配置并为该厂商显式启用 AllowConversion。该模式信任同 CVM 的转换组件，检查关联 ID、厂商、路径、模型与已验证连接，跳过两侧字节相等检查。示例 routes.example.json 的两条聊天路由启用该模式，以兼容 New API 重编码。/chat/completions 额外比较 JSON 规范化后的 messages、tools、functions 和 choices，流式按顺序比较每帧非空 choices。使用量、采样参数、协议转换和其他接口仍需信任 CVM 中的组件。变更镜像、插件、渠道或模型映射时需要复核。五段证明绑定 Broker 的收发内容。对密封请求使用原协议的密文绑定。以经过审核的最小渠道集合启用转换。
+默认校验请求与响应的完整字节摘要，任一字节变动都会拒签。适配器重编码 JSON、Multipart、SSE 或任务插件转换协议时，需要审核转换代码与配置并为该厂商显式启用 AllowConversion。该模式信任同 CVM 的转换组件，检查关联 ID、厂商、路径、模型与已验证连接，跳过两侧字节相等检查。示例 routes.example.json 的两条聊天路由启用该模式，以兼容 New API 重编码。/chat/completions 额外比较 JSON 规范化后的 messages、tools、functions 和 choices，流式按顺序比较每帧非空 choices。使用量、采样参数、协议转换和其他接口仍需信任 CVM 中的组件。变更镜像、插件、渠道或模型映射时需要复核。五段证明绑定 Broker 的收发内容。明文聊天的请求摘要使用自动补充 stream_options、改写模型名或参数之前的原始字节。对密封请求使用原协议的密文绑定。以经过审核的最小渠道集合启用转换。
 
-SSE 可以先返回部分内容。外壳在看到 finish_reason 或结束事件后暂存尾部，读取至 EOF 并核验证据后才放行。单行和结束行之后的尾部各限 1 MiB。证据错误会导致流中断，原生 Broker 路由不签名、不计费。调用方需检查结束事件和证明，不能仅凭 HTTP 200 确认成功。上游厂商可能已经产生费用。
+SSE 可以先返回部分内容。外壳在看到 finish_reason 或结束事件后暂存尾部，读取至 EOF 并核验证据后才放行。单行和结束行之后的尾部各限 1 MiB。原生聊天和转写还需等签名缓存写入后才发送结束帧。密封聊天需要同时发布密文签名及嵌套路由证明。证据或签名失败会中断流，原生 Broker 不对此次失败请求计费。调用方需检查结束事件和证明，不能仅凭 HTTP 200 确认成功。上游厂商可能已经产生费用。
 
 视频任务遇到不支持的 seed、camera_fixed 或 output_format 时会拒绝提交。补签失败按批次输出失败数及首个失败阶段。Unix socket 的 GET /stats 提供进程累计值 CheckpointCleanupFailures。过期凭据立即停止提供，磁盘清理失败每 5 秒重试，持续增长时应检查挂载、空间和权限。清理成功前加密文件可能仍在磁盘上。
 
@@ -48,7 +48,7 @@ python3 teetls/deploy/plugins.py ../../0g-router/supply-lines/newapi/plugins /tm
 使用 deploy/plugins.example.json 作为媒体路由模板，也可把 Vendors 和相关顶层项合入聊天配置。替换示例域名和 AssetHosts（精确的 HTTPS CDN 主机名，不支持通配符）。deploy/compose.media.yaml 叠加在 compose.teetls.yaml 后，删除未启用的令牌行。每个 LINE_* 是对应 New API 分组令牌，NEWAPI_UPSTREAM_* 留在渠道配置中。按服务类型选择 service.video.example.yaml、service.image.example.yaml、service.edit.example.yaml 或 service.speech.example.yaml，合入完整的 Provider 配置。示例价格仅用于说明。CONFIG_DIR 中每个实例单独配置 servingUrl、钱包和业务库。相同服务类型的不同厂商可以共用一个实例。
 
 - 同一个 model 可列多次，每条 providerIdentity 不同。未填写的 providerIdentity 和 targetUrl 分别继承服务值。X-0G-Upstream 指定精确组合，未指定时按基础单价选最低的条目，价格相同时按厂商标识排序。没有跨厂商重试。相同视频模型的条目需使用同一种 billing.mode。
-- 图像使用 per_image，USD 价格写在每条 outputPriceUSDPerImage，NATIVE 使用 outputPrice，输入价为零。异步任务入队时确定厂商和单价。视频后续查询与下载使用创建时保存的厂商，忽略后续请求的厂商选择。保留原有数据库结构。
+- 图像使用 per_image，USD 价格写在每条 outputPriceUSDPerImage，NATIVE 使用 outputPrice，输入价为零。异步任务入队时确定厂商和单价，白名单用量按提交时间归入 UTC 小时。明文图片使用 URL 返回时，同步证明绑定实际返回的 JSON 字节，异步证明绑定查询结果中 data 字段的原始 JSON 对象，不含外层任务元数据。下载文件内容不包含在 URL 证明中。视频后续查询与下载使用创建时保存的厂商，忽略后续请求的厂商选择。保留原有数据库结构。
 - second-editor 是第二家兼容服务的配置占位，需要同步替换路由与服务配置中的域名，或从路由、渠道、Compose 和服务配置中删去该渠道。
 
 | Broker 接口 | 路由和证明范围 |

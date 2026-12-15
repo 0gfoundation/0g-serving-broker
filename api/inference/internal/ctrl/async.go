@@ -146,6 +146,7 @@ func (c *Ctrl) GetAsyncResultTTL() time.Duration {
 //
 // Returns the job ID or an error if the queue is full or validation fails.
 func (c *Ctrl) SubmitAsyncJob(ctx *gin.Context, userAddress, svcType string, reqHeaders, reqBody []byte, isWhitelisted bool, sealed *SealedAsyncRequest) (string, error) {
+	receivedAt := time.Now()
 	if !c.asyncEnabled {
 		return "", errors.New("async processing is not enabled")
 	}
@@ -225,6 +226,9 @@ func (c *Ctrl) SubmitAsyncJob(ctx *gin.Context, userAddress, svcType string, req
 		billingReq.Upstream = c.UpstreamForModel(modelName, resolvedIdentity(ctx))
 		billingReq.ServiceName = svcType
 		billingReq.Unit = "images"
+		if isWhitelisted {
+			billingReq.CreatedAt = &receivedAt
+		}
 	}
 
 	if !isWhitelisted {
@@ -573,12 +577,11 @@ func (c *Ctrl) processAsyncJob(params asyncJobParams) {
 		//   - Decentralized !TargetSeparated: sign decoded image bytes directly
 		//     (image services) or full response (others).
 		//   - Decentralized TargetSeparated: no signing; the remote TEE signs.
-		// The signed body for image services is providerRespBody (original bytes),
-		// never the rewritten URL envelope.
+		// Routed proofs bind the result object the client retrieves in data.
 		switch {
 		case c.Service.IsCentralized():
 			chatKey = uuid.NewString()
-			if err := c.signCentralizedRoutingProof(params.RequestBody, providerRespBody, chatKey, fingerprint(), params.BillingReq.Upstream); err != nil {
+			if err := c.signCentralizedRoutingProof(params.RequestBody, c.imageProofBody(providerRespBody, respBody), chatKey, fingerprint(), params.BillingReq.Upstream); err != nil {
 				c.logger.Warnf("Async job %s: routing proof not created (TEE verification unavailable): %v", jobID, err)
 				chatKey = ""
 			}

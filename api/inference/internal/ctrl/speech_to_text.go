@@ -594,6 +594,8 @@ func (c *Ctrl) handleStreamingSpeechToText(ctx *gin.Context, resp *http.Response
 		ctx.Writer.Header().Set("ZG-Res-Key", chatKey)
 	}
 
+	routed := c.upstream() != nil
+	var visible, tail bytes.Buffer
 	var rawBody bytes.Buffer
 	var usage *SpeechToTextUsage
 	var streamErr error
@@ -632,12 +634,19 @@ func (c *Ctrl) handleStreamingSpeechToText(ctx *gin.Context, resp *http.Response
 			// (billing still uses the original `line` / captured rawBody). A nil
 			// result means the line was an upstream comment/keepalive banner and is
 			// dropped.
-			if !clientDisconnected {
+			if !clientDisconnected || routed {
 				writeLine := line
 				if c.Service.IsForwarder() {
 					writeLine = c.sanitizeSTTStreamLine(ctx, line)
 				}
-				if writeLine != nil {
+				if routed {
+					visible.Write(writeLine)
+					if ctx.GetString(CtxKeyUpstreamCertFingerprint) != "" {
+						tail.Write(writeLine)
+						writeLine = nil
+					}
+				}
+				if writeLine != nil && !clientDisconnected {
 					_, streamErr = w.Write(writeLine)
 					if streamErr != nil {
 						if c.isClientDisconnectError(streamErr) {
@@ -672,7 +681,7 @@ func (c *Ctrl) handleStreamingSpeechToText(ctx *gin.Context, resp *http.Response
 
 	// A routed stream publishes its fingerprint only after verified EOF.
 	// Never turn an incomplete or rejected exchange into a signed, billable one.
-	if c.upstream() != nil && ctx.GetString(CtxKeyUpstreamCertFingerprint) == "" {
+	if routed && (ctx.GetString(CtxKeyUpstreamCertFingerprint) == "" || (streamErr != nil && !clientDisconnected)) {
 		if streamErr != nil {
 			return streamErr
 		}
@@ -690,7 +699,11 @@ func (c *Ctrl) handleStreamingSpeechToText(ctx *gin.Context, resp *http.Response
 	// so there is no on-wire binding to pass.
 	if !c.Service.TargetSeparated || c.Service.IsCentralized() || e2eeSealed {
 		c.logger.Debug("Signing streaming speech-to-text response")
-		if err := c.signChatResponse(ctx, reqBody, rawBody.Bytes(), chatKey, "", reqModel.Upstream); err != nil {
+		if routed {
+			if err := c.publishRoutedStream(ctx, reqBody, visible.Bytes(), chatKey, "", reqModel.Upstream, tail.Bytes()); err != nil {
+				return err
+			}
+		} else if err := c.signChatResponse(ctx, reqBody, rawBody.Bytes(), chatKey, "", reqModel.Upstream); err != nil {
 			c.logger.Errorf("could not sign the transcription for %s: %v", chatKey, err)
 		}
 	}

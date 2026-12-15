@@ -10,6 +10,7 @@ import (
 const Header = "X-0G-Proof-Request-Id"
 
 type Expectation struct {
+	VideoReadySeconds int `json:",omitempty"`
 	BrokerRequestHash string
 	SpeechHash        string
 	ChatHash          string

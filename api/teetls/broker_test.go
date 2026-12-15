@@ -1,6 +1,7 @@
 package teetls
 
 import (
+	"bufio"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -373,5 +374,50 @@ func TestLocalStreamEvidenceFailure(t *testing.T) {
 		if proof.StatusCode == 200 {
 			t.Fatal("published rejected stream proof")
 		}
+	}
+}
+
+// Fetch the proof at the first finish_reason without waiting for EOF.
+func TestLocalStreamPublished(t *testing.T) {
+	if os.Getenv("TEETLS_P1") != "1" {
+		t.Skip("isolated Compose only")
+	}
+	l := newLab(t, true)
+	must(t, os.Symlink(l.cfg.Socket, "/tmp/p1.sock"))
+	t.Cleanup(func() { os.Remove("/tmp/p1.sock") })
+	const base = "http://localhost:3080/v1/proxy"
+	const raw = `{"model":"gpt-4o","stream":true,"messages":[{"role":"user","content":"test"}]}`
+	req, err := http.NewRequest("POST", base+"/chat/completions", strings.NewReader(raw))
+	must(t, err)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", localBearer(t))
+	req.Header.Set("X-0G-Upstream", "alpha")
+	client := http.Client{Timeout: 20 * time.Second}
+	resp, err := client.Do(req)
+	must(t, err)
+	defer resp.Body.Close()
+	reader := bufio.NewReader(resp.Body)
+	var body strings.Builder
+	var sig struct{ Text string }
+	for {
+		line, err := reader.ReadString('\n')
+		body.WriteString(line)
+		if strings.Contains(line, `"finish_reason":"stop"`) {
+			proof, err := client.Get(base + "/signature/" + resp.Header.Get("ZG-Res-Key"))
+			must(t, err)
+			defer proof.Body.Close()
+			if proof.StatusCode != 200 {
+				t.Fatalf("proof not ready at finish_reason: %d", proof.StatusCode)
+			}
+			must(t, json.NewDecoder(proof.Body).Decode(&sig))
+		}
+		if err == io.EOF {
+			break
+		}
+		must(t, err)
+	}
+	want := strings.Join([]string{digest([]byte(raw)), digest([]byte(body.String())), "centralized", "alpha", l.fp["alpha"]}, ":")
+	if !strings.Contains(body.String(), "[DONE]") || sig.Text != want {
+		t.Fatalf("stream proof %q, want %q, status %d", sig.Text, want, resp.StatusCode)
 	}
 }

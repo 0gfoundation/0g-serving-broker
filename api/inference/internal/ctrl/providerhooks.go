@@ -91,3 +91,12 @@ func (c *Ctrl) sendUpstream(req *http.Request, identity, model string, publish f
 	}
 	return c.httpClient.Do(req)
 }
+
+// Existing providers sign the upstream envelope. A routed image proof binds
+// the client-visible result, including any successful b64 to URL rewrite.
+func (c *Ctrl) imageProofBody(original, visible []byte) []byte {
+	if c.upstream() != nil {
+		return visible
+	}
+	return original
+}

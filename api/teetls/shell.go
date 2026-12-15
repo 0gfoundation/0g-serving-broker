@@ -107,6 +107,9 @@ func (s *Shell) Forward(req *http.Request, identity, billedModel string, publish
 		}
 	}
 	expected := evidence.Expectation{ChatHash: chat, BrokerRequestHash: originalHash, WireModel: wireModel, SpeechHash: audioHash, Vendor: identity, Model: model, Operation: operation}
+	if operation == "/videos" {
+		expected.VideoReadySeconds = s.config.VideoReadySeconds
+	}
 	if err := s.control.Reserve(req.Context(), id, expected); err != nil {
 		return nil, err
 	}

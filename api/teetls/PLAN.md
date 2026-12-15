@@ -79,3 +79,18 @@
 - Broker 身份和取证见 [TeeService](../common/tee/tee.go)、[Phala](../common/tee/phala.go)、[TLS](../common/tee/tls.go)、[Quote handler](../inference/internal/handler/quote.go)。
 - 回包绑定和 Sidecar 见 [签名](../inference/internal/ctrl/signing.go)、[E2EE](../inference/internal/ctrl/e2ee.go)、[已有设计](../../docs/design/sidecar-routing-proof.md)。
 - 相邻仓库对接关注 0g-router/backend/pkg/supplyline/dispatch.go、0g-router/supply-lines/newapi/、0g-pc-e2ee/client/route/route.go、0g-pc-e2ee/protocol/SPEC.md 和 provider-deploy/GATEWAY.md。
+
+## 10. 依赖影响范围（depended-on）
+
+路径相对 api/。升级依赖时核对下列行为，尤其是未安装路由适配器的实例。
+
+| 依赖文件或入口 | 必须保持的契约 | 回归验证 |
+|---|---|---|
+| inference/internal/ctrl/providerhooks.go、inference/cmd/server/instance.go | 只有集中式 Shell 注入上游，保留原鉴权和结算钩子 | upstream_hooks_test.go、多实例 integration |
+| common/tee/tee.go、phala.go、tls.go、inference/internal/handler/quote.go | 同一 signer、quote 和密钥绑定，真实连接叶证书 | common/tee 测试，部署后核验 CVM quote |
+| inference/internal/ctrl/e2ee.go、signing.go、chatbot.go、speech_to_text.go | 密文绑定与嵌套证明一致，路由流结束前可查证明 | routed_response_test.go、TestLocalStreamPublished |
+| inference/config/model_pricing.go、inference/internal/ctrl/proxy.go | 实际厂商、模型、单价和指标一致 | config 测试、TestLocalBroker |
+| inference/internal/ctrl/async.go、inference/internal/handler/async.go、inference/internal/ctrl/reconciliation.go | URL 图片签名覆盖可见结果，白名单按提交小时统计 | TestRoutedURLProof |
+| inference/internal/ctrl/video_poll.go、inference/internal/db/video_poll_job.go、video_job_owner.go | 按所有权恢复，计费幂等，签名后 ACK | TestVideoRetention、TestCheckpoint、TestLocalVideo |
+| teetls/internal/evidence/store.go、teetls/video_receipt.go、teetls/task_store.go | 单次领取，保留期覆盖结算，恢复不串任务 | TestRejectShortEgressRetention、TestProofRecoverySocket |
+| 0g-router/backend/pkg/supplyline/consume_log.go、pkg/contract、New API 任务插件 | 令牌隔离、分页查询、五段签名、任务 ID 和终态字段 | TestNewAPIReconcile、TestLocalProof、TestNewAPIVideos |

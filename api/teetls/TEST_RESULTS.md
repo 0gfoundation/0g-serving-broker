@@ -1,5 +1,15 @@
 # TeeTLS 本地测试记录 · 2026-12-15
 
+## 第二轮规格修复复测
+
+基线为 440ed334。Go 竞态回归、inference/integration_test 和 cmd/server 的 MySQL 集成回归、TeeTLS 与控制器 go vet 通过。
+
+- TestVideoRetention 覆盖保留期下界，TestRejectShortEgressRetention 验证 Egress 保留期不足时不会调用厂商。TestLocalVideo 在提交后重建 Egress，MiniMax、百炼任务的查询和下载通过，Router 回放验证了两份证明。
+- TestRoutedTerminalPublication 在写入结束帧时检查缓存，并模拟签名器故障，覆盖聊天、密封聊天、转写。TestLocalStreamPublished 通过原生 Broker 在首个 finish_reason 到达时查询签名，按客户端原始请求和完整响应复算摘要。首次联测发现自动添加 stream_options 会改变签名请求摘要，修正后复测通过。
+- TestRoutedURLProof 覆盖同步和异步生成、编辑及白名单跨小时归属。TestRoutedChatRequestProof 验证角色重写前的原始请求绑定。用临时 Go overlay 分别撤销时间戳、图片响应选择、聊天结束帧暂存、转写结束帧暂存和聊天原始请求保存，五个变异均被检测到。
+- 隔离环境使用真实 New API 和本地模拟 TLS 厂商。最终一轮 Hardhat 余额从 4,999,999,892,000,000,000 降至 4,999,999,798,000,000,000（五笔聊天），再降至 4,999,999,753,000,000,000（两笔视频）。起始余额已扣除排查期间的成功请求。证据错配未增加扣款。
+- 未使用真实厂商或 CVM，未进行真实远程证明验收。
+
 ## 审查修复后的复测
 
 本轮在 a33ce022 上修复，独立运行。下方为历史记录。

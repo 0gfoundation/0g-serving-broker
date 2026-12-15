@@ -209,6 +209,12 @@ type ResponseMessage struct {
 
 func (c *Ctrl) handleChatbotResponse(ctx *gin.Context, resp *http.Response, account model.User, outputPrice string, reqBody []byte, reqModel model.Request) error {
 	isStream, err := isStream(reqBody)
+	if c.upstream() != nil {
+		v, _ := ctx.Get("clientReqBody")
+		if original, ok := v.([]byte); ok {
+			reqBody = original
+		}
+	}
 	if err != nil {
 		c.handleBrokerError(ctx, err, "check if stream")
 		return err
@@ -390,6 +396,8 @@ func (c *Ctrl) handleChargingStreamResponse(ctx *gin.Context, resp *http.Respons
 		return err
 	}
 
+	routed := c.upstream() != nil
+	var tail bytes.Buffer
 	var streamErr error = nil
 	var clientDisconnected bool = false
 	var silentReadBytes int64 = 0
@@ -413,9 +421,14 @@ func (c *Ctrl) handleChargingStreamResponse(ctx *gin.Context, resp *http.Respons
 							// Nothing can be sent to the client at EOF, so the one thing
 							// that must not happen is silence: the client will reject this
 							// stream as a truncation (§7) and only this log says why.
+							if routed {
+								streamErr = ferr
+							}
 							c.logger.Errorf("e2ee stream: could not synthesize the final frame at EOF, the client will see a truncated stream: %v", ferr)
 						case fin != "":
-							if _, werr := w.Write([]byte(fin)); werr == nil {
+							if routed {
+								tail.WriteString(fin)
+							} else if _, werr := w.Write([]byte(fin)); werr == nil {
 								ctx.Writer.Flush()
 							}
 						}
@@ -454,6 +467,12 @@ func (c *Ctrl) handleChargingStreamResponse(ctx *gin.Context, resp *http.Respons
 
 			// Only write to client if still connected
 			if !clientDisconnected && forward {
+				// The routed reader publishes its fingerprint immediately before
+				// returning the first line of the bounded terminal tail.
+				if routed && ctx.GetString(CtxKeyUpstreamCertFingerprint) != "" {
+					tail.WriteString(outLine)
+					continue
+				}
 				_, streamErr = w.Write([]byte(outLine))
 				if streamErr != nil {
 					// Check if this is a client disconnection error
@@ -486,7 +505,7 @@ func (c *Ctrl) handleChargingStreamResponse(ctx *gin.Context, resp *http.Respons
 
 	// A routed stream publishes its fingerprint only after verified EOF.
 	// Never turn an incomplete or rejected exchange into a signed, billable one.
-	if c.upstream() != nil && ctx.GetString(CtxKeyUpstreamCertFingerprint) == "" {
+	if routed && (ctx.GetString(CtxKeyUpstreamCertFingerprint) == "" || (streamErr != nil && !clientDisconnected)) {
 		if streamErr != nil {
 			return streamErr
 		}
@@ -518,17 +537,19 @@ func (c *Ctrl) handleChargingStreamResponse(ctx *gin.Context, resp *http.Respons
 			}
 		}
 
-		// Cache the signature the moment the stream completes — before billing,
+		// On the legacy path, cache the signature as soon as the stream completes,
 		// which may settle synchronously — so a client already holding ZG-Res-Key
 		// can resolve GET /v1/proxy/signature/{chatID} without racing settlement
-		// (issue #619). Streaming inherently cannot sign before the last frame is
-		// flushed, so this narrows the window to the cache write itself. A signing
-		// failure is logged, never returned, so it cannot skip billing below.
+		// (issue #619). Routed streams can still withhold their terminal tail.
 		signData := clientBody.Bytes()
 		if len(signData) == 0 {
 			signData = rawBody.Bytes()
 		}
-		if signErr := c.signChatResponse(ctx, reqBody, signData, chatKey, e2eeSignedText, reqModel.Upstream); signErr != nil {
+		if routed {
+			if err := c.publishRoutedStream(ctx, reqBody, signData, chatKey, e2eeSignedText, reqModel.Upstream, tail.Bytes()); err != nil {
+				return err
+			}
+		} else if signErr := c.signChatResponse(ctx, reqBody, signData, chatKey, e2eeSignedText, reqModel.Upstream); signErr != nil {
 			c.logger.Errorf("sign streaming response: %v", signErr)
 		}
 

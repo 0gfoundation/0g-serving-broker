@@ -8,6 +8,22 @@ create-time billing in `handleVideoGenerationResponse` with a background poll-to
 model, so the fee charged always reflects the provider's actual delivered output, not a guess
 made before the video exists.
 
+## TeeTLS deployment with New API
+
+The stateless translator and single polling loop below describe the direct
+translator deployment. The TeeTLS deployment has two polling loops inside one
+CVM. New API stores its task and polls the vendor through Egress. The broker
+polls New API, checks ownership and alone decides user billing. The public
+handle is the 32-character suffix of New API’s task ID. Egress persists its
+vendor mapping, asset addresses and terminal TLS receipt on an encrypted volume.
+
+The broker binds the receipt to the request and terminal result before billing.
+Only the winning worker publishes the proof and acknowledges the receipt.
+Recovery of a committed job retries publication without charging again. Receipt
+retention must cover submission, the polling deadline, a reclaimed lease, a
+scanner interval and a minute for recovery. See [TeeTLS deployment](../../api/teetls/README.md)
+for configuration and expiry limits. The 24-hour mapping lifetime still applies.
+
 ## The problem it solves
 
 `ctrl/video.go`'s `handleVideoGenerationResponse` bills exactly once, inline, against whatever
@@ -49,7 +65,7 @@ requires, and only charges once the actual result is known.
   `GET /videos/{id}/content` must keep working as unbilled passthrough — this is required for
   OpenAI-API compatibility and is already implemented. This design only changes what the broker
   does *internally* after create succeeds.
-- **The translator (if any) is a pure, stateless protocol translator.** Per the adjacent
+- **Direct translator deployments use a stateless protocol translator.** Per the adjacent
   architecture decision for non-OpenAI-native providers (e.g. Alibaba Bailian HappyHorse), the
   translator maps OpenAI-shaped `POST /videos` / `GET /videos/{id}` 1:1 onto the vendor's native
   async API and does not itself wait or hold connections open. The broker is the only party

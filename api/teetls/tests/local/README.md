@@ -47,13 +47,13 @@ Colima 需要挂载工作区和临时目录。Testcontainers 可单独指定 DOC
 labcompose exec -T runner python /suite/stack.py
 sleep 10
 labcompose exec -T chain node /suite/fund.cjs
-labcompose exec -T -e TEETLS_P1=1 runner /bin-test/lab.test -test.run '^TestLocal(Broker|Sealed|Rejected|StreamEvidenceFailure)$' -test.v
+labcompose exec -T -e TEETLS_P1=1 runner /bin-test/lab.test -test.run '^TestLocal(Broker|Sealed|Rejected|StreamEvidenceFailure|StreamPublished)$' -test.v
 labcompose exec -T mysql sh -c 'MYSQL_PWD=$MYSQL_PASSWORD mysql -uprovider provider -e "SELECT upstream,input_count,output_count,fee FROM request"'
 sleep 85
 labcompose exec -T chain node /suite/fund.cjs --check
 ```
 
-从 5 × 10¹⁸ 开始，聊天共扣 80,000,000,000，含一次密封请求。拒绝请求可能留下零费用占位行。Event 每分钟强制结算一次，完成后会清理已结算请求。切换视频前确认余额已同步。下列命令只停止专用 runner 内的两个测试进程。切换服务会重新注册，需要在链上重新确认签名者。
+从 5 × 10¹⁸ 开始，聊天共扣 94,000,000,000，含一次密封请求及一次成功的 SSE 请求。证据失败的 SSE 请求不会额外扣款。拒绝请求可能留下零费用占位行。Event 每分钟强制结算一次，完成后会清理已结算请求。切换视频前确认余额已同步。下列命令只停止专用 runner 内的两个测试进程。切换服务会重新注册，需要在链上重新确认签名者。
 
 ```sh
 labcompose exec -T runner sh -c 'killall -TERM shell 0g-inference-event'

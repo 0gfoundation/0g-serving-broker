@@ -37,6 +37,11 @@ func (c *Ctrl) PrepareHTTPRequest(ctx *gin.Context, targetURL string, reqBody []
 		// below: the rewrites that follow build new bodies and leave this one
 		// as it is.
 		clientBody := reqBody
+		// Routed plaintext proofs must bind the client request before stream
+		// options, upstream model aliases and parameter rules change the bytes.
+		if _, sealed := e2eeSealedRequest(ctx); c.upstream() != nil && !sealed {
+			ctx.Set("clientReqBody", clientBody)
+		}
 		modifiedBody, err := c.EnsureStreamOptions(reqBody)
 		if err != nil {
 			return nil, errors.Wrap(err, "ensure stream options")
