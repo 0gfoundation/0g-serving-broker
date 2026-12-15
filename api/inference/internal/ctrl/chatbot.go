@@ -10,6 +10,7 @@ import (
 	"math/big"
 	"net/http"
 	"strings"
+	"sync"
 
 	"compress/flate"
 	"compress/gzip"
@@ -267,6 +268,14 @@ func (c *Ctrl) handleChargingResponse(ctx *gin.Context, resp *http.Response, acc
 		return err
 	}
 
+	processUsage := func() error {
+		return c.decodeAndProcess(ctx, respBody, resp.Header.Get("Content-Encoding"), account, outputPrice, false, reqModel)
+	}
+	if reqModel.IsWhitelisted && c.upstream() != nil {
+		processUsage = c.routedWhitelistUsage(reqModel, processUsage)
+		defer processUsage()
+	}
+
 	// Decode before sanitizing so leak-field stripping runs on inspectable JSON
 	// even if the upstream compressed despite our identity request (#184). When
 	// we decode, serve identity and drop the now-stale Content-Encoding header.
@@ -349,7 +358,7 @@ func (c *Ctrl) handleChargingResponse(ctx *gin.Context, resp *http.Response, acc
 
 	// Always process billing regardless of client connection state; billing uses
 	// the raw respBody. The signature was already cached above, before the flush.
-	if err := c.decodeAndProcess(ctx, respBody, resp.Header.Get("Content-Encoding"), account, outputPrice, false, reqModel); err != nil {
+	if err := processUsage(); err != nil {
 		c.logger.Errorf("decode and process failed: %v", err)
 		return err
 	}
@@ -513,6 +522,14 @@ func (c *Ctrl) handleChargingStreamResponse(ctx *gin.Context, resp *http.Respons
 		return fmt.Errorf("stream ended without verified upstream evidence")
 	}
 
+	processUsage := func() error {
+		return c.decodeAndProcess(ctx, rawBody.Bytes(), resp.Header.Get("Content-Encoding"), account, outputPrice, true, reqModel)
+	}
+	if reqModel.IsWhitelisted && c.upstream() != nil {
+		processUsage = c.routedWhitelistUsage(reqModel, processUsage)
+		defer processUsage()
+	}
+
 	// Process billing regardless of stream error
 	// If client disconnected but we continued reading, we have complete data for accurate billing
 	// If there was a read error from backend, we still bill for what we received
@@ -554,7 +571,7 @@ func (c *Ctrl) handleChargingStreamResponse(ctx *gin.Context, resp *http.Respons
 			c.logger.Errorf("sign streaming response: %v", signErr)
 		}
 
-		if err := c.decodeAndProcess(ctx, rawBody.Bytes(), resp.Header.Get("Content-Encoding"), account, outputPrice, true, reqModel); err != nil {
+		if err := processUsage(); err != nil {
 			c.logger.Errorf("Failed to process response for billing: %v", err)
 			// If we had a stream error, return it; otherwise return the decode error
 			if streamErr != nil {
@@ -578,6 +595,20 @@ func (c *Ctrl) handleChargingStreamResponse(ctx *gin.Context, resp *http.Respons
 
 	return nil
 }
+
+// Keep the normal decode and error path on success. A deferred call also
+// accounts for a verified response when sealing or publication exits early.
+// decodeAndProcess writes the rollup only after a successful decode.
+func (c *Ctrl) routedWhitelistUsage(req model.Request, process func() error) func() error {
+	return sync.OnceValue(func() error {
+		err := process()
+		if err != nil {
+			c.recordWhitelistedUsage(req, 0, 0, 0, 0, "")
+		}
+		return err
+	})
+}
+
 func (c *Ctrl) decodeAndProcess(ctx context.Context, data []byte, encodingType string, account model.User, outputPrice string, isStream bool, reqModel model.Request) error {
 	// Decode the raw data
 	decodeReader := initializeReader(bytes.NewReader(data), encodingType)

@@ -357,6 +357,23 @@ func (c *Ctrl) handleNonStreamingSpeechToText(ctx *gin.Context, resp *http.Respo
 		}
 	}
 
+	// Routed whitelist calls have no settlement row. Reconcile even if
+	// publication fails, without running the paid text fallback.
+	routedWhitelist := reqModel.IsWhitelisted && c.upstream() != nil
+	if routedWhitelist {
+		defer func() {
+			var transcript SpeechToTextResponse
+			var usage *SpeechToTextUsage
+			if json.Unmarshal(body, &transcript) == nil {
+				usage = effectiveUsage(&transcript)
+			} else if seconds, ok := subtitleDurationSeconds(string(body)); ok {
+				usage = &SpeechToTextUsage{Type: "duration", Seconds: flexFloat64(seconds)}
+			}
+			c.recordWhitelistUsageMetrics(usage, c.metricModel(ctx), c.metricUpstream(ctx))
+			c.recordWhitelistedSTT(reqModel, usage)
+		}()
+	}
+
 	// E2EE (SPEC §7.3): if the request arrived sealed, seal the transcript before
 	// forwarding. `body` stays PLAINTEXT below — billing reads the duration out of
 	// it, and §7.3 requires that quantity to be cleartext anyway, so the sealed
@@ -467,6 +484,10 @@ func (c *Ctrl) handleNonStreamingSpeechToText(ctx *gin.Context, resp *http.Respo
 			c.handleBrokerError(ctx, writeErr, "write transcription response")
 			// Still proceed to billing below
 		}
+	}
+
+	if routedWhitelist {
+		return nil
 	}
 
 	// Already plaintext: the decode above is the only one on this path, and it
@@ -706,11 +727,16 @@ func (c *Ctrl) handleStreamingSpeechToText(ctx *gin.Context, resp *http.Response
 	// routing proof that was previously dropped on this path. The empty
 	// e2eeSignedText is not a placeholder — a sealed request cannot arrive here,
 	// so there is no on-wire binding to pass.
+	var publicationErr error
 	if !c.Service.TargetSeparated || c.Service.IsCentralized() || e2eeSealed {
 		c.logger.Debug("Signing streaming speech-to-text response")
 		if routed {
 			if err := c.publishRoutedStream(ctx, reqBody, visible.Bytes(), chatKey, "", reqModel.Upstream, tail.Bytes()); err != nil {
-				return err
+				if !reqModel.IsWhitelisted {
+					return err
+				}
+				// Finish whitelist reconciliation before surfacing the publication error.
+				publicationErr = err
 			}
 		} else if err := c.signChatResponse(ctx, reqBody, rawBody.Bytes(), chatKey, "", reqModel.Upstream); err != nil {
 			c.logger.Errorf("could not sign the transcription for %s: %v", chatKey, err)
@@ -744,7 +770,7 @@ func (c *Ctrl) handleStreamingSpeechToText(ctx *gin.Context, resp *http.Response
 	if reqModel.IsWhitelisted {
 		c.recordWhitelistUsageMetrics(usage, c.metricModel(ctx), c.metricUpstream(ctx))
 		c.recordWhitelistedSTT(reqModel, usage)
-		return nil
+		return publicationErr
 	}
 
 	// Update billing

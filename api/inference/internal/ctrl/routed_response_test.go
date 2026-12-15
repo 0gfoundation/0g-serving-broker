@@ -69,7 +69,7 @@ func TestRoutedTerminalPublication(t *testing.T) {
 				if kind == "speech" {
 					c.Service.Type = "speech-to-text"
 					r.first = "data: {\"type\":\"transcript.text.delta\",\"delta\":\"hi\"}\n\n"
-					r.final = "data: {\"type\":\"transcript.text.done\"}\n\n"
+					r.final = "data: {\"type\":\"transcript.text.done\",\"usage\":{\"type\":\"duration\",\"seconds\":7}}\n\n"
 				}
 				early, terminal := false, false
 				ctx.Writer = proofWriter{ctx.Writer, func(b []byte) {
@@ -96,9 +96,16 @@ func TestRoutedTerminalPublication(t *testing.T) {
 				}
 				require.True(t, early)
 				require.Equal(t, !fail, terminal)
+				calls := c.reconciliationDB.(*mockReconciliationDB).calls
+				require.Len(t, calls, 1)
+				require.EqualValues(t, 1, calls[0].RequestCount)
+				if kind == "speech" {
+					require.EqualValues(t, 7, calls[0].InputCount)
+				} else {
+					require.Zero(t, calls[0].InputCount)
+				}
 				if fail {
 					require.Error(t, err)
-					require.Empty(t, c.reconciliationDB.(*mockReconciliationDB).calls)
 					_, getErr := c.GetChatSignature(ctx.Writer.Header().Get("ZG-Res-Key"))
 					require.Error(t, getErr)
 				} else {
@@ -398,12 +405,20 @@ func TestRoutedVideoPending(t *testing.T) {
 	}
 }
 
+type imageTransportError struct{ error }
+
+func (imageTransportError) UpstreamResponseReceived() bool { return true }
+
 type rawImageRoute struct {
+	failure error
 	Upstream
 	data string
 }
 
 func (r rawImageRoute) Forward(_ *http.Request, _, _ string, publish func(string)) (*http.Response, error) {
+	if r.failure != nil {
+		return nil, r.failure
+	}
 	publish(strings.Repeat("a", 64))
 	resp := imageReply()
 	resp.Body = io.NopCloser(strings.NewReader(r.data))
@@ -481,7 +496,7 @@ func TestRoutedVideoStorageBoundary(t *testing.T) {
 
 func TestRoutedAsyncWhitelistFailure(t *testing.T) {
 	for _, kind := range []string{"image-editing", "text-to-image"} {
-		for _, failure := range []string{"url", "sign", "store"} {
+		for _, failure := range []string{"url", "sign", "store", "before", "after"} {
 			t.Run(kind+"/"+failure, func(t *testing.T) {
 				store := newMockDB()
 				c := newTestCtrl(store, "https://alpha.test")
@@ -498,7 +513,15 @@ func TestRoutedAsyncWhitelistFailure(t *testing.T) {
 				if failure == "sign" {
 					c.teeService.ProviderSigner = nil
 				}
-				c.SetUpstream(rawImageRoute{data: data})
+				route := rawImageRoute{data: data}
+				switch failure {
+				case "before":
+					route.failure = errors.New("route unavailable")
+				case "after":
+					route.failure = imageTransportError{errors.New("image receipt unavailable")}
+					want = 0
+				}
+				c.SetUpstream(route)
 				stats := &mockReconciliationDB{}
 				c.reconciliationDB = stats
 				id, err := c.SubmitAsyncJob(newTestGinContext(), "user", kind, []byte(`{"Content-Type":["application/json"]}`), []byte(`{"model":"image","n":4,"prompt":"cat","response_format":"`+format+`"}`), true, nil)
@@ -513,11 +536,58 @@ func TestRoutedAsyncWhitelistFailure(t *testing.T) {
 				job, err := store.GetAsyncJob(id)
 				require.NoError(t, err)
 				require.Equal(t, model.AsyncJobStatusFailed, job.Status)
+				if failure == "before" {
+					require.Empty(t, stats.calls)
+					return
+				}
 				require.Len(t, stats.calls, 1)
 				require.EqualValues(t, 1, stats.calls[0].RequestCount)
 				require.EqualValues(t, want, stats.calls[0].OutputCount)
 				require.Equal(t, received.Truncate(time.Hour), stats.calls[0].Hour)
 			})
 		}
+	}
+}
+
+func TestRoutedWhitelistSigningFailure(t *testing.T) {
+	for _, tc := range []struct {
+		kind, body string
+		input      int
+	}{
+		{"chatbot", `{"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":3}}`, 12},
+		{"embedding", `{"data":[],"usage":{"total_tokens":13}}`, 13},
+		{"embedding", `{"data":[]}`, 0},
+		{"speech-to-text", `{"text":"hello","duration":14}`, 14},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			c := newE2EEFixture(t).c
+			c.serviceCache = newTestCtrl(newMockDB(), "https://alpha.test").serviceCache
+			c.reconciliationDB = &mockReconciliationDB{}
+			c.Service.Type = tc.kind
+			c.Service.ProviderType = constant.ProviderTypeCentralized
+			c.Service.ProviderIdentity = "alpha"
+			c.SetUpstream(&testRoutedUpstream{})
+			c.teeService.ProviderSigner = nil
+			ctx := newTestGinContext()
+			ctx.Set(CtxKeyUpstreamCertFingerprint, strings.Repeat("a", 64))
+			resp := &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(tc.body))}
+			req := whitelistReq()
+			req.ServiceName, req.Upstream = tc.kind, "beta"
+			var err error
+			switch tc.kind {
+			case "chatbot":
+				err = c.handleChargingResponse(ctx, resp, model.User{}, "0", nil, req)
+			case "embedding":
+				err = c.handleEmbeddingResponse(ctx, resp, model.User{}, "0", []byte(`{"input":"test"}`), req)
+			case "speech-to-text":
+				err = c.handleNonStreamingSpeechToText(ctx, resp, nil, req)
+			}
+			require.Error(t, err)
+			calls := c.reconciliationDB.(*mockReconciliationDB).calls
+			require.Len(t, calls, 1)
+			require.EqualValues(t, 1, calls[0].RequestCount)
+			require.EqualValues(t, tc.input, calls[0].InputCount)
+			require.Equal(t, "beta", calls[0].Upstream)
+		})
 	}
 }

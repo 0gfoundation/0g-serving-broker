@@ -91,6 +91,12 @@ func videoInput(contentType string, body []byte, limit int64, format, model stri
 	if items, ok := metadata["content"].([]any); ok {
 		for _, item := range items {
 			obj, _ := item.(map[string]any)
+			// Seedance reserves output tokens only. A reference video also
+			// incurs input tokens whose duration we cannot verify at admission.
+			_, hasVideoURL := obj["video_url"]
+			if format == "seedance" && (hasVideoURL || obj["type"] == "video_url" || obj["role"] == "reference_video") {
+				return nil, errors.New("Seedance video references are unsupported until input duration can be reserved")
+			}
 			if obj["role"] == "first_frame" {
 				hasFrame = true
 			}

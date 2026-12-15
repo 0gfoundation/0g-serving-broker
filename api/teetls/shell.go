@@ -65,7 +65,16 @@ func NewShell(cfg *Config) (*Shell, error) {
 func (s *Shell) Forward(req *http.Request, identity, billedModel string, publish func(string)) (*http.Response, error) {
 	return s.forward(req, identity, billedModel, publish, s.tokens[identity])
 }
-func (s *Shell) forward(req *http.Request, identity, billedModel string, publish func(string), token string) (*http.Response, error) {
+
+// An image response was received, but the shell could not deliver it.
+// Keep the original error for classification and the response boundary
+// for reconciliation. No unverified bytes or proof escape the shell.
+type imageResponseError struct{ error }
+
+func (e imageResponseError) Unwrap() error                { return e.error }
+func (imageResponseError) UpstreamResponseReceived() bool { return true }
+
+func (s *Shell) forward(req *http.Request, identity, billedModel string, publish func(string), token string) (_ *http.Response, resultErr error) {
 	if token == "" {
 		return nil, errors.New("missing route credential")
 	}
@@ -184,6 +193,13 @@ func (s *Shell) forward(req *http.Request, identity, billedModel string, publish
 	resp.Header.Del("ZG-Res-Key")
 	if resp.StatusCode/100 != 2 {
 		return resp, nil
+	}
+	if operation == "/images/generations" || operation == "/images/edits" {
+		defer func() {
+			if resultErr != nil {
+				resultErr = imageResponseError{resultErr}
+			}
+		}()
 	}
 	var publicTaskID, speechURLHash string
 	var imageRecord *evidence.Record

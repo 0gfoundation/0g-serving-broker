@@ -160,6 +160,7 @@ func (c *Ctrl) handleEmbeddingResponse(ctx *gin.Context, resp *http.Response, _ 
 	}
 
 	usage := parsed.Usage
+	estimated := false
 	// Trigger on PromptTokens alone (<=0, not "both PromptTokens and
 	// TotalTokens are zero"): a provider reporting
 	// {"prompt_tokens":0,"total_tokens":50} must still fall back to the
@@ -182,8 +183,18 @@ func (c *Ctrl) handleEmbeddingResponse(ctx *gin.Context, resp *http.Response, _ 
 			// provider-reported number beats any request-side guess.
 			usage = &EmbeddingUsage{PromptTokens: usage.TotalTokens, TotalTokens: usage.TotalTokens}
 		} else {
+			estimated = true
 			usage = estimateEmbeddingUsageFromRequest(reqBody)
 		}
+	}
+
+	if reqModel.IsWhitelisted && c.upstream() != nil {
+		// Reconcile reported usage only, even on failed sealing/signing.
+		tokens := usage.PromptTokens
+		if estimated {
+			tokens = 0
+		}
+		defer c.recordEmbeddingWhitelist(ctx, reqModel, tokens)
 	}
 
 	// E2EE (SPEC §7.4): seal `data` to the client's ephemeral key and publish the
@@ -303,24 +314,30 @@ func (c *Ctrl) handleEmbeddingResponse(ctx *gin.Context, resp *http.Response, _ 
 	}
 
 	if reqModel.IsWhitelisted {
-		metricModel := c.metricModel(ctx)
-		metricUpstream := c.metricUpstream(ctx)
-		c.metrics.RecordTokens(embeddingMetricLabel, metricModel, metricUpstream, int64(usage.PromptTokens), 0)
-		c.metrics.RecordWhitelistTokens(embeddingMetricLabel, metricModel, metricUpstream, int64(usage.PromptTokens), 0)
-		// Stamp the applied input-length tier so whitelisted embedding traffic (unbilled
-		// by the broker, but still billed by the vendor at the tiered rate) reconciles
-		// per-tier like billable traffic — mirrors decodeAndProcess's identical stamp for
-		// whitelisted chatbot traffic. Best-effort: a pricing lookup failure just leaves
-		// it "".
-		var rateClass string
-		if prices, err := c.GetBillingPrices(ctx); err == nil {
-			rateClass = matchedTierRateClass(c.effectiveTiers(prices.Tiers), usage.PromptTokens)
+		if c.upstream() == nil {
+			c.recordEmbeddingWhitelist(ctx, reqModel, usage.PromptTokens)
 		}
-		c.recordWhitelistedUsage(reqModel, int64(usage.PromptTokens), 0, 0, 0, rateClass)
 		return nil
 	}
 
 	return c.updateEmbeddingWithUsage(ctx, usage, reqModel.RequestHash)
+}
+
+func (c *Ctrl) recordEmbeddingWhitelist(ctx *gin.Context, reqModel model.Request, tokens int) {
+	metricModel := c.metricModel(ctx)
+	metricUpstream := c.metricUpstream(ctx)
+	c.metrics.RecordTokens(embeddingMetricLabel, metricModel, metricUpstream, int64(tokens), 0)
+	c.metrics.RecordWhitelistTokens(embeddingMetricLabel, metricModel, metricUpstream, int64(tokens), 0)
+	// Stamp the applied input-length tier so whitelisted embedding traffic (unbilled
+	// by the broker, but still billed by the vendor at the tiered rate) reconciles
+	// per-tier like billable traffic — mirrors decodeAndProcess's identical stamp for
+	// whitelisted chatbot traffic. Best-effort: a pricing lookup failure just leaves
+	// it "".
+	var rateClass string
+	if prices, err := c.GetBillingPrices(ctx); err == nil {
+		rateClass = matchedTierRateClass(c.effectiveTiers(prices.Tiers), tokens)
+	}
+	c.recordWhitelistedUsage(reqModel, int64(tokens), 0, 0, 0, rateClass)
 }
 
 // updateEmbeddingWithUsage bills the request on PromptTokens × InputPrice —

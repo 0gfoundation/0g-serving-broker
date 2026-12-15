@@ -217,9 +217,9 @@ func AssembleSealedAsyncFrame(stored, ciphertext []byte) ([]byte, error) {
 // stored frame under a fresh chat key, as the sync sealed path does. For a
 // centralized provider it carries the routing proof too (see signChatResponse).
 //
-// Returns "" when signing fails: like the plaintext async path, a missing
-// signature is not fatal. The receiver authenticates a sealed result by the
-// binding its context is keyed with (SPEC §7.5.1), not by §8.
+// Returns "" when signing fails. Routed jobs require the signature before
+// publication. Legacy jobs can still authenticate a sealed result through
+// the binding its context is keyed with (SPEC §7.5.1).
 func (c *Ctrl) signSealedAsyncResult(jobID, chatKey string, req *SealedAsyncRequest, res *sealedAsyncResult, fingerprint, providerIdentity string) string {
 	text := proof.SignedTextE2EEFromHashes(req.ReqBindHash, res.respBindHash)
 	var buildRouting func() *RoutingProof

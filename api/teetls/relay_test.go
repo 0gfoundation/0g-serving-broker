@@ -118,6 +118,10 @@ func newLabWithTasks(t *testing.T, real bool, dir string) *lab {
 				fmt.Fprint(w, "mock-clip")
 				return
 			}
+			if r.URL.Path == "/expired" {
+				w.WriteHeader(http.StatusGone)
+				return
+			}
 			if r.URL.Path == "/picture" {
 				w.Header().Set("Content-Type", "image/png")
 				w.Write([]byte("\x89PNG\r\n\x1a\nmock"))
@@ -162,6 +166,10 @@ func newLabWithTasks(t *testing.T, real bool, dir string) *lab {
 				w.Header().Set("Content-Type", "audio/mpeg")
 				fmt.Fprint(w, "mock-audio")
 			case "/images/generations", "/images/edits":
+				if mode == 21 {
+					fmt.Fprint(w, `{"data":[{"url":"https://alpha.test/expired"}]}`)
+					return
+				}
 				fmt.Fprint(w, `{"created":1711111111,"data":[{"b64_json":"dGVzdA=="}],"usage":{"total_tokens":2,"input_tokens":1,"output_tokens":1}}`)
 			case "/chat/completions":
 				var in struct {
@@ -258,6 +266,10 @@ func newLabWithTasks(t *testing.T, real bool, dir string) *lab {
 			name := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer line-")
 			name = strings.TrimSuffix(name, "-router")
 			r.Header.Set("Authorization", "Bearer vendor-"+name)
+			// The New API plugin consumes the attempt parameter before egress.
+			if l.mode.Load() == 21 {
+				r.Header.Set("Accept", "application/json")
+			}
 			r.URL.Path = "/" + name + r.URL.Path
 			if l.mode.Load() == 16 {
 				out := httptest.NewRecorder()
@@ -551,5 +563,40 @@ func TestEvidenceFullIsLocal(t *testing.T) {
 	p.ServeHTTP(w, r)
 	if w.Code != 503 || p.reserved != 0 || l.hits["alpha"].Load() != 0 {
 		t.Fatal(w.Code, w.Body.String())
+	}
+}
+
+func TestImageResponseErrorBoundary(t *testing.T) {
+	l := newLab(t, false)
+	v := l.cfg.Vendors["alpha"]
+	v.InlineImage = true
+	v.AssetHosts = []string{"alpha.test"}
+	l.cfg.Vendors["alpha"] = v
+	l.mode.Store(21)
+	for _, model := range []string{"unknown", "gpt-image-1"} {
+		_, _, fp, err := l.send("alpha", "/images/generations", "application/json", []byte(`{"model":"`+model+`","prompt":"cat"}`))
+		if err == nil || fp != "" {
+			t.Fatalf("unexpected published result: %q %v", fp, err)
+		}
+		seen, ok := err.(interface{ UpstreamResponseReceived() bool })
+		if (ok && seen.UpstreamResponseReceived()) != (model == "gpt-image-1") {
+			t.Fatalf("incorrect response marker for %s: %v", model, err)
+		}
+	}
+	if l.hits["alpha"].Load() != 2 {
+		t.Fatal("expected generation followed by failed asset download")
+	}
+}
+
+func TestSeedanceReferenceReservation(t *testing.T) {
+	for _, model := range []string{"doubao-seedance-2-0", "doubao-seedance-2-5-260628"} {
+		for _, ref := range []string{`{"type":"video_url","video_url":{"url":"https://cdn.test/ref.mp4"}}`, `{"video_url":{"url":"data:video/mp4;base64,YQ=="}}`, `{"type":"video_url"}`} {
+			body := []byte(`{"seconds":6,"metadata":{"content":[` + ref + `]}}`)
+			if _, err := videoInput("application/json", body, 4096, "seedance", model); err == nil {
+				t.Fatalf("accepted %s", ref)
+			}
+		}
+		_, err := videoInput("application/json", []byte(`{"seconds":6,"prompt":"cat","input_reference":"https://cdn.test/frame.png"}`), 4096, "seedance", model)
+		must(t, err)
 	}
 }

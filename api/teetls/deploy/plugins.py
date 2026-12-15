@@ -65,7 +65,7 @@ def instrument(source, name):
     match = re.search(r'version: "([0-9]+[.][0-9]+[.][0-9]+)([^"]*)"', source)
     if not match:
         raise ValueError("unknown plugin version")
-    version = match.group(1) + (match.group(2) or "-0g") + ".teetls.2"
+    version = match.group(1) + (match.group(2) or "-0g") + (".teetls.3" if name == "byteplus-seedance" else ".teetls.2")
     source = replace_once(source, match.group(0), f'version: "{version}"')
     source = replace_once(source, "export function buildSubmitRequest(ctx)", "function originalSubmit(ctx)")
     source += SUBMIT
@@ -91,7 +91,12 @@ const AUTO_SECONDS = -1;""")
     else:
         start = source.index("render: function (ctx, task)")
         source = source[:start] + replace_once(source[start:], "return out;", "return renderMeteredVideo(out, task);")
-    return source + VIDEO_HOOKS
+    hooks = VIDEO_HOOKS
+    if name == "byteplus-seedance":
+        # Match extractUsageOnComplete in the upstream Seedance driver.
+        hooks = replace_once(hooks, "const tier = data.resolution",
+                             "const tier = (data.content || {}).resolution || data.resolution")
+    return source + hooks
 
 
 def main():

@@ -1,6 +1,6 @@
 # 本地 TeeTLS 联测
 
-从 `0g-serving-broker/api/teetls` 执行。需要 Go 1.25、Python 3、Docker Compose v2，三个仓库在同一父目录。以下示例使用独立、空白的 Docker 项目和全新的临时目录。Hardhat 使用公开测试账户，仅供隔离网络。不要复用生产配置或已有的 New API。所有运行时网络均为 internal，无宿主机映射端口。下文的 docker-compose 在 Docker Desktop 可换成 docker compose。
+从 `0g-serving-broker/api/teetls` 执行。需要 Go 1.25、Python 3、Node.js、Docker Compose v2，三个仓库在同一父目录。以下示例使用独立、空白的 Docker 项目和全新的临时目录。Hardhat 使用公开测试账户，仅供隔离网络。不要复用生产配置或已有的 New API。所有运行时网络均为 internal，无宿主机映射端口。下文的 docker-compose 在 Docker Desktop 可换成 docker compose。
 
 ## 编译与部署
 
@@ -17,6 +17,7 @@ go test -mod=readonly -count=1 -tags integration -timeout 12m ../inference/integ
 CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -o "$work/bin/" ./cmd/...
 CGO_ENABLED=0 GOOS=linux GOARCH=$arch go test -c -o "$work/bin/lab.test" .
 python3 deploy/plugins.py ../../../0g-router/supply-lines/newapi/plugins "$work/bin/plugins"
+node tests/local/seedance.mjs "$work/bin/plugins/byteplus-seedance.js"
 python3 tests/local/env.py "$work/bin" > "$work/p1.env"
 src="$PWD/tests/local/router_test.go.txt"
 (

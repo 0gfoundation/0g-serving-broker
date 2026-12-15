@@ -472,6 +472,12 @@ func (c *Ctrl) processAsyncJob(params asyncJobParams) {
 		evidenceFP = fp
 	})
 	if err != nil {
+		// The routed transport may reject a received response during
+		// asset retrieval or proof validation. No images were decoded.
+		var received interface{ UpstreamResponseReceived() bool }
+		if params.IsWhitelisted && c.upstream() != nil && errors.As(err, &received) && received.UpstreamResponseReceived() {
+			c.recordWhitelistedUsage(params.BillingReq, 0, 0, 0, 0, "")
+		}
 		fail(sealedAsyncRequestErrCode(err), "provider request failed: "+err.Error())
 		return
 	}
