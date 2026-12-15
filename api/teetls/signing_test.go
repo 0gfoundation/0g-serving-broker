@@ -251,6 +251,7 @@ func TestLinePricing(t *testing.T) {
 
 func TestFailedStreamNoSignature(t *testing.T) {
 	for _, tc := range []struct{ op, data string }{
+		{"/chat/completions", "data: {\"type\":\"error\"}\n\ndata: [DONE]\n\n"},
 		{"/responses", "data: {\"type\":\"response.failed\"}\n\ndata: [DONE]\n"},
 		{"/messages", "event: error\ndata: {}\n\ndata: {\"type\":\"message_stop\"}\n"},
 		{"/chat/completions", "data: {\"error\":{}}\n\ndata: [DONE]\n"},
@@ -260,6 +261,21 @@ func TestFailedStreamNoSignature(t *testing.T) {
 		body := verifiedBody{ReadCloser: io.NopCloser(strings.NewReader(tc.data)), stream: streamDigest{operation: tc.op}, cancel: func() {}, finish: func(string, string) error { t.Fatal("accepted failed stream", tc); return nil }}
 		if _, err := io.ReadAll(&body); err == nil {
 			t.Fatal(tc)
+		}
+	}
+}
+
+func TestStreamDelimiter(t *testing.T) {
+	for op, terminal := range map[string]string{"/chat/completions": "[DONE]", "/audio/transcriptions": `{"type":"transcript.text.done"}`, "/responses": `{"type":"response.completed"}`, "/messages": `{"type":"message_stop"}`} {
+		for _, end := range []string{"", "\n", "\r\n", "\n\n", "\r\n\r\n"} {
+			published := false
+			data := "data: {}\n\ndata: " + terminal + end
+			body := verifiedBody{ReadCloser: io.NopCloser(strings.NewReader(data)), stream: streamDigest{operation: op}, cancel: func() {}, finish: func(string, string) error { published = true; return nil }}
+			_, err := io.ReadAll(&body)
+			want := strings.Count(end, "\n") == 2
+			if published != want || (err == nil) != want {
+				t.Fatal(op, end, published, err)
+			}
 		}
 	}
 }

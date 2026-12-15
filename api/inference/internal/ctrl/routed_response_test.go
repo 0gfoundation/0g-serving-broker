@@ -695,3 +695,15 @@ func TestRoutedWildcard(t *testing.T) {
 	require.Error(t, c.ProcessHTTPRequest(ctx, "chatbot", ctx.Request, whitelistReq(), "0", true))
 	require.Equal(t, "concrete", u.sent)
 }
+
+func TestVideoWildcardOwner(t *testing.T) {
+	c := newE2EEFixture(t).c
+	c.Service.ProviderType = constant.ProviderTypeCentralized
+	c.Service.ProviderIdentity = "alpha"
+	c.Service.ModelPricing = []config.ModelPricingEntry{{Model: "*", ProviderIdentity: "beta", InputPrice: "0", OutputPrice: "2"}}
+	require.NoError(t, c.Service.BuildModelPricingMap())
+	job := model.VideoPollJob{Upstream: "beta", ResolvedModel: "concrete"}
+	require.True(t, c.videoRouteAvailable(job))
+	job.Upstream = "alpha"
+	require.False(t, c.videoRouteAvailable(job))
+}

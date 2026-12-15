@@ -197,6 +197,20 @@ func (c *Ctrl) recordWhitelistedVideoPollUsage(job model.VideoPollJob, seconds i
 	}, 0, seconds, 0, 0, rateClass)
 }
 
+// A persisted identity records the selected route, not necessarily an
+// explicit header. Recheck a wildcard admission only against the same
+// wildcard vendor; never fall through to another concrete price.
+func (c *Ctrl) videoRouteAvailable(job model.VideoPollJob) bool {
+	if job.Upstream == "" || c.Service.EffectiveProviderIdentityFor(job.ResolvedModel, job.Upstream) != job.Upstream {
+		return false
+	}
+	if _, _, err := c.Service.ResolveRequestedModel(job.ResolvedModel, job.Upstream); err == nil {
+		return true
+	}
+	entry, _, err := c.Service.ResolveRequestedModel(job.ResolvedModel, "")
+	return err == nil && entry != nil && entry.Model == config.ModelWildcard
+}
+
 // pollVideoJob issues one GET to job.PollURL and advances the job's state: bills (or, for
 // job.IsWhitelisted, records reconciliation usage) and marks completed on a terminal
 // "completed" response, marks failed on a terminal "failed" response or an unresolvable
@@ -237,8 +251,7 @@ func (c *Ctrl) pollVideoJob(job model.VideoPollJob) {
 	}
 
 	if c.upstream() != nil {
-		_, _, err := c.Service.ResolveRequestedModel(job.ResolvedModel, job.Upstream)
-		if job.Upstream == "" || err != nil || c.Service.EffectiveProviderIdentityFor(job.ResolvedModel, job.Upstream) != job.Upstream {
+		if !c.videoRouteAvailable(job) {
 			c.logger.Errorf("video poll job %d: original upstream unavailable", job.ID)
 			c.rescheduleVideoPollJob(job)
 			return

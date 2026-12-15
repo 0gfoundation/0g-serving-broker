@@ -20,6 +20,7 @@ type streamDigest struct {
 	line       []byte
 	oversized  bool
 	terminal   bool
+	eventOpen  bool
 	finishSeen bool
 	chat       bool
 	invalid    bool
@@ -57,7 +58,12 @@ func (d *streamDigest) endLine() {
 	if d.invalid {
 		return
 	}
+	if len(line) == 0 || bytes.Equal(line, []byte("\r")) {
+		d.eventOpen = false
+		return
+	}
 	if name, ok := bytes.CutPrefix(line, []byte("event:")); ok {
+		d.eventOpen = true
 		if failureEvent(string(bytes.TrimSpace(name))) {
 			d.invalid = true
 		}
@@ -67,6 +73,7 @@ func (d *streamDigest) endLine() {
 	if !ok {
 		return
 	}
+	d.eventOpen = true
 	payload := bytes.TrimSpace(data)
 	if bytes.Equal(payload, []byte("[DONE]")) {
 		// Generic sentinels cannot complete a typed protocol.
@@ -135,8 +142,9 @@ func failureEvent(name string) bool {
 }
 
 func (d *streamDigest) finish() (string, bool) {
-	d.endLine()
-	if !d.terminal || d.invalid || (d.chat && d.payload == nil) || d.sum == nil {
+	// Only a blank line dispatches an SSE event. EOF cannot synthesize
+	// the missing delimiter or finish a partial data line.
+	if len(d.line) > 0 || d.oversized || d.eventOpen || !d.terminal || d.invalid || (d.chat && d.payload == nil) || d.sum == nil {
 		return "", false
 	}
 	return hex.EncodeToString(d.sum.Sum(nil)), true
@@ -206,8 +214,8 @@ func (b *verifiedBody) next() error {
 		return err
 	}
 	b.stream.add(line)
-	if err == io.EOF {
-		b.stream.endLine()
+	if err == io.EOF && len(line) > 0 {
+		return io.ErrUnexpectedEOF
 	}
 	if !b.stream.terminal && !b.stream.finishSeen && !terminalHint(line) && err != io.EOF {
 		b.ready = line
