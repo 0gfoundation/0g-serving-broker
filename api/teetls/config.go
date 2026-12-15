@@ -25,6 +25,7 @@ type Config struct {
 	Socket            string
 	Listen            string
 	MaxAttempts       int
+	MaxCachedProofs   int
 	TimeoutSeconds    int
 	ReadySeconds      int
 	VideoReadySeconds int
@@ -59,7 +60,7 @@ func Load(path string) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	cfg := &Config{MaxAttempts: 4096, TimeoutSeconds: 600, ReadySeconds: 30, VideoReadySeconds: 1200, MaxBodyBytes: 64 << 20,
+	cfg := &Config{MaxAttempts: 4096, MaxCachedProofs: 65536, TimeoutSeconds: 600, ReadySeconds: 30, VideoReadySeconds: 1200, MaxBodyBytes: 64 << 20,
 		Socket: "/run/teetls/evidence.sock", Listen: ":8080"}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
@@ -69,7 +70,7 @@ func Load(path string) (*Config, error) {
 	if err := dec.Decode(cfg); err != nil {
 		return nil, err
 	}
-	if cfg.MaxAttempts < 1 || cfg.MaxAttempts > 100000 || cfg.TimeoutSeconds < 1 || cfg.TimeoutSeconds > 86400 ||
+	if cfg.MaxCachedProofs < 1 || cfg.MaxCachedProofs > 1000000 || cfg.MaxAttempts < 1 || cfg.MaxAttempts > 100000 || cfg.TimeoutSeconds < 1 || cfg.TimeoutSeconds > 86400 ||
 		cfg.ReadySeconds < 1 || cfg.ReadySeconds > 3600 || cfg.MaxBodyBytes < 1 || cfg.MaxBodyBytes > 1<<30 ||
 		cfg.VideoReadySeconds < 1 || cfg.VideoReadySeconds > 86400 ||
 		!strings.HasPrefix(cfg.Socket, "/") || len(cfg.Vendors) == 0 {

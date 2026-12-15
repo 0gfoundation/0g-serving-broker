@@ -12,6 +12,7 @@ const Header = "X-0G-Proof-Request-Id"
 type Expectation struct {
 	BrokerRequestHash string
 	SpeechHash        string
+	ChatHash          string
 	WireModel         string
 	Vendor            string
 	Model             string
@@ -20,13 +21,14 @@ type Expectation struct {
 
 type Record struct {
 	Expectation
-	AssetHash    string
-	PublicTaskID string
-	Host         string
-	Fingerprint  string
-	RequestHash  string
-	ResponseHash string
-	Status       int
+	AssetHash        string
+	PublicTaskID     string
+	Host             string
+	Fingerprint      string
+	RequestHash      string
+	ResponseHash     string
+	ChatHashResponse string
+	Status           int
 }
 
 type slot struct {
@@ -44,7 +46,14 @@ type Store struct {
 	deadline, ttl time.Duration
 }
 
+func (s *Store) RecordCleanupFailures(n uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.stats.CheckpointCleanupFailures += n
+}
+
 type Counters struct {
+	CheckpointCleanupFailures                        uint64
 	Active                                           int
 	Reserved, Consumed, Expired, Rejected, Cancelled uint64
 }

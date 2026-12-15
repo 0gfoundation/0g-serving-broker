@@ -1,21 +1,28 @@
 package teetls
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"hash"
+	"io"
 	"strings"
 )
 
 // Maintain a bounded line buffer for terminal-event detection. A clean TCP
 // EOF alone does not indicate that an SSE generation has completed.
 type streamDigest struct {
-	sum       hash.Hash
-	line      []byte
-	oversized bool
-	terminal  bool
+	sum        hash.Hash
+	line       []byte
+	oversized  bool
+	terminal   bool
+	finishSeen bool
+	chat       bool
+	invalid    bool
+	payload    hash.Hash
 }
 
 func (d *streamDigest) add(data []byte) {
@@ -40,15 +47,40 @@ func (d *streamDigest) add(data []byte) {
 }
 
 func (d *streamDigest) endLine() {
+	if d.oversized {
+		d.invalid = true
+	}
 	if !d.oversized && bytes.HasPrefix(d.line, []byte("data:")) {
 		payload := bytes.TrimSpace(d.line[5:])
 		if bytes.Equal(payload, []byte("[DONE]")) {
 			d.terminal = true
 		} else {
+			if d.chat {
+				choices, err := chatPayload(payload, "choices", true)
+				if err != nil || d.terminal {
+					d.invalid = true
+				}
+				if len(choices) > 0 {
+					if d.payload == nil {
+						d.payload = sha256.New()
+					}
+					d.payload.Write(choices)
+					d.payload.Write([]byte{'\n'})
+				}
+			}
 			var event struct {
-				Type string `json:"type"`
+				Type    string `json:"type"`
+				Choices []struct {
+					FinishReason any `json:"finish_reason"`
+				} `json:"choices"`
 			}
 			if json.Unmarshal(payload, &event) == nil {
+				// Some clients stop reading at finish_reason, before [DONE].
+				for _, choice := range event.Choices {
+					if choice.FinishReason != nil {
+						d.finishSeen = true
+					}
+				}
 				switch event.Type {
 				case "message_stop", "response.completed", "response.incomplete", "transcript.text.done":
 					d.terminal = true
@@ -62,7 +94,7 @@ func (d *streamDigest) endLine() {
 
 func (d *streamDigest) finish() (string, bool) {
 	d.endLine()
-	if !d.terminal || d.sum == nil {
+	if !d.terminal || d.invalid || (d.chat && d.payload == nil) || d.sum == nil {
 		return "", false
 	}
 	return hex.EncodeToString(d.sum.Sum(nil)), true
@@ -70,4 +102,117 @@ func (d *streamDigest) finish() (string, bool) {
 
 func isStream(contentType string) bool {
 	return strings.EqualFold(strings.TrimSpace(strings.SplitN(contentType, ";", 2)[0]), "text/event-stream")
+}
+
+// verifiedBody streams complete lines up to the first terminal marker. Read
+// through EOF and validate the evidence BEFORE exposing any success marker.
+// Bound both partial lines and the held tail, including post-terminal data.
+type verifiedBody struct {
+	io.ReadCloser
+	reader        *bufio.Reader
+	stream        streamDigest
+	finish        func(string, string) error
+	cancel        func()
+	beforeRelease func(string) error
+	ready         []byte
+	done          bool
+	failure       error
+}
+
+const maxSSELine = 1 << 20
+
+func (b *verifiedBody) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if b.failure != nil {
+		return 0, b.failure
+	}
+	if len(b.ready) == 0 {
+		if b.done {
+			return 0, io.EOF
+		}
+		if err := b.next(); err != nil {
+			b.failure = err
+			b.cancel()
+			return 0, err
+		}
+	}
+	n := copy(p, b.ready)
+	b.ready = b.ready[n:]
+	return n, nil
+}
+
+func (b *verifiedBody) next() error {
+	if b.reader == nil {
+		b.reader = bufio.NewReader(b.ReadCloser)
+	}
+	var line []byte
+	var err error
+	for {
+		var part []byte
+		part, err = b.reader.ReadSlice('\n')
+		if len(line)+len(part) > maxSSELine {
+			return errors.New("event line too large")
+		}
+		line = append(line, part...)
+		if err != bufio.ErrBufferFull {
+			break
+		}
+	}
+	if err != nil && err != io.EOF {
+		return err
+	}
+	b.stream.add(line)
+	if err == io.EOF {
+		b.stream.endLine()
+	}
+	if !b.stream.terminal && !b.stream.finishSeen && !terminalHint(line) && err != io.EOF {
+		b.ready = line
+		return nil
+	}
+	rest, err := readBounded(b.reader, maxSSELine)
+	if err != nil {
+		return err
+	}
+	b.stream.add(rest)
+	sum, ok := b.stream.finish()
+	if !ok {
+		return io.ErrUnexpectedEOF
+	}
+	if err := b.finish(sum, b.stream.payloadHash()); err != nil {
+		return err
+	}
+	if b.beforeRelease != nil {
+		if err := b.beforeRelease(sum); err != nil {
+			return err
+		}
+	}
+	b.done = true
+	b.ready = append(line, rest...)
+	return nil
+}
+
+func terminalHint(line []byte) bool {
+	if bytes.HasPrefix(line, []byte("event:")) {
+		switch string(bytes.TrimSpace(line[6:])) {
+		case "message_stop", "response.completed", "response.incomplete", "transcript.text.done":
+			return true
+		}
+	}
+	return false
+}
+
+func (b *verifiedBody) Close() error {
+	if !b.done && b.failure == nil {
+		b.cancel()
+	}
+	return b.ReadCloser.Close()
+}
+
+func (d *streamDigest) payloadHash() string {
+	if d.payload == nil {
+		return ""
+	}
+	return hex.EncodeToString(d.payload.Sum(nil))
 }

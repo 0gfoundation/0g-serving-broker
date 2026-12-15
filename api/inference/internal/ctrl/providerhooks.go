@@ -57,7 +57,7 @@ type Upstream interface {
 	AllowsOperation(serviceType, path string) bool
 	RouteVideoRead(req *http.Request, identity, id string) error
 	VideoEvidence(identity, id, model, requestHash string, request, reply []byte) (fingerprint string, ack func() error, err error)
-	RecoverVideo(ctx context.Context, retry func(string), warn func(string, ...interface{}))
+	RecoverVideo(ctx context.Context, retry func(string) error, warn func(string, ...interface{}))
 }
 
 // Promote the existing hooks so request and settlement behavior is preserved.

@@ -212,7 +212,22 @@ func newLabWithTasks(t *testing.T, real bool, dir string) *lab {
 	mux.HandleFunc("GET /video/pending", l.e.pendingVideo)
 	mux.HandleFunc("GET /content/{vendor}/{id}", l.e.videoContent)
 	mux.HandleFunc("POST /image/{id}", l.e.takeImage)
-	mux.Handle("/", l.e.store.Handler())
+	store := l.e.store.Handler()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if l.mode.Load() == 14 && strings.HasPrefix(r.URL.Path, "/take/") {
+			out := httptest.NewRecorder()
+			store.ServeHTTP(out, r)
+			var record evidence.Record
+			if out.Code == 200 && json.Unmarshal(out.Body.Bytes(), &record) == nil {
+				record.Vendor = "beta"
+				_ = json.NewEncoder(w).Encode(record)
+				return
+			}
+			w.WriteHeader(out.Code)
+			return
+		}
+		store.ServeHTTP(w, r)
+	})
 	srv := &http.Server{Handler: mux}
 	go srv.Serve(sock)
 	t.Cleanup(func() { srv.Close() })
@@ -228,10 +243,14 @@ func newLabWithTasks(t *testing.T, real bool, dir string) *lab {
 			name := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer line-")
 			r.Header.Set("Authorization", "Bearer vendor-"+name)
 			r.URL.Path = "/" + name + r.URL.Path
-			if l.mode.Load() == 9 {
+			if l.mode.Load() == 12 {
+				r.Body = io.NopCloser(strings.NewReader(`{"model":"gpt-4o","messages":[{"role":"user","content":"changed"}]}`))
+			}
+			if l.mode.Load() == 13 || l.mode.Load() == 9 {
 				w2 := httptest.NewRecorder()
 				l.e.ServeHTTP(w2, r)
-				fmt.Fprint(w, "swapped")
+				w.Header().Set("Content-Type", w2.Header().Get("Content-Type"))
+				fmt.Fprint(w, strings.ReplaceAll(w2.Body.String(), "original", "swapped"))
 				return
 			}
 			if l.mode.Load() == 10 {
@@ -298,7 +317,10 @@ func TestTransport(t *testing.T) {
 	for mode := int32(1); mode <= 11; mode++ {
 		l.mode.Store(mode)
 		l.e.client.CloseIdleConnections()
-		code, b, fp, err := l.chat("alpha", "x", mode == 4)
+		code, b, fp, err := l.chat("alpha", "original", mode == 4)
+		if mode == 4 && err == nil {
+			t.Fatal("accepted truncated stream")
+		}
 		if mode == 8 {
 			if fp != l.fp["alpha2"] {
 				t.Fatal("rotation", fp, err)
@@ -330,16 +352,73 @@ func TestNewAPI(t *testing.T) {
 	}
 }
 
-// This test records the trust boundary, not an integrity guarantee. Conversion
-// accepts rewrites by the measured adapter even with verified vendor TLS.
+// Chat conversion permits envelope changes but must reject substituted choices.
 func TestConversionBoundary(t *testing.T) {
 	l := newLab(t, false)
 	v := l.cfg.Vendors["alpha"]
 	v.AllowConversion = true
 	l.cfg.Vendors["alpha"] = v
-	l.mode.Store(9)
-	code, data, fp, err := l.chat("alpha", "original", false)
-	if err != nil || code != 200 || data != "swapped" || fp != l.fp["alpha"] {
-		t.Fatalf("conversion behavior changed: %d %q %v", code, data, err)
+	for _, mode := range []int32{9, 12, 13, 14} {
+		l.mode.Store(mode)
+		code, data, fp, err := l.chat("alpha", "original", mode == 13)
+		if strings.Contains(data, "[DONE]") || strings.Contains(data, `"finish_reason":"stop"`) {
+			t.Fatal("unverified terminal released")
+		}
+		if mode == 12 && code >= 400 && fp == "" {
+			continue
+		}
+		if err == nil || fp != "" {
+			t.Fatalf("mode %d: %d %q %v", mode, code, data, err)
+		}
+	}
+}
+
+func TestBilledModelMismatch(t *testing.T) {
+	l := newLab(t, false)
+	req, err := http.NewRequest("POST", "https://alpha.test/chat/completions", strings.NewReader(`{"model":"gpt-4o","messages":[{"role":"user","content":"x"}]}`))
+	must(t, err)
+	req.Header.Set("Content-Type", "application/json")
+	if _, err = l.shell.Forward(req, "alpha", "tts-1", func(string) {}); err == nil || l.hits["alpha"].Load() != 0 {
+		t.Fatal("dispatched mismatched model")
+	}
+}
+
+func TestBoundVideoDownload(t *testing.T) {
+	l := newLab(t, false)
+	l.cfg.Vendors["alpha"].Operations["/videos"] = "/jobs"
+	id := strings.Repeat("a", 32)
+	l.e.tasks.entries[taskKey("alpha", taskPrefix+id)] = &videoBinding{Asset: "https://alpha.test/clip", Expires: time.Now().Add(time.Hour)}
+	req, err := http.NewRequest("GET", "https://alpha.test/videos/"+id+"/content", nil)
+	must(t, err)
+	resp, err := l.shell.Forward(req, "alpha", "", nil)
+	must(t, err)
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	must(t, err)
+	if resp.StatusCode != 200 || string(body) != "mock-clip" {
+		t.Fatal(resp.StatusCode, string(body))
+	}
+}
+
+func TestVideoOptions(t *testing.T) {
+	for _, tc := range []struct{ format, model, field string }{
+		{"minimax", "MiniMax-H3", `"seed":0`},
+		{"bailian", "happywan", `"metadata":{"seed":0}`},
+		{"vidu", "v", `"camera_fixed":false`},
+		{"seedance", "seedance-2-0", `"output_format":"mp4"`},
+		{"seedance", "seedance-2-5", `"seed":2,"metadata":{"seed":1}`},
+	} {
+		if _, err := videoInput("application/json", []byte(`{"prompt":"x","seconds":6,`+tc.field+`}`), 4096, tc.format, tc.model); err == nil {
+			t.Error(tc)
+		}
+	}
+}
+func TestChatExample(t *testing.T) {
+	cfg, err := Load("deploy/routes.example.json")
+	must(t, err)
+	for _, v := range cfg.Vendors {
+		if !v.AllowConversion || v.Operations["/chat/completions"] != "/chat/completions" {
+			t.Fatal("incompatible New API chat policy")
+		}
 	}
 }

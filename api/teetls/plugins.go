@@ -3,15 +3,16 @@ package teetls
 import (
 	"bytes"
 	"crypto/rand"
-	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -24,11 +25,15 @@ import (
 // Plugin routes are reserved for a trusted Router charging its own ledger.
 // They don't register as a native Compute service or consume a user's escrow.
 type pluginHandler struct {
-	shell  *Shell
-	signer *tee.TeeService
-	secret string
-	mu     sync.Mutex
-	proofs map[string]cachedProof
+	shell     *Shell
+	signer    *tee.TeeService
+	secret    string
+	mu        sync.Mutex
+	proofs    map[string]cachedProof
+	reserved  int
+	nextSweep time.Time
+	namesMu   sync.Mutex
+	names     map[string]tokenName
 }
 
 type cachedProof struct {
@@ -55,7 +60,7 @@ func (p *pluginHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	path := strings.TrimPrefix(r.URL.Path, "/teetls/")
 	vendor, suffix, _ := strings.Cut(path, "/")
 	channel, exists := p.shell.config.Vendors[vendor]
-	if r.Method == http.MethodGet && exists && (suffix == "api/pricing" || suffix == "api/log/" || suffix == "v1/models") {
+	if r.Method == http.MethodGet && exists && len(channel.PluginModels) > 0 && (suffix == "api/usage/token/" || suffix == "api/pricing" || suffix == "api/log/" || suffix == "v1/models") {
 		p.metadata(w, r, vendor, suffix)
 		return
 	}
@@ -98,6 +103,16 @@ func (p *pluginHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(403)
 		return
 	}
+	if !p.reserveProof(time.Now()) {
+		http.Error(w, "proof cache full", http.StatusServiceUnavailable)
+		return
+	}
+	published := false
+	defer func() {
+		if !published {
+			p.releaseProof()
+		}
+	}()
 	request := r.Clone(r.Context())
 	request.URL, _ = url.Parse(channel.Origin + op)
 	request.Body = io.NopCloser(bytes.NewReader(data))
@@ -121,71 +136,97 @@ func (p *pluginHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	copySelected(w.Header(), resp.Header, "Content-Type", "X-Oneapi-Request-Id")
 	w.Header().Set("ZG-Res-Key", id)
 	stream := isStream(resp.Header.Get("Content-Type"))
-	var responseHash string
-	var body []byte
 	if stream {
-		hash := sha256.New()
+		// The shell holds the terminal event until evidence and cache publication succeed.
+		verified, ok := resp.Body.(*verifiedBody)
+		if !ok {
+			w.Header().Del("ZG-Res-Key")
+			w.WriteHeader(502)
+			return
+		}
+		verified.beforeRelease = func(sum string) error {
+			if !p.sign(id, digest(data), sum, vendor, fp) {
+				return errors.New("stream signature failed")
+			}
+			published = true
+			return nil
+		}
 		buf := make([]byte, 32<<10)
 		for {
-			n, readErr := resp.Body.Read(buf)
+			n, err := verified.Read(buf)
 			if n > 0 {
-				hash.Write(buf[:n])
-				if _, err := w.Write(buf[:n]); err != nil {
+				if _, writeErr := w.Write(buf[:n]); writeErr != nil {
 					return
 				}
 				if f, ok := w.(http.Flusher); ok {
 					f.Flush()
 				}
 			}
-			if readErr == io.EOF {
-				break
+			if err == io.EOF {
+				return
 			}
-			if readErr != nil {
+			if err != nil {
 				panic(http.ErrAbortHandler)
 			}
 		}
-		responseHash = hex.EncodeToString(hash.Sum(nil))
-	} else {
-		body, err = readBounded(resp.Body, p.shell.config.MaxBodyBytes)
-		if err != nil {
-			w.Header().Del("ZG-Res-Key")
-			w.WriteHeader(502)
-			return
-		}
-		responseHash = digest(body)
 	}
-	if !p.sign(id, digest(data), responseHash, vendor, fp) {
-		if stream {
-			panic(http.ErrAbortHandler)
-		}
+	var body []byte
+	body, err = readBounded(resp.Body, p.shell.config.MaxBodyBytes)
+	if err != nil {
 		w.Header().Del("ZG-Res-Key")
 		w.WriteHeader(502)
 		return
 	}
-	if !stream {
-		_, _ = w.Write(body)
+	if !p.sign(id, digest(data), digest(body), vendor, fp) {
+		w.Header().Del("ZG-Res-Key")
+		w.WriteHeader(502)
+		return
 	}
+	published = true
+	_, _ = w.Write(body)
 }
 
-// Mirror only the three read endpoints used by Router discovery and TTS
-// settlement. The admin token for the latter is authenticated by New API.
+// The router authenticates discovery and token lookup with its line secret.
+// New API authenticates the separate read-only log credential.
 func (p *pluginHandler) metadata(w http.ResponseWriter, r *http.Request, vendor, path string) {
 	target := p.shell.config.NewAPI + "/" + path
 	auth := r.Header.Get("Authorization")
+	var name string
 	switch path {
-	case "v1/models":
+	case "v1/models", "api/usage/token/":
 		if subtle.ConstantTimeCompare([]byte(auth), []byte("Bearer "+p.secret)) != 1 {
 			w.WriteHeader(401)
 			return
 		}
 		auth = "Bearer " + p.shell.tokens[vendor]
+		if path == "api/usage/token/" {
+			name, err := p.tokenName(r, vendor)
+			if err != nil {
+				w.WriteHeader(502)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": true, "data": map[string]string{"name": name}})
+			return
+		}
 	case "api/log/":
-		id := r.URL.Query().Get("request_id")
-		if id == "" || len(id) > 256 || auth == "" {
+		if auth == "" {
+			w.WriteHeader(401)
+			return
+		}
+		var err error
+		name, err = p.tokenName(r, vendor)
+		if err != nil {
+			w.WriteHeader(502)
+			return
+		}
+		query, err := url.ParseQuery(r.URL.RawQuery)
+		if err != nil || !validLogQuery(query, name) {
 			w.WriteHeader(400)
 			return
 		}
-		target += "?type=2&p=1&page_size=10&request_id=" + url.QueryEscape(id)
+		query.Set("token_name", name)
+		target += "?" + query.Encode()
 	default:
 		auth = ""
 	}
@@ -212,6 +253,26 @@ func (p *pluginHandler) metadata(w http.ResponseWriter, r *http.Request, vendor,
 		w.WriteHeader(502)
 		return
 	}
+	if path == "api/log/" {
+		var page struct {
+			Success bool
+			Data    struct {
+				Items []struct {
+					Token string `json:"token_name"`
+				}
+			}
+		}
+		if json.Unmarshal(data, &page) != nil || !page.Success {
+			w.WriteHeader(502)
+			return
+		}
+		for _, item := range page.Data.Items {
+			if item.Token != name {
+				w.WriteHeader(502)
+				return
+			}
+		}
+	}
 	if path == "v1/models" {
 		var list struct {
 			Data []struct {
@@ -235,6 +296,31 @@ func (p *pluginHandler) metadata(w http.ResponseWriter, r *http.Request, vendor,
 	_, _ = w.Write(data)
 }
 
+// Reserve before a billable call. In-flight reservations have no expiry;
+// the handler releases one on every exit, including errors and disconnects.
+func (p *pluginHandler) reserveProof(now time.Time) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	limit := p.shell.config.MaxCachedProofs
+	if limit == 0 {
+		limit = 65536
+	}
+	if !now.Before(p.nextSweep) {
+		for id, proof := range p.proofs {
+			if !now.Before(proof.expires) {
+				delete(p.proofs, id)
+			}
+		}
+		p.nextSweep = now.Add(time.Second)
+	}
+	if len(p.proofs)+p.reserved >= limit {
+		return false
+	}
+	p.reserved++
+	return true
+}
+func (p *pluginHandler) releaseProof() { p.mu.Lock(); p.reserved--; p.mu.Unlock() }
+
 func (p *pluginHandler) sign(id, requestHash, responseHash, vendor, fp string) bool {
 	if _, ok := tee.NormalizeCertFingerprint(fp); !ok {
 		return false
@@ -256,16 +342,66 @@ func (p *pluginHandler) sign(id, requestHash, responseHash, vendor, fp string) b
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := time.Now()
-	if len(p.proofs) >= p.shell.config.MaxAttempts {
-		for k, v := range p.proofs {
-			if !now.Before(v.expires) {
-				delete(p.proofs, k)
-			}
-		}
-		if len(p.proofs) >= p.shell.config.MaxAttempts {
+	p.reserved--
+	p.proofs[id] = cachedProof{body: data, expires: now.Add(20 * time.Minute)}
+	return true
+}
+
+type tokenName struct {
+	name    string
+	expires time.Time
+}
+
+// Cache only the name. Never expose the internal line credential or quota.
+func (p *pluginHandler) tokenName(r *http.Request, vendor string) (string, error) {
+	p.namesMu.Lock()
+	defer p.namesMu.Unlock()
+	if hit := p.names[vendor]; time.Now().Before(hit.expires) {
+		return hit.name, nil
+	}
+	req, err := http.NewRequestWithContext(r.Context(), "GET", p.shell.config.NewAPI+"/api/usage/token/", nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Authorization", "Bearer "+p.shell.tokens[vendor])
+	resp, err := p.shell.client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	var result struct {
+		Code bool
+		Data struct{ Name string }
+	}
+	data, err := readBounded(resp.Body, 64<<10)
+	if resp.StatusCode != 200 || err != nil || json.Unmarshal(data, &result) != nil || !result.Code || strings.TrimSpace(result.Data.Name) == "" {
+		return "", errors.New("cannot identify New API token")
+	}
+	if p.names == nil {
+		p.names = make(map[string]tokenName)
+	}
+	p.names[vendor] = tokenName{result.Data.Name, time.Now().Add(time.Minute)}
+	return result.Data.Name, nil
+}
+
+// Only expose the two consumption queries used by Router.
+func validLogQuery(q url.Values, name string) bool {
+	for _, v := range q {
+		if len(v) != 1 {
 			return false
 		}
 	}
-	p.proofs[id] = cachedProof{body: data, expires: now.Add(20 * time.Minute)}
-	return true
+	if q.Get("type") != "2" {
+		return false
+	}
+	if id := q.Get("request_id"); id != "" {
+		return len(q) == 4 && len(id) <= 256 && q.Get("p") == "1" && q.Get("page_size") == "10"
+	}
+	if len(q) != 6 || q.Get("token_name") != name || q.Get("page_size") != "100" {
+		return false
+	}
+	page, e1 := strconv.Atoi(q.Get("p"))
+	start, e2 := strconv.ParseInt(q.Get("start_timestamp"), 10, 64)
+	end, e3 := strconv.ParseInt(q.Get("end_timestamp"), 10, 64)
+	return e1 == nil && e2 == nil && e3 == nil && page >= 1 && page <= 200 && start > 0 && end >= start && end-start <= 31*86400
 }

@@ -88,6 +88,13 @@ func (e *Egress) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "speech payload mismatch", 403)
 		return
 	}
+	if exp.ChatHash != "" {
+		actual, err := chatHash(data, "messages")
+		if err != nil || actual != exp.ChatHash {
+			http.Error(w, "chat payload mismatch", 403)
+			return
+		}
+	}
 	request, err := http.NewRequestWithContext(r.Context(), r.Method, route.Origin+"/"+path, bytes.NewReader(data))
 	if err != nil {
 		http.Error(w, "invalid destination", 500)
@@ -134,12 +141,29 @@ func (e *Egress) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		completed = e.videoCreated(w, r, resp, id, record)
 		return
 	}
+	if exp.ChatHash != "" && resp.StatusCode/100 == 2 && !isStream(resp.Header.Get("Content-Type")) {
+		body, err := readBounded(resp.Body, e.config.MaxBodyBytes)
+		if err != nil {
+			http.Error(w, "invalid chat reply", 502)
+			return
+		}
+		record.ChatHashResponse, err = chatHash(body, "choices")
+		record.ResponseHash = digest(body)
+		if err != nil || e.store.Complete(id, record) != nil {
+			http.Error(w, "invalid chat evidence", 502)
+			return
+		}
+		completed = true
+		w.WriteHeader(resp.StatusCode)
+		_, _ = w.Write(body)
+		return
+	}
 	// Send no success EOF until the completed evidence is visible on the socket.
 	// A chunked response keeps the handoff independent of content length.
 	w.WriteHeader(resp.StatusCode)
 	hash := sha256.New()
 	streaming := isStream(resp.Header.Get("Content-Type"))
-	var stream streamDigest
+	stream := streamDigest{chat: exp.ChatHash != ""}
 	buf := make([]byte, 32<<10)
 	for {
 		n, readErr := resp.Body.Read(buf)
@@ -168,6 +192,7 @@ func (e *Egress) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if streaming {
 			var complete bool
 			record.ResponseHash, complete = stream.finish()
+			record.ChatHashResponse = stream.payloadHash()
 			if !complete {
 				panic(http.ErrAbortHandler)
 			}
@@ -228,7 +253,9 @@ func (e *Egress) Run(ctx context.Context) error {
 			return err
 		case now := <-sweep.C:
 			e.store.Sweep(now)
-			e.tasks.sweep(now)
+			if n := e.tasks.sweep(now); n > 0 {
+				e.store.RecordCleanupFailures(n)
+			}
 		}
 	}
 }

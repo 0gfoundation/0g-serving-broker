@@ -73,13 +73,14 @@ type videoTasks struct {
 
 func taskKey(vendor, id string) string { return digest([]byte(vendor + "\x00" + id))[:32] }
 
-func (t *videoTasks) sweep(now time.Time) {
+func (t *videoTasks) sweep(now time.Time) (failures uint64) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	for id, job := range t.entries {
 		if !now.Before(job.Expires) {
 			if t.disk != nil {
 				if err := os.Remove(filepath.Join(t.disk.dir, id)); err != nil && !os.IsNotExist(err) {
+					failures++
 					continue
 				}
 			}
@@ -88,9 +89,12 @@ func (t *videoTasks) sweep(now time.Time) {
 			next := *job
 			next.Receipt = nil
 			// On a failed disk write the expired receipt remains inaccessible. Retry next sweep.
-			_ = t.update(id, job, next)
+			if err := t.update(id, job, next); err != nil {
+				failures++
+			}
 		}
 	}
+	return failures
 }
 
 // Reserve capacity before a potentially billable vendor submission.

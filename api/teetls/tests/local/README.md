@@ -36,6 +36,7 @@ sleep 6
 labcompose exec -T chain sh /suite/deploy.sh
 labcompose exec -T runner python /suite/setup.py
 labcompose exec -T -e TEETLS_P1=1 runner /bin-test/lab.test -test.run '^TestNewAPI' -test.v
+labcompose exec -T -e TEETLS_P1=1 runner python -c 'import os;from _newapi import root_session;os.environ["TEETLS_TEST_ADMIN"]=root_session();os.execl("/bin-test/lab.test","lab.test","-test.run","^TestNewAPIReconcile$","-test.v")'
 ```
 
 Colima 需要挂载工作区和临时目录。Testcontainers 可单独指定 DOCKER_HOST 和 TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE。启动前确认 Compose 项目 teetls-p1 未占用。仅在新链执行 deploy.sh，核对 LedgerManager 和 InferenceServing 地址与 router_test.go.txt、config.yaml 一致。重新启动 Hardhat 节点会丢失链状态，旧 deployments 不能当作新链部署结果。
@@ -46,7 +47,7 @@ Colima 需要挂载工作区和临时目录。Testcontainers 可单独指定 DOC
 labcompose exec -T runner python /suite/stack.py
 sleep 10
 labcompose exec -T chain node /suite/fund.cjs
-labcompose exec -T -e TEETLS_P1=1 runner /bin-test/lab.test -test.run '^TestLocal(Broker|Sealed|Rejected)$' -test.v
+labcompose exec -T -e TEETLS_P1=1 runner /bin-test/lab.test -test.run '^TestLocal(Broker|Sealed|Rejected|StreamEvidenceFailure)$' -test.v
 labcompose exec -T mysql sh -c 'MYSQL_PWD=$MYSQL_PASSWORD mysql -uprovider provider -e "SELECT upstream,input_count,output_count,fee FROM request"'
 sleep 85
 labcompose exec -T chain node /suite/fund.cjs --check

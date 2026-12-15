@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 
 	teeutil "github.com/0glabs/0g-serving-broker/common/tee"
 	"github.com/0glabs/0g-serving-broker/common/util"
@@ -643,31 +644,40 @@ func (c *Ctrl) publishVideoProof(job model.VideoPollJob, body []byte, fp string,
 // Recovery never updates usage or charges. The claim digest is already
 // pinned to the winning job's request and terminal bytes. A changed response
 // or another service's job cannot reclaim it.
-func (c *Ctrl) retryVideoProof(id string) {
+func (c *Ctrl) retryVideoProof(id string) error {
 	job, err := c.db.GetVideoPollJobByRequestHash(id)
-	if err != nil || job.RequestHash != id || job.Status != model.VideoPollStatusCompleted || job.ChatKey == "" {
-		return
+	// Other services can share the same egress.
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil
+	}
+	if err != nil {
+		return errors.New("job lookup failed")
+	}
+	if job.RequestHash != id || job.Status != model.VideoPollStatusCompleted || job.ChatKey == "" {
+		return errors.New("job not ready for recovery")
 	}
 	key, err := c.videoPollDB.GetVideoPollJobChatKey(job.ProviderJobID)
 	if err != nil || key != job.ChatKey {
-		return
+		return errors.New("job key unavailable or mismatched")
 	}
 	owner, err := c.videoJobOwnerDB.GetVideoJobOwner(job.ProviderJobID)
 	if err != nil || owner.Upstream == "" {
-		return
+		return errors.New("job owner unavailable")
 	}
 	job.Upstream = owner.Upstream
 	body, _, _, ok := c.doVideoPollRequest(job)
 	if !ok {
-		return
+		return errors.New("terminal result unavailable")
 	}
 	fp, ack, err := c.upstream().VideoEvidence(job.Upstream, job.ProviderJobID, job.ResolvedModel, id, job.RequestBody, body)
 	if err != nil {
-		return
+		return errors.New("proof claim failed")
 	}
-	if err := c.signVideoPollResult(job, body, fp); err == nil && ack != nil {
-		if err := ack(); err != nil {
-			c.logger.Warnf("video proof recovery: job %d acknowledgement failed: %v", job.ID, err)
-		}
+	if err := c.signVideoPollResult(job, body, fp); err != nil {
+		return errors.New("proof signing failed")
 	}
+	if ack != nil && ack() != nil {
+		return errors.New("proof acknowledgement failed")
+	}
+	return nil
 }

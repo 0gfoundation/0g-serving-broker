@@ -2,11 +2,14 @@ package teetls
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/0glabs/0g-serving-broker/common/tee"
 	"github.com/ethereum/go-ethereum/accounts"
@@ -17,6 +20,7 @@ import (
 func TestRouterProof(t *testing.T) {
 	l := newLab(t, false)
 
+	l.cfg.MaxCachedProofs = 1
 	v := l.cfg.Vendors["alpha"]
 	v.PluginModels = []string{"tts-1"}
 	l.cfg.Vendors["alpha"] = v
@@ -43,6 +47,10 @@ func TestRouterProof(t *testing.T) {
 	w := call("POST", path, secret, raw)
 	if w.Code != 200 || w.Body.String() != "mock-audio" {
 		t.Fatal(w.Code, w.Body.String())
+	}
+	hits := l.hits["alpha"].Load()
+	if call("POST", path, secret, raw).Code != 503 || l.hits["alpha"].Load() != hits {
+		t.Fatal("dispatched with full cache")
 	}
 	target := "/teetls/signature/" + w.Header().Get("ZG-Res-Key")
 	if call("GET", target, "", "").Code != 401 {
@@ -74,4 +82,70 @@ func TestRouterProof(t *testing.T) {
 			t.Fatalf("signature validation field %d", i)
 		}
 	}
+}
+
+func TestReconciliation(t *testing.T) {
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/usage/token/" && r.Header.Get("Authorization") == "Bearer line-alpha" {
+			fmt.Fprint(w, `{"code":true,"data":{"name":"alpha","private":123}}`)
+			return
+		}
+		if r.URL.Path != "/api/log/" || r.Header.Get("Authorization") != "Bearer admin" || r.URL.Query().Get("token_name") != "alpha" {
+			w.WriteHeader(403)
+			return
+		}
+		name := "alpha"
+		if r.URL.Query().Get("request_id") == "wrong" {
+			name = "beta"
+		}
+		fmt.Fprintf(w, `{"success":true,"data":{"items":[{"token_name":%q}]}}`, name)
+	}))
+	defer mock.Close()
+	l := newLab(t, false)
+	l.cfg.NewAPI = mock.URL
+	checkLogs(t, l, "Bearer admin", false)
+}
+
+func TestNewAPIReconcile(t *testing.T) {
+	admin := os.Getenv("TEETLS_TEST_ADMIN")
+	if admin == "" || os.Getenv("TEETLS_P1") != "1" {
+		t.Skip("isolated New API admin required")
+	}
+	checkLogs(t, newLab(t, true), "Bearer "+admin, true)
+}
+
+func checkLogs(t *testing.T, l *lab, admin string, live bool) {
+	v := l.cfg.Vendors["alpha"]
+	v.PluginModels = []string{"tts-1"}
+	l.cfg.Vendors["alpha"] = v
+	p := &pluginHandler{shell: l.shell, secret: "line"}
+	check := func(path, auth string, status int) string {
+		req := httptest.NewRequest("GET", "/teetls/alpha/api/"+path, nil)
+		req.Header.Set("Authorization", auth)
+		w := httptest.NewRecorder()
+		p.ServeHTTP(w, req)
+		if w.Code != status {
+			t.Fatalf("%s: %d want %d", path, w.Code, status)
+		}
+		return w.Body.String()
+	}
+	check("usage/token/", "", 401)
+	name := check("usage/token/", "Bearer line", 200)
+	if !strings.Contains(name, `"name":"alpha"`) || strings.Contains(name, "private") {
+		t.Fatal("invalid token metadata")
+	}
+	byID := "log/?type=2&p=1&page_size=10&request_id="
+	check(byID+"test", admin, 200)
+	if !live {
+		check(byID+"wrong", admin, 502)
+	}
+	query := fmt.Sprintf("log/?type=2&p=1&page_size=100&token_name=alpha&start_timestamp=%d&end_timestamp=%d", time.Now().Unix()-3600, time.Now().Unix()+30)
+	data := check(query, admin, 200)
+	if live && !strings.Contains(data, `"token_name":"alpha"`) {
+		t.Fatal("no recorded alpha usage")
+	}
+	check(strings.Replace(query, "p=1", "p=2", 1), admin, 200)
+	check(query+"&p=2", admin, 400)
+	check(strings.Replace(query, "alpha", "beta", 1), admin, 400)
+	check(query, "", 401)
 }

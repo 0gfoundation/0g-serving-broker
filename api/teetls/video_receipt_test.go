@@ -93,7 +93,11 @@ func TestCheckpoint(t *testing.T) {
 	if fresh().restore(cfg) == nil {
 		t.Fatal("corrupt")
 	}
-	tasks.disk.dir = file
+	tasks.disk.dir = second
+	tasks.entries[key] = &job
+	if tasks.sweep(time.Now().Add(2*time.Minute)) != 1 || tasks.sweep(time.Now().Add(2*time.Hour)) != 1 {
+		t.Fatal("cleanup failure not reported")
+	}
 	if tasks.save(key, &job) == nil {
 		t.Fatal("write failure")
 	}

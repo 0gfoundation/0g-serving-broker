@@ -29,7 +29,11 @@ Shell 通过 inference/cmd/server.Run 在各个实例的 providerHooks 上注入
 
 Operations 是 Broker 路径到厂商相对路径的精确映射。普通 OpenAI 兼容渠道可自动剥离 New API 加上的 /v1 前缀。Models 是 Broker 发给 New API 的名称到真实厂商请求模型名的白名单。每个 vendor 对应一个独立的 New API token。走带别名的聊天渠道时，可以把 Broker 条目 upstreamModel 设为 model@identity，再在 Models 和 New API 配置实际映射。
 
-默认校验请求与响应的完整字节摘要，任一字节变动都会拒签。适配器重编码 JSON、Multipart、SSE 或任务插件转换协议时，需要审核转换代码与配置并为该厂商显式启用 AllowConversion。该模式信任同 CVM 的转换组件，检查关联 ID、厂商、路径、模型与已验证连接，跳过两侧字节相等检查。五段证明绑定 Broker 的收发内容。对密封请求使用原协议的密文绑定。以经过审核的最小渠道集合启用转换。
+默认校验请求与响应的完整字节摘要，任一字节变动都会拒签。适配器重编码 JSON、Multipart、SSE 或任务插件转换协议时，需要审核转换代码与配置并为该厂商显式启用 AllowConversion。该模式信任同 CVM 的转换组件，检查关联 ID、厂商、路径、模型与已验证连接，跳过两侧字节相等检查。示例 routes.example.json 的两条聊天路由启用该模式，以兼容 New API 重编码。/chat/completions 额外比较 JSON 规范化后的 messages、tools、functions 和 choices，流式按顺序比较每帧非空 choices。使用量、采样参数、协议转换和其他接口仍需信任 CVM 中的组件。变更镜像、插件、渠道或模型映射时需要复核。五段证明绑定 Broker 的收发内容。对密封请求使用原协议的密文绑定。以经过审核的最小渠道集合启用转换。
+
+SSE 可以先返回部分内容。外壳在看到 finish_reason 或结束事件后暂存尾部，读取至 EOF 并核验证据后才放行。单行和结束行之后的尾部各限 1 MiB。证据错误会导致流中断，原生 Broker 路由不签名、不计费。调用方需检查结束事件和证明，不能仅凭 HTTP 200 确认成功。上游厂商可能已经产生费用。
+
+视频任务遇到不支持的 seed、camera_fixed 或 output_format 时会拒绝提交。补签失败按批次输出失败数及首个失败阶段。Unix socket 的 GET /stats 提供进程累计值 CheckpointCleanupFailures。过期凭据立即停止提供，磁盘清理失败每 5 秒重试，持续增长时应检查挂载、空间和权限。清理成功前加密文件可能仍在磁盘上。
 
 ## 多媒体配置
 
@@ -64,6 +68,10 @@ python3 teetls/deploy/plugins.py ../../0g-router/supply-lines/newapi/plugins /tm
 ### Router 服务间接口
 
 设置 PluginAccessEnv 指向专用随机令牌变量，长度至少 32 字节，仅向授权 Router 开放。POST /teetls/{vendor}/v1/audio/speech 或 /teetls/{vendor}/v1/responses，取返回头 ZG-Res-Key，然后带相同 Bearer 凭证 GET /teetls/signature/{id}。PluginPaths 可以改写 New API 内部路径，也接受 Router 按定价表拼接的 TTS 插件前缀。可将 Router 的 line BaseURL 配为 https://入口域名/teetls/{vendor}，按需配置 New API 的只读结算凭据。
+
+MaxCachedProofs 默认 65536，独立于 MaxAttempts。服务间请求在调用 New API 前预占一个签名槽位，失败释放，成功保存 20 分钟。满时立即返回 503。按峰值并发和 20 分钟内成功请求数规划容量。
+
+仅对配置 PluginModels 的路由开放元数据接口。Router 用线路令牌访问 /api/usage/token/ 获取名称，用独立的 New API 只读管理令牌访问 /api/log/。支持按单个 request_id 或时间区间查询消费日志，区间最长 31 天，每页 100 条，最多 200 页。厂商令牌名称必须唯一且稳定，外壳缓存名称 1 分钟。为 Router 对账使用独立线路和令牌，避免混入链上服务的费用。
 
 服务间接口默认关闭，拒绝密封请求，沿用 Router 侧计费。此仓库的签名接口不会自动改变 Router 对 line 的验证分类，消费证明还需 Router 侧支持。这里只处理 HTTP 与 SSE，不包含 Realtime WebSocket。
 

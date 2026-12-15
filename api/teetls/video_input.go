@@ -175,25 +175,39 @@ func videoInput(contentType string, body []byte, limit int64, format, model stri
 	}
 	for _, key := range []string{"seed", "camera_fixed", "output_format"} {
 		value, present := fields[key]
-		if !present {
+		nested, exists := metadata[key]
+		if !present && !exists {
 			continue
 		}
-		if metadata[key] != nil {
+		if present && exists {
 			return nil, errors.New("ambiguous video parameter")
 		}
-		if raw, ok := value.(string); ok && key != "output_format" {
-			if key == "seed" {
-				value, err = strconv.ParseInt(raw, 10, 64)
-			} else {
-				value, err = strconv.ParseBool(raw)
+		if exists {
+			value = nested
+		}
+		switch key {
+		case "seed":
+			if format == "minimax" || (format == "bailian" && model != "wan3.0-video" && model != "happyhorse-1.1") {
+				return nil, errors.New("seed unsupported for this video model")
 			}
-			if err != nil {
-				return nil, errors.New("invalid video parameter")
+			value, err = strconv.ParseInt(fmt.Sprint(value), 10, 64)
+		case "camera_fixed":
+			if format != "seedance" {
+				return nil, errors.New("camera_fixed unsupported for this video model")
+			}
+			value, err = strconv.ParseBool(fmt.Sprint(value))
+		case "output_format":
+			if format != "seedance" || strings.Contains(model, "seedance-2-0") {
+				return nil, errors.New("output_format unsupported for this video model")
+			}
+			if s, ok := value.(string); !ok || s == "" {
+				return nil, errors.New("invalid output_format")
 			}
 		}
-		if key == "seed" || (format == "seedance" && (key != "output_format" || !strings.Contains(model, "seedance-2-0"))) {
-			metadata[key] = value
+		if err != nil {
+			return nil, errors.New("invalid video parameter")
 		}
+		metadata[key] = value
 		delete(fields, key)
 	}
 	if s, ok := fields["seconds"].(string); ok {

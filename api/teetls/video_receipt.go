@@ -179,7 +179,7 @@ func (s *Shell) VideoEvidence(identity, id, model, hash string, request, reply [
 
 // The evidence store owns retry cadence. The broker looks up each hash in
 // its own ledger before attempting to re-sign an already billed response.
-func (s *Shell) RecoverVideo(ctx context.Context, retry func(string), warn func(string, ...interface{})) {
+func (s *Shell) RecoverVideo(ctx context.Context, retry func(string) error, warn func(string, ...interface{})) {
 	ticker := time.NewTicker(15 * time.Second)
 	defer ticker.Stop()
 	for {
@@ -192,11 +192,21 @@ func (s *Shell) RecoverVideo(ctx context.Context, retry func(string), warn func(
 				warn("video proof recovery: %v", err)
 				continue
 			}
+			var first error
+			failures := 0
 			for _, id := range ids {
 				if ctx.Err() != nil {
 					return
 				}
-				retry(id)
+				if err := retry(id); err != nil {
+					failures++
+					if first == nil {
+						first = err
+					}
+				}
+			}
+			if failures > 0 {
+				warn("video proof recovery: %d failed, first failure: %v", failures, first)
 			}
 		}
 	}

@@ -484,6 +484,15 @@ func (c *Ctrl) handleChargingStreamResponse(ctx *gin.Context, resp *http.Respons
 		}
 	})
 
+	// A routed stream publishes its fingerprint only after verified EOF.
+	// Never turn an incomplete or rejected exchange into a signed, billable one.
+	if c.upstream() != nil && ctx.GetString(CtxKeyUpstreamCertFingerprint) == "" {
+		if streamErr != nil {
+			return streamErr
+		}
+		return fmt.Errorf("stream ended without verified upstream evidence")
+	}
+
 	// Process billing regardless of stream error
 	// If client disconnected but we continued reading, we have complete data for accurate billing
 	// If there was a read error from backend, we still bill for what we received

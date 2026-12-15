@@ -343,3 +343,35 @@ func TestLocalRejected(t *testing.T) {
 		})
 	}
 }
+
+func TestLocalStreamEvidenceFailure(t *testing.T) {
+	if os.Getenv("TEETLS_P1") != "1" {
+		t.Skip("isolated Compose only")
+	}
+	l := newLab(t, true)
+	must(t, os.Symlink(l.cfg.Socket, "/tmp/p1.sock"))
+	t.Cleanup(func() { os.Remove("/tmp/p1.sock") })
+	l.mode.Store(14) // well-formed vendor reply, mismatched one-shot receipt
+	const base = "http://localhost:3080/v1/proxy"
+	req, err := http.NewRequest("POST", base+"/chat/completions", strings.NewReader(`{"model":"gpt-4o","stream":true,"messages":[{"role":"user","content":"test"}]}`))
+	must(t, err)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", localBearer(t))
+	req.Header.Set("X-0G-Upstream", "alpha")
+	client := http.Client{Timeout: 20 * time.Second}
+	resp, err := client.Do(req)
+	must(t, err)
+	data, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if l.hits["alpha"].Load() != 1 || !strings.Contains(string(data), "delta") || strings.Contains(string(data), "[DONE]") || strings.Contains(string(data), `"finish_reason":"stop"`) {
+		t.Fatalf("expected incomplete stream, got %d (%d bytes)", resp.StatusCode, len(data))
+	}
+	if id := resp.Header.Get("ZG-Res-Key"); id != "" {
+		proof, err := client.Get(base + "/signature/" + id)
+		must(t, err)
+		defer proof.Body.Close()
+		if proof.StatusCode == 200 {
+			t.Fatal("published rejected stream proof")
+		}
+	}
+}
