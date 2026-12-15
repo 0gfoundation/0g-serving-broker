@@ -101,7 +101,7 @@ func (c *Ctrl) validateRoutedIdentity(ctx *gin.Context) error {
 	return nil
 }
 
-func receivedImageResponse(err error) bool {
+func receivedUpstreamResponse(err error) bool {
 	var received interface{ UpstreamResponseReceived() bool }
 	return errors.As(err, &received) && received.UpstreamResponseReceived()
 }

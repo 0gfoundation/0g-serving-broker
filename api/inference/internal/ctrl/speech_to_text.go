@@ -712,6 +712,9 @@ func (c *Ctrl) handleStreamingSpeechToText(ctx *gin.Context, resp *http.Response
 	// A routed stream publishes its fingerprint only after verified EOF.
 	// Never turn an incomplete or rejected exchange into a signed, billable one.
 	if routed && (ctx.GetString(CtxKeyUpstreamCertFingerprint) == "" || (streamErr != nil && !clientDisconnected)) {
+		if reqModel.IsWhitelisted {
+			c.recordWhitelistedUsage(reqModel, 0, 0, 0, 0, "")
+		}
 		if streamErr != nil {
 			return streamErr
 		}

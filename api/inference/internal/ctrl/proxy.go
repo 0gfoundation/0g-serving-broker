@@ -472,7 +472,7 @@ func (c *Ctrl) ProcessHTTPRequest(ctx *gin.Context, svcType string, req *http.Re
 		ctx.Set(CtxKeyUpstreamCertFingerprint, fp)
 	})
 	if err != nil {
-		if charing && reqModel.IsWhitelisted && c.upstream() != nil && receivedImageResponse(err) {
+		if charing && reqModel.IsWhitelisted && c.upstream() != nil && receivedUpstreamResponse(err) {
 			c.recordWhitelistedUsage(reqModel, 0, 0, 0, 0, "")
 		}
 		if e, ok := err.(*errors.HTTPError); c.upstream() != nil && ok && e.Status() == http.StatusServiceUnavailable {
@@ -550,6 +550,19 @@ func (c *Ctrl) ProcessHTTPRequest(ctx *gin.Context, svcType string, req *http.Re
 	c.addNoCacheHeaders(ctx)
 
 	if resp.StatusCode != http.StatusOK {
+		if charing && c.upstream() != nil {
+			if reqModel.IsWhitelisted {
+				c.recordWhitelistedUsage(reqModel, 0, 0, 0, 0, "")
+			}
+			// A success status must never escape through the unsigned error path.
+			// Accepted video submissions are normalized by the transport.
+			if resp.StatusCode/100 == 2 {
+				ctx.Set(monitor.CtxKeyFailureSource, monitor.FailureSourceUpstream)
+				err := errors.NewHTTPError(http.StatusBadGateway, errors.New("unexpected upstream success status"))
+				errors.Response(ctx, err)
+				return err
+			}
+		}
 		c.handleServiceError(ctx, resp)
 		return err
 	}

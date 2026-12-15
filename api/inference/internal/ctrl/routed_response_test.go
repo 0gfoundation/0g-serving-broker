@@ -778,3 +778,57 @@ func TestWhitelistImageLimit(t *testing.T) {
 		require.Error(t, err)
 	}
 }
+
+type statusRoute struct {
+	Upstream
+	status int
+}
+
+func (r statusRoute) Forward(_ *http.Request, _, _ string, _ func(string)) (*http.Response, error) {
+	resp := imageReply()
+	resp.StatusCode = r.status
+	return resp, nil
+}
+func TestRoutedIncompleteUsage(t *testing.T) {
+	for _, kind := range []string{"chatbot", "speech-to-text", "text-to-image", "image-editing"} {
+		for _, status := range []int{200, 201, 429} {
+			if status == 200 && strings.Contains(kind, "image") {
+				continue
+			}
+			c := newE2EEFixture(t).c
+			c.contract = &providercontract.ProviderContract{ProviderAddress: "provider"}
+			c.Service.ProviderType = constant.ProviderTypeCentralized
+			c.Service.ProviderIdentity = "alpha"
+			c.Service.Type = kind
+			stats := &mockReconciliationDB{}
+			c.reconciliationDB = stats
+			c.SetUpstream(statusRoute{status: status})
+			ctx, _ := gin.CreateTestContext(&closeNotifyRecorder{ResponseRecorder: httptest.NewRecorder(), closed: make(chan bool, 1)})
+			ctx.Request = httptest.NewRequest("POST", "/", strings.NewReader("{}"))
+			received := time.Now().UTC().Add(-2 * time.Hour)
+			req := model.Request{Model: model.Model{CreatedAt: &received}, IsWhitelisted: true, ServiceName: kind, Upstream: "alpha"}
+			if status == 200 {
+				resp := imageReply()
+				resp.Body = io.NopCloser(strings.NewReader("data: {}\n\n"))
+				if kind == "chatbot" {
+					require.Error(t, c.handleChargingStreamResponse(ctx, resp, model.User{}, "0", nil, req))
+				} else {
+					require.Error(t, c.handleStreamingSpeechToText(ctx, resp, nil, req))
+				}
+			} else {
+				_ = c.ProcessHTTPRequest(ctx, kind, ctx.Request, req, "0", true)
+				if status == 201 {
+					require.Equal(t, 502, ctx.Writer.Status())
+				} else {
+					require.Equal(t, status, ctx.Writer.Status())
+				}
+			}
+			require.Len(t, stats.calls, 1, kind, status)
+			require.Equal(t, received.Truncate(time.Hour), stats.calls[0].Hour)
+			require.Zero(t, stats.calls[0].InputCount)
+			require.Zero(t, stats.calls[0].OutputCount)
+			_, cached := c.svcCache.Get(c.chatCacheKey(ctx.Writer.Header().Get("ZG-Res-Key")))
+			require.False(t, cached)
+		}
+	}
+}

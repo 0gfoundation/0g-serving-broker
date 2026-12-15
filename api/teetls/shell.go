@@ -67,13 +67,13 @@ func (s *Shell) Forward(req *http.Request, identity, billedModel string, publish
 	return s.forward(req, identity, billedModel, publish, s.tokens[identity])
 }
 
-// An image response was received, but the shell could not deliver it.
+// A response was received, but the shell could not deliver it.
 // Keep the original error for classification and the response boundary
 // for reconciliation. No unverified bytes or proof escape the shell.
-type imageResponseError struct{ error }
+type upstreamResponseError struct{ error }
 
-func (e imageResponseError) Unwrap() error                { return e.error }
-func (imageResponseError) UpstreamResponseReceived() bool { return true }
+func (e upstreamResponseError) Unwrap() error                { return e.error }
+func (upstreamResponseError) UpstreamResponseReceived() bool { return true }
 
 func (s *Shell) forward(req *http.Request, identity, billedModel string, publish func(string), token string) (_ *http.Response, resultErr error) {
 	if token == "" {
@@ -204,13 +204,11 @@ func (s *Shell) forward(req *http.Request, identity, billedModel string, publish
 	if resp.StatusCode/100 != 2 {
 		return resp, nil
 	}
-	if operation == "/images/generations" || operation == "/images/edits" {
-		defer func() {
-			if resultErr != nil {
-				resultErr = imageResponseError{resultErr}
-			}
-		}()
-	}
+	defer func() {
+		if resultErr != nil {
+			resultErr = upstreamResponseError{resultErr}
+		}
+	}()
 	var publicTaskID, speechURLHash string
 	var imageRecord *evidence.Record
 	finish := func(responseHash, chatResponse string) error {
