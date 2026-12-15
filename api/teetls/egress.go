@@ -172,13 +172,25 @@ func (e *Egress) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if exp.Operation == "/messages" && route.Operations[exp.Operation] == "/chat/completions" {
 		stream.operation = "/chat/completions"
 	}
+	// A protocol client can stop at the terminal marker without waiting
+	// for HTTP EOF. Publish the receipt before that marker is visible.
+	var source io.Reader = resp.Body
+	if streaming && resp.StatusCode/100 == 2 {
+		source = &verifiedBody{ReadCloser: resp.Body, stream: stream, cancel: func() { e.store.Cancel(id) }, finish: func(sum, choices string) error {
+			record.ResponseHash = sum
+			record.ChatHashResponse = choices
+			if err := e.store.Complete(id, record); err != nil {
+				return err
+			}
+			completed = true
+			return nil
+		}}
+	}
 	buf := make([]byte, 32<<10)
 	for {
-		n, readErr := resp.Body.Read(buf)
+		n, readErr := source.Read(buf)
 		if n > 0 {
-			if streaming {
-				stream.add(buf[:n])
-			} else {
+			if !streaming {
 				hash.Write(buf[:n])
 			}
 			if _, err := w.Write(buf[:n]); err != nil {
@@ -195,16 +207,8 @@ func (e *Egress) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			panic(http.ErrAbortHandler)
 		}
 	}
-	if resp.StatusCode/100 == 2 {
+	if !streaming && resp.StatusCode/100 == 2 {
 		record.ResponseHash = hex.EncodeToString(hash.Sum(nil))
-		if streaming {
-			var complete bool
-			record.ResponseHash, complete = stream.finish()
-			record.ChatHashResponse = stream.payloadHash()
-			if !complete {
-				panic(http.ErrAbortHandler)
-			}
-		}
 		if err := e.store.Complete(id, record); err != nil {
 			panic(http.ErrAbortHandler)
 		}

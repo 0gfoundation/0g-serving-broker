@@ -380,8 +380,8 @@ func (c *Ctrl) handleTextToImageResponse(ctx *gin.Context, resp *http.Response, 
 		}
 		// Cache the signature BEFORE flushing, so a client that reads ZG-Res-Key and
 		// immediately fetches GET /v1/proxy/signature/{chatKey} does not race the
-		// cache write (issue #619). The plaintext path below keeps its existing
-		// sign-after-write order; only the sealed path is reordered.
+		// cache write (issue #619). Only legacy plaintext keeps its
+		// sign-after-write order. Routed plaintext also signs before delivery.
 		e2eeSignedText := proof.SignedTextE2EEFromHashes(reqBindHash, respBindHash)
 		if err := c.signChatResponse(ctx, sigReqBody, outBody, chatKey, e2eeSignedText, reqModel.Upstream); err != nil {
 			c.handleBrokerError(ctx, errors.Internal(err), "sign image response")
@@ -480,6 +480,11 @@ func (c *Ctrl) deliveryImages(body []byte, maxImages int) ([][]byte, error) {
 		for i, img := range images {
 			if len(img) == 0 {
 				return nil, fmt.Errorf("data[%d] decoded to an empty image", i)
+			}
+			switch http.DetectContentType(img) {
+			case "image/png", "image/jpeg", "image/webp":
+			default:
+				return nil, fmt.Errorf("data[%d] missing a supported image header", i)
 			}
 		}
 	}

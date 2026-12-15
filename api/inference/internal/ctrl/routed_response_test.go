@@ -117,7 +117,7 @@ func TestRoutedTerminalPublication(t *testing.T) {
 	}
 }
 
-const testImageReply = `{"created":1,"data":[{"b64_json":"iVBORw0KGgoAAAAB"}]}`
+const testImageReply = `{"created":1,"data":[{"b64_json":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="}]}`
 
 func imageReply() *http.Response {
 	return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(testImageReply))}
@@ -292,7 +292,7 @@ func TestRoutedSTTUsage(t *testing.T) {
 
 func TestEmptyDecodedImage(t *testing.T) {
 	c := newE2EEFixture(t).c
-	body := []byte(`{"data":[{"b64_json":"YQ=="},{"b64_json":"\r\n"}]}`)
+	body := []byte(`{"data":[{"b64_json":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="},{"b64_json":"\r\n"}]}`)
 	images, err := c.deliveryImages(body, 2)
 	require.NoError(t, err)
 	require.Len(t, images, 2)
@@ -301,6 +301,8 @@ func TestEmptyDecodedImage(t *testing.T) {
 	images, err = c.deliveryImages(body, 2)
 	require.Error(t, err)
 	require.Empty(t, images)
+	_, err = c.deliveryImages([]byte(`{"data":[{"b64_json":"YWJj"}]}`), 1)
+	require.Error(t, err)
 }
 
 func TestRoutedImageCountAndSignerFailure(t *testing.T) {
@@ -449,7 +451,7 @@ func (r rawImageRoute) Forward(_ *http.Request, _, _ string, publish func(string
 	return resp, nil
 }
 func TestRoutedAsyncDataProof(t *testing.T) {
-	for _, data := range []string{"invalid", `{"data":[{"url":"https://example.com/"}]}`, ` { "data" : [{"b64_json":"YWJj","revised_prompt":"<a&b>"}] }
+	for _, data := range []string{"invalid", `{"data":[{"url":"https://example.com/"}]}`, ` { "data" : [{"b64_json":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=","revised_prompt":"<a&b>"}] }
 `} {
 		store := newMockDB()
 		c := newTestCtrl(store, "https://alpha.test")
@@ -787,7 +789,7 @@ func TestWhitelistImageLimit(t *testing.T) {
 		c.Service.Type = kind
 		stats := &mockReconciliationDB{}
 		c.reconciliationDB = stats
-		c.SetUpstream(rawImageRoute{data: `{"data":[{"b64_json":"YQ=="},{"b64_json":"Yg=="}]}`})
+		c.SetUpstream(rawImageRoute{data: `{"data":[{"b64_json":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="},{"b64_json":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="}]}`})
 		ctx := newTestGinContext()
 		ctx.Request = httptest.NewRequest("POST", "/", strings.NewReader(`{"model":"image","n":1}`))
 		ctx.Request.Header.Set("Content-Type", "application/json")

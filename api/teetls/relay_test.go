@@ -170,7 +170,7 @@ func newLabWithTasks(t *testing.T, real bool, dir string) *lab {
 					fmt.Fprint(w, `{"data":[{"url":"https://alpha.test/expired"}]}`)
 					return
 				}
-				fmt.Fprint(w, `{"created":1711111111,"data":[{"b64_json":"dGVzdA=="}],"usage":{"total_tokens":2,"input_tokens":1,"output_tokens":1}}`)
+				fmt.Fprint(w, `{"created":1711111111,"data":[{"b64_json":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="}],"usage":{"total_tokens":2,"input_tokens":1,"output_tokens":1}}`)
 			case "/chat/completions":
 				var in struct {
 					Stream   bool
@@ -598,5 +598,43 @@ func TestSeedanceReferenceReservation(t *testing.T) {
 		}
 		_, err := videoInput("application/json", []byte(`{"seconds":6,"prompt":"cat","input_reference":"https://cdn.test/frame.png"}`), 4096, "seedance", model)
 		must(t, err)
+	}
+}
+
+type terminalObserver struct {
+	*httptest.ResponseRecorder
+	onTerminal func()
+}
+
+func (w terminalObserver) Write(data []byte) (int, error) {
+	if bytes.Contains(data, []byte("[DONE]")) {
+		w.onTerminal()
+	}
+	return w.ResponseRecorder.Write(data)
+}
+func TestEgressTerminalReceipt(t *testing.T) {
+	l := newLab(t, false)
+	id := strings.Repeat("a", 32)
+	must(t, l.e.store.Reserve(id, evidence.Expectation{Vendor: "alpha", Model: "gpt-4o", WireModel: "gpt-4o", Operation: "/chat/completions"}))
+	req := httptest.NewRequest("POST", "/alpha/v1/chat/completions", strings.NewReader(`{"model":"gpt-4o","stream":true}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(evidence.Header, id)
+	req.Header.Set("Authorization", "Bearer vendor-alpha")
+	seen := false
+	recorder := httptest.NewRecorder()
+	w := terminalObserver{recorder, func() {
+		if !strings.Contains(recorder.Body.String(), "delta") {
+			t.Error("no incremental output")
+		}
+		record, err := l.e.store.Take(id)
+		must(t, err)
+		if record.Fingerprint != l.fp["alpha"] {
+			t.Fatal("wrong receipt")
+		}
+		seen = true
+	}}
+	l.e.ServeHTTP(w, req)
+	if !seen {
+		t.Fatal(recorder.Code, recorder.Body.String())
 	}
 }
