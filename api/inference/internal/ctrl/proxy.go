@@ -547,6 +547,18 @@ func (c *Ctrl) ProcessHTTPRequest(ctx *gin.Context, svcType string, req *http.Re
 	}
 	c.addNoCacheHeaders(ctx)
 
+	// Authorized video content is binary, not a status envelope. Preserve
+	// ranges and stream it without buffering, rewriting or logging the body.
+	if !charing && c.upstream() != nil && ctx.GetString(ctxVideoID) != "" && strings.HasSuffix(req.URL.Path, "/content") && (resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusPartialContent) {
+		ctx.Writer.Header().Del("ZG-Res-Key")
+		c.addExposeHeaders(ctx)
+		ctx.Status(resp.StatusCode)
+		_, err := io.Copy(ctx.Writer, resp.Body)
+		if err != nil {
+			panic(http.ErrAbortHandler)
+		}
+		return nil
+	}
 	if resp.StatusCode != http.StatusOK {
 		if charing && c.upstream() != nil {
 			if reqModel.IsWhitelisted {
@@ -1924,4 +1936,16 @@ func (c *Ctrl) StatementModel(requested, identity, ct string, body []byte) strin
 		return wire
 	}
 	return requested
+}
+
+func (c *Ctrl) rejectRoutedStream(ctx *gin.Context) {
+	ctx.Set(monitor.CtxKeyFailureSource, monitor.FailureSourceUpstream)
+	// Never append an unsealed event to an encrypted stream. Missing
+	// authenticated completion is the sealed protocol's truncation signal.
+	if _, sealed := e2eeSealedRequest(ctx); sealed {
+		return
+	}
+	ctx.Writer.Header().Set("Content-Type", "text/event-stream")
+	_, _ = ctx.Writer.Write([]byte("\n\nevent: error\ndata: {\"type\":\"error\",\"error\":{\"code\":\"stream_unverified\",\"message\":\"Stream verification failed\"}}\n\n"))
+	ctx.Writer.Flush()
 }

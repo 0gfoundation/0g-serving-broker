@@ -129,10 +129,11 @@ func (c Client) Cancel(id string) {
 	_ = c.call(context.Background(), "cancel", id, nil, nil)
 }
 
-// The caller bounds the CDN download with its own deadline. Reuse the Unix
-// transport without the two-second timeout on small control messages.
-func (c Client) FetchAsset(req *http.Request) (*http.Response, error) {
-	return c.http.Transport.RoundTrip(req)
+// Apply a separate whole-transfer deadline, including reads of the body.
+// Never follow redirects over the private control socket.
+func (c Client) FetchAsset(req *http.Request, timeout time.Duration) (*http.Response, error) {
+	client := http.Client{Transport: c.http.Transport, Timeout: timeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	return client.Do(req)
 }
 
 func (c Client) Video(ctx context.Context, id, binding, jobHash string, ack bool) (Record, error) {

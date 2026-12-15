@@ -72,8 +72,12 @@ func TestRoutedTerminalPublication(t *testing.T) {
 					r.first = "data: {\"type\":\"transcript.text.delta\",\"delta\":\"hi\"}\n\n"
 					r.final = "data: {\"type\":\"transcript.text.done\",\"usage\":{\"type\":\"duration\",\"seconds\":7}}\n\n"
 				}
-				early, terminal := false, false
+				early, terminal, rejected := false, false, false
 				ctx.Writer = proofWriter{ctx.Writer, func(b []byte) {
+					if bytes.Contains(b, []byte("stream_unverified")) {
+						rejected = true
+						return
+					}
 					if ctx.GetString(CtxKeyUpstreamCertFingerprint) == "" {
 						early = true
 						return
@@ -97,6 +101,7 @@ func TestRoutedTerminalPublication(t *testing.T) {
 				}
 				require.True(t, early)
 				require.Equal(t, !fail, terminal)
+				require.Equal(t, fail && kind != "sealed", rejected)
 				calls := c.reconciliationDB.(*mockReconciliationDB).calls
 				require.Len(t, calls, 1)
 				require.EqualValues(t, 1, calls[0].RequestCount)
@@ -981,4 +986,37 @@ func TestStatementRollup(t *testing.T) {
 	c.Service.ModelType = "doubao"
 	c.recordWhitelistedVideoPollUsage(model.VideoPollJob{ResolvedModel: "doubao", Upstream: "beta"}, 5, "")
 	require.Equal(t, "beta-doubao", stats.calls[1].Model)
+}
+
+type binaryRoute struct {
+	Upstream
+	status int
+}
+
+func (b binaryRoute) RouteVideoRead(*http.Request, string, string) error { return nil }
+func (b binaryRoute) Forward(*http.Request, string, string, func(string)) (*http.Response, error) {
+	resp := imageReply()
+	resp.StatusCode = b.status
+	resp.Header.Set("Content-Type", "video/mp4")
+	resp.Header.Set("Content-Range", "bytes 1-3/4")
+	resp.Body = io.NopCloser(strings.NewReader("a\x00b"))
+	return resp, nil
+}
+func TestRoutedContentRange(t *testing.T) {
+	for _, code := range []int{200, 206} {
+		c := newE2EEFixture(t).c
+		c.Service.ProviderType = constant.ProviderTypeCentralized
+		c.SetUpstream(binaryRoute{status: code})
+		w := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(w)
+		ctx.Request = httptest.NewRequest("GET", "/videos/task/content", nil)
+		ctx.Set(ctxVideoID, "task")
+		ctx.Set(ctxVideoVendor, "alpha")
+		require.NoError(t, c.ProcessHTTPRequest(ctx, "video-generation", ctx.Request, model.Request{}, "0", false))
+		require.Equal(t, code, w.Code)
+		require.Equal(t, "a\x00b", w.Body.String())
+		require.Equal(t, "bytes 1-3/4", w.Header().Get("Content-Range"))
+		require.Empty(t, w.Header().Get("ZG-Res-Key"))
+		require.Empty(t, ctx.GetString(monitor.CtxKeyFailureSource))
+	}
 }

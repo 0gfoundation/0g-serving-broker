@@ -644,7 +644,9 @@ func (c *Ctrl) handleStreamingSpeechToText(ctx *gin.Context, resp *http.Response
 				if err == io.EOF {
 					return false
 				}
-				c.handleBrokerError(ctx, err, "read from streaming body")
+				if !routed {
+					c.handleBrokerError(ctx, err, "read from streaming body")
+				}
 				streamErr = err
 				return false
 			}
@@ -715,6 +717,9 @@ func (c *Ctrl) handleStreamingSpeechToText(ctx *gin.Context, resp *http.Response
 	// A routed stream publishes its fingerprint only after verified EOF.
 	// Never turn an incomplete or rejected exchange into a signed, billable one.
 	if routed && (ctx.GetString(CtxKeyUpstreamCertFingerprint) == "" || (streamErr != nil && !clientDisconnected)) {
+		if !clientDisconnected {
+			c.rejectRoutedStream(ctx)
+		}
 		if reqModel.IsWhitelisted {
 			c.recordWhitelistedUsage(reqModel, 0, 0, 0, 0, "")
 		}
@@ -738,6 +743,7 @@ func (c *Ctrl) handleStreamingSpeechToText(ctx *gin.Context, resp *http.Response
 		c.logger.Debug("Signing streaming speech-to-text response")
 		if routed {
 			if err := c.publishRoutedStream(ctx, reqBody, visible.Bytes(), chatKey, "", reqModel.Upstream, tail.Bytes()); err != nil {
+				c.rejectRoutedStream(ctx)
 				if !reqModel.IsWhitelisted {
 					return err
 				}

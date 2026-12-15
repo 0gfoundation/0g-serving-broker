@@ -300,7 +300,7 @@ func (s *Shell) videoRead(req *http.Request, identity, operation string) (*http.
 			return nil, err
 		}
 		copySelected(out.Header, req.Header, "Range", "If-Range")
-		return s.control.FetchAsset(out)
+		return s.control.FetchAsset(out, s.config.timeout())
 	}
 	out, err := http.NewRequestWithContext(req.Context(), http.MethodGet, target, nil)
 	if err != nil {
@@ -308,7 +308,6 @@ func (s *Shell) videoRead(req *http.Request, identity, operation string) (*http.
 	}
 	out.Header.Set("Accept-Encoding", "identity")
 	out.Header.Set("Authorization", "Bearer "+s.tokens[identity])
-	copySelected(out.Header, req.Header, "Range", "If-Range")
 	resp, err := s.client.Do(out)
 	if err != nil {
 		return nil, err

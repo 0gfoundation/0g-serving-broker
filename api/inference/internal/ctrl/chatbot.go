@@ -451,7 +451,9 @@ func (c *Ctrl) handleChargingStreamResponse(ctx *gin.Context, resp *http.Respons
 					}
 					return false
 				}
-				c.handleBrokerError(ctx, err, "read from body")
+				if !routed {
+					c.handleBrokerError(ctx, err, "read from body")
+				}
 				streamErr = err
 				return false
 			}
@@ -522,6 +524,9 @@ func (c *Ctrl) handleChargingStreamResponse(ctx *gin.Context, resp *http.Respons
 	// A routed stream publishes its fingerprint only after verified EOF.
 	// Never turn an incomplete or rejected exchange into a signed, billable one.
 	if routed && (ctx.GetString(CtxKeyUpstreamCertFingerprint) == "" || (streamErr != nil && !clientDisconnected)) {
+		if !clientDisconnected {
+			c.rejectRoutedStream(ctx)
+		}
 		if reqModel.IsWhitelisted {
 			c.recordWhitelistedUsage(reqModel, 0, 0, 0, 0, "")
 		}
@@ -574,6 +579,7 @@ func (c *Ctrl) handleChargingStreamResponse(ctx *gin.Context, resp *http.Respons
 		}
 		if routed {
 			if err := c.publishRoutedStream(ctx, reqBody, signData, chatKey, e2eeSignedText, reqModel.Upstream, tail.Bytes()); err != nil {
+				c.rejectRoutedStream(ctx)
 				return err
 			}
 		} else if signErr := c.signChatResponse(ctx, reqBody, signData, chatKey, e2eeSignedText, reqModel.Upstream); signErr != nil {

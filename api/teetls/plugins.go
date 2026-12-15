@@ -201,7 +201,8 @@ func (p *pluginHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if err != nil {
-				panic(http.ErrAbortHandler)
+				_, _ = io.WriteString(w, "\n\nevent: error\ndata: {\"type\":\"error\",\"error\":{\"code\":\"stream_unverified\",\"message\":\"Stream verification failed\"}}\n\n")
+				return
 			}
 		}
 	}

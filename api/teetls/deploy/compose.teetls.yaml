@@ -5,7 +5,7 @@ services:
     image: ${TEETLS_IMAGE:?}
     command: ["/usr/local/bin/shell"]
     healthcheck:
-      test: ["CMD-SHELL", "test -S /run/teetls/evidence.sock && test -L /proc/1/exe && readlink /proc/1/exe | grep -q '/shell$'"]
+      test: ["CMD", "/bin/bash", "-ec", "test -S /run/teetls/evidence.sock && exec 3<>/dev/tcp/127.0.0.1/$${PORT:-3080}"]
       start_period: 60s
       timeout: 5s
       interval: 15s

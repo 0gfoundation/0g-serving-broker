@@ -115,7 +115,7 @@ func (s *Shell) inlineImage(ctx context.Context, id string, body []byte) ([]byte
 	if err != nil {
 		return nil, record, err
 	}
-	resp, err := s.control.FetchAsset(req)
+	resp, err := s.control.FetchAsset(req, s.config.timeout())
 	if err != nil {
 		return nil, record, invalid
 	}
