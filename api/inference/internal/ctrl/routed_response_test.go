@@ -13,6 +13,7 @@ import (
 	"time"
 
 	brokererrors "github.com/0glabs/0g-serving-broker/common/errors"
+	"github.com/0glabs/0g-serving-broker/inference/config"
 	constant "github.com/0glabs/0g-serving-broker/inference/const"
 	providercontract "github.com/0glabs/0g-serving-broker/inference/internal/contract"
 	"github.com/0glabs/0g-serving-broker/inference/model"
@@ -632,4 +633,65 @@ func TestSyncImageTransportReconciliation(t *testing.T) {
 			require.Empty(t, stats.calls)
 		}
 	}
+}
+
+type retainedRoute struct{ testRoutedUpstream }
+
+func (*retainedRoute) VideoProofRetention() time.Duration { return time.Hour }
+
+func TestRoutedReserveAndRecoveryWindow(t *testing.T) {
+	c, ctx := newEstimatedTokenReserveTestCtrl(t)
+	c.Service.ProviderType = constant.ProviderTypeCentralized
+	c.SetUpstream(&retainedRoute{})
+	want, err := c.VideoCreateReserve(ctx, []byte(`{"seconds":12,"size":"720p"}`))
+	require.NoError(t, err)
+	require.NotEqual(t, "0", want)
+	got, err := c.VideoCreateReserve(ctx, []byte(`{"seconds":"12","size":"720p"}`))
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+	require.NoError(t, c.InitVideoPollScheduler(config.VideoPollConfig{RetentionTTL: 10 * time.Second}))
+	require.Equal(t, time.Hour, c.videoPollCfg.RetentionTTL)
+}
+
+func TestRoutedQuoteSignatures(t *testing.T) {
+	c := newE2EEFixture(t).c
+	c.Service.ProviderType = constant.ProviderTypeCentralized
+	c.teeService.Quote = "legacy"
+	c.teeService.QuoteV2 = "bound"
+	c.teeService.QuoteState = "state"
+	_, err := c.GetQuote(context.Background(), true)
+	require.NoError(t, err)
+	c.SetUpstream(&testRoutedUpstream{})
+	for _, legacy := range []bool{false, true} {
+		_, err = c.GetQuote(context.Background(), legacy)
+		require.Error(t, err)
+	}
+	state, _ := c.StateQuote()
+	require.Empty(t, state)
+	c.teeService.QuoteV2Sig = []byte("signed")
+	quote, err := c.GetQuote(context.Background(), false)
+	require.NoError(t, err)
+	require.Equal(t, "bound", quote)
+}
+
+type captureModel struct {
+	Upstream
+	sent string
+}
+
+func (u *captureModel) Forward(_ *http.Request, _, model string, _ func(string)) (*http.Response, error) {
+	u.sent = model
+	return nil, errors.New("test stop")
+}
+func TestRoutedWildcard(t *testing.T) {
+	c := newE2EEFixture(t).c
+	c.Service.ProviderType = constant.ProviderTypeCentralized
+	c.Service.ModelPricing = []config.ModelPricingEntry{{Model: "*", InputPrice: "1", OutputPrice: "2"}}
+	require.NoError(t, c.Service.BuildModelPricingMap())
+	u := &captureModel{}
+	c.SetUpstream(u)
+	ctx := newTestGinContext()
+	ctx.Set(CtxKeyResolvedModel, "concrete")
+	require.Error(t, c.ProcessHTTPRequest(ctx, "chatbot", ctx.Request, whitelistReq(), "0", true))
+	require.Equal(t, "concrete", u.sent)
 }

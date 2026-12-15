@@ -36,12 +36,15 @@ func videoInput(contentType string, body []byte, limit int64, format, model stri
 		fields = make(map[string]any)
 		reader := multipart.NewReader(bytes.NewReader(body), params["boundary"])
 		for {
-			part, err := reader.NextPart()
+			part, err := reader.NextRawPart()
 			if err == io.EOF {
 				break
 			}
 			if err != nil {
 				return nil, err
+			}
+			if part.Header.Get("Content-Transfer-Encoding") != "" {
+				return nil, errors.New("encoded video form fields are unsupported")
 			}
 			key := part.FormName()
 			if _, duplicate := fields[key]; duplicate || key == "" {
@@ -76,6 +79,25 @@ func videoInput(contentType string, body []byte, limit int64, format, model stri
 	default:
 		return nil, errors.New("unsupported video content type")
 	}
+	if media == "application/json" && !json.Valid(body) {
+		return nil, errors.New("invalid video JSON")
+	}
+	for _, key := range []string{"seconds", "size"} {
+		if value, ok := fields[key]; ok {
+			switch v := value.(type) {
+			case json.Number:
+				if key != "seconds" || len(v) > 256 {
+					return nil, errors.New("invalid video billing field")
+				}
+			case string:
+				if len(v) > 256 {
+					return nil, errors.New("video billing field too long")
+				}
+			default:
+				return nil, errors.New("invalid video billing field")
+			}
+		}
+	}
 	delete(fields, "wait")
 	metadata, ok := fields["metadata"].(map[string]any)
 	if !ok && fields["metadata"] != nil {
@@ -83,6 +105,11 @@ func videoInput(contentType string, body []byte, limit int64, format, model stri
 	}
 	if metadata == nil {
 		metadata = make(map[string]any)
+	}
+	// The broker reserves only the top-level seconds field. Never let a
+	// plugin obtain a different duration from aliases or a frame count.
+	if fields["duration"] != nil || fields["frames"] != nil || metadata["frames"] != nil || metadata["duration"] != nil {
+		return nil, errors.New("use seconds for video duration")
 	}
 	hasFrame := false
 	if metadata["first_frame_file_id"] != nil {

@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/base64"
 
+	"github.com/0glabs/0g-serving-broker/common/errors"
+
 	"github.com/0gfoundation/0g-pc-e2ee/protocol/wire"
 	"github.com/ethereum/go-ethereum/common"
 )
@@ -13,6 +15,9 @@ import (
 // quote is not generated); when true the legacy ASCII signer-address quote is
 // returned for clients that predate the §4.2 layout.
 func (c *Ctrl) GetQuote(ctx context.Context, legacy bool) (string, error) {
+	if c.upstream() != nil && len(c.QuoteSignature(legacy)) == 0 {
+		return "", errors.NewServiceUnavailable("quote signature unavailable")
+	}
 	return c.teeService.GetQuote(legacy), nil
 }
 
@@ -40,8 +45,7 @@ func (c *Ctrl) GetQuote(ctx context.Context, legacy bool) (string, error) {
 // (by the app_compose hash comparison in doc/attestation-trust-chain.md) to being signed
 // outright.
 //
-// nil when signing was unavailable when the quote was built. Callers serve the quote
-// anyway; see TeeService.SyncQuote for why that is the right direction to fail.
+// Legacy providers may serve an unsigned quote. Routed providers require a signature.
 func (c *Ctrl) QuoteSignature(legacy bool) []byte {
 	return c.teeService.GetQuoteSignature(legacy)
 }
@@ -49,7 +53,11 @@ func (c *Ctrl) QuoteSignature(legacy bool) []byte {
 // StateQuote returns the report_data v2 quote (with its state document) and its signature,
 // or "" when this deployment has none.
 func (c *Ctrl) StateQuote() (string, []byte) {
-	return c.teeService.GetStateQuote()
+	quote, sig := c.teeService.GetStateQuote()
+	if c.upstream() != nil && len(sig) == 0 {
+		return "", nil
+	}
+	return quote, sig
 }
 
 func (c *Ctrl) GetProviderSignerAddress(ctx context.Context) common.Address {

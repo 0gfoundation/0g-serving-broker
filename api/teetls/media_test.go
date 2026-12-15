@@ -115,3 +115,16 @@ func TestSSE(t *testing.T) {
 		}
 	}
 }
+
+func TestVideoDurationFields(t *testing.T) {
+	for _, raw := range []string{`{"duration":12}`, `{"metadata":{"duration":12}}`, `{"metadata":{"frames":123}}`, `{"seconds":true}`, `{"seconds":"12"}{}`} {
+		if _, err := videoInput("application/json", []byte(raw), 4096, "seedance", "seedance-2-5"); err == nil {
+			t.Fatal(raw)
+		}
+	}
+	got, err := videoInput("application/json", []byte(`{"seconds":"12"}`), 4096, "seedance", "seedance-2-5")
+	must(t, err)
+	if !bytes.Contains(got, []byte(`"seconds":12`)) {
+		t.Fatal(string(got))
+	}
+}

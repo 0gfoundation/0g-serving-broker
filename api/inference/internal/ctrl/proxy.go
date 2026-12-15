@@ -436,7 +436,9 @@ func (c *Ctrl) ProcessHTTPRequest(ctx *gin.Context, svcType string, req *http.Re
 		}
 		billedModel = ctx.GetString(CtxKeyResolvedModel)
 		if entry := c.Service.GetModelPricingFor(billedModel, identity); entry != nil {
-			billedModel = entry.UpstreamModelFor()
+			if entry.Model != config.ModelWildcard {
+				billedModel = entry.UpstreamModelFor()
+			}
 		} else if c.Service.UpstreamModel != "" {
 			billedModel = c.Service.UpstreamModel
 		}

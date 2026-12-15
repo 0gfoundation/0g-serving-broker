@@ -102,7 +102,19 @@ func validate(cfg *teetls.Config, svc config.Service, poll config.VideoPollConfi
 	check := func(identity, base, model string) {
 		v, ok := cfg.Vendors[identity]
 		required := teetls.ServiceOperation(svc.Type)
-		if len(identity) > 64 || len(model) > 255 || !ok || v.Origin != base || v.Models[model] == "" || (required != "" && v.Operations[required] == "") {
+		// A wildcard is a price, never a wire model. Shell still checks
+		// each concrete requested ID against this vendor's Models map.
+		listed := v.Models[model] != ""
+		if model == config.ModelWildcard {
+			listed = false
+			for id := range v.Models {
+				if id != config.ModelWildcard && v.Models[id] != "" {
+					listed = true
+					break
+				}
+			}
+		}
+		if len(identity) > 64 || len(model) > 255 || !ok || v.Origin != base || !listed || (required != "" && v.Operations[required] == "") {
 			log.Fatalf("TeeTLS route mismatch for %s model %s", identity, model)
 		}
 	}

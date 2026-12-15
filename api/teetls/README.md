@@ -105,3 +105,7 @@ MaxCachedProofs 默认 65536，独立于 MaxAttempts。原生 Broker 每个控�
 ## 本地联测注意事项
 
 参见 [测试环境](tests/local/README.md) 和 [实测记录](TEST_RESULTS.md)。固定版本 New API 的任务插件只能读取部分请求头。Shell 对相应插件通过受控的 Accept 参数传递本次尝试 ID，生成的插件恢复内部证明头，Egress 出站时移除内部标识。升级插件时需要一起重测。视频下载由 Shell 经私有 Unix socket 向 Egress 发起，使用已保存任务和受限 CDN 地址，不需要关闭 New API 的私网访问限制。部署模板把 New API 的 PostgreSQL 连接池限制为 40 个打开连接和 10 个空闲连接。多实例部署时按数据库总连接预算重新分配。
+
+### 预留费用与证明保留
+
+视频时长统一使用 seconds，JSON 可用数字或数字字符串，multipart 使用文本字段。拒绝额外的 duration、frames 及对应的 metadata 字段。轮询记录保留时间自动取 retentionTTL 和 VideoReadySeconds 之间的较大值，以便恢复已结算任务的证明。聊天通配定价仍需在 Vendors 下列出允许的具体模型。TeeTLS 在缺少对应签名时不提供 Quote，其他入口沿用原有规则。

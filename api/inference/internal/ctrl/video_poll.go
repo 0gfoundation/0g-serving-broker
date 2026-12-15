@@ -36,6 +36,9 @@ import (
 // defaults, is both simpler and more correct (an operator who explicitly tuned these values while
 // temporarily disabling the scheduler gets their own values honored, not silently ignored).
 func (c *Ctrl) InitVideoPollScheduler(cfg config.VideoPollConfig) error {
+	if u, ok := c.upstream().(interface{ VideoProofRetention() time.Duration }); ok {
+		cfg.RetentionTTL = max(cfg.RetentionTTL, u.VideoProofRetention())
+	}
 	c.videoPollCfg = cfg
 	if !cfg.Enabled {
 		return nil

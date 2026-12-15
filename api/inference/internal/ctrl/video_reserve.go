@@ -94,7 +94,7 @@ func (c *Ctrl) VideoCreateReserve(ctx *gin.Context, reqBody []byte) (string, err
 		return "0", nil
 	}
 
-	rawSeconds, rawSize := rawVideoRequestFields(reqBody, ctx.Request.Header.Get("Content-Type"))
+	rawSeconds, rawSize := c.reserveFields(reqBody, ctx.Request.Header.Get("Content-Type"))
 
 	// The raw value goes to the spec verbatim, including a value that parses to
 	// nothing: "how this vendor reads an unreadable duration" is part of its rules
@@ -196,6 +196,22 @@ func (c *Ctrl) VideoCreateReserve(ctx *gin.Context, reqBody []byte) (string, err
 func (c *Ctrl) skipVideoReserve(reason, vendorName, format string, args ...interface{}) {
 	c.metrics.RecordVideoReserveSkipped(reason)
 	c.logProofSkip(reason, vendorName, format, args...)
+}
+
+// The New API adapter accepts numeric JSON strings as well as numbers.
+// Keep the direct translator's number-only admission behavior unchanged.
+func (c *Ctrl) reserveFields(body []byte, contentType string) (string, string) {
+	seconds, size := rawVideoRequestFields(body, contentType)
+	if c.upstream() != nil && seconds == "" {
+		if media, _, _ := mime.ParseMediaType(contentType); media == "application/json" {
+			var fields map[string]json.RawMessage
+			var value string
+			if json.Unmarshal(body, &fields) == nil && json.Unmarshal(fields["seconds"], &value) == nil && len(value) <= maxRawVideoFieldBytes {
+				seconds = value
+			}
+		}
+	}
+	return seconds, size
 }
 
 // rawVideoRequestFields extracts "seconds" and "size" from a create body exactly
@@ -423,7 +439,7 @@ func (c *Ctrl) WarnVideoDurationDrift(ctx context.Context, reqBody []byte, conte
 	if !ok {
 		return
 	}
-	rawSeconds, _ := rawVideoRequestFields(reqBody, contentType)
+	rawSeconds, _ := c.reserveFields(reqBody, contentType)
 	predicted, outcome := spec.NormalizeSeconds(rawSeconds)
 	if outcome != videospec.SecondsResolved || predicted == billedSeconds {
 		return
@@ -487,7 +503,7 @@ func (c *Ctrl) WarnVideoTokenEstimateDrift(ctx context.Context, reqBody []byte, 
 		// create was already counted as unreserved by skipVideoReserve.
 		return
 	}
-	rawSeconds, rawSize := rawVideoRequestFields(reqBody, contentType)
+	rawSeconds, rawSize := c.reserveFields(reqBody, contentType)
 	estimate, ok := est.EstimateBillableTokens(rawSeconds, rawSize)
 	if !ok || estimate <= 0 {
 		return

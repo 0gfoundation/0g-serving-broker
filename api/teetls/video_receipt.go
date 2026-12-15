@@ -211,3 +211,8 @@ func (s *Shell) RecoverVideo(ctx context.Context, retry func(string) error, warn
 		}
 	}
 }
+
+// Retain the committed poll job for at least the receipt recovery window.
+func (s *Shell) VideoProofRetention() time.Duration {
+	return time.Duration(s.config.VideoReadySeconds) * time.Second
+}
