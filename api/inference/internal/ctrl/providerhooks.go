@@ -65,8 +65,8 @@ type Upstream interface {
 type routedHooks struct {
 	providerHooks
 	Upstream
-	proofs *proofSlots
-	images *imageAdmissions
+	proofs     *proofSlots
+	admissions *mediaAdmissions
 }
 
 // SetUpstream is called once during startup, before starting any workers.
@@ -78,7 +78,7 @@ func (c *Ctrl) SetUpstream(u Upstream) {
 	if cfg, ok := u.(interface{ NativeProofLimit() int }); ok && cfg.NativeProofLimit() > 0 {
 		limit = cfg.NativeProofLimit()
 	}
-	c.hooks = routedHooks{c.providerHooks(), u, &proofSlots{limit: limit, pending: make(map[string]bool)}, new(imageAdmissions)}
+	c.hooks = routedHooks{c.providerHooks(), u, &proofSlots{limit: limit, pending: make(map[string]bool)}, new(mediaAdmissions)}
 }
 
 func (c *Ctrl) upstream() Upstream {

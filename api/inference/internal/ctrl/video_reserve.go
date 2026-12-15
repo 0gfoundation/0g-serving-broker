@@ -90,7 +90,20 @@ func (c *Ctrl) VideoCreateReserve(ctx *gin.Context, reqBody []byte) (string, err
 		vendorName = billing.Vendor
 	}
 
+	model := ctx.GetString(CtxKeyResolvedModel)
+	projected, ct, projectionErr := c.videoBillingRequest(model, resolvedIdentity(ctx), reqBody, ctx.Request.Header.Get("Content-Type"), true)
+	if projectionErr != nil {
+		return "", errors.Wrap(ErrVideoInput, projectionErr.Error())
+	}
 	spec, ok := videospec.Get(videospec.Vendor(vendorName))
+	if !ok && c.upstream() != nil && ct == "application/json" && (billing == nil || billing.Mode != config.BillingModePerVideoToken) {
+		// An adapter with explicit normalized parameters (including TokenHub)
+		// can price known seconds even without a direct translator spec.
+		seconds, size := videoSecondsSizeFromRequest(projected, ct)
+		if seconds > 0 {
+			return c.priceVideoReserve(ctx, billing, seconds, size, 0)
+		}
+	}
 	if !ok {
 		c.skipVideoReserve(monitor.VideoReserveSkipUnknownVendor, vendorName,
 			"video create forwarded WITHOUT a reserve: no rules recorded for vendor %q, so the broker cannot tell what this upstream will render. This request is gated only by the minimum locked balance — record that vendor in common/videospec",
@@ -98,11 +111,6 @@ func (c *Ctrl) VideoCreateReserve(ctx *gin.Context, reqBody []byte) (string, err
 		return "0", nil
 	}
 
-	model := ctx.GetString(CtxKeyResolvedModel)
-	projected, ct, projectionErr := c.videoBillingRequest(model, resolvedIdentity(ctx), reqBody, ctx.Request.Header.Get("Content-Type"), true)
-	if projectionErr != nil {
-		return "", errors.Wrap(ErrVideoInput, projectionErr.Error())
-	}
 	rawSeconds, rawSize := c.reserveFields(projected, ct)
 
 	// The raw value goes to the spec verbatim, including a value that parses to
@@ -172,6 +180,14 @@ func (c *Ctrl) VideoCreateReserve(ctx *gin.Context, reqBody []byte) (string, err
 		estimatedTokens = estimate
 	}
 
+	return c.priceVideoReserve(ctx, billing, seconds, tier, estimatedTokens)
+}
+
+func (c *Ctrl) priceVideoReserve(ctx *gin.Context, billing *config.BillingConfig, seconds int64, tier string, estimatedTokens int64) (string, error) {
+	vendorName := ""
+	if billing != nil {
+		vendorName = billing.Vendor
+	}
 	prices, err := c.GetBillingPrices(ctx)
 	if err != nil {
 		return "", errors.Wrap(err, "get billing prices for video reserve")
@@ -191,6 +207,10 @@ func (c *Ctrl) VideoCreateReserve(ctx *gin.Context, reqBody []byte) (string, err
 
 	c.logger.Debugf("video reserve: vendor=%s seconds=%d tier=%q units=%d fee=%s",
 		vendorName, seconds, tier, units, fee.String())
+	if c.upstream() != nil {
+		ctx.Set(videoAdmissionPrice, prices.OutputPrice)
+		ctx.Set(videoAdmissionTier, tier)
+	}
 	return fee.String(), nil
 }
 

@@ -1088,20 +1088,20 @@ func TestRoutedImageReserve(t *testing.T) {
 	ctx.Set(CtxKeyResolvedModel, "image")
 	ctx.Set(CtxKeyResolvedIdentity, "beta")
 	req := model.Request{ServiceName: "text-to-image", OutputCount: 3, InputFee: "0"}
-	_, hold, err := c.ImageReserve(ctx, req)
+	_, hold, err := c.MediaReserve(ctx, req)
 	require.NoError(t, err)
 	require.Empty(t, hold)
 	c.SetUpstream(imageRoute{})
 	for _, kind := range []string{"image-editing", "text-to-image"} {
 		req.ServiceName = kind
-		price, hold, err := c.ImageReserve(ctx, req)
+		price, hold, err := c.MediaReserve(ctx, req)
 		require.NoError(t, err)
 		require.Equal(t, "200", price)
 		require.Equal(t, "600", hold)
 	}
-	unlock := c.LockImageAdmission("0xAB")
+	unlock := c.LockMediaAdmission("0xAB")
 	acquired := make(chan struct{})
-	go func() { defer c.LockImageAdmission("0xab")(); close(acquired) }()
+	go func() { defer c.LockMediaAdmission("0xab")(); close(acquired) }()
 	select {
 	case <-acquired:
 		t.Fatal("concurrent reserve passed the same wallet")

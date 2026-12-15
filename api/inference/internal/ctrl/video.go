@@ -528,7 +528,11 @@ func (c *Ctrl) handleVideoGenerationResponse(ctx *gin.Context, resp *http.Respon
 	if !reqModel.IsWhitelisted && billingAction != videoActionSkipFailed && c.Service.HasMultiModelPricing() {
 		if e := c.resolveModelPricing(ctx); e != nil && e.Billing != nil && e.Billing.Mode == config.BillingModePerVideoToken {
 			_, rawSize := rawVideoRequestFields(reqBody, ctx.Request.Header.Get("Content-Type"))
-			outputPrice = c.videoTokenUnitPrice(e.Billing, outputPrice, c.VideoBillingTier(ctx, rawSize), true)
+			tier := c.VideoBillingTier(ctx, rawSize)
+			if c.upstream() != nil && ctx.GetString(videoAdmissionPrice) != "" {
+				tier = ctx.GetString(videoAdmissionTier)
+			}
+			outputPrice = c.videoTokenUnitPrice(e.Billing, outputPrice, tier, true)
 		}
 	}
 
@@ -875,6 +879,7 @@ func (c *Ctrl) deferVideoBillingToPoll(ctx *gin.Context, providerJobID, chatKey,
 			}
 			return errors.Wrap(err, "register video task")
 		}
+		ctx.Set(videoRegistered, true)
 		return nil
 	}
 	if err := c.videoPollDB.CreateVideoPollJob(job); err != nil {
@@ -900,7 +905,7 @@ func (c *Ctrl) deferVideoBillingToPoll(ctx *gin.Context, providerJobID, chatKey,
 // from one wallet all read the same balance and all pass. The gate then only
 // guarantees "this wallet can afford ONE clip", not what it has in flight.
 //
-// Routed jobs reserve inside RegisterVideoJob. For legacy jobs the write
+// Routed jobs already hold the estimate from admission. For legacy jobs the write
 // happens here, after CreateVideoPollJob
 // succeeded. That makes the reserve's lifetime identical to the poll job's, which
 // is the invariant that keeps it releasable —

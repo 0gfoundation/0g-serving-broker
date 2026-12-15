@@ -1052,8 +1052,8 @@ func (p *Proxy) proxyHTTPRequest(ctx *gin.Context) {
 			return
 		}
 		expectedInputFee = reserveFee
-		// Staged for deferVideoBillingToPoll, which stamps it onto the requests row
-		// once the poll job exists — see ctrl.reserveInFlightVideoFee.
+		// Routed creates hold this at admission. Legacy creates still
+		// record it after the poll job is registered.
 		ctx.Set(ctrl.CtxKeyVideoReserveFee, reserveFee)
 	default:
 		p.handleBrokerError(ctx, errors.New("unknown service type"), "prepare request extractor")
@@ -1087,14 +1087,14 @@ func (p *Proxy) proxyHTTPRequest(ctx *gin.Context) {
 		req.ModelName = string(r[:255])
 	}
 
-	imagePrice, hold, err := p.ctrl.ImageReserve(ctx, req)
+	mediaPrice, hold, err := p.ctrl.MediaReserve(ctx, req)
 	if err != nil {
-		p.handleBrokerError(ctx, err, "get image reserve")
+		p.handleBrokerError(ctx, err, "get media reserve")
 		return
 	}
 	admitted := func() bool {
-		if imagePrice != "" {
-			defer p.ctrl.LockImageAdmission(userAddress)()
+		if mediaPrice != "" {
+			defer p.ctrl.LockMediaAdmission(userAddress)()
 			req.Fee, expectedInputFee = hold, hold
 		}
 		p.logger.Debugf("request saved: %v", req)
@@ -1120,8 +1120,8 @@ func (p *Proxy) proxyHTTPRequest(ctx *gin.Context) {
 	if !admitted {
 		return
 	}
-	if imagePrice != "" {
-		defer p.ctrl.ReleaseImageReserve(req.RequestHash)
+	if mediaPrice != "" {
+		defer p.ctrl.FinishMediaAdmission(ctx, req)
 	}
 
 	httpReq, err := p.ctrl.PrepareHTTPRequest(ctx, targetURL, reqBody, svcType)
@@ -1130,7 +1130,7 @@ func (p *Proxy) proxyHTTPRequest(ctx *gin.Context) {
 		return
 	}
 
-	outputPrice := imagePrice
+	outputPrice := mediaPrice
 	if outputPrice == "" {
 		prices, err := p.ctrl.GetBillingPrices(ctx)
 		if err != nil {

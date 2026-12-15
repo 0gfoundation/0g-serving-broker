@@ -14,6 +14,7 @@ import (
 	"github.com/0glabs/0g-serving-broker/common/videospec"
 	"github.com/0glabs/0g-serving-broker/inference/config"
 	constant "github.com/0glabs/0g-serving-broker/inference/const"
+	"github.com/0glabs/0g-serving-broker/inference/model"
 )
 
 // newReserveTestCtrl builds a multi-model video Ctrl whose single model names the
@@ -777,5 +778,22 @@ func TestBillingProjection(t *testing.T) {
 	sec, size, _ := c.resolveDeliveredVideo("vid-1", "", []byte(`{"seconds":9}`), body, "application/json")
 	if sec != 9 || size != "1080P" || c.VideoBillingTier(ctx, "480p") != "480P" {
 		t.Fatal(sec, size)
+	}
+}
+
+func TestRoutedVideoAdmissionPrice(t *testing.T) {
+	for _, vendor := range []videospec.Vendor{videospec.VendorDashScope, "tokenhub"} {
+		c, ctx := newReserveTestCtrl(t, vendor)
+		c.Service.ProviderType = constant.ProviderTypeCentralized
+		c.SetUpstream(projectedRoute{})
+		hold, err := c.VideoCreateReserve(ctx, []byte("{}"))
+		if err != nil || hold != "5000" {
+			t.Fatal(hold, err)
+		}
+		ctx.Set(CtxKeyVideoReserveFee, hold)
+		price, estimate, err := c.MediaReserve(ctx, model.Request{ServiceName: "video-generation"})
+		if err != nil || price != "1000" || estimate != hold {
+			t.Fatal(price, estimate, err)
+		}
 	}
 }

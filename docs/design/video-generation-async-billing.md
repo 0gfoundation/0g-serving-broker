@@ -17,8 +17,10 @@ polls New API, checks ownership and alone decides user billing. The public
 handle is the 32-character suffix of New API’s task ID. Egress persists its
 vendor mapping, asset addresses and terminal TLS receipt on an encrypted volume.
 
-For routed submissions only, one database transaction inserts the owner and
-poll job and applies the in-flight reserve. The job carries the original receive
+For routed submissions the Shell serializes balance validation and insertion
+of the estimated hold per wallet before dispatch. Registration inserts the owner
+and poll job and confirms the hold in one transaction. Failed submissions
+release it. A durable pending registration retains it for recovery. The job carries the original receive
 time for whitelisted reconciliation. If the database is unavailable and the
 Shell saves an encrypted recovery record, HTTP 202 and
 `ZG-Registration-Status: pending` tell the caller to retain the ID and poll

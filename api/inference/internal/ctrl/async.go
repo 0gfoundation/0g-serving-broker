@@ -238,12 +238,12 @@ func (c *Ctrl) SubmitAsyncJob(ctx *gin.Context, userAddress, svcType string, req
 
 	if !isWhitelisted {
 		if c.upstream() != nil {
-			outputPrice, expectedInputFee, err = c.ImageReserve(ctx, billingReq)
+			outputPrice, expectedInputFee, err = c.MediaReserve(ctx, billingReq)
 			if err != nil {
 				return "", err
 			}
 			billingReq.Fee = expectedInputFee
-			defer c.LockImageAdmission(userAddress)()
+			defer c.LockMediaAdmission(userAddress)()
 		}
 		// Validate balance before any DB writes
 		if err := c.ValidateRequestWithEstimatedFee(ctx, billingReq, expectedInputFee); err != nil {

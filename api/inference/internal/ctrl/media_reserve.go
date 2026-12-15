@@ -13,9 +13,9 @@ import (
 // The Shell owns one queue and one business database per instance. Serialize
 // sync and async admission for the same wallet only through the ledger insert.
 // A fixed number of stripes bounds memory regardless of the number of users.
-type imageAdmissions [256]sync.Mutex
+type mediaAdmissions [256]sync.Mutex
 
-func (a *imageAdmissions) lock(wallet string) func() {
+func (a *mediaAdmissions) lock(wallet string) func() {
 	h := fnv.New32a()
 	_, _ = h.Write([]byte(strings.ToLower(wallet)))
 	mu := &a[h.Sum32()%uint32(len(a))]
@@ -23,10 +23,16 @@ func (a *imageAdmissions) lock(wallet string) func() {
 	return mu.Unlock
 }
 
-// ImageReserve freezes the vendor price used for both admission and delivery.
+// MediaReserve freezes the vendor price used for both admission and delivery.
 // An empty price leaves the standard admission path untouched.
-func (c *Ctrl) ImageReserve(ctx *gin.Context, req model.Request) (price, hold string, err error) {
-	if c.upstream() == nil || (req.ServiceName != "text-to-image" && req.ServiceName != "image-editing") {
+func (c *Ctrl) MediaReserve(ctx *gin.Context, req model.Request) (price, hold string, err error) {
+	if c.upstream() == nil {
+		return "", "", nil
+	}
+	if req.ServiceName == "video-generation" {
+		return ctx.GetString(videoAdmissionPrice), ctx.GetString(CtxKeyVideoReserveFee), nil
+	}
+	if req.ServiceName != "text-to-image" && req.ServiceName != "image-editing" {
 		return "", "", nil
 	}
 	prices, err := c.GetBillingPrices(ctx)
@@ -37,8 +43,8 @@ func (c *Ctrl) ImageReserve(ctx *gin.Context, req model.Request) (price, hold st
 	return prices.OutputPrice, hold, err
 }
 
-func (c *Ctrl) LockImageAdmission(wallet string) func() {
-	return c.hooks.(routedHooks).images.lock(wallet)
+func (c *Ctrl) LockMediaAdmission(wallet string) func() {
+	return c.hooks.(routedHooks).admissions.lock(wallet)
 }
 
 func (c *Ctrl) ReleaseImageReserve(hash string) {
@@ -64,4 +70,23 @@ func (c *Ctrl) commitRoutedImage(ctx *gin.Context, req model.Request, price, key
 		c.handleBrokerError(ctx, errors.Internal(err), "commit image charge")
 	}
 	return err
+}
+
+const videoAdmissionPrice = "routed.video.price"
+const videoAdmissionTier = "routed.video.tier"
+const videoRegistered = "routed.video.registered"
+
+// Release an unused hold only. Registered video tasks and durable pending
+// registrations retain it until the poll worker settles or fails the job.
+func (c *Ctrl) FinishMediaAdmission(ctx *gin.Context, req model.Request) {
+	if req.ServiceName != "video-generation" {
+		c.ReleaseImageReserve(req.RequestHash)
+		return
+	}
+	if ctx.GetBool(videoRegistered) || ctx.GetBool("videoRegistrationPending") {
+		return
+	}
+	if err := c.db.ReleaseUnregisteredVideo(req.RequestHash); err != nil {
+		c.logger.Errorf("release video reserve %s: %v", req.RequestHash, err)
+	}
 }

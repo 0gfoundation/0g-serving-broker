@@ -138,3 +138,33 @@ func TestRoutedImageHold(t *testing.T) {
 	require.NoError(t, d.ReleaseAbandonedImageReserves())
 	total("10")
 }
+
+func TestRoutedVideoAdmissionHold(t *testing.T) {
+	d := setupTestDB(t)
+	migrateVideoPollTables(t, d)
+	require.NoError(t, d.db.AutoMigrate(&model.VideoJobOwner{}))
+	d.routedVideo = true
+	now := time.Now()
+	for _, hash := range []string{"failed", "accepted"} {
+		req := model.Request{UserAddress: "0xUser", ServiceName: "video-generation", Fee: "200", InputFee: "0", Nonce: hash, RequestHash: hash}
+		require.NoError(t, d.CreateRequest(req))
+		fee, err := d.CalculateUnsettledFee("0xUser")
+		require.NoError(t, err)
+		require.Equal(t, "200", fee.String())
+		if hash == "accepted" {
+			job := newVideoPollJob(hash, model.VideoPollStatusPending, now, now.Add(time.Hour))
+			job.Upstream = "beta"
+			job.ChatKey = "proof"
+			require.NoError(t, d.RegisterVideoJob(job, "0xUser", "200"))
+			require.NoError(t, d.RegisterVideoJob(job, "0xUser", "200"))
+		}
+		require.NoError(t, d.ReleaseUnregisteredVideo(hash))
+		got, err := d.GetRequest(hash)
+		require.NoError(t, err)
+		if hash == "accepted" {
+			require.Equal(t, "200", got.Fee)
+		} else {
+			require.Equal(t, "0", got.Fee)
+		}
+	}
+}

@@ -80,12 +80,30 @@ func (d *DB) RegisterVideoJob(job model.VideoPollJob, owner, reserve string) err
 				}
 				return nil
 			}
-			result := tx.Model(&model.Request{}).Where("request_hash = ? AND user_address = ?", job.RequestHash, owner).Update("fee", reserve)
+			// Older journal entries may predate the admission hold. MySQL
+			// reports zero changed rows when the same fee is already present.
+			var req model.Request
+			if err := tx.Select("fee", "input_count", "output_count", "processed").Where("request_hash = ? AND user_address = ?", job.RequestHash, owner).Take(&req).Error; err != nil {
+				if errors.Is(err, gorm.ErrRecordNotFound) {
+					return ErrVideoPollJobRequestMissing
+				}
+				return err
+			}
+			if req.Processed || req.InputCount != 0 || req.OutputCount != 0 {
+				return ErrVideoRegistrationConflict
+			}
+			if req.Fee == reserve {
+				return nil
+			}
+			if req.Fee != "0" {
+				return ErrVideoRegistrationConflict
+			}
+			result := tx.Model(&model.Request{}).Where("request_hash = ? AND user_address = ? AND fee = ? AND input_count = 0 AND output_count = 0 AND processed = ?", job.RequestHash, owner, "0", false).Update("fee", reserve)
 			if result.Error != nil {
 				return result.Error
 			}
 			if result.RowsAffected != 1 {
-				return ErrVideoPollJobRequestMissing
+				return ErrVideoRegistrationConflict
 			}
 			return nil
 		})
@@ -508,4 +526,11 @@ func (d *DB) GetVideoPollJobChatKey(providerJobID string) (string, error) {
 		return "", nil
 	}
 	return exact[0], nil
+}
+
+// ReleaseUnregisteredVideo also handles an ambiguous registration commit.
+// Never clear the reserve of an existing poll job or a completed payment.
+func (d *DB) ReleaseUnregisteredVideo(hash string) error {
+	jobs := d.db.Model(&model.VideoPollJob{}).Select("1").Where("request_hash = ?", hash)
+	return d.db.Model(&model.Request{}).Where("request_hash = ? AND service_name = ? AND processed = ? AND input_count = 0 AND output_count = 0", hash, "video-generation", false).Where("NOT EXISTS (?)", jobs).Update("fee", "0").Error
 }
