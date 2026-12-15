@@ -261,7 +261,7 @@ func (c *Ctrl) completeSealedAsyncJob(params asyncJobParams, providerResp []byte
 	// The billable count must be the count actually delivered (SPEC §7.1): with
 	// `data` sealed, the router bills on it and nothing else. No decodable
 	// images means no honest count, so refuse rather than seal one.
-	images, exErr := extractB64Images(providerResp, int(params.BillingReq.OutputCount))
+	images, exErr := c.deliveryImages(providerResp, int(params.BillingReq.OutputCount))
 	if exErr != nil || len(images) == 0 {
 		return "", 0, &errSealedAsync{sealedAsyncErrUpstream, fmt.Sprintf("provider returned no decodable b64 images (%d decoded): %v", len(images), exErr)}
 	}

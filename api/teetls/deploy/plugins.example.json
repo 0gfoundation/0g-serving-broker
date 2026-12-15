@@ -192,6 +192,7 @@
         "/images/generations": "/images/generations",
         "/images/edits": "/images/edits",
         "/embeddings": "/embeddings",
+        "/chat/completions": "/chat/completions",
         "/responses": "/responses"
       },
       "PluginModels": [

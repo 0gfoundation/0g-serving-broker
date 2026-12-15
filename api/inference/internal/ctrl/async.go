@@ -594,7 +594,7 @@ func (c *Ctrl) processAsyncJob(params asyncJobParams) {
 			extractOK bool
 		)
 		if svcType == "text-to-image" || svcType == "image-editing" {
-			decoded, exErr := extractB64Images(providerRespBody, int(params.BillingReq.OutputCount))
+			decoded, exErr := c.deliveryImages(providerRespBody, int(params.BillingReq.OutputCount))
 			if c.upstream() != nil && (exErr != nil || len(decoded) == 0) {
 				fail(sealedAsyncErrUpstream, "no usable image result")
 				return

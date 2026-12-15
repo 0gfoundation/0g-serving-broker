@@ -133,7 +133,7 @@ func (e *Egress) videoCreated(w http.ResponseWriter, r *http.Request, resp *http
 	}
 	key := taskKey(record.Vendor, public)
 	e.tasks.mu.Lock()
-	if e.tasks.entries[key] != nil || len(e.tasks.entries) >= e.config.MaxAttempts {
+	if e.tasks.entries[key] != nil || len(e.tasks.entries) >= e.config.videoTaskLimit() {
 		e.tasks.mu.Unlock()
 		http.Error(w, "task binding unavailable", 503)
 		return false

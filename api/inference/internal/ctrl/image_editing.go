@@ -176,7 +176,7 @@ func (c *Ctrl) handleImageEditingResponse(ctx *gin.Context, resp *http.Response,
 		}
 	}
 
-	images, extractErr := extractB64Images(body, int(reqModel.OutputCount))
+	images, extractErr := c.deliveryImages(body, int(reqModel.OutputCount))
 	if err := c.checkRoutedImages(ctx, reqModel, len(images), extractErr); err != nil {
 		return err
 	}

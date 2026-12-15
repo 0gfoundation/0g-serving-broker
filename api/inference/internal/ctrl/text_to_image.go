@@ -229,7 +229,7 @@ func (c *Ctrl) handleTextToImageResponse(ctx *gin.Context, resp *http.Response, 
 	// if the provider did not return b64_json (e.g. multipart provider quirks).
 	// Cap at the request's declared output count so a compromised provider
 	// cannot OOM the broker by returning a giant data array.
-	images, extractErr := extractB64Images(body, int(reqModel.OutputCount))
+	images, extractErr := c.deliveryImages(body, int(reqModel.OutputCount))
 	if err := c.checkRoutedImages(ctx, reqModel, len(images), extractErr); err != nil {
 		return err
 	}
@@ -467,6 +467,20 @@ func (c *Ctrl) handleTextToImageResponse(ctx *gin.Context, resp *http.Response, 
 		}
 	}
 	return nil
+}
+
+// A base64 decoder ignores line breaks. Never sign or bill a routed
+// response containing an empty decoded image, even in a mixed batch.
+func (c *Ctrl) deliveryImages(body []byte, maxImages int) ([][]byte, error) {
+	images, err := extractB64Images(body, maxImages)
+	if err == nil && c.upstream() != nil {
+		for i, img := range images {
+			if len(img) == 0 {
+				return nil, fmt.Errorf("data[%d] decoded to an empty image", i)
+			}
+		}
+	}
+	return images, err
 }
 
 // extractB64Images parses an OpenAI-style image response envelope and decodes

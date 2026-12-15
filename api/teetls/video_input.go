@@ -268,6 +268,20 @@ func videoInput(contentType string, body []byte, limit int64, format, model stri
 			}
 		}
 	}
+	if format == "bailian" {
+		// Mirror the Bailian driver's defaults explicitly on the wire.
+		if fields["seconds"] == nil {
+			fields["seconds"] = 5
+		}
+		tier := "1080P"
+		if value := metadata["resolution"]; value != nil {
+			tier = strings.TrimSuffix(strings.ToUpper(strings.TrimSpace(fmt.Sprint(value))), "P") + "P"
+			if tier != "480P" && tier != "720P" && tier != "1080P" {
+				return nil, errors.New("invalid Bailian resolution")
+			}
+		}
+		metadata["resolution"] = tier
+	}
 	if len(metadata) > 0 {
 		fields["metadata"] = metadata
 	}
@@ -322,4 +336,46 @@ func videoRatio(size, format string, nearest bool) string {
 		}
 	}
 	return result
+}
+
+// VideoBillingRequest projects the same normalized fields used by dispatch.
+// A nil projection leaves the original vendor rules in force. Never replace
+// the request bytes used for signing, recovery or forwarding.
+func (s *Shell) VideoBillingRequest(identity, model, ct string, body []byte, reserve bool) ([]byte, error) {
+	v := s.config.Vendors[identity]
+	if v.VideoFormat != "bailian" {
+		return nil, nil
+	}
+	wire := v.Models[model]
+	payload, err := videoInput(ct, body, s.config.MaxBodyBytes, v.VideoFormat, wire)
+	if err != nil {
+		return nil, err
+	}
+	var req struct {
+		Seconds  int64
+		Metadata struct {
+			Resolution string
+			Content    []struct{ Role string }
+		}
+	}
+	if err := json.Unmarshal(payload, &req); err != nil {
+		return nil, err
+	}
+	// Reference inputs and auto duration use the driver's maximum for
+	// admission only. Never settle the maximum as delivered output.
+	if reserve && (wire == "wan3.0-video" || wire == "happywan") {
+		maximum := int64(30)
+		if wire == "happywan" {
+			maximum = 45
+		}
+		if req.Seconds == -1 {
+			req.Seconds = maximum
+		}
+		for _, item := range req.Metadata.Content {
+			if item.Role == "reference_video" {
+				req.Seconds = maximum
+			}
+		}
+	}
+	return json.Marshal(map[string]any{"seconds": req.Seconds, "size": req.Metadata.Resolution})
 }

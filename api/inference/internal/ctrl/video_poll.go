@@ -336,7 +336,7 @@ func (c *Ctrl) pollVideoJob(job model.VideoPollJob) {
 		}
 	}
 
-	seconds, size, source := resolveVideoBilling(body, job.RequestBody, job.RequestContentType)
+	seconds, size, source := c.resolveDeliveredVideo(job.ResolvedModel, job.Upstream, body, job.RequestBody, job.RequestContentType)
 
 	if source == "" {
 		// Reported completed but no usable duration anywhere (response nor the original

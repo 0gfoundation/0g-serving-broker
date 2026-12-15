@@ -661,7 +661,7 @@ func (c *Ctrl) handleVideoGenerationResponse(ctx *gin.Context, resp *http.Respon
 		// record it immediately instead of deferring.
 		var seconds int64
 		var rateClass string
-		if sec, size, source := resolveVideoBilling(body, reqBody, contentType); source != "" {
+		if sec, size, source := c.resolveDeliveredVideo(ctx.GetString(CtxKeyResolvedModel), resolvedIdentity(ctx), body, reqBody, contentType); source != "" {
 			seconds = sec
 			// Same tier resolution as the paying path below, so whitelisted traffic
 			// reconciles against the same price class it would have been billed at.
@@ -716,7 +716,7 @@ func (c *Ctrl) handleVideoGenerationResponse(ctx *gin.Context, resp *http.Respon
 
 	// Resolve billable seconds/size, preferring the upstream response (actual
 	// output) and falling back to the client request.
-	seconds, size, source := resolveVideoBilling(body, reqBody, contentType)
+	seconds, size, source := c.resolveDeliveredVideo(ctx.GetString(CtxKeyResolvedModel), resolvedIdentity(ctx), body, reqBody, contentType)
 	if source == "" {
 		// Returning here would serve the video FREE — make it loud + metered,
 		// not a silent skip (this was a Warnf that hid Wan2.7 mis-parsing).

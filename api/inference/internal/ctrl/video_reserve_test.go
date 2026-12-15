@@ -13,6 +13,7 @@ import (
 
 	"github.com/0glabs/0g-serving-broker/common/videospec"
 	"github.com/0glabs/0g-serving-broker/inference/config"
+	constant "github.com/0glabs/0g-serving-broker/inference/const"
 )
 
 // newReserveTestCtrl builds a multi-model video Ctrl whose single model names the
@@ -750,5 +751,31 @@ func TestVideoCreateReserve_HoldsTheTierPrice(t *testing.T) {
 	}
 	if fee != "8636000" {
 		t.Errorf("fee = %q, want 8636000 (172720 tokens x floor(0.5 x 100 wei))", fee)
+	}
+}
+
+type projectedRoute struct{ Upstream }
+
+func (projectedRoute) VideoBillingRequest(_, model, _ string, _ []byte, _ bool) ([]byte, error) {
+	if model != "vid-1" {
+		return nil, nil
+	}
+	return []byte(`{"seconds":5,"size":"1080P"}`), nil
+}
+func TestBillingProjection(t *testing.T) {
+	c, ctx := newReserveTestCtrl(t, videospec.VendorDashScope)
+	c.Service.ModelPricing[0].Billing.ResolutionMultipliers = map[string]float64{"1080p": 1.5}
+	body := []byte("{}")
+	if n, err := c.VideoCreateReserve(ctx, body); err != nil || n != "0" {
+		t.Fatal(n, err)
+	}
+	c.Service.ProviderType = constant.ProviderTypeCentralized
+	c.SetUpstream(projectedRoute{})
+	if n, err := c.VideoCreateReserve(ctx, body); err != nil || n != "8000" {
+		t.Fatal(n, err)
+	}
+	sec, size, _ := c.resolveDeliveredVideo("vid-1", "", []byte(`{"seconds":9}`), body, "application/json")
+	if sec != 9 || size != "1080P" || c.VideoBillingTier(ctx, "480p") != "480P" {
+		t.Fatal(sec, size)
 	}
 }

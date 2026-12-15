@@ -738,13 +738,8 @@ func (c *Ctrl) signChatResponse(ctx context.Context, reqBody, signData []byte, c
 		// unauthenticated endpoint whose chatID the router holds. See
 		// buildSealedRoutingProof.
 		//
-		// nil on failure, never fatal: §8 is the load-bearing signature here (the
-		// E2EE client refuses the response without it), so it must not be lost
-		// because the vendor evidence could not be assembled. Same posture the
-		// unsealed centralized path takes a few lines down.
-		// Deferred, not built here: signChatE2EE runs this only AFTER §8 is signed,
-		// so the optional proof's signer call cannot delay — or, on a wedged
-		// controller, time out ahead of — the mandatory one. See signChatE2EE.
+		// Sign §8 first. Routed transports require both signatures, while
+		// legacy transports can publish §8 alone. See signChatE2EE.
 		// The fingerprint is read now, while ctx is in hand, and closed over.
 		var buildRouting func() *RoutingProof
 		if c.Service.IsCentralized() {

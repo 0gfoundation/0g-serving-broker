@@ -280,6 +280,19 @@ func TestRoutedSTTUsage(t *testing.T) {
 	}
 }
 
+func TestEmptyDecodedImage(t *testing.T) {
+	c := newE2EEFixture(t).c
+	body := []byte(`{"data":[{"b64_json":"YQ=="},{"b64_json":"\r\n"}]}`)
+	images, err := c.deliveryImages(body, 2)
+	require.NoError(t, err)
+	require.Len(t, images, 2)
+	c.Service.ProviderType = constant.ProviderTypeCentralized
+	c.SetUpstream(&testRoutedUpstream{})
+	images, err = c.deliveryImages(body, 2)
+	require.Error(t, err)
+	require.Empty(t, images)
+}
+
 func TestRoutedImageCountAndSignerFailure(t *testing.T) {
 	for _, fail := range []bool{true, false} {
 		c := newE2EEFixture(t).c
@@ -497,7 +510,7 @@ func TestRoutedVideoStorageBoundary(t *testing.T) {
 
 func TestRoutedAsyncWhitelistFailure(t *testing.T) {
 	for _, kind := range []string{"image-editing", "text-to-image"} {
-		for _, failure := range []string{"url", "sign", "store", "before", "after"} {
+		for _, failure := range []string{"url", "empty", "sign", "store", "before", "after"} {
 			t.Run(kind+"/"+failure, func(t *testing.T) {
 				store := newMockDB()
 				c := newTestCtrl(store, "https://alpha.test")
@@ -508,6 +521,9 @@ func TestRoutedAsyncWhitelistFailure(t *testing.T) {
 				c.Service.ProviderType = constant.ProviderTypeCentralized
 				c.Service.ProviderIdentity = "alpha"
 				data, format, want := testImageReply, "b64_json", 1
+				if failure == "empty" {
+					data, want = `{"data":[{"b64_json":"\r\n"}]}`, 0
+				}
 				if failure == "url" {
 					data, format, want = `{"data":[{"url":"https://bad.test"}]}`, "url", 0
 				}

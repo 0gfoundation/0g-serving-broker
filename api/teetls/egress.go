@@ -108,7 +108,7 @@ func (e *Egress) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if exp.Operation == "/videos" {
 		public := r.Header.Get(taskHeader)
 		key := taskKey(vendor, public)
-		if len(r.Header.Values(taskHeader)) != 1 || !strings.HasPrefix(public, taskPrefix) || !brokerTaskPattern.MatchString(strings.TrimPrefix(public, taskPrefix)) || !e.tasks.begin(key, e.config.MaxAttempts) {
+		if len(r.Header.Values(taskHeader)) != 1 || !strings.HasPrefix(public, taskPrefix) || !brokerTaskPattern.MatchString(strings.TrimPrefix(public, taskPrefix)) || !e.tasks.begin(key, e.config.videoTaskLimit()) {
 			http.Error(w, "invalid task or capacity exhausted", 503)
 			return
 		}

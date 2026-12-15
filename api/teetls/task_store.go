@@ -81,7 +81,7 @@ func (t *videoTasks) restore(cfg *Config) error {
 		if !ok || entry.RouteHash != videoRouteHash(vendor) {
 			return errors.New("drain video tasks before changing their upstream configuration")
 		}
-		if len(t.entries) >= cfg.MaxAttempts {
+		if len(t.entries) >= cfg.videoTaskLimit() {
 			return errors.New("too many active video checkpoints")
 		}
 		if entry.Receipt != nil {

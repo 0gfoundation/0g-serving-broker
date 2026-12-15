@@ -176,3 +176,37 @@ func TestRejectShortEgressRetention(t *testing.T) {
 		t.Fatal("short receipt lifetime allowed or leaked a reservation", w.Code)
 	}
 }
+
+func TestVideoLimits(t *testing.T) {
+	cfg := Config{MaxAttempts: 1}
+	if cfg.videoTaskLimit() != 1 {
+		t.Fatal("default")
+	}
+	cfg.MaxVideoTasks = 2
+	var tasks videoTasks
+	if !tasks.begin("a", cfg.videoTaskLimit()) || !tasks.begin("b", cfg.videoTaskLimit()) || tasks.begin("c", cfg.videoTaskLimit()) {
+		t.Fatal("capacity")
+	}
+}
+
+func TestBailianProjection(t *testing.T) {
+	s := &Shell{config: &Config{MaxBodyBytes: 4096, Vendors: map[string]Vendor{"alpha": {VideoFormat: "bailian", Models: map[string]string{"horse": "happyhorse-1.1", "wan": "wan3.0-video", "happy": "happywan"}}}}}
+	for _, tc := range []struct {
+		model, body string
+		reserve     bool
+		want        string
+	}{
+		{"horse", "{}", true, `{"seconds":5,"size":"1080P"}`},
+		{"horse", `{"seconds":"5.2"}`, false, `{"seconds":6,"size":"1080P"}`},
+		{"horse", `{"metadata":{"resolution":480}}`, true, `{"seconds":5,"size":"480P"}`},
+		{"horse", `{"size":"720x1280"}`, true, `{"seconds":5,"size":"720P"}`},
+		{"wan", `{"seconds":-1}`, true, `{"seconds":30,"size":"1080P"}`},
+		{"happy", `{"metadata":{"content":[{"role":"reference_video"}]}}`, true, `{"seconds":45,"size":"1080P"}`},
+	} {
+		got, err := s.VideoBillingRequest("alpha", tc.model, "application/json", []byte(tc.body), tc.reserve)
+		must(t, err)
+		if string(got) != tc.want {
+			t.Fatal(tc, string(got))
+		}
+	}
+}

@@ -1039,13 +1039,13 @@ func (p *Proxy) proxyHTTPRequest(ctx *gin.Context) {
 		}
 		reserveFee, err := p.ctrl.VideoCreateReserve(ctx, reqBody)
 		if err != nil {
-			// A duration no vendor can resolve is the caller's fault and is refused
+			// Invalid adapter input or an impossible duration is the caller's fault and is refused
 			// here, before the request is forwarded. Everything else reaching this
 			// point is broker-side (pricing feed, broken per-model config) and must
 			// stay visible to the broker-fault alert. An UNREADABLE duration is
 			// neither: the vendor's own rules define what it renders for one, so it
 			// is priced rather than rejected.
-			if errors.Is(err, ctrl.ErrVideoSecondsOutOfRange) {
+			if errors.Is(err, ctrl.ErrVideoSecondsOutOfRange) || errors.Is(err, ctrl.ErrVideoInput) {
 				ctx.Set("ignoreError", true)
 			}
 			p.handleBrokerError(ctx, err, "compute video reserve")

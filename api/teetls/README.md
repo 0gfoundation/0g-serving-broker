@@ -18,7 +18,7 @@ Shell 通过 inference/cmd/server.Run 在各个实例的 providerHooks 上注入
 
 启用 PluginAccessEnv 时，Shell 启动会按 Controller 的规则核对主实例与 CONFIG_DIR 中各实例的上游。每个启用 PluginModels 的厂商名称和 Origin 必须与某个实例的 providerIdentity 和 targetUrl 成对匹配（含 modelPricing 条目）。运行时按各实例 servingUrl 的 Host 分别限制推理、模型、定价、日志和签名查询。反向代理须保留原始 Host，未知 Host 或其他实例独有的厂商会返回 404。签名需从发起请求的域名查询，两个域名即使授权同一厂商也不共享签名缓存。只配置 routes.json 不足以开放插件。模板是厂商清单，按实际服务裁剪。例如只部署 service.video.example.yaml 时可保留 bailian 的 PluginModels，删除其余未声明厂商的 PluginModels 或移除这些厂商。不要为通过校验虚构服务或价格。只用原生接口时移除 PluginAccessEnv。此检查不替代启动后核验实际 quote 和上游记录。
 
-MaxAttempts 耗尽时，原生同步入口和插件入口在调用 New API 前返回 HTTP 503，监控归为本地容量不足。异步入队后的证据错误通过任务状态报告。
+MaxAttempts 限制在途证据数量。证据槽位耗尽时，原生同步入口和插件入口在调用 New API 前返回 HTTP 503，监控归为本地容量不足。异步入队后的证据错误通过任务状态报告。MaxVideoTasks 单独限制视频任务映射（默认沿用 MaxAttempts，上限 100000），应按保留期内累计任务数配置。出口代理在 New API 转发后、调用视频厂商前检查该上限，满时出口返回 503，外层状态码取决于 New API。
 
 ## 媒体计费与清理
 
@@ -82,7 +82,7 @@ python3 teetls/deploy/plugins.py ../../0g-router/supply-lines/newapi/plugins /tm
 
 ### Router 服务间接口
 
-设置 PluginAccessEnv 指向专用随机令牌变量，长度至少 32 字节，仅向授权 Router 开放。POST /teetls/{vendor}/v1/audio/speech 或 /teetls/{vendor}/v1/responses，取返回头 ZG-Res-Key，然后带相同 Bearer 凭证 GET /teetls/signature/{id}。PluginPaths 可以改写 New API 内部路径，也接受 Router 按定价表拼接的 TTS 插件前缀。可将 Router 的 line BaseURL 配为 https://入口域名/teetls/{vendor}，按需配置 New API 的只读结算凭据。
+设置 PluginAccessEnv 指向专用随机令牌变量，长度至少 32 字节，仅向授权 Router 开放。POST /teetls/{vendor}/v1/audio/speech、/teetls/{vendor}/v1/chat/completions 或 /teetls/{vendor}/v1/responses，取返回头 ZG-Res-Key，然后带相同 Bearer 凭证 GET /teetls/signature/{id}。PluginPaths 可以改写 New API 内部路径，也接受 Router 按定价表拼接的 TTS 插件前缀。可将 Router 的 line BaseURL 配为 https://入口域名/teetls/{vendor}，按需配置 New API 的只读结算凭据。
 
 MaxCachedProofs 默认 65536，独立于 MaxAttempts。原生 Broker 每个控制器和每个插件域名分别计容。请求转发或异步入队前预占签名槽位，失败释放，成功保存 20 分钟（原生入口可用正数 chatCacheExpiration 调整）。满时立即返回 503。按峰值并发和 20 分钟内成功请求数规划容量。
 
@@ -109,3 +109,5 @@ MaxCachedProofs 默认 65536，独立于 MaxAttempts。原生 Broker 每个控�
 ### 预留费用与证明保留
 
 视频时长统一使用 seconds，JSON 可用数字或数字字符串，multipart 使用文本字段。拒绝额外的 duration、frames 及对应的 metadata 字段。轮询记录保留时间自动取 retentionTTL 和 VideoReadySeconds 之间的较大值，以便恢复已结算任务的证明。聊天通配定价仍需在 Vendors 下列出允许的具体模型。TeeTLS 在缺少对应签名时不提供 Quote，其他入口沿用原有规则。
+
+插件目录仅发布已配置的语音或聊天入口。Router 通过 openai 发现聊天，需同时配置 /chat/completions 和 /responses 并由 New API 声明两种能力，才能自动发现 Responses。单独配置 /responses 仍允许已授权的直接调用。

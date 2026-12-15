@@ -237,14 +237,14 @@ func checkLiveCharges(t *testing.T, p *pluginHandler, check func(string, string,
 
 func TestLinePricing(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, `{"success":true,"data":[{"model_name":"a","enable_groups":["g","private"],"model_price":3,"supported_endpoint_types":["tts"]},{"model_name":"private","enable_groups":["g"]}],"group_ratio":{"g":1.2,"private":3},"supported_endpoint":{"tts":{"path":"ok"},"private":{}},"vendors":["private"]}`)
+		fmt.Fprint(w, `{"success":true,"data":[{"model_name":"a","enable_groups":["g","private"],"model_price":3,"supported_endpoint_types":["tts"]},{"model_name":"private","enable_groups":["g"],"supported_endpoint_types":["tts"]}],"group_ratio":{"g":1.2,"private":3},"supported_endpoint":{"tts":{"path":"/custom/v1/audio/speech","method":"POST"},"private":{}},"vendors":["private"]}`)
 	}))
 	defer server.Close()
-	p := &pluginHandler{allowed: map[string]bool{"alpha": true}, shell: &Shell{client: server.Client(), config: &Config{NewAPI: server.URL, Vendors: map[string]Vendor{"alpha": {PluginModels: []string{"a"}, PluginGroup: "g"}}}}}
+	p := &pluginHandler{allowed: map[string]bool{"alpha": true}, shell: &Shell{client: server.Client(), config: &Config{NewAPI: server.URL, Vendors: map[string]Vendor{"alpha": {PluginModels: []string{"a"}, PluginGroup: "g", Operations: map[string]string{"/audio/speech": "/speech"}, PluginPaths: map[string]string{"/audio/speech": "/custom/v1/audio/speech"}}}}}}
 	w := httptest.NewRecorder()
 	p.ServeHTTP(w, httptest.NewRequest("GET", "/teetls/alpha/api/pricing", nil))
 	body := w.Body.String()
-	if w.Code != 200 || strings.Contains(body, "private") || !strings.Contains(body, `"g":1.2`) || !strings.Contains(body, `"model_price":3`) || !strings.Contains(body, `"path":"ok"`) {
+	if w.Code != 200 || strings.Contains(body, "private") || !strings.Contains(body, `"g":1.2`) || !strings.Contains(body, `"model_price":3`) || !strings.Contains(body, `"path":"/custom/v1/audio/speech"`) {
 		t.Fatal(w.Code, body)
 	}
 }
@@ -277,5 +277,38 @@ func TestStreamDelimiter(t *testing.T) {
 				t.Fatal(op, end, published, err)
 			}
 		}
+	}
+}
+
+func TestLineChat(t *testing.T) {
+	l := newLab(t, false)
+	v := l.cfg.Vendors["alpha"]
+	v.PluginModels = []string{"gpt-4o"}
+	l.cfg.Vendors["alpha"] = v
+	l.cfg.MaxCachedProofs = 4
+	l.cfg.PluginAccessEnv = "TEST_CHAT_TOKEN"
+	secret := strings.Repeat("y", 32)
+	t.Setenv(l.cfg.PluginAccessEnv, secret)
+	key, err := crypto.GenerateKey()
+	must(t, err)
+	h := l.shell.WithPluginRoutes(http.NotFoundHandler(), &tee.TeeService{ProviderSigner: key, Address: crypto.PubkeyToAddress(key.PublicKey)}, map[string]map[string]bool{"example.com": {"alpha": true}})
+	for op, body := range map[string]string{"chat/completions": `{"model":"gpt-4o","messages":[{"role":"user","content":"hello"}]}`, "responses": `{"model":"gpt-4o","input":"hello"}`} {
+		req := httptest.NewRequest("POST", "/teetls/alpha/v1/"+op, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+secret)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != 200 || w.Header().Get("ZG-Res-Key") == "" {
+			t.Fatal(op, w.Code, w.Body.String())
+		}
+	}
+	catalog := []byte(`{"success":true,"data":[{"model_name":"gpt-4o","enable_groups":["all"],"supported_endpoint_types":["openai","anthropic","openai-response"]}],"group_ratio":{"teetls-alpha":1}}`)
+	for _, want := range []string{`"supported_endpoint_types":["openai","openai-response"]`, `"data":[]`} {
+		got, err := linePricing(catalog, "alpha", v)
+		must(t, err)
+		if !strings.Contains(string(got), want) {
+			t.Fatal(string(got))
+		}
+		delete(v.Operations, "/chat/completions")
 	}
 }

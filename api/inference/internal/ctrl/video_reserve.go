@@ -9,6 +9,7 @@ import (
 	"mime"
 	"mime/multipart"
 	"strconv"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 
@@ -18,6 +19,9 @@ import (
 	"github.com/0glabs/0g-serving-broker/inference/config"
 	"github.com/0glabs/0g-serving-broker/inference/monitor"
 )
+
+// ErrVideoInput identifies invalid adapter-specific fields at admission.
+var ErrVideoInput = errors.New("invalid video request")
 
 // ErrVideoSecondsOutOfRange is returned when a create request names a duration no
 // vendor can resolve (see videospec.SecondsRejected). It is a client error: the
@@ -60,7 +64,7 @@ const CtxKeyVideoReserveFee = "videoReserveFee"
 // An error means no amount could be computed, and the caller must tell two kinds
 // apart:
 //
-//   - ErrVideoSecondsOutOfRange — the REQUEST cannot be priced by anyone, so it
+//   - ErrVideoInput or ErrVideoSecondsOutOfRange — the REQUEST cannot be priced by anyone, so it
 //     should be refused. A client error: nothing is forwarded and nobody pays.
 //   - anything else — a broker-side failure (pricing feed, broken per-model
 //     config) that must stay visible to the broker-fault alert rather than being
@@ -94,7 +98,12 @@ func (c *Ctrl) VideoCreateReserve(ctx *gin.Context, reqBody []byte) (string, err
 		return "0", nil
 	}
 
-	rawSeconds, rawSize := c.reserveFields(reqBody, ctx.Request.Header.Get("Content-Type"))
+	model := ctx.GetString(CtxKeyResolvedModel)
+	projected, ct, projectionErr := c.videoBillingRequest(model, resolvedIdentity(ctx), reqBody, ctx.Request.Header.Get("Content-Type"), true)
+	if projectionErr != nil {
+		return "", errors.Wrap(ErrVideoInput, projectionErr.Error())
+	}
+	rawSeconds, rawSize := c.reserveFields(projected, ct)
 
 	// The raw value goes to the spec verbatim, including a value that parses to
 	// nothing: "how this vendor reads an unreadable duration" is part of its rules
@@ -114,7 +123,7 @@ func (c *Ctrl) VideoCreateReserve(ctx *gin.Context, reqBody []byte) (string, err
 			vendorName)
 		return "0", nil
 	}
-	tier := spec.Tier(rawSize)
+	tier := c.videoTier(spec, rawSize)
 
 	// A token-billed model has no unit count in the request: OutputUnits passes
 	// through whatever the vendor reported, and it has reported nothing yet. Left
@@ -347,7 +356,7 @@ func (c *Ctrl) VideoBillingTier(ctx context.Context, size string) string {
 	// table lookup, which silently resolves to the baseline multiplier; "" lands
 	// there too, but says so — the rate_class it produces is empty rather than a
 	// pixel dimension masquerading as a price class.
-	return spec.Tier(size)
+	return c.videoTier(spec, size)
 }
 
 // videoTokenUnitPrice resolves the per-token price a per_video_token request
@@ -522,4 +531,34 @@ func (c *Ctrl) WarnVideoTokenEstimateDrift(ctx context.Context, reqBody []byte, 
 		strconv.FormatInt(estimate, 10)+"->"+strconv.FormatInt(billedTokens, 10),
 		"video token estimate drift: vendor %q billed %d tokens where common/videospec estimated %d, over the %d%% tolerance — so this request, and every one like it since the vendor changed, was gated on too little. That vendor's recorded per-second token rate no longer matches its behaviour",
 		entry.Billing.Vendor, billedTokens, estimate, videoTokenEstimateDriftTolerance)
+}
+
+func (c *Ctrl) videoTier(spec videospec.Spec, size string) string {
+	if c.upstream() != nil && spec == videospec.DashScope && strings.EqualFold(size, "480P") {
+		return "480P"
+	}
+	return spec.Tier(size)
+}
+
+func (c *Ctrl) videoBillingRequest(model, identity string, body []byte, ct string, reserve bool) ([]byte, string, error) {
+	if route, ok := c.upstream().(interface {
+		VideoBillingRequest(string, string, string, []byte, bool) ([]byte, error)
+	}); ok {
+		projected, err := route.VideoBillingRequest(c.UpstreamForModel(model, identity), model, ct, body, reserve)
+		if err != nil {
+			return body, ct, err
+		}
+		if projected != nil {
+			return projected, "application/json", nil
+		}
+	}
+	return body, ct, nil
+}
+
+func (c *Ctrl) resolveDeliveredVideo(model, identity string, response, body []byte, ct string) (int64, string, string) {
+	projected, media, err := c.videoBillingRequest(model, identity, body, ct, false)
+	if err != nil {
+		c.logger.Warnf("video billing projection unavailable, using original request: %v", err)
+	}
+	return resolveVideoBilling(response, projected, media)
 }

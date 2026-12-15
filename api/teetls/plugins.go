@@ -103,7 +103,7 @@ func (p *pluginHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if channel.PluginPaths["/audio/speech"] == "/"+suffix {
 		op, ok = "/audio/speech", true
 	}
-	if !ok || !exists || r.Method != http.MethodPost || (op != "/audio/speech" && op != "/responses") || channel.Operations[op] == "" {
+	if !ok || !exists || r.Method != http.MethodPost || (op != "/audio/speech" && op != "/responses" && op != "/chat/completions") || channel.Operations[op] == "" {
 		http.NotFound(w, r)
 		return
 	}
@@ -478,7 +478,26 @@ func linePricing(data []byte, vendor string, route Vendor) ([]byte, error) {
 			continue
 		}
 		item.Groups = []string{group}
+		// Router imports openai as chat and only enables Responses alongside chat.
+		chat := route.Operations["/chat/completions"] != "" && slices.Contains(item.Endpoints, "openai")
+		var visible []string
 		for _, name := range item.Endpoints {
+			var endpoint struct{ Path, Method string }
+			_ = json.Unmarshal(catalog.Endpoints[name], &endpoint)
+			speech := name == "audio-speech" || (endpoint.Path != "" && endpoint.Path == route.PluginPaths["/audio/speech"] && (endpoint.Method == "" || strings.EqualFold(endpoint.Method, "POST")))
+			if speech && route.Operations["/audio/speech"] != "" {
+				visible = []string{name}
+				break
+			}
+			if chat && (name == "openai" || (name == "openai-response" && route.Operations["/responses"] != "")) {
+				visible = append(visible, name)
+			}
+		}
+		if len(visible) == 0 {
+			continue
+		}
+		item.Endpoints = visible
+		for _, name := range visible {
 			if endpoint, ok := catalog.Endpoints[name]; ok {
 				endpoints[name] = endpoint
 			}
