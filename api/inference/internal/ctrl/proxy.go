@@ -444,6 +444,21 @@ func (c *Ctrl) ProcessHTTPRequest(ctx *gin.Context, svcType string, req *http.Re
 		}
 	}
 	if charing && c.upstream() != nil {
+		// Whitelisted requests bypass paid admission, but still enforce the
+		// requested image count before signing and recording delivery.
+		if reqModel.IsWhitelisted {
+			var parseErr error
+			switch svcType {
+			case constant.ServiceTypeTextToImage:
+				_, reqModel.OutputCount, parseErr = c.GetTextToImageInputFeeAndImageNum(body)
+			case constant.ServiceTypeImageEditing:
+				_, reqModel.OutputCount, parseErr = c.GetImageEditingInputFeeAndImageNum(body, req.Header.Get("Content-Type"))
+			}
+			if parseErr != nil {
+				c.handleBrokerError(ctx, parseErr, "parse image count")
+				return parseErr
+			}
+		}
 		id, err := c.reserveProof()
 		if err != nil {
 			errors.Response(ctx, err)

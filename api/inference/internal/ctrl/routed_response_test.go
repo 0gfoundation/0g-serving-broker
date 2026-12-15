@@ -641,6 +641,7 @@ func TestSyncImageTransportReconciliation(t *testing.T) {
 		}
 		c.SetUpstream(rawImageRoute{failure: err})
 		ctx := newTestGinContext()
+		ctx.Request = httptest.NewRequest("POST", "/", strings.NewReader("{}"))
 		require.Error(t, c.ProcessHTTPRequest(ctx, "text-to-image", ctx.Request, model.Request{IsWhitelisted: true, Upstream: "alpha", ServiceName: "text-to-image"}, "0", true))
 		if received {
 			require.Len(t, stats.calls, 1)
@@ -754,4 +755,26 @@ func TestPaidVideoRegistrationOutage(t *testing.T) {
 	require.Contains(t, w.Body.String(), "task123")
 	require.Equal(t, "paid", route.job.RequestHash)
 	require.False(t, route.job.IsWhitelisted)
+}
+
+func TestWhitelistImageLimit(t *testing.T) {
+	for _, kind := range []string{"text-to-image", "image-editing"} {
+		c := newE2EEFixture(t).c
+		c.contract = &providercontract.ProviderContract{ProviderAddress: "provider"}
+		c.Service.ProviderType = constant.ProviderTypeCentralized
+		c.Service.ProviderIdentity = "alpha"
+		c.Service.Type = kind
+		stats := &mockReconciliationDB{}
+		c.reconciliationDB = stats
+		c.SetUpstream(rawImageRoute{data: `{"data":[{"b64_json":"YQ=="},{"b64_json":"Yg=="}]}`})
+		ctx := newTestGinContext()
+		ctx.Request = httptest.NewRequest("POST", "/", strings.NewReader(`{"model":"image","n":1}`))
+		ctx.Request.Header.Set("Content-Type", "application/json")
+		require.Error(t, c.ProcessHTTPRequest(ctx, kind, ctx.Request, model.Request{IsWhitelisted: true, Upstream: "alpha", ServiceName: kind}, "0", true))
+		require.Len(t, stats.calls, 1)
+		require.Zero(t, stats.calls[0].OutputCount)
+		require.Empty(t, ctx.Writer.Header().Get("ZG-Res-Key"))
+		_, _, err := c.GetTextToImageInputFeeAndImageNum([]byte(`{"n":0}`))
+		require.Error(t, err)
+	}
 }

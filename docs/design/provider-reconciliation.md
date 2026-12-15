@@ -288,8 +288,9 @@ Two consistency details on that increment:
   as a request" caveat below.)
 
 For routed TeeTLS image generation and editing, the requested count stays
-outside the settlement row until delivery. The async worker writes the result
-and final bill in one transaction. Whitelisted async jobs contribute one
+outside the settlement row until delivery. The async worker commits completion
+and the final bill in one transaction. For sealed jobs it stages ciphertext
+separately before signing. Only completed jobs expose their results. Whitelisted async jobs contribute one
 request after an upstream response, even on subsequent publication failure.
 The rollup uses the decoded count when available and zero otherwise.
 

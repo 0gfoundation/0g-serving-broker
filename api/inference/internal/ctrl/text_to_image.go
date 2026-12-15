@@ -168,6 +168,9 @@ func (c *Ctrl) GetTextToImageInputFeeAndImageNum(reqBody []byte) (string, int64,
 		}
 	}
 
+	if c.upstream() != nil && imageNum < 1 {
+		return "", 0, errors.NewBadRequest("image count must be positive")
+	}
 	// Input fee is fixed at 0 (like zgStorage)
 	expectedInputFee := "0"
 

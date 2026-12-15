@@ -20,6 +20,10 @@ Shell 通过 inference/cmd/server.Run 在各个实例的 providerHooks 上注入
 
 MaxAttempts 限制在途证据数量。证据槽位耗尽时，原生同步入口和插件入口在调用 New API 前返回 HTTP 503，监控归为本地容量不足。异步入队后的证据错误通过任务状态报告。MaxVideoTasks 单独限制视频任务映射（默认沿用 MaxAttempts，上限 100000），应按保留期内累计任务数配置。出口代理在 New API 转发后、调用视频厂商前检查该上限，满时出口返回 503，外层状态码取决于 New API。
 
+## 图片模型的 Router 版本要求
+
+多厂商出图、编辑需要 Router 的 fanOutPrices 支持 pricing.image（每张 wei）。0g-router d54dc994 默认要求两项 token 价格，会跳过这些模型。升级到已支持的版本，或在该 Router 版本上应用 [兼容补丁](deploy/router-image-pricing.patch)，在 backend 运行 `go test ./pkg/contract` 后重新构建部署 Router。补丁不会随 Broker 自动生效。上线前确认同步后每个厂商都有独立的模型记录，input_price 为 0，output_price 等于对应的每张价格。禁止填造 token 价格来通过准入。
+
 ## 媒体计费与清理
 
 - TeeTLS 图片生成和编辑将申请张数保留在请求上下文或异步任务中。持久化账单在收到实际图片前保持零用量，结算不会提前取走。同步请求和异步任务只接受可解码的 b64_json 图片。格式异常或无图片时失败，不按申请张数收费。白名单异步任务收到上游 HTTP 响应后记一次对账，无法解析时记零张，可解析时即便后续签名或存储失败也记录实际张数。

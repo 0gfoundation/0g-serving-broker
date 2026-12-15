@@ -1,0 +1,94 @@
+--- a/backend/pkg/contract/provider_lister.go
++++ b/backend/pkg/contract/provider_lister.go
+@@ -724,6 +724,8 @@
+ // would cycle. Same reason internal/handler/public.go uses the literals.
+ const (
+ 	serviceTypeVideoGeneration = "video-generation"
++	serviceTypeTextToImage     = "text-to-image"
++	serviceTypeImageEditing    = "image-editing"
+ 	serviceTypeEmbedding       = "embedding"
+ 	serviceTypeSpeechToText    = "speech-to-text"
+ 	serviceTypeDecisions       = "decisions"
+@@ -758,13 +760,9 @@
+ // simply never reached the providers table, so it was neither listed nor
+ // routable and the modality looked broken.
+ //
+-// The image types are deliberately NOT in the input-only branch even though
+-// their on-chain input price is likewise 0: an image endpoint bills the OUTPUT
+-// side (per image), so it is the mirror shape, not this one, and which feed
+-// field a centralized image broker publishes it in (pricing.image vs
+-// pricing.completion) has no live precedent to check against. Guessing on a
+-// money path is what this function exists to avoid, so they keep the strict
+-// both-required gate until a real one shows up.
++// A flat per-image Broker publishes pricing.image only. If that field
++// is present it must be positive, even when token prices are populated.
++// Legacy entries without this field still use the two-price gate.
+ //
+ // For video, output falls back from pricing.video to pricing.completion because
+ // the broker publishes both with the same value; either one alone is enough. A
+@@ -772,6 +770,13 @@
+ // bills it, and if none matches, videoFee's flat fallback yields 0, which the
+ // ChargeUserAndLog zero-cost tripwire rejects. Fail-closed, not free.
+ func fanOutPrices(serviceType string, m ModelInfo) (in, out string, ok bool) {
++	if (serviceType == serviceTypeTextToImage || serviceType == serviceTypeImageEditing) && m.Pricing != nil && m.Pricing.Image != "" {
++		price, valid := positiveWei(m.Pricing.Image)
++		if !valid {
++			return "", "", false
++		}
++		return "0", price, true
++	}
+ 	if serviceType == serviceTypeVideoGeneration {
+ 		// prompt is optional and never gates admission.
+ 		in = "0"
+--- a/backend/pkg/contract/provider_lister_fanout_test.go
++++ b/backend/pkg/contract/provider_lister_fanout_test.go
+@@ -734,3 +734,37 @@
+ 		}
+ 	})
+ }
++
++func TestFanOutModels_PerImage(t *testing.T) {
++	for _, typ := range []string{"text-to-image", "image-editing"} {
++		base := baseCentralized()
++		base.ServiceType = typ
++		models := []ModelInfo{
++			{ID: "same", ProviderIdentity: "alpha", Pricing: &ModelInfoPricing{Image: "100"}},
++			{ID: "same", ProviderIdentity: "beta", Pricing: &ModelInfoPricing{Image: "032"}},
++			{ID: "cold", PricingUSD: &ModelInfoPricingUSD{Image: "0.1"}},
++			{ID: "missing"},
++		}
++		for _, bad := range []string{"0", "-1", "1.5", "abc"} {
++			models = append(models, ModelInfo{ID: "invalid" + bad, Pricing: &ModelInfoPricing{Image: bad, Prompt: "1", Completion: "2"}})
++		}
++		out := newTestLister().fanOutModels(base, models, healthIndex{})
++		if len(out) != 2 {
++			t.Fatalf("%s: got %d rows, want both providers", typ, len(out))
++		}
++		want := map[string]string{"alpha": "100", "beta": "32"}
++		for _, row := range out {
++			id := row.ModelInfo.ProviderIdentity
++			if row.Model != "same" || row.InputPrice != "0" || row.OutputPrice != want[id] {
++				t.Fatal(typ, id, row)
++			}
++			delete(want, id)
++		}
++		if len(want) != 0 {
++			t.Fatal(want)
++		}
++	}
++	if _, _, ok := fanOutPrices("chatbot", ModelInfo{Pricing: &ModelInfoPricing{Image: "1"}}); ok {
++		t.Fatal("image price admitted chat")
++	}
++}
+--- a/backend/pkg/contract/provider_lister_video_price_test.go
++++ b/backend/pkg/contract/provider_lister_video_price_test.go
+@@ -160,8 +160,7 @@
+
+ // Every two-sided modality keeps the original gate exactly. speech-to-text and
+ // embedding are NOT here — they are input-only, covered by
+-// TestFanOutPrices_InputOnly below. The image types stay on the strict gate on
+-// purpose (see fanOutPrices' doc comment).
++// TestFanOutPrices_InputOnly below. Image rows without pricing.image retain the legacy gate.
+ func TestFanOutPrices_NonVideoUnchanged(t *testing.T) {
+ 	both := ModelInfo{ID: "m", Pricing: &ModelInfoPricing{Prompt: "1", Completion: "2"}}
+ 	for _, st := range []string{"chatbot", "text-to-image", "image-editing", ""} {

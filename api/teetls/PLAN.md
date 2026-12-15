@@ -97,3 +97,4 @@
 | inference/internal/ctrl/video_poll.go、inference/internal/db/video_poll_job.go、video_job_owner.go | 按所有权恢复，计费幂等，签名后 ACK | TestVideoRetention、TestCheckpoint、TestLocalVideo |
 | teetls/internal/evidence/store.go、teetls/video_receipt.go、teetls/task_store.go | 单次领取，保留期覆盖结算，恢复不串任务 | TestRejectShortEgressRetention、TestProofRecoverySocket |
 | 0g-router/backend/pkg/supplyline/consume_log.go、pkg/contract、New API 任务插件 | 令牌隔离、分页查询、五段签名、任务 ID 和终态字段 | TestNewAPIReconcile、TestLocalProof、TestNewAPIVideos |
+| 0g-router/backend/pkg/contract/provider_lister.go | 多厂商图片按 pricing.image 准入，旧 Router 需要 deploy/router-image-pricing.patch | TestFanOutModels_PerImage |
