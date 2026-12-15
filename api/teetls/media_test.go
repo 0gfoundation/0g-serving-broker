@@ -102,10 +102,10 @@ func TestVideoDialects(t *testing.T) {
 	}
 }
 func TestSSE(t *testing.T) {
-	for _, end := range []string{"[DONE]", `{"type":"message_stop"}`, `{"type":"response.completed"}`, `{"type":"transcript.text.done"}`, "partial"} {
-		data := []byte("data: 1\n\ndata: " + end + "\r\n\r\n")
+	for op, end := range map[string]string{"/chat/completions": "[DONE]", "/messages": `{"type":"message_stop"}`, "/responses": `{"type":"response.completed"}`, "/audio/transcriptions": `{"type":"transcript.text.done"}`, "unknown": "partial"} {
+		data := []byte("data: {}\n\ndata: " + end + "\r\n\r\n")
 		for i := range len(data) {
-			var s streamDigest
+			s := streamDigest{operation: op}
 			s.add(data[:i])
 			s.add(data[i:])
 			h, ok := s.finish()

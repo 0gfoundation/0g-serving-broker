@@ -168,7 +168,10 @@ func (e *Egress) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(resp.StatusCode)
 	hash := sha256.New()
 	streaming := isStream(resp.Header.Get("Content-Type"))
-	stream := streamDigest{chat: exp.ChatHash != ""}
+	stream := streamDigest{operation: exp.Operation, chat: exp.ChatHash != ""}
+	if exp.Operation == "/messages" && route.Operations[exp.Operation] == "/chat/completions" {
+		stream.operation = "/chat/completions"
+	}
 	buf := make([]byte, 32<<10)
 	for {
 		n, readErr := resp.Body.Read(buf)

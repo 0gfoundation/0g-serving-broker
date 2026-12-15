@@ -234,3 +234,32 @@ func checkLiveCharges(t *testing.T, p *pluginHandler, check func(string, string,
 		t.Fatalf("missing %d charges", len(expected))
 	}
 }
+
+func TestLinePricing(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"success":true,"data":[{"model_name":"a","enable_groups":["g","private"],"model_price":3,"supported_endpoint_types":["tts"]},{"model_name":"private","enable_groups":["g"]}],"group_ratio":{"g":1.2,"private":3},"supported_endpoint":{"tts":{"path":"ok"},"private":{}},"vendors":["private"]}`)
+	}))
+	defer server.Close()
+	p := &pluginHandler{allowed: map[string]bool{"alpha": true}, shell: &Shell{client: server.Client(), config: &Config{NewAPI: server.URL, Vendors: map[string]Vendor{"alpha": {PluginModels: []string{"a"}, PluginGroup: "g"}}}}}
+	w := httptest.NewRecorder()
+	p.ServeHTTP(w, httptest.NewRequest("GET", "/teetls/alpha/api/pricing", nil))
+	body := w.Body.String()
+	if w.Code != 200 || strings.Contains(body, "private") || !strings.Contains(body, `"g":1.2`) || !strings.Contains(body, `"model_price":3`) || !strings.Contains(body, `"path":"ok"`) {
+		t.Fatal(w.Code, body)
+	}
+}
+
+func TestFailedStreamNoSignature(t *testing.T) {
+	for _, tc := range []struct{ op, data string }{
+		{"/responses", "data: {\"type\":\"response.failed\"}\n\ndata: [DONE]\n"},
+		{"/messages", "event: error\ndata: {}\n\ndata: {\"type\":\"message_stop\"}\n"},
+		{"/chat/completions", "data: {\"error\":{}}\n\ndata: [DONE]\n"},
+		{"/audio/transcriptions", "data: [DONE]\n"},
+		{"/responses", "data: {\"type\":\"response.completed\"}\n\ndata: {\"type\":\"error\"}\n"},
+	} {
+		body := verifiedBody{ReadCloser: io.NopCloser(strings.NewReader(tc.data)), stream: streamDigest{operation: tc.op}, cancel: func() {}, finish: func(string, string) error { t.Fatal("accepted failed stream", tc); return nil }}
+		if _, err := io.ReadAll(&body); err == nil {
+			t.Fatal(tc)
+		}
+	}
+}

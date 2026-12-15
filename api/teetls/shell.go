@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -184,6 +185,15 @@ func (s *Shell) forward(req *http.Request, identity, billedModel string, publish
 		outbound.Header.Set("Accept", "application/json; zg-attempt="+id)
 	}
 	resp, err := s.client.Do(outbound)
+	// Correlate diagnostic handles without logging raw client headers or
+	// forwarding the broker's local identifiers to New API.
+	defer func() {
+		var newAPI string
+		if resp != nil {
+			newAPI = resp.Header.Get("X-Oneapi-Request-Id")
+		}
+		log.Printf("teetls vendor=%s attempt=%s router=%s newapi=%s proof=%s job=%s", identity, traceID(id), traceID(req.Header.Get("X-Request-ID")), traceID(newAPI), traceID(req.Header.Get("X-0G-Local-Proof-Key")), traceID(req.Header.Get("X-0G-Local-Job")))
+	}()
 	if err != nil {
 		return nil, err
 	}
@@ -232,7 +242,7 @@ func (s *Shell) forward(req *http.Request, identity, billedModel string, publish
 			resp.Body.Close()
 			return nil, errors.New("unexpected event stream")
 		}
-		resp.Body = &verifiedBody{stream: streamDigest{chat: chat != ""}, ReadCloser: resp.Body, finish: finish, cancel: func() { s.control.Cancel(id) }}
+		resp.Body = &verifiedBody{stream: streamDigest{operation: operation, chat: chat != ""}, ReadCloser: resp.Body, finish: finish, cancel: func() { s.control.Cancel(id) }}
 		handedOff = true
 		return resp, nil
 	}
@@ -282,3 +292,10 @@ func (s *Shell) forward(req *http.Request, identity, billedModel string, publish
 }
 
 func (s *Shell) NativeProofLimit() int { return s.config.MaxCachedProofs }
+
+func traceID(id string) string {
+	if id == "" {
+		return "-"
+	}
+	return digest([]byte(id))[:32]
+}

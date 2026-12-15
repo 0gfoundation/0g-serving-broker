@@ -44,6 +44,7 @@ type Vendor struct {
 	PluginPaths      map[string]string
 	PluginModels     []string
 	PluginTokenEnv   string
+	PluginGroup      string
 	VideoPollPrefix  string
 	VideoSubmitPaths []string
 	AssetHosts       []string

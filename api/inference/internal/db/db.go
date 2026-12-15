@@ -1,6 +1,8 @@
 package db
 
 import (
+	"time"
+
 	"github.com/0glabs/0g-serving-broker/inference/config"
 	constant "github.com/0glabs/0g-serving-broker/inference/const"
 	"gorm.io/driver/mysql"
@@ -11,6 +13,7 @@ import (
 type DB struct {
 	db           *gorm.DB
 	routedImages bool
+	resultTTL    time.Duration
 	routedVideo  bool
 }
 
@@ -33,6 +36,7 @@ func NewDB(conf *config.Config) (*DB, error) {
 		switch conf.Service.Type {
 		case constant.ServiceTypeImageEditing, constant.ServiceTypeTextToImage:
 			d.routedImages = true
+			d.resultTTL = conf.Async.ResultTTL
 		case constant.ServiceTypeVideoGeneration:
 			d.routedVideo = true
 		}

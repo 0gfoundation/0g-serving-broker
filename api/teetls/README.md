@@ -90,6 +90,10 @@ MaxCachedProofs 默认 65536，独立于 MaxAttempts。原生 Broker 每个控�
 
 密钥轮换需摘流、排空任务并等待签名查询窗口结束，随后重启、重新验证 quote 和链上 signer 再接流。当前不支持进程内热轮换。
 
+定价接口只返回 PluginModels 授权模型、相关端点和单个线路组的倍率。PluginGroup 默认取 teetls- 加厂商名，其他组名需要显式填写，与 New API 令牌及 Router 线路组保持一致。该组必须出现在匿名定价表。
+
+每次调用记录 attempt、Router X-Request-ID（如有）、New API 请求号、签名查询键和异步任务号的 SHA-256 前 32 位十六进制摘要。缺失字段显示为 -。Router 未传入请求号时用签名查询键关联。
+
 仅对配置 PluginModels 的路由开放元数据接口。Router 用线路令牌访问 /api/usage/token/ 获取名称，用独立的 New API 只读管理令牌访问 /api/log/。支持按单个 request_id 或时间区间查询消费日志，区间最长 31 天，每页 100 条，最多 200 页。厂商令牌名称必须唯一且稳定，外壳缓存名称 1 分钟。为 Router 对账使用独立线路和令牌，避免混入链上服务的费用。
 
 服务间接口默认关闭，拒绝密封请求，沿用 Router 侧计费。此仓库的签名接口不会自动改变 Router 对 line 的验证分类，消费证明还需 Router 侧支持。这里只处理 HTTP 与 SSE，不包含 Realtime WebSocket。

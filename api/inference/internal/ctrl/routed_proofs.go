@@ -85,3 +85,23 @@ func (c *Ctrl) proofFailure(ctx *gin.Context, err error) error {
 	c.handleBrokerError(ctx, errors.Internal(err), "publish routing proof")
 	return err
 }
+
+// Multi-model admission already validates the exact model and vendor pair.
+// A single-model route must also honor an explicit vendor selection.
+func (c *Ctrl) validateRoutedIdentity(ctx *gin.Context) error {
+	if c.upstream() == nil || ctx == nil || ctx.Request == nil {
+		return nil
+	}
+	if len(ctx.Request.Header.Values("X-0G-Upstream")) > 1 {
+		return errors.NewBadRequest("ambiguous upstream identity")
+	}
+	if id := UpstreamIdentity(ctx); id != "" && !c.Service.HasMultiModelPricing() && id != c.Service.ProviderIdentity {
+		return errors.NewBadRequest("unsupported upstream identity")
+	}
+	return nil
+}
+
+func receivedImageResponse(err error) bool {
+	var received interface{ UpstreamResponseReceived() bool }
+	return errors.As(err, &received) && received.UpstreamResponseReceived()
+}

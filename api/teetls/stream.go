@@ -15,6 +15,7 @@ import (
 // Maintain a bounded line buffer for terminal-event detection. A clean TCP
 // EOF alone does not indicate that an SSE generation has completed.
 type streamDigest struct {
+	operation  string
 	sum        hash.Hash
 	line       []byte
 	oversized  bool
@@ -50,46 +51,87 @@ func (d *streamDigest) endLine() {
 	if d.oversized {
 		d.invalid = true
 	}
-	if !d.oversized && bytes.HasPrefix(d.line, []byte("data:")) {
-		payload := bytes.TrimSpace(d.line[5:])
-		if bytes.Equal(payload, []byte("[DONE]")) {
-			d.terminal = true
-		} else {
-			if d.chat {
-				choices, err := chatPayload(payload, "choices", true)
-				if err != nil || d.terminal {
-					d.invalid = true
-				}
-				if len(choices) > 0 {
-					if d.payload == nil {
-						d.payload = sha256.New()
-					}
-					d.payload.Write(choices)
-					d.payload.Write([]byte{'\n'})
-				}
-			}
-			var event struct {
-				Type    string `json:"type"`
-				Choices []struct {
-					FinishReason any `json:"finish_reason"`
-				} `json:"choices"`
-			}
-			if json.Unmarshal(payload, &event) == nil {
-				// Some clients stop reading at finish_reason, before [DONE].
-				for _, choice := range event.Choices {
-					if choice.FinishReason != nil {
-						d.finishSeen = true
-					}
-				}
-				switch event.Type {
-				case "message_stop", "response.completed", "response.incomplete", "transcript.text.done":
-					d.terminal = true
-				}
-			}
-		}
-	}
+	line := d.line
 	d.line = d.line[:0]
 	d.oversized = false
+	if d.invalid {
+		return
+	}
+	if name, ok := bytes.CutPrefix(line, []byte("event:")); ok {
+		if failureEvent(string(bytes.TrimSpace(name))) {
+			d.invalid = true
+		}
+		return
+	}
+	data, ok := bytes.CutPrefix(line, []byte("data:"))
+	if !ok {
+		return
+	}
+	payload := bytes.TrimSpace(data)
+	if bytes.Equal(payload, []byte("[DONE]")) {
+		// Generic sentinels cannot complete a typed protocol.
+		if d.operation == "/chat/completions" || d.operation == "" {
+			d.terminal = true
+		}
+		if !d.terminal {
+			d.invalid = true
+		}
+		return
+	}
+	var event struct {
+		Type    string
+		Error   json.RawMessage
+		Choices []struct {
+			FinishReason string `json:"finish_reason"`
+		}
+	}
+	if d.terminal || json.Unmarshal(payload, &event) != nil || failureEvent(event.Type) || (len(event.Error) > 0 && string(event.Error) != "null") {
+		d.invalid = true
+		return
+	}
+	if d.chat {
+		choices, err := chatPayload(payload, "choices", true)
+		if err != nil {
+			d.invalid = true
+			return
+		}
+		if len(choices) > 0 {
+			if d.payload == nil {
+				d.payload = sha256.New()
+			}
+			d.payload.Write(choices)
+			d.payload.Write([]byte{'\n'})
+		}
+	}
+	for _, choice := range event.Choices {
+		if choice.FinishReason != "" {
+			d.finishSeen = true
+		}
+		if failureEvent(choice.FinishReason) {
+			d.invalid = true
+		}
+	}
+	switch event.Type {
+	case "message_stop":
+		d.terminal = d.operation == "/messages" || d.operation == "/v1/messages"
+	case "response.completed", "response.incomplete":
+		d.terminal = d.operation == "/responses"
+	case "transcript.text.done":
+		d.terminal = d.operation == "/audio/transcriptions"
+	default:
+		return
+	}
+	if !d.terminal {
+		d.invalid = true
+	}
+}
+
+func failureEvent(name string) bool {
+	switch name {
+	case "error", "failed", "response.failed", "response.error", "transcript.text.error", "transcript.text.failed":
+		return true
+	}
+	return false
 }
 
 func (d *streamDigest) finish() (string, bool) {

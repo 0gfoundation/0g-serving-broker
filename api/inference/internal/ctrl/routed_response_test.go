@@ -533,6 +533,8 @@ func TestRoutedAsyncWhitelistFailure(t *testing.T) {
 					c.asyncDB = &countingMockDB{inner: store, callCount: new(int32), failUpdateOnCall: 2}
 				}
 				c.processAsyncJob(params)
+				_, cached := c.svcCache.Get(c.chatCacheKey(params.ProofKey))
+				require.False(t, cached)
 				job, err := store.GetAsyncJob(id)
 				require.NoError(t, err)
 				require.Equal(t, model.AsyncJobStatusFailed, job.Status)
@@ -589,5 +591,45 @@ func TestRoutedWhitelistSigningFailure(t *testing.T) {
 			require.EqualValues(t, tc.input, calls[0].InputCount)
 			require.Equal(t, "beta", calls[0].Upstream)
 		})
+	}
+}
+
+func TestRoutedSingleVendor(t *testing.T) {
+	c := newTestCtrl(newMockDB(), "https://alpha.test")
+	c.Service.Type = "text-to-image"
+	c.Service.ProviderType = constant.ProviderTypeCentralized
+	c.Service.ProviderIdentity = "alpha"
+	c.SetUpstream(imageRoute{})
+	ctx := newTestGinContext()
+	ctx.Request.Header.Set("X-0G-Upstream", "beta")
+	body := []byte(`{"model":"image","prompt":"x"}`)
+	_, err := c.PrepareHTTPRequest(ctx, "https://alpha.test/images/generations", body, c.Service.Type)
+	require.ErrorContains(t, err, "unsupported upstream")
+	_, err = c.SubmitAsyncJob(ctx, "user", c.Service.Type, nil, body, true, nil)
+	require.ErrorContains(t, err, "unsupported upstream")
+	require.Empty(t, c.asyncJobQueue)
+	ctx.Request.Header.Set("X-0G-Upstream", "alpha")
+	require.NoError(t, c.validateRoutedIdentity(ctx))
+}
+
+func TestSyncImageTransportReconciliation(t *testing.T) {
+	for _, received := range []bool{true, false} {
+		c := newE2EEFixture(t).c
+		c.Service.ProviderType = constant.ProviderTypeCentralized
+		stats := &mockReconciliationDB{}
+		c.reconciliationDB = stats
+		var err error = errors.New("transport")
+		if received {
+			err = imageTransportError{err}
+		}
+		c.SetUpstream(rawImageRoute{failure: err})
+		ctx := newTestGinContext()
+		require.Error(t, c.ProcessHTTPRequest(ctx, "text-to-image", ctx.Request, model.Request{IsWhitelisted: true, Upstream: "alpha", ServiceName: "text-to-image"}, "0", true))
+		if received {
+			require.Len(t, stats.calls, 1)
+			require.Zero(t, stats.calls[0].OutputCount)
+		} else {
+			require.Empty(t, stats.calls)
+		}
 	}
 }

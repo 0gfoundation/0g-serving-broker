@@ -50,9 +50,26 @@ func (d *DB) UpdateAsyncJobStatus(jobID string, status model.AsyncJobStatus, res
 	if responseHeaders != nil {
 		updates["response_headers"] = responseHeaders
 	}
-	return d.db.Model(&model.AsyncJob{}).
-		Where("job_id = ?", jobID).
-		Updates(updates).Error
+	q := d.db.Model(&model.AsyncJob{}).Where("job_id = ?", jobID)
+	if !d.routedImages {
+		return q.Updates(updates).Error
+	}
+	switch status {
+	case model.AsyncJobStatusProcessing:
+		q = q.Where("status = ?", model.AsyncJobStatusPending)
+		updates["expires_at"] = nil
+	case model.AsyncJobStatusCompleted:
+		q = q.Where("status = ?", model.AsyncJobStatusProcessing)
+		updates["expires_at"] = time.Now().Add(d.resultTTL)
+	case model.AsyncJobStatusFailed:
+		q = q.Where("status IN ?", []model.AsyncJobStatus{model.AsyncJobStatusPending, model.AsyncJobStatusProcessing})
+		updates["expires_at"] = time.Now().Add(d.resultTTL)
+	}
+	result := q.Updates(updates)
+	if result.Error == nil && result.RowsAffected != 1 {
+		return gorm.ErrRecordNotFound
+	}
+	return result.Error
 }
 
 // StoreSealedAsyncResult writes a sealed job's result (the frame with its
@@ -73,6 +90,10 @@ func (d *DB) StoreSealedAsyncResult(jobID string, frame, ciphertext []byte) erro
 // covered because pending jobs lived in the in-memory channel queue which is lost
 // on restart — they will never be picked up by a worker.
 func (d *DB) MarkProcessingAsyncJobsAsFailed() error {
+	if d.routedImages {
+		return d.db.Model(&model.AsyncJob{}).Where("status IN ?", []model.AsyncJobStatus{model.AsyncJobStatusPending, model.AsyncJobStatusProcessing}).
+			Updates(map[string]any{"status": model.AsyncJobStatusFailed, "error_message": "broker restarted", "expires_at": time.Now().Add(d.resultTTL)}).Error
+	}
 	return d.db.Model(&model.AsyncJob{}).
 		Where("status IN ?", []string{
 			string(model.AsyncJobStatusPending),
@@ -181,6 +202,10 @@ func withRetry(maxAttempts int, fn func() error) error {
 // pending jobs (e.g., due to a bug), the TTL cleanup will catch them.
 func (d *DB) DeleteExpiredAsyncJobs() error {
 	now := time.Now()
+	if d.routedImages {
+		// Pending jobs are owned by the live queue. Startup recovery handles orphans.
+		return d.db.Where("expires_at <= ? AND status IN ?", now, []model.AsyncJobStatus{model.AsyncJobStatusCompleted, model.AsyncJobStatusFailed}).Delete(&model.AsyncJob{}).Error
+	}
 	return d.db.
 		Where("expires_at IS NOT NULL AND expires_at <= ?", now).
 		Where("status IN ?", []string{

@@ -132,7 +132,15 @@ func (p *pluginHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			p.releaseProof()
 		}
 	}()
+	var nonce [16]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		w.WriteHeader(500)
+		return
+	}
+	id := hex.EncodeToString(nonce[:])
 	request := r.Clone(r.Context())
+	request.Header.Set("X-0G-Local-Proof-Key", id)
+	request.Header.Del("X-0G-Local-Job")
 	request.URL, _ = url.Parse(channel.Origin + op)
 	request.Body = io.NopCloser(bytes.NewReader(data))
 	var fp string
@@ -150,12 +158,6 @@ func (p *pluginHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(resp.StatusCode)
 		return
 	}
-	var nonce [16]byte
-	if _, err := rand.Read(nonce[:]); err != nil {
-		w.WriteHeader(500)
-		return
-	}
-	id := hex.EncodeToString(nonce[:])
 	copySelected(w.Header(), resp.Header, "Content-Type", "X-Oneapi-Request-Id")
 	w.Header().Set("ZG-Res-Key", id)
 	stream := isStream(resp.Header.Get("Content-Type"))
@@ -296,6 +298,13 @@ func (p *pluginHandler) metadata(w http.ResponseWriter, r *http.Request, vendor,
 			}
 		}
 	}
+	if path == "api/pricing" {
+		data, err = linePricing(data, vendor, p.shell.config.Vendors[vendor])
+		if err != nil {
+			w.WriteHeader(502)
+			return
+		}
+	}
 	if path == "v1/models" {
 		var list struct {
 			Data []struct {
@@ -427,4 +436,55 @@ func validLogQuery(q url.Values, name string) bool {
 	start, e2 := strconv.ParseInt(q.Get("start_timestamp"), 10, 64)
 	end, e3 := strconv.ParseInt(q.Get("end_timestamp"), 10, 64)
 	return e1 == nil && e2 == nil && e3 == nil && page >= 1 && page <= 200 && start > 0 && end >= start && end-start <= 31*86400
+}
+
+// Return only the pricing fields consumed by Router for this line. The
+// anonymous New API catalogue can include models and groups of other hosts.
+func linePricing(data []byte, vendor string, route Vendor) ([]byte, error) {
+	group := route.PluginGroup
+	if group == "" {
+		group = "teetls-" + vendor
+	}
+	type row struct {
+		Model       string   `json:"model_name"`
+		Description string   `json:"description"`
+		Tags        string   `json:"tags"`
+		Quota       int      `json:"quota_type"`
+		Price       float64  `json:"model_price"`
+		Ratio       float64  `json:"model_ratio"`
+		Completion  float64  `json:"completion_ratio"`
+		Groups      []string `json:"enable_groups"`
+		Endpoints   []string `json:"supported_endpoint_types"`
+		Billing     string   `json:"billing_mode"`
+	}
+	var catalog struct {
+		Success   bool                       `json:"success"`
+		Data      []row                      `json:"data"`
+		Ratios    map[string]float64         `json:"group_ratio"`
+		Endpoints map[string]json.RawMessage `json:"supported_endpoint"`
+	}
+	if json.Unmarshal(data, &catalog) != nil || !catalog.Success || catalog.Data == nil {
+		return nil, errors.New("invalid pricing catalogue")
+	}
+	ratio, ok := catalog.Ratios[group]
+	if !ok {
+		return nil, errors.New("missing line group")
+	}
+	catalog.Ratios = map[string]float64{group: ratio}
+	allowed := catalog.Data[:0]
+	endpoints := make(map[string]json.RawMessage)
+	for _, item := range catalog.Data {
+		if !slices.Contains(route.PluginModels, item.Model) || (!slices.Contains(item.Groups, group) && !slices.Contains(item.Groups, "all")) {
+			continue
+		}
+		item.Groups = []string{group}
+		for _, name := range item.Endpoints {
+			if endpoint, ok := catalog.Endpoints[name]; ok {
+				endpoints[name] = endpoint
+			}
+		}
+		allowed = append(allowed, item)
+	}
+	catalog.Data, catalog.Endpoints = allowed, endpoints
+	return json.Marshal(catalog)
 }

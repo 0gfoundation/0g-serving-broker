@@ -30,6 +30,13 @@ import (
 )
 
 func (c *Ctrl) PrepareHTTPRequest(ctx *gin.Context, targetURL string, reqBody []byte, svcType string) (*http.Request, error) {
+	if c.upstream() != nil && ctx.Request.Method == http.MethodPost {
+		if err := c.validateRoutedIdentity(ctx); err != nil {
+			ctx.Set("ignoreError", true)
+			ctx.Set(monitor.CtxKeyFailureSource, monitor.FailureSourceClient)
+			return nil, err
+		}
+	}
 	// The exact request bytes must fit video_poll_job.request_body
 	// (MySQL MEDIUMBLOB) and its MIME header must fit request_content_type
 	// before the vendor can accept a billable job.
@@ -442,11 +449,15 @@ func (c *Ctrl) ProcessHTTPRequest(ctx *gin.Context, svcType string, req *http.Re
 		}
 		defer c.releaseProof(id)
 		ctx.Set(reservedProofKey, id)
+		req.Header.Set("X-0G-Local-Proof-Key", id)
 	}
 	resp, err := c.sendUpstream(req, identity, billedModel, func(fp string) {
 		ctx.Set(CtxKeyUpstreamCertFingerprint, fp)
 	})
 	if err != nil {
+		if charing && reqModel.IsWhitelisted && c.upstream() != nil && receivedImageResponse(err) {
+			c.recordWhitelistedUsage(reqModel, 0, 0, 0, 0, "")
+		}
 		if e, ok := err.(*errors.HTTPError); c.upstream() != nil && ok && e.Status() == http.StatusServiceUnavailable {
 			ctx.Set(monitor.CtxKeyFailureSource, monitor.FailureSourceBroker)
 			errors.Response(ctx, e)

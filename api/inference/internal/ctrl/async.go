@@ -21,6 +21,7 @@ import (
 
 // asyncJobParams holds everything a worker needs to process a job.
 type asyncJobParams struct {
+	RouterID       string
 	ProofKey       string
 	OutputPrice    string // Admission price for paid routed images, including single-model services.
 	JobID          string
@@ -147,6 +148,9 @@ func (c *Ctrl) GetAsyncResultTTL() time.Duration {
 //
 // Returns the job ID or an error if the queue is full or validation fails.
 func (c *Ctrl) SubmitAsyncJob(ctx *gin.Context, userAddress, svcType string, reqHeaders, reqBody []byte, isWhitelisted bool, sealed *SealedAsyncRequest) (string, error) {
+	if err := c.validateRoutedIdentity(ctx); err != nil {
+		return "", err
+	}
 	receivedAt := time.Now()
 	if !c.asyncEnabled {
 		return "", errors.New("async processing is not enabled")
@@ -267,6 +271,9 @@ func (c *Ctrl) SubmitAsyncJob(ctx *gin.Context, userAddress, svcType string, req
 		ExpiresAt:      &expiresAt,
 	}
 
+	if c.upstream() != nil {
+		job.ExpiresAt = nil
+	}
 	if isWhitelisted {
 		if err := c.asyncDB.CreateAsyncJob(job); err != nil {
 			return "", errors.Wrap(err, "create async job in db")
@@ -293,6 +300,9 @@ func (c *Ctrl) SubmitAsyncJob(ctx *gin.Context, userAddress, svcType string, req
 		Sealed:         sealed,
 	}
 
+	if proofKey != "" {
+		params.RouterID = ctx.GetHeader("X-Request-ID")
+	}
 	var enqueueErr error
 	c.asyncMu.RLock()
 	if !c.asyncEnabled {
@@ -342,6 +352,20 @@ func (c *Ctrl) processAsyncJob(params asyncJobParams) {
 	// carry upstream text for a sealed job; the plaintext path stores msg as
 	// it always has.
 	fail := func(sealedCode, msg string) {
+		// A signature can precede a failed result transaction. Confirm
+		// failure before eviction in case the commit outcome was ambiguous.
+		if params.ProofKey != "" {
+			defer func() {
+				key := c.chatCacheKey(params.ProofKey)
+				if c.svcCache != nil {
+					if _, cached := c.svcCache.Get(key); cached {
+						if job, err := c.asyncDB.GetAsyncJob(jobID); err == nil && job.Status == model.AsyncJobStatusFailed {
+							c.svcCache.Delete(key)
+						}
+					}
+				}
+			}()
+		}
 		if params.Sealed != nil {
 			c.logger.Errorf("Async job failed: jobID=%s, code=%s, detail=%s", jobID, sealedCode, msg)
 			c.storeAsyncJobFailed(jobID, sealedCode)
@@ -466,6 +490,11 @@ func (c *Ctrl) processAsyncJob(params asyncJobParams) {
 	httpReq.Header.Del(teeutil.HeaderUpstreamCertFingerprint)
 	httpReq.Header.Del(teeutil.HeaderUpstreamCertHost)
 
+	if params.ProofKey != "" {
+		httpReq.Header.Set("X-0G-Local-Proof-Key", params.ProofKey)
+		httpReq.Header.Set("X-0G-Local-Job", jobID)
+		httpReq.Header.Set("X-Request-ID", params.RouterID)
+	}
 	// Execute the request
 	var evidenceFP string
 	resp, err := c.sendUpstream(httpReq, identity, modelName, func(fp string) {
@@ -474,8 +503,7 @@ func (c *Ctrl) processAsyncJob(params asyncJobParams) {
 	if err != nil {
 		// The routed transport may reject a received response during
 		// asset retrieval or proof validation. No images were decoded.
-		var received interface{ UpstreamResponseReceived() bool }
-		if params.IsWhitelisted && c.upstream() != nil && errors.As(err, &received) && received.UpstreamResponseReceived() {
+		if params.IsWhitelisted && c.upstream() != nil && receivedImageResponse(err) {
 			c.recordWhitelistedUsage(params.BillingReq, 0, 0, 0, 0, "")
 		}
 		fail(sealedAsyncRequestErrCode(err), "provider request failed: "+err.Error())

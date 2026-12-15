@@ -83,3 +83,26 @@ func TestRoutedMediaSettlement(t *testing.T) {
 	_, err = d.GetRequest("legacy-old")
 	require.ErrorIs(t, err, gorm.ErrRecordNotFound)
 }
+
+func TestRoutedImageQueue(t *testing.T) {
+	d := setupTestDB(t)
+	require.NoError(t, d.db.AutoMigrate(&model.AsyncJob{}))
+	d.routedImages = true
+	d.resultTTL = time.Hour
+	expired := time.Now().Add(-time.Hour)
+	const id = "waiting"
+	require.NoError(t, d.CreateAsyncJob(model.AsyncJob{JobID: id, Status: model.AsyncJobStatusPending, ExpiresAt: &expired}))
+	require.NoError(t, d.DeleteExpiredAsyncJobs())
+	update := func(job string, status model.AsyncJobStatus) error {
+		return d.UpdateAsyncJobStatus(job, status, nil, nil, "")
+	}
+	require.ErrorIs(t, update("missing", model.AsyncJobStatusProcessing), gorm.ErrRecordNotFound)
+	require.NoError(t, update(id, model.AsyncJobStatusProcessing))
+	require.ErrorIs(t, update(id, model.AsyncJobStatusProcessing), gorm.ErrRecordNotFound)
+	require.NoError(t, update(id, model.AsyncJobStatusCompleted))
+	require.ErrorIs(t, update(id, model.AsyncJobStatusFailed), gorm.ErrRecordNotFound)
+	job, err := d.GetAsyncJob(id)
+	require.NoError(t, err)
+	require.True(t, job.ExpiresAt.After(time.Now()))
+	require.Equal(t, model.AsyncJobStatusCompleted, job.Status)
+}
