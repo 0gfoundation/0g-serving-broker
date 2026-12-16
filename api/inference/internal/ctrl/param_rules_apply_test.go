@@ -945,9 +945,9 @@ func hookRules(t *testing.T, f func(paramnorm.Request, *paramnorm.Ruleset, param
 	normalizeWithRulesFn = f
 }
 
-// K26: on a row the built-in rules name, the output cap is the rules' limit
-// for the row on that surface, not the model's maxCompletionTokens; the
-// switch is still enforceMaxCompletionTokens. A row the rules do not name,
+// K26: on a row the built-in rules name, the output cap is the smaller of
+// the rules' limit for the row on that surface and the model's
+// maxCompletionTokens; the switch is still enforceMaxCompletionTokens. A row the rules do not name,
 // and a named row on a surface the rules give no cap for, keep the config's.
 func TestPrepareHTTPRequest_OutputCapFromRules(t *testing.T) {
 	const sia = "0x15aDd680050Ecd0B25eb7d480e7BB1f48594Eabe"
@@ -958,9 +958,11 @@ func TestPrepareHTTPRequest_OutputCapFromRules(t *testing.T) {
 		configCap                  int
 		in, want                   string
 	}{
-		{"rules cap above the config's", "0GM-1.0-35B-A3B-SIA", sia, "/v1/chat/completions", true, 4096, `100000`, `8192`},
+		{"config cap below the rules': the config's", "0GM-1.0-35B-A3B-SIA", sia, "/v1/chat/completions", true, 4096, `100000`, `4096`},
+		{"config cap below the rules', a value between the two", "0GM-1.0-35B-A3B-SIA", sia, "/v1/chat/completions", true, 4096, `5000`, `4096`},
+		{"config cap below the rules', none sent: the config's is injected", "0GM-1.0-35B-A3B-SIA", sia, "/v1/chat/completions", true, 4096, ``, `4096`},
 		{"rules cap below the config's", "0GM-1.0-35B-A3B-SIA", sia, "/v1/chat/completions", true, 65536, `100000`, `8192`},
-		{"under the rules cap: as sent", "0GM-1.0-35B-A3B-SIA", sia, "/v1/chat/completions", true, 4096, `5000`, `5000`},
+		{"under the rules cap: as sent", "0GM-1.0-35B-A3B-SIA", sia, "/v1/chat/completions", true, 65536, `5000`, `5000`},
 		{"switch off: no cap", "0GM-1.0-35B-A3B-SIA", sia, "/v1/chat/completions", false, 4096, `100000`, `100000`},
 		{"row the rules do not name: the config's", "0GM-1.0-35B-A3B-SIA", "0x00000000000000000000000000000000000000Aa", "/v1/chat/completions", true, 4096, `100000`, `4096`},
 		{"no rule row for the surface: the config's", "Unlimited-OCR", ocr, "/v1/messages", true, 4096, `100000`, `4096`},
@@ -1170,7 +1172,7 @@ func TestPrepareHTTPRequest_CapMismatchLoggedOnce(t *testing.T) {
 	const sia = "0x15aDd680050Ecd0B25eb7d480e7BB1f48594Eabe"
 	capMismatchSeen = sync.Map{}
 	t.Cleanup(func() { capMismatchSeen = sync.Map{} })
-	count := func(configCap int) int {
+	count := func(configCap, enforced int) int {
 		body := []byte(`{"model":"0GM-1.0-35B-A3B-SIA",` + applyMsg + `,"max_tokens":100000}`)
 		n := 0
 		for i := 0; i < 2; i++ {
@@ -1179,18 +1181,33 @@ func TestPrepareHTTPRequest_CapMismatchLoggedOnce(t *testing.T) {
 			c.Service.ModelInfo = &config.ModelInfo{MaxCompletionTokens: configCap, SupportedParameters: []string{"max_tokens"}}
 			forwardBody(t, c, ctx, "/v1/chat/completions", body)
 			for _, l := range logs.all() {
-				if strings.Contains(l, "differs from the built-in rules' cap 8192") {
+				if strings.Contains(l, fmt.Sprintf("maxCompletionTokens %d (advertised) differs from the built-in rules' cap 8192; enforcing the lower, %d", configCap, enforced)) {
 					n++
 				}
 			}
 		}
 		return n
 	}
-	if n := count(8192); n != 0 {
+	if n := count(8192, 8192); n != 0 {
 		t.Errorf("equal caps: %d lines", n)
 	}
-	if n := count(65536); n != 1 {
-		t.Errorf("different caps: %d lines, want 1", n)
+	if n := count(65536, 8192); n != 1 {
+		t.Errorf("config above the rules: %d lines, want 1", n)
+	}
+	capMismatchSeen = sync.Map{}
+	if n := count(4096, 4096); n != 1 {
+		t.Errorf("config below the rules: %d lines, want 1", n)
+	}
+	// Nothing is capped with the switch off, so nothing is said.
+	capMismatchSeen = sync.Map{}
+	body0 := []byte(`{"model":"0GM-1.0-35B-A3B-SIA",` + applyMsg + `,"max_tokens":100000}`)
+	c0, logs0, ctx0, _ := rowCtrl(t, "0GM-1.0-35B-A3B-SIA", sia, false, "/v1/chat/completions", body0)
+	c0.Service.ModelInfo = &config.ModelInfo{MaxCompletionTokens: 4096, SupportedParameters: []string{"max_tokens"}}
+	forwardBody(t, c0, ctx0, "/v1/chat/completions", body0)
+	for _, l := range logs0.all() {
+		if strings.Contains(l, "differs from the built-in rules' cap") {
+			t.Errorf("switch off: logged %q", l)
+		}
 	}
 	// Per surface: glm-5.3 on /v1/messages is its own pair, checked against
 	// the rules' messages cap.
@@ -1210,6 +1227,48 @@ func TestPrepareHTTPRequest_CapMismatchLoggedOnce(t *testing.T) {
 	}
 	if n != 2 {
 		t.Errorf("glm chat + messages: %d lines, want 2 (one per surface)", n)
+	}
+}
+
+// A request the rules part failed on, with the config's cap used, does not
+// look the rules' limit up again (that may be what panicked), and does not
+// use up the one line: the next request says it.
+func TestNormalizeParams_CapMismatchNotReadAfterFailure(t *testing.T) {
+	const glm = "0xd179f4526064846de9a9e9d93683af75cb72e503"
+	capMismatchSeen = sync.Map{}
+	t.Cleanup(func() { capMismatchSeen = sync.Map{} })
+	body := []byte(`{"model":"glm-5.3",` + applyMsg + `,"max_tokens":100000}`)
+	lines := func() int {
+		c, logs, ctx, _ := rowCtrl(t, "glm-5.3", glm, false, "/v1/chat/completions", body)
+		c.Service.EnforceMaxCompletionTokens = true
+		c.Service.ModelInfo = &config.ModelInfo{MaxCompletionTokens: 4096, SupportedParameters: []string{"max_tokens"}}
+		c.normalizeForTest(ctx, body, "")
+		n := 0
+		for _, l := range logs.all() {
+			if strings.Contains(l, "differs from the built-in rules' cap") {
+				n++
+			}
+		}
+		return n
+	}
+	orig := normalizeWithRulesFn
+	hookRules(t, func(req paramnorm.Request, _ *paramnorm.Ruleset, _ paramnorm.RowKey, _ *paramnorm.Row, _ paramnorm.Options) (paramnorm.RulesResult, error) {
+		return paramnorm.RulesResult{Result: paramnorm.Result{Body: req.Body}, Rules: paramnorm.RulesFailed, RulesPanicked: true}, nil
+	})
+	if n := lines(); n != 0 {
+		t.Errorf("failed request: %d lines, want 0", n)
+	}
+	normalizeWithRulesFn = orig
+	if n := lines(); n != 1 {
+		t.Errorf("next request: %d lines, want 1", n)
+	}
+	// Failed after the rules' limit was read and used: said at once.
+	capMismatchSeen = sync.Map{}
+	normalizeWithRulesFn = func(req paramnorm.Request, _ *paramnorm.Ruleset, _ paramnorm.RowKey, _ *paramnorm.Row, _ paramnorm.Options) (paramnorm.RulesResult, error) {
+		return paramnorm.RulesResult{Result: paramnorm.Result{Body: req.Body}, Rules: paramnorm.RulesFailed, CapFromRules: true}, nil
+	}
+	if n := lines(); n != 1 {
+		t.Errorf("failed with the rules' cap used: %d lines, want 1", n)
 	}
 }
 
@@ -1302,25 +1361,30 @@ func TestPrepareHTTPRequest_RulesCapSpellingsAndMessages(t *testing.T) {
 	const ogm = "0xf4fb8d2bd856e672b5f9848b0ed235a20079b250"
 	const glm = "0xd179f4526064846de9a9e9d93683af75cb72e503"
 	// 0GM declares max_completion_tokens only (its /v1/providers source).
-	body := []byte(`{"model":"0GM-1.0-35B-A3B",` + applyMsg + `,"max_completion_tokens":100000}`)
-	c, _, ctx, _ := rowCtrl(t, "0GM-1.0-35B-A3B", ogm, false, "/v1/chat/completions", body)
-	c.Service.EnforceMaxCompletionTokens = true
-	c.Service.ModelInfo = &config.ModelInfo{MaxCompletionTokens: 4096, SupportedParameters: []string{"max_completion_tokens"}}
-	if got := forwardBody(t, c, ctx, "/v1/chat/completions", body); string(got["max_completion_tokens"]) != "32768" {
-		t.Errorf("max_completion_tokens only: %s", got["max_completion_tokens"])
+	for _, tc := range []struct {
+		configCap int
+		want      string
+	}{{65536, "32768"}, {4096, "4096"}} {
+		body := []byte(`{"model":"0GM-1.0-35B-A3B",` + applyMsg + `,"max_completion_tokens":100000}`)
+		c, _, ctx, _ := rowCtrl(t, "0GM-1.0-35B-A3B", ogm, false, "/v1/chat/completions", body)
+		c.Service.EnforceMaxCompletionTokens = true
+		c.Service.ModelInfo = &config.ModelInfo{MaxCompletionTokens: tc.configCap, SupportedParameters: []string{"max_completion_tokens"}}
+		if got := forwardBody(t, c, ctx, "/v1/chat/completions", body); string(got["max_completion_tokens"]) != tc.want {
+			t.Errorf("max_completion_tokens only, config %d: %s, want %s", tc.configCap, got["max_completion_tokens"], tc.want)
+		}
 	}
 	// glm-5.3 on /v1/messages: the rules' messages cap, on and off.
-	for _, enforce := range []bool{true, false} {
+	for _, tc := range []struct {
+		enforce   bool
+		configCap int
+		want      string
+	}{{true, 65536, "32768"}, {true, 4096, "4096"}, {false, 4096, "100000"}} {
 		body := []byte(`{"model":"glm-5.3",` + applyMsg + `,"max_tokens":100000}`)
 		c, _, ctx, _ := rowCtrl(t, "glm-5.3", glm, false, "/v1/messages", body)
-		c.Service.EnforceMaxCompletionTokens = enforce
-		c.Service.ModelInfo = &config.ModelInfo{MaxCompletionTokens: 4096, SupportedParameters: []string{"max_tokens"}, SupportedFormats: []string{config.APIFormatOpenAI, config.APIFormatAnthropic}}
-		want := "100000"
-		if enforce {
-			want = "32768"
-		}
-		if got := forwardBody(t, c, ctx, "/v1/messages", body); string(got["max_tokens"]) != want {
-			t.Errorf("glm messages, enforce %v: %s, want %s", enforce, got["max_tokens"], want)
+		c.Service.EnforceMaxCompletionTokens = tc.enforce
+		c.Service.ModelInfo = &config.ModelInfo{MaxCompletionTokens: tc.configCap, SupportedParameters: []string{"max_tokens"}, SupportedFormats: []string{config.APIFormatOpenAI, config.APIFormatAnthropic}}
+		if got := forwardBody(t, c, ctx, "/v1/messages", body); string(got["max_tokens"]) != tc.want {
+			t.Errorf("glm messages, enforce %v config %d: %s, want %s", tc.enforce, tc.configCap, got["max_tokens"], tc.want)
 		}
 	}
 }

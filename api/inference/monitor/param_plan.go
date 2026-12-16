@@ -46,7 +46,7 @@ type ParamPlanRequest struct {
 	Sealed        bool
 	Servable      bool
 	UnknownFields bool // the body carries a field the library's table does not know
-	Truncated     bool // the output cap would be cut to the row's
+	Truncated     bool // the output cap would be cut to the rules' limit for the row
 	Values        []ParamPlanValue
 }
 
@@ -105,7 +105,7 @@ func newParamPlanMetrics(constLabels prometheus.Labels, reg prometheus.Registere
 		}, []string{"endpoint", "sealed", "model", "param", "class", "outcome"}),
 		requests: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name:        "broker_param_plan_requests_total",
-			Help:        "Parameter rules dry run: chat and messages requests planned, by endpoint, whether the request arrived sealed, model, whether this row would serve it with the rules carried out (servable), whether it carries a body field the library's table does not know (has_unknown_fields) and whether its output cap would be cut to the row's (truncated). The denominator for broker_param_plan_total.",
+			Help:        "Parameter rules dry run: chat and messages requests planned, by endpoint, whether the request arrived sealed, model, whether this row would serve it with the rules carried out (servable), whether it carries a body field the library's table does not know (has_unknown_fields) and whether its output cap would be cut to the rules' limit for the row (truncated; a lower maxCompletionTokens in the config is not seen). The denominator for broker_param_plan_total.",
 			ConstLabels: constLabels,
 		}, []string{"endpoint", "sealed", "model", "servable", "has_unknown_fields", "truncated"}),
 		errors: prometheus.NewCounterVec(prometheus.CounterOpts{

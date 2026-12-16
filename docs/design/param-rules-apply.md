@@ -3,9 +3,10 @@
 The dry run ([param-rules-dry-run.md](param-rules-dry-run.md)) counts what the
 shared library's parameter rules would do with each chat request on this
 broker's row. This change carries out the part of it that changes the request,
-and makes the rules the one copy of what a 0G broker row accepts and of its
-output cap, its reasoning levels included (K26; how thinking is written for
-the engine still comes from the config):
+and makes the rules the one copy of what a 0G broker row accepts, its
+reasoning levels included, and of the most it can output (K26; how thinking is
+written for the engine still comes from the config, which can also lower the
+output cap):
 
 - a value the row's rules **drop** is removed: one the row ignores (or, should
   a rule say so, refuses) and that is safe to leave out;
@@ -13,11 +14,22 @@ the engine still comes from the config):
   have becomes the nearest one it has; thinking turned off with a spelling
   the engine ignores becomes the one it reads;
 - the **output cap** (`enforceMaxCompletionTokens`, still the switch) is the
-  rules' `max_tokens` limit for the row on that surface, not the model's
-  `maxCompletionTokens`. That config value is still what `/v1/models`
-  advertises, so it must be kept equal to the rules' limit by hand; where
-  they differ the broker logs a warning once per model and surface and
-  enforces the rules'.
+  smaller of the rules' `max_tokens` limit for the row on that surface and the
+  model's `maxCompletionTokens`. An operator can lower the config's to protect
+  the engine (KV), and `/v1/models`, which advertises the config's, then says
+  what is enforced. The config cannot raise the cap above the rules' limit: set
+  higher, it is advertised but not enforced. Where the two differ the broker
+  logs a warning once per model and surface. The router's output
+  filters read the advertised value, so a request above a lowered cap goes to
+  another provider that fits it where there is one. Where there is none it is
+  cut to the cap here, or, with `require_parameters`, refused by the router
+  (400). A request pinned to this provider's address skips those filters and
+  is cut here. The rules' limit does not move with the config: the
+  `parameter_support` the router publishes for the row and this broker's dry
+  run (`truncated`) still go by it. The cap does not look at
+  `thinking.budget_tokens`: a budget above a lowered cap is forwarded as sent,
+  with `max_tokens` below it (how the rows' engines answer that is not
+  measured).
 
 Nothing is refused. A value the rules say the row cannot serve (`avoid:*` in
 the dry run) is forwarded as it came, exactly as before.
@@ -79,7 +91,7 @@ the two kinds the same.
   the thinking toggles; on a self-hosted broker, also every top-level field
   that is not on its allowlist (below). A body over 1 MiB is not planned: its
   drops and translations are not made (it is counted `too_large`), while the
-  rules' cap and levels still apply. The router does not plan such a body
+  output cap and the rules' levels still apply. The router does not plan such a body
   either (`ParamPlanMaxBody`), so neither side makes the rules' drops and
   translations on it. The limit is measured
   on the forwarded body, which can be larger than the client's
@@ -125,10 +137,11 @@ With the built-in rules (library v0.4.1) that is, in full:
 | 0GM-1.0-35B-A3B-SIA chat | `seed` removed |
 | all five rows, chat | `verbosity` removed |
 
-Output cap (with `enforceMaxCompletionTokens`), from the rules: 32768 on
+Output cap (with `enforceMaxCompletionTokens`), the rules' limits (the cap
+where the config's is not lower): 32768 on
 0GM-1.0-35B-A3B (chat, messages), glm-5.3 and glm-5.3-flash (chat,
 messages); 8192 on 0GM-1.0-35B-A3B-SIA and Unlimited-OCR (chat). These are
-the values `/v1/providers` declares. Unlimited-OCR on `/messages` (no rule
+the values `/v1/providers` declares today. Unlimited-OCR on `/messages` (no rule
 row) keeps the config's.
 
 (`TestPrepareHTTPRequest_ThinkingFromRules` pins the level beside the off.)
@@ -225,8 +238,9 @@ out. Rolling back is rolling the image back.
 Nothing in the rules can fail a request. A planning or applying error, or a
 panic, is counted (`broker_param_plan_errors_total{kind="apply"|"apply_panic"}`)
 and the body goes on to the config's steps as it came (the library recovers
-the panic and keeps nothing of it but the rules' cap, which is read first;
-the config's cap only if finding the row's rules is what panicked). A
+the panic and keeps nothing of it but the rules' limit, which is read first,
+so the cap is the same; the config's alone only if finding the row's rules, or
+reading their limit, is what panicked). A
 panic is also logged once, with no detail. Should the built-in rules fail to
 parse (compiled-in data the library tests), that is logged once and every
 row is handled from its config.

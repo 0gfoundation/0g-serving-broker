@@ -19,10 +19,10 @@ import (
 // name, a value the rules drop (one the row ignores, and that is safe to
 // leave out) is removed, a value they translate is rewritten (a reasoning
 // level the row does not have to the one it has, a thinking-off switch the
-// engine ignores to the one it reads), and the output cap is the rules' limit
-// for the row (on a model with modelInfo that declares a max_tokens spelling;
+// engine ignores to the one it reads), and the output cap is the smaller of the
+// rules' limit for the row and the config's maxCompletionTokens (on a model with modelInfo that declares a max_tokens spelling;
 // a model without one is not capped, as before) (K26: the rules are the one copy of what the row accepts and of
-// its levels and cap; how thinking is written still comes from the config; the
+// its levels, and of the most it can output, which the config can lower but not raise; how thinking is written still comes from the config; the
 // switch is still enforceMaxCompletionTokens). Nothing is refused: a value
 // the rules say the row cannot serve is forwarded as it came, as before. On a
 // row the rules do not name, everything comes from the model's config, as
@@ -67,8 +67,9 @@ import (
 //
 // There is no switch, and no failure in the rules fails the request: an error
 // or a panic there is counted and the body goes on as it came (the library
-// recovers; the config's translations still run, with the rules' cap, or the
-// config's if finding the row's rules is what panicked).
+// recovers; the config's translations still run, with the same cap, or the
+// config's alone if finding the row's rules, or reading their limit, is what
+// panicked).
 //
 // What is recorded is a counter, broker_param_rules_applied_total
 // (monitor/param_plan.go): each change, by endpoint, whether the request

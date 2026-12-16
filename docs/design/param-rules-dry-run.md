@@ -9,8 +9,8 @@ candidate rows with these rules (`paramnorm.Plan`).
 The broker is one row. For every chat request it now plans for itself and
 **counts** what following the rules would do with the request. It does nothing
 else: the body is not changed and no request is refused. Carrying the rules'
-drops and translations out, and taking the output cap and reasoning levels
-from them, is a separate step, right after it
+drops and translations out, taking reasoning levels from them, and holding
+the output cap to their limit, is a separate step, right after it
 ([param-rules-apply.md](param-rules-apply.md)); the dry run still counts
 every outcome, including the ones that step does not act on (`avoid:*`). The translations in [request-translation.md](request-translation.md) are
 unaffected.
@@ -75,7 +75,7 @@ denominator).
 | `model` | this row's model as a bounded label: a configured model id, or `*` on a wildcard entry. Never the client's own string |
 | `servable` | `false`: at least one value is avoided, so with the rules carried out this row would not serve the request |
 | `has_unknown_fields` | the body carries a field the library's table does not know |
-| `truncated` | the row would serve the request with its output cap cut to the row's |
+| `truncated` | the row would serve the request with its output cap cut to the rules' limit for the row (a lower `maxCompletionTokens` in the config is not seen here) |
 
 **`broker_param_plan_total`**: one increment for each value the rules would
 not forward as sent. Labels `endpoint`, `sealed`, `model` as above, and:
@@ -159,7 +159,7 @@ left empty and only the `outcome` is counted.** A reader learns, per sealed
 request at worst: that it arrived sealed (no other series says so), its
 endpoint and model (already in `broker_requests_total`), whether this row
 would serve it, whether it carries an unknown field, whether its output cap
-would be cut (above the row's, on a request the row otherwise serves), how many of its values would not be forwarded as sent,
+would be cut (above the rules' limit for the row, on a request the row otherwise serves), how many of its values would not be forwarded as sent,
 and the outcome of each.
 
 **The outcome still narrows the parameter, and in some cells names it.** A

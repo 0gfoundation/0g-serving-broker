@@ -897,9 +897,9 @@ type Service struct {
 	RequestProfileEnforce bool `yaml:"requestProfileEnforce"`
 
 	// EnforceMaxCompletionTokens makes the output cap binding instead of
-	// decorative. The cap is the advertised modelInfo.maxCompletionTokens,
-	// except on a row the built-in parameter rules name, where it is the
-	// rules' (see below); "advertised maximum" in what follows means that.
+	// decorative. The cap is the advertised modelInfo.maxCompletionTokens, or
+	// on a row the built-in parameter rules name the rules' limit where that
+	// is lower (see below); "advertised maximum" in what follows means that.
 	//
 	// Today that number is published in /v1/models and enforced by nobody: the
 	// broker does not read it, and an OpenAI-compatible engine given no
@@ -918,14 +918,15 @@ type Service struct {
 	// them for output they did not ask for.
 	//
 	// On a row the library's built-in parameter rules name (the public 0G
-	// rows; docs/design/param-rules-apply.md), the cap is the rules' limit for
-	// the row on that surface, not maxCompletionTokens (K26: the rules are the
-	// one copy of the cap). maxCompletionTokens is then not what is enforced
-	// but what /v1/models advertises (and config load still requires it, as
-	// below), and must be kept equal to the rules' limit by hand: when the two
-	// differ the broker enforces the rules', and says so once per model and
-	// surface on the first request there while enforceMaxCompletionTokens is
-	// on (with it off nothing is capped and nothing is said). A model with no
+	// rows; docs/design/param-rules-apply.md), the cap is the smaller of the
+	// rules' limit for the row on that surface and maxCompletionTokens: the
+	// rules say the most the row can output, and lowering maxCompletionTokens
+	// (to relieve KV pressure, say) takes effect and is what /v1/models
+	// advertises. Raising it above the rules' limit does not raise the cap, so
+	// /v1/models then advertises more than is enforced: raise the rules' too.
+	// When the two differ the broker says so once per model and surface, on
+	// the first request there while enforceMaxCompletionTokens is on (with it
+	// off nothing is capped and nothing is said). A model with no
 	// modelInfo (no declared max_tokens spelling) gets no cap, from the rules
 	// either. Elsewhere, as below.
 	//

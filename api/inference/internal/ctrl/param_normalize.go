@@ -44,7 +44,8 @@ func (c *Ctrl) paramRow(model, identity string) *paramnorm.Row {
 // paramOptions maps the service's switches onto the library's:
 //   - the translations (max_tokens rename, reasoning) always run;
 //   - the output-token cap runs only with enforceMaxCompletionTokens (its
-//     value is the rules' on a row they name, see normalizeParams);
+//     value is the smaller of the config's and the rules' on a row they
+//     name, see normalizeParams);
 //   - the request profile runs when one is configured: applied with
 //     requestProfileEnforce, otherwise computed and logged only.
 func (c *Ctrl) paramOptions(row *paramnorm.Row) paramnorm.Options {
@@ -74,10 +75,12 @@ var normalizeWithRulesFn = paramnorm.NormalizeWithRules
 // normalizeParams rewrites a chat request body for the entry it resolved to,
 // through the shared library's NormalizeWithRules (see param_rules_apply.go):
 //   - on a row the library's built-in rules name, the rules' drops and
-//     translations first, and the output cap from the rules' limit for the
-//     row on this surface (K26: the rules are the one copy of what the row
-//     accepts, of its reasoning levels and of its cap; how thinking is written for the engine still
-//     comes from the config);
+//     translations first, and the output cap the smaller of the rules' limit
+//     for the row on this surface and the entry's maxCompletionTokens (K26:
+//     the rules are the one copy of what the row accepts, its reasoning
+//     levels included, and of the most it can output; the config can lower
+//     that to protect the engine, never raise it; how thinking is written for
+//     the engine still comes from the config);
 //   - on a row they do not name (a model not yet public, a third-party
 //     provider), the cap from the entry's maxCompletionTokens, as before.
 //
@@ -92,7 +95,8 @@ var normalizeWithRulesFn = paramnorm.NormalizeWithRules
 func (c *Ctrl) normalizeParams(body []byte, model, identity, surface string, sealed bool) ([]byte, error) {
 	row := c.paramRow(model, identity)
 	key := c.paramRowKey(model, identity)
-	res, err := normalizeWithRulesFn(paramnorm.Request{Body: body, Format: surface}, c.builtinRulesForRow(), key, row, c.paramOptions(row))
+	opts := c.paramOptions(row)
+	res, err := normalizeWithRulesFn(paramnorm.Request{Body: body, Format: surface}, c.builtinRulesForRow(), key, row, opts)
 	if err != nil {
 		// The request is refused: nothing of it is forwarded, so no change
 		// the rules made is counted. What the rules part itself ran into (a
@@ -107,7 +111,11 @@ func (c *Ctrl) normalizeParams(body []byte, model, identity, surface string, sea
 	}
 	c.recordParamRules(res, key, surface, sealed)
 	c.noteRulesMatch(res, key, surface)
-	if res.CapFromRules {
+	// Whichever of the two caps was the lower. Not on a request the rules part
+	// failed on with the config's cap used: reading the rules' limit may be
+	// what failed, and nothing here would recover it. A later request says it.
+	rulesRead := res.Rules != paramnorm.RulesNone && res.Rules != paramnorm.RulesFailed
+	if opts.CapOutput == paramnorm.On && (res.CapFromRules || rulesRead) {
 		c.noteCapMismatch(row, key, surface)
 	}
 	c.logParamChanges(res.Result, row.RequestProfile, model)
@@ -163,7 +171,8 @@ var capMismatchSeen sync.Map
 
 // noteCapMismatch logs, once per model and surface, a row whose configured
 // maxCompletionTokens (what /v1/models advertises) differs from the rules'
-// limit the broker enforces there. It says nothing about a request.
+// limit there; the lower of the two is enforced. It says nothing about a
+// request.
 func (c *Ctrl) noteCapMismatch(row *paramnorm.Row, key paramnorm.RowKey, surface string) {
 	ep, ok := paramPlanEndpoint(surface)
 	rs := c.builtinRulesForRow()
@@ -183,7 +192,11 @@ func (c *Ctrl) noteCapMismatch(row *paramnorm.Row, key paramnorm.RowKey, surface
 	if _, seen := capMismatchSeen.LoadOrStore(label+"\x00"+surface, true); seen {
 		return
 	}
-	c.logger.Warnf("model %q (%s): modelInfo.maxCompletionTokens %d (advertised) differs from the built-in rules' cap %d (enforced); keep them equal", label, ep, row.MaxCompletionTokens, l.Max)
+	enforced := l.Max
+	if row.MaxCompletionTokens > 0 && row.MaxCompletionTokens < enforced {
+		enforced = row.MaxCompletionTokens
+	}
+	c.logger.Warnf("model %q (%s): modelInfo.maxCompletionTokens %d (advertised) differs from the built-in rules' cap %d; enforcing the lower, %d", label, ep, row.MaxCompletionTokens, l.Max, enforced)
 }
 
 // declaresCapSpelling reports whether the row lists max_tokens or

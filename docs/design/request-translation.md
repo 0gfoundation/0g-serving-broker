@@ -151,8 +151,8 @@ model id, and before the operator strip/inject steps. Full chatbot rewrite order
 EnsureStreamOptions → RewriteLoRARequest → ValidateModelAllowlist / EnforceConfiguredModel
   → enforceRequestFormat
   → normalizeParams (paramnorm.NormalizeWithRules: on a row the built-in rules
-      name, their drops, translations and output cap first (param-rules-apply.md);
-      then output cap → max_tokens rename → reasoning → request profile)
+      name, their drops and translations first (param-rules-apply.md);
+      then output cap (there, the lower of the rules' limit and the config's) → max_tokens rename → reasoning → request profile)
   → StripBodyFields → InjectBodyFields → forward upstream
 ```
 
