@@ -9,7 +9,9 @@ Shell 通过 inference/cmd/server.Run 在各个实例的 providerHooks 上注入
 ## 接入步骤
 
 1. 以 provider-deploy 的 testnet-6-qwen-v4 为基础。合入 deploy/service.example.yaml 的服务配置，并替换域名、模型、能力、价格和钱包。去掉单模型的 modelAliases、upstreamModel、厂商 additionalSecret。service.targetUrl 及每条 targetUrl 保留真实厂商 HTTPS 基地址，且须与 routes.json 的 Origin 一致。不要开启 targetTLSProxy。集成层内部改走 New API，真实厂商密钥只交给 New API 渠道。
-2. 按 deploy/channels.example.toml 在专用 New API 配置每个厂商独占的分组和令牌，限制每个模型只有一个目标渠道。令牌使用裸值，Shell 自动加 Bearer。New API 每次出站透传 X-0G-Proof-Request-Id。官方镜像的内网访问策略需允许本 CVM 的 egress:8080。New API 仅连内部网络，管理端和数据库不发布外部端口。按现有供给线方式预置管理员、定价、渠道、分组和插件。configure 只设置并读回系统选项 RetryTimes=0，凭证缺失或无法确认时停止启动。
+2. 按 deploy/channels.example.toml 在专用 New API 配置每个厂商独占的分组和令牌，限制每个模型只有一个目标渠道。令牌使用裸值，Shell 自动加 Bearer。New API 每次出站透传 X-0G-Proof-Request-Id。官方镜像的内网访问策略需允许本 CVM 的 egress:8080。New API 仅连内部网络，管理端和数据库不发布外部端口。按现有供给线方式预置管理员、定价、渠道、分组和插件。configure 设置并读回系统选项 RetryTimes=0，凭证缺失或无法确认时停止启动。
+
+   对按输入字符收费的原生 OpenAI 格式语音合成，可选配置 `NEWAPI_TTS_RATIOS='{"qwen-audio-3.1-tts-plus":15}'`。示例取自 Dev 测试，按每美元 500000 quota、每字符 0.00003 美元、分组倍率 1 计算。部署时按实际费率配置，勿填使用独立计费表达式的任务插件。configure 仅对列出的模型设置 ModelRatio，将 CompletionRatio 和 AudioCompletionRatio 置零，再移除优先级更高的 ModelPrice 并回读验证。请在停止接单且无人同时编辑价格时运行，多项更新不具备事务性。选项持久化在 New API，清空环境变量只会停止写入，回滚需恢复原选项。
 3. 使用 deploy/compose.teetls.yaml 覆盖测试网基础 Compose。确认最终合并清单中入口、事件服务、MySQL、dstack、镜像摘要、网络隔离和环境变量。部署前将镜像引用固定为批准的 digest，审核并记录完整 Compose 与插件、渠道及运行时配置。可变数据库内容不会因镜像固定而自动获得度量。启动后按现有 Provider 流程完成 signer ack 和 Gateway 部署准入。
 
    事件服务和 Broker 读取同一份配置，覆盖文件会同步替换事件服务镜像。若另外部署控制器，使用同一 TeeTLS 镜像的 0g-controller。离线校验使用同一镜像的 0g-validate-config。三个配套入口只开启相同的配置校验规则，不读取 New API 令牌，不挂载证据 socket。原版可执行文件不会接受这些扩展。
@@ -43,6 +45,19 @@ MaxAttempts 限制在途证据数量。证据槽位耗尽时，原生同步入�
 3. 结算成功的工作进程发布签名，随后发出幂等 ACK。确认后删除指纹等证据，保留已确认标记和下载映射。未领取或未确认的证据由过期扫描清理。
 4. 每 15 秒检查已领取至少 30 秒、仍未确认的任务。仅对本实例数据库中已完成的任务重新取得终态，核对绑定后补签并确认，不重复扣费。尚未结算的任务仍由正常调度器恢复。若返回字节改变、记录过期或密钥丢失，无法补签。ACK 后的签名仍使用原 Broker 缓存，Shell 重启不会从已删除的证据恢复签名。文件加密无法检测整个卷被回滚到旧快照。
 
+### 按任务 ID 鉴权下载
+
+现有厂商的临时链接沿用 AssetHosts 校验和无凭据下载。对于提交、查询、下载分别使用 `POST /videos`、`GET /videos/{id}`、`GET /videos/{id}/content` 的同源 Bearer 接口，可选用 [video-auth.example.json](deploy/video-auth.example.json)。以下示例从 api/teetls 执行。
+
+```sh
+python3 deploy/plugins.py ../../../0g-router/supply-lines/newapi/plugins /tmp/teetls-plugins --openai-video-model studio-video
+```
+
+1. 替换示例域名、版本前缀和模型 ID。多个模型重复传入 `--openai-video-model`。在独立 New API 实例上传并启用生成的 `openai-video.js`，渠道类型 61，设置 `task_plugin_key=teetls-openai-video`、Base URL `http://egress:8080/studio`，为该厂商配置独立分组和令牌。按实际合同配置插件 seconds 单价和 Broker 的 per_video_second 价格。这里的 studio 是 Vendors 中的厂商标识。
+2. 仅在 Egress 中将对应厂商下载凭据只读挂载为 `/run/secrets/teetls-video-studio`。文件内容为裸密钥，优先使用同账户下载专用凭据。启动时按厂商读取，轮换后重启 Egress。缺失或格式错误会阻止启动。Shell 的 LINE_STUDIO 仍为 New API 分组令牌。保持前述任务卷、登记卷和两个加密密钥。
+3. 传入明确的正整数 seconds。支持 JSON 和 Broker 规范化后的 multipart，插件向上游发 JSON。仅适用于接受这种请求体和 queued/in_progress → completed/failed 状态的厂商。若厂商仅接受原生 multipart、跨域跳转或 file_id 换链，需要单独适配。
+4. Broker 核验用户归属后，通过 Unix socket 请求视频。Egress 仅对已完成、未过期且厂商与配置匹配的任务，使用已保存的上游 ID 构造固定路径。忽略返回的下载链接，拒绝跳转，下载密钥不进入任务记录。HTTP 插件入口不能触发带密钥的文件下载。Range 是否返回部分内容取决于整条链路，客户端需兼容 200 和 206。
+
 ## 路由与转换
 
 Operations 是 Broker 路径到厂商相对路径的精确映射。普通 OpenAI 兼容渠道可自动剥离 New API 加上的 /v1 前缀。Models 是 Broker 发给 New API 的名称到真实厂商请求模型名的白名单。每个 vendor 对应一个独立的 New API token。走带别名的聊天渠道时，可以把 Broker 条目 upstreamModel 设为 model@identity，再在 Models 和 New API 配置实际映射。
@@ -74,7 +89,7 @@ python3 teetls/deploy/plugins.py ../../0g-router/supply-lines/newapi/plugins /tm
 | POST /v1/proxy/audio/transcriptions | OpenAI 兼容 multipart 转写，复用 Broker 普通请求、流式和原来支持的密封转写。转发前比对 file 内容摘要，允许重建 multipart 边界。非流式纯文本请求在内部改用带用量的 JSON（Whisper 使用 verbose_json），返回纯文本并按原请求和可见文本签名。付费请求缺失可用的计量信息时拒签，流式请求不发送成功结束事件。Whisper 按时长，token 类转写沿用 allowTokenBilledSpeechToText 开关。 |
 | POST /v1/proxy/images/generations、/images/edits | OpenAI 兼容生成和编辑，复用同步及 Broker 异步任务。TokenHub HY、Seedream 插件只使用生成接口。InlineImage 校验厂商返回的单张图 URL 与插件结果一致，通过私有 socket 领取凭据，由 Egress 无凭证下载白名单图片并交给 Shell 转成 b64_json。 |
 | POST /v1/proxy/videos | JSON 或 multipart，支持首帧 URL、图片文件，MiniMax H3 支持 input_reference.file_id。厂商插件决定具体可用的输入类型。视频沿用原来明文任务协议。 |
-| GET /v1/proxy/videos/{id} 及其 /content | Broker 验证任务所有权。签名绑定终态状态 JSON。视频文件通过已校验的 CDN 下载，不计入这份签名。 |
+| GET /v1/proxy/videos/{id} 及其 /content | Broker 验证任务所有权。签名绑定终态状态 JSON。视频文件通过已校验的 CDN 或同源鉴权接口下载，不计入这份签名。 |
 | POST /teetls/{vendor}/v1/audio/speech | 单独的 Router 服务间入口，支持直接音频或返回 URL 的插件。比对合成文本摘要，URL 插件还需匹配厂商返回的地址。签名覆盖实际回包，URL 模式不覆盖下载后的音频。 |
 
 推理入口使用固定上游路径，不透传客户端查询参数。异步图片由 Broker 在本地排队，New API 的图片接口须同步返回结果，不依赖旧翻译器的 wait=true 参数。此限制不影响 quote、鉴权和日志查询的本地参数处理。

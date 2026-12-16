@@ -170,6 +170,19 @@ func videoInput(contentType string, body []byte, limit int64, format, model stri
 		metadata["content"] = append(items, map[string]any{"type": "image_url", "role": "first_frame", "image_url": map[string]string{"url": link}})
 		delete(fields, name)
 	}
+	if format == "openai" {
+		seconds, err := strconv.ParseInt(fmt.Sprint(fields["seconds"]), 10, 32)
+		if err != nil || seconds < 1 {
+			return nil, errors.New("authenticated video requires positive seconds")
+		}
+		for key := range fields {
+			switch key {
+			case "seconds", "size", "metadata", "input_reference", "prompt", "model":
+			default:
+				return nil, fmt.Errorf("unsupported video field %q", key)
+			}
+		}
+	}
 	var spec videospec.Spec
 	switch {
 	case format == "seedance":
@@ -292,7 +305,7 @@ func videoInput(contentType string, body []byte, limit int64, format, model stri
 		metadata["resolution"] = tier
 		delete(fields, "resolution")
 	}
-	if size, ok := fields["size"].(string); ok && size != "" {
+	if size, ok := fields["size"].(string); ok && size != "" && format != "openai" {
 		if metadata["resolution"] == nil && strings.HasSuffix(strings.ToLower(size), "p") {
 			metadata["resolution"] = size
 		}
@@ -388,6 +401,7 @@ func (s *Shell) VideoBillingRequest(identity, model, ct string, body []byte, res
 	}
 	var req struct {
 		Seconds  int64
+		Size     string
 		Metadata struct {
 			Resolution string
 			Content    []struct{ Role string }
@@ -411,6 +425,9 @@ func (s *Shell) VideoBillingRequest(identity, model, ct string, body []byte, res
 				req.Seconds = maximum
 			}
 		}
+	}
+	if v.VideoFormat == "openai" && req.Size != "" {
+		req.Metadata.Resolution = req.Size
 	}
 	return json.Marshal(map[string]any{"seconds": req.Seconds, "size": req.Metadata.Resolution})
 }

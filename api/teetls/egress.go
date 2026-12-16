@@ -20,10 +20,11 @@ import (
 )
 
 type Egress struct {
-	tasks  videoTasks
-	config *Config
-	store  *evidence.Store
-	client *http.Client
+	downloadKeys map[string]string
+	tasks        videoTasks
+	config       *Config
+	store        *evidence.Store
+	client       *http.Client
 }
 
 func NewEgress(cfg *Config) *Egress {
@@ -41,7 +42,7 @@ func (e *Egress) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	id := r.Header.Get(evidence.Header)
 	route, exists := e.config.Vendors[vendor]
 	if ok && exists && (r.Method == http.MethodGet || r.Method == http.MethodHead) && r.URL.RawPath == "" {
-		e.videoFetch(w, r, vendor, route, "/"+path)
+		e.fetchVideo(w, r, vendor, route, "/"+path, false)
 		return
 	}
 	if !ok || !exists || !attemptPattern.MatchString(id) || len(r.Header.Values(evidence.Header)) != 1 ||
@@ -176,7 +177,7 @@ func (e *Egress) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// for HTTP EOF. Publish the receipt before that marker is visible.
 	var source io.Reader = resp.Body
 	if streaming && resp.StatusCode/100 == 2 {
-		source = &verifiedBody{ReadCloser: resp.Body, stream: stream, cancel: func() { e.store.Cancel(id) }, finish: func(sum, choices string) error {
+		source = &verifiedBody{ReadCloser: resp.Body, stream: stream, normalizeChatEnd: route.AllowConversion, cancel: func() { e.store.Cancel(id) }, finish: func(sum, choices string) error {
 			record.ResponseHash = sum
 			record.ChatHashResponse = choices
 			if err := e.store.Complete(id, record); err != nil {
@@ -217,6 +218,9 @@ func (e *Egress) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (e *Egress) Run(ctx context.Context) error {
+	if err := e.loadDownloadKeys("/run/secrets"); err != nil {
+		return err
+	}
 	if err := e.tasks.restore(e.config); err != nil {
 		return err
 	}

@@ -161,7 +161,7 @@ func (e *Egress) videoCreated(w http.ResponseWriter, r *http.Request, resp *http
 
 func validTaskID(id string) bool { return taskIDPattern.MatchString(id) && id != "." && id != ".." }
 
-func (e *Egress) videoFetch(w http.ResponseWriter, r *http.Request, name string, v Vendor, path string) {
+func (e *Egress) fetchVideo(w http.ResponseWriter, r *http.Request, name string, v Vendor, path string, fromSocket bool) {
 	public := r.Header.Get(taskHeader)
 	key := taskKey(name, public)
 	e.tasks.mu.Lock()
@@ -175,7 +175,15 @@ func (e *Egress) videoFetch(w http.ResponseWriter, r *http.Request, name string,
 	e.tasks.mu.Unlock()
 	content := path == "/asset" || path == "/last_frame"
 	target := v.Origin + path
-	if content {
+	authenticated := content && v.VideoFormat == "openai"
+	if authenticated {
+		// The HTTP listener must never act as a credentialed download proxy.
+		if !fromSocket || path != "/asset" || !entry.Terminal || entry.Expected.Vendor != name || entry.RouteHash != videoRouteHash(v) || !validTaskID(entry.Upstream) || e.downloadKeys[name] == "" {
+			http.NotFound(w, r)
+			return
+		}
+		target = v.Origin + v.VideoPollPrefix + entry.Upstream + "/content"
+	} else if content {
 		if path == "/last_frame" {
 			entry.Asset = entry.LastFrame
 		}
@@ -211,6 +219,9 @@ func (e *Egress) videoFetch(w http.ResponseWriter, r *http.Request, name string,
 	}
 	if content {
 		copySelected(req.Header, r.Header, "Range", "If-Range")
+		if authenticated {
+			req.Header.Set("Authorization", "Bearer "+e.downloadKeys[name])
+		}
 	} else {
 		copySelected(req.Header, r.Header, "Authorization", "X-Api-Key")
 	}
@@ -223,6 +234,15 @@ func (e *Egress) videoFetch(w http.ResponseWriter, r *http.Request, name string,
 	info := tee.ExtractTLSInfo(resp.TLS)
 	if info == nil || len(resp.TLS.VerifiedChains) == 0 || !strings.EqualFold(info.ServerName, req.URL.Hostname()) || resp.StatusCode/100 == 3 {
 		http.Error(w, "unverified task transport", 502)
+		return
+	}
+	if authenticated && resp.StatusCode != 200 && resp.StatusCode != 206 {
+		if resp.StatusCode == 416 {
+			copySelected(w.Header(), resp.Header, "Content-Range")
+			w.WriteHeader(416)
+			return
+		}
+		http.Error(w, "video download unavailable", 502)
 		return
 	}
 	copySelected(w.Header(), resp.Header, "Content-Type", "Content-Range", "Accept-Ranges")
@@ -245,7 +265,7 @@ func (e *Egress) videoFetch(w http.ResponseWriter, r *http.Request, name string,
 	}
 	if resp.StatusCode == 200 && result.completed {
 
-		if result.video == "" {
+		if result.video == "" && v.VideoFormat != "openai" {
 			http.Error(w, "missing task asset", 502)
 			return
 		}
@@ -363,5 +383,5 @@ func (e *Egress) videoContent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	r.Header.Set(taskHeader, taskPrefix+id)
-	e.videoFetch(w, r, name, v, "/asset")
+	e.fetchVideo(w, r, name, v, "/asset", true)
 }

@@ -147,6 +147,16 @@ func newLabWithTasks(t *testing.T, real bool, dir string) *lab {
 			w.Header().Set(tee.HeaderUpstreamCertFingerprint, strings.Repeat("0", 64))
 			body, _ := io.ReadAll(r.Body)
 			switch r.URL.Path {
+			case "/videos/job_42":
+				fmt.Fprint(w, `{"id":"job_42","status":"completed","url":"https://beta.test/clip"}`)
+			case "/videos/job_42/content":
+				if r.Header.Get("Range") != "bytes=0-3" {
+					t.Error("missing range")
+				}
+				w.Header().Set("Content-Range", "bytes 0-3/8")
+				w.Header().Set("Content-Type", "video/mp4")
+				w.WriteHeader(206)
+				fmt.Fprint(w, "clip")
 			case "/responses":
 				fmt.Fprint(w, `{"id":"resp_1","object":"response","status":"completed","model":"gpt-4o","output":[],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}`)
 			case "/embeddings":

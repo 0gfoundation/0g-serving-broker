@@ -85,6 +85,7 @@ services:
     depends_on: [new-api]
     environment:
       NEWAPI_URL: http://new-api:3000
+      NEWAPI_TTS_RATIOS: ${NEWAPI_TTS_RATIOS:-}
       NEWAPI_ADMIN_USER: ${NEWAPI_ADMIN_USER:?}
       NEWAPI_ADMIN_TOKEN: ${NEWAPI_ADMIN_TOKEN:?}
     restart: "no"

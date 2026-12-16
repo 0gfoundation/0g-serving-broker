@@ -15,16 +15,17 @@ import (
 // Maintain a bounded line buffer for terminal-event detection. A clean TCP
 // EOF alone does not indicate that an SSE generation has completed.
 type streamDigest struct {
-	operation  string
-	sum        hash.Hash
-	line       []byte
-	oversized  bool
-	terminal   bool
-	eventOpen  bool
-	finishSeen bool
-	chat       bool
-	invalid    bool
-	payload    hash.Hash
+	operation      string
+	sum            hash.Hash
+	line           []byte
+	oversized      bool
+	terminal       bool
+	eventOpen      bool
+	finishSeen     bool
+	standaloneDone bool
+	chat           bool
+	invalid        bool
+	payload        hash.Hash
 }
 
 func (d *streamDigest) add(data []byte) {
@@ -52,6 +53,7 @@ func (d *streamDigest) endLine() {
 	if d.oversized {
 		d.invalid = true
 	}
+	d.standaloneDone = false
 	line := d.line
 	d.line = d.line[:0]
 	d.oversized = false
@@ -79,11 +81,13 @@ func (d *streamDigest) endLine() {
 	if !ok {
 		return
 	}
+	newEvent := !d.eventOpen
 	d.eventOpen = true
 	payload := bytes.TrimSpace(data)
 	if bytes.Equal(payload, []byte("[DONE]")) {
 		// Generic sentinels cannot complete a typed protocol.
 		if d.operation == "/chat/completions" || d.operation == "" {
+			d.standaloneDone = newEvent && !d.terminal && d.finishSeen && bytes.Equal(bytes.TrimSuffix(line, []byte("\r")), []byte("data: [DONE]"))
 			d.terminal = true
 		}
 		if !d.terminal {
@@ -165,14 +169,15 @@ func isStream(contentType string) bool {
 // Bound both partial lines and the held tail, including post-terminal data.
 type verifiedBody struct {
 	io.ReadCloser
-	reader        *bufio.Reader
-	stream        streamDigest
-	finish        func(string, string) error
-	cancel        func()
-	beforeRelease func(string) error
-	ready         []byte
-	done          bool
-	failure       error
+	reader           *bufio.Reader
+	stream           streamDigest
+	finish           func(string, string) error
+	cancel           func()
+	beforeRelease    func(string) error
+	normalizeChatEnd bool
+	ready            []byte
+	done             bool
+	failure          error
 }
 
 const maxSSELine = 1 << 20
@@ -235,6 +240,15 @@ func (b *verifiedBody) next() error {
 		return err
 	}
 	b.stream.add(rest)
+	// Some OpenAI-compatible relays close after a newline-terminated [DONE]
+	// line. Only the converting egress may delimit that exact standalone
+	// sentinel, after a finish_reason and clean HTTP EOF. Keep the evidence
+	// hash over the actual vendor bytes. Never complete a partial line.
+	if b.normalizeChatEnd && b.stream.chat && b.stream.operation == "/chat/completions" &&
+		b.stream.standaloneDone && len(b.stream.line) == 0 && !b.stream.invalid {
+		b.stream.endLine()
+		rest = append(rest, '\n')
+	}
 	sum, ok := b.stream.finish()
 	if !ok {
 		return io.ErrUnexpectedEOF

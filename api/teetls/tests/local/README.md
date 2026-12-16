@@ -83,3 +83,42 @@ labcompose stop
 ```
 
 每轮视频两笔共扣 45,000,000,000。此处只运行一次重建 Egress 的版本，报告的实测有两轮。视频测试在创建与查询之间销毁 HTTP 服务、Unix socket 和内存表，用相同目录重建，模拟厂商换新证书。Router 测试通过 Go overlay 加载，先验证默认客户端拒绝内网地址，再用从本机 Shell 捕获的证明在内存回放。不会修改 Router 或访问外部服务。管理令牌、临时钱包和原始日志不要上传。
+
+## Dev CVM 上模拟 Gateway 检查
+
+仅用于隔离的 Dev CVM。复用网关协议库和本地 Hardhat 会话，在独立客户端验证 DCAP、启动策略、Quote 签名、密钥绑定和链上 ACK。额外要求密封响应的 routing_proof 与主签名绑定相同的一对摘要，并匹配预期中转站和证书。这个附加要求只由测试客户端执行，不能据此推断线上 Gateway 已执行相同检查。
+
+在 api/teetls 目录用独立 modfile 和 overlay 构建，以免将 DCAP 依赖引入 Broker。work 指向独立临时目录。
+
+```sh
+work=$(mktemp -d)
+cp ../go.mod "$work/gateway.mod"
+cp ../go.sum "$work/gateway.sum"
+go mod edit -modfile="$work/gateway.mod" -require=github.com/google/go-tdx-guest@v0.3.1
+python3 -c 'import json,os; print(json.dumps({"Replace":{os.path.abspath("gateway_dev_test.go"):os.path.abspath("tests/local/gateway_test.go.txt")}}))' > "$work/gateway.json"
+GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go test -mod=mod -modfile="$work/gateway.mod" -overlay="$work/gateway.json" -c -o "$work/gateway.test" .
+```
+
+在能解析 shell:3080 和 chain:8545 的临时容器执行。需能获取 Intel 验证材料和吊销列表。测试合约地址、账户和部署顺序与本目录的 deploy.sh、fund.cjs 一致，链 ID 限定 31337。不要公开 Hardhat 端口。
+
+- 预先核对并固定 DEV_MRTD、DEV_RTMR1、DEV_RTMR2（各 48 字节）、DEV_COMPOSE（32 字节），使用小写十六进制且不带 0x。不要在验证时从待验响应生成允许列表。Dev 机器首次采集的基线只能用于检测后续变化，不能证明手动启动的容器被启动度量覆盖。
+- DEV_GATEWAY=1 ./gateway.test -test.run '^TestDevGateway$' -test.v 只检查身份。反例使用本地策略和链上记录副本，不修改链上状态。
+- 确认已配置 relay0g、qwen-flash 和费用上限后，另设 DEV_CHAT=1 及 DEV_LEAF（独立核对的上游叶证书 SHA-256）。该模式会发送非流式和流式各一次，每次最多 16 个输出 token。两次请求共用本次运行已验证的 Quote。证书轮换后需重新核对。测试不覆盖生产代理选路、缓存刷新或运行时制品准入。
+
+### Dev 密封异步图片
+
+使用上面同一份测试二进制和独立的测试链，切换到 text-to-image 服务并完成测试链 ACK 后再执行。测试配置需要支持 relay0g 下的 minimax-image-01、b64_json 和异步任务。保留前面核对过的度量与证书变量。仅下面显式开启的测试会调用一次单张图片生成。
+
+```sh
+DEV_GATEWAY=1 DEV_ASYNC_IMAGE=1 ./gateway.test -test.run '^TestDevAsyncImage$' -test.v -test.timeout 145s
+```
+
+检查提交时 prompt 已加密、处理中没有提前发布签名、错误任务 ID 与其他用户密钥不能解密、正确结果只计一张、两份签名绑定同一请求、重复轮询的响应与签名句柄一致。另查 New API 请求数、Broker 账单和测试链余额，确认读取没有再次触发计费。
+
+### Dev 异步图片编辑验签
+
+在 image-editing 服务下以 multipart 提交 `POST /v1/async/images/edits`。保存包含 boundary 的请求体原始字节，使用返回的 jobId 轮询 `GET /v1/async/jobs/{jobId}`。另一用户访问应被拒绝。完成后使用 ZG-Res-Key 读取签名，验证签名者、厂商、叶证书指纹和请求摘要。响应摘要取轮询结果中 `data` 对应的原始 JSON 字节（Go 可用 `json.RawMessage`）。解析后重新序列化会改变转义或数字表示，导致摘要不匹配。重复读取应返回相同结果和签名句柄，且无新增上游调用和扣费。
+
+### 视频联测边界
+
+`TestLocalVideo` 模拟 MiniMax 与百炼厂商接口。将 Router 当作视频厂商时，`GET /v1/videos/{id}` 终态可以只含任务信息，下载需要对同源 `/v1/videos/{id}/content` 再次鉴权。直接测试这个接口只能验证上游协议。完整链路需使用 `VideoFormat=openai` 及带授权的同源下载配置。通过 Broker 提交后，分别在处理中和终态确认后重启 Egress。检查另一账户读取和下载均被拒绝、原账户能重复下载 MP4、终态签名绑定原始请求和轮询结果、实际秒数与唯一一笔扣款一致。签名不覆盖 MP4 字节。

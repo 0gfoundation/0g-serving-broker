@@ -1,0 +1,350 @@
+// Dev only. Overlay this file into package teetls to reuse the isolated
+// Hardhat session fixture. The approval pins must be supplied out of band.
+package teetls
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/0gfoundation/0g-pc-e2ee/protocol/attest"
+	pc "github.com/0gfoundation/0g-pc-e2ee/protocol/crypto"
+	"github.com/0gfoundation/0g-pc-e2ee/protocol/proof"
+	"github.com/0gfoundation/0g-pc-e2ee/protocol/wire"
+	"github.com/0glabs/0g-serving-broker/inference/contract"
+	"github.com/ethereum/go-ethereum/accounts"
+	"github.com/ethereum/go-ethereum/accounts/abi/bind"
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/ethclient"
+	"github.com/google/go-tdx-guest/verify"
+	"github.com/stretchr/testify/require"
+)
+
+const devBase = "http://shell:3080/v1"
+
+var devHTTP = &http.Client{Timeout: 45 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+
+func devGet(t *testing.T, path string) ([]byte, http.Header) {
+	t.Helper()
+	r, e := devHTTP.Get(devBase + path)
+	require.NoError(t, e)
+	defer r.Body.Close()
+	require.Equal(t, 200, r.StatusCode, path)
+	b, e := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	require.NoError(t, e)
+	return b, r.Header
+}
+
+func devRecover(text string, b []byte) (string, error) {
+	if len(b) != 65 {
+		return "", fmt.Errorf("invalid signature length")
+	}
+	sig := bytes.Clone(b)
+	if sig[64] >= 27 {
+		sig[64] -= 27
+	}
+	pub, e := crypto.SigToPub(accounts.TextHash([]byte(text)), sig)
+	if e != nil {
+		return "", e
+	}
+	return crypto.PubkeyToAddress(*pub).Hex(), nil
+}
+
+func devIdentity(t *testing.T) attest.Verified {
+	t.Helper()
+	var boot attest.BootChain
+	for k, dst := range map[string]*[48]byte{"DEV_MRTD": &boot.MRTD, "DEV_RTMR1": &boot.RTMR1, "DEV_RTMR2": &boot.RTMR2} {
+		b, e := hex.DecodeString(os.Getenv(k))
+		require.NoError(t, e)
+		require.Len(t, b, 48, k)
+		copy(dst[:], b)
+	}
+	raw, h := devGet(t, "/quote?legacy=false")
+	q, e := attest.DecodeQuoteResponse(raw)
+	require.NoError(t, e)
+	// Authenticate the exact bytes before reusing the parsed body for policy tests.
+	opts := verify.DefaultOptions()
+	opts.CheckRevocations = true
+	opts.GetCollateral = true
+	require.NoError(t, verify.RawTdxQuote(q, opts))
+	parser := attest.WithQuoteParser(func(b []byte) (attest.Measurement, [64]byte, error) {
+		if !bytes.Equal(q, b) {
+			return attest.Measurement{}, [64]byte{}, fmt.Errorf("uncertified quote")
+		}
+		body, e := attest.ParseTDXQuoteBody(b)
+		return body.Measurement, body.ReportData, e
+	})
+	policy := func(pin attest.BootChain) *attest.Verifier {
+		return attest.New(attest.BootChainPolicy{Allowed: []attest.BootChain{pin}}, attest.WithMeasurementMode(attest.ModeEnforce), parser)
+	}
+	v, e := policy(boot).Verify(q)
+	require.NoError(t, e)
+	for i := range 3 {
+		wrong := boot
+		[]*[48]byte{&wrong.MRTD, &wrong.RTMR1, &wrong.RTMR2}[i][0] ^= 1
+		_, e = policy(wrong).Verify(q)
+		require.ErrorIs(t, e, attest.ErrUntrustedMeasurement)
+	}
+	body, e := attest.ParseTDXQuoteBody(q)
+	require.NoError(t, e)
+	hash, e := attest.ComposeHashFromMRConfigID(body.MRConfigID)
+	require.NoError(t, e)
+	require.Equal(t, os.Getenv("DEV_COMPOSE"), hex.EncodeToString(hash[:]))
+	manifest, e := attest.AppComposeFromQuoteResponse(raw)
+	require.NoError(t, e)
+	require.Equal(t, os.Getenv("DEV_COMPOSE"), digest(manifest))
+	sig, e := hexutil.Decode(h.Get("ZG-Quote-Signature"))
+	require.NoError(t, e)
+	addr, e := devRecover(string(crypto.Keccak256(raw)), sig)
+	require.NoError(t, e)
+	require.True(t, strings.EqualFold(v.SignerAddr, addr))
+	pub, _ := devGet(t, "/e2ee/pubkey")
+	var keys struct {
+		Pub    string `json:"enc_pub"`
+		Signer string `json:"signer_address"`
+	}
+	require.NoError(t, json.Unmarshal(pub, &keys))
+	require.Equal(t, base64.RawURLEncoding.EncodeToString(v.EncPub), keys.Pub)
+	require.True(t, strings.EqualFold(v.SignerAddr, keys.Signer))
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	client, e := ethclient.DialContext(ctx, "http://chain:8545")
+	require.NoError(t, e)
+	defer client.Close()
+	id, e := client.ChainID(ctx)
+	require.NoError(t, e)
+	require.Equal(t, "31337", id.String())
+	c, e := contract.NewInferenceServingCaller(common.HexToAddress("0x0165878A594ca255338adfa4d48449f69242Eb8F"), client)
+	require.NoError(t, e)
+	svc, e := c.GetService(&bind.CallOpts{Context: ctx}, common.HexToAddress("0x70997970C51812dc3A010C7d01b50e0d17dc79C8"))
+	require.NoError(t, e)
+	accepted := func(s contract.Service) bool {
+		return s.TeeSignerAcknowledged && strings.EqualFold(s.TeeSignerAddress.Hex(), v.SignerAddr)
+	}
+	require.True(t, accepted(svc))
+	svc.TeeSignerAcknowledged = false
+	require.False(t, accepted(svc))
+	svc.TeeSignerAcknowledged = true
+	svc.TeeSignerAddress = common.Address{}
+	require.False(t, accepted(svc))
+	t.Log("DCAP, boot measurements, launch compose, quote signature, key binding, local chain ACK and negative controls passed")
+	return v
+}
+
+// Extra TeeTLS check beyond the gateway's ciphertext-signature check.
+func devRoute(main string, route proof.ChatSignature, signer, leaf string) bool {
+	_, hashes, ok := strings.Cut(main, ":")
+	if !ok || len(leaf) != 64 || route.Text != hashes+":centralized:relay0g:"+leaf {
+		return false
+	}
+	b, e := hexutil.Decode(route.Signature)
+	if e != nil {
+		return false
+	}
+	a, e := devRecover(route.Text, b)
+	return e == nil && strings.EqualFold(a, signer)
+}
+
+func TestDevGateway(t *testing.T) {
+	if os.Getenv("DEV_GATEWAY") != "1" {
+		t.Skip("dedicated dev CVM only")
+	}
+	v := devIdentity(t)
+	if os.Getenv("DEV_CHAT") != "1" {
+		return
+	}
+	leaf := os.Getenv("DEV_LEAF")
+	require.Len(t, leaf, 64)
+	var prior proof.ChatSignature
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("sealed_stream_%v", stream), func(t *testing.T) {
+			priv, pub, e := pc.GenerateRecipientKey()
+			require.NoError(t, e)
+			msg := wire.Request{"model": json.RawMessage(`"qwen-flash"`), "messages": json.RawMessage(`[{"role":"user","content":"Reply only OK"}]`), "max_tokens": json.RawMessage("16"), "stream": json.RawMessage(fmt.Sprint(stream))}
+			msg, e = wire.AttachResponseBind(wire.ProfileChat, msg, priv)
+			require.NoError(t, e)
+			sealed, e := wire.SealRequestFor(wire.ProfileChat, v.EncPub, msg, nil, v.SignerAddr, pub)
+			require.NoError(t, e)
+			data, e := json.Marshal(sealed)
+			require.NoError(t, e)
+			req, e := http.NewRequest("POST", devBase+"/proxy/chat/completions", bytes.NewReader(data))
+			require.NoError(t, e)
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Authorization", localBearer(t))
+			req.Header.Set("X-0G-Upstream", "relay0g")
+			res, e := devHTTP.Do(req)
+			require.NoError(t, e)
+			defer res.Body.Close()
+			require.Equal(t, 200, res.StatusCode)
+			out, e := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+			require.NoError(t, e)
+			var frames []map[string]json.RawMessage
+			var opener *wire.ResponseOpener
+			var text strings.Builder
+			final := false
+			for _, line := range bytes.Split(out, []byte("\n")) {
+				if stream {
+					if !bytes.HasPrefix(line, []byte("data:")) {
+						continue
+					}
+					line = bytes.TrimSpace(line[5:])
+					if string(line) == "[DONE]" {
+						require.True(t, final)
+						break
+					}
+				}
+				require.False(t, final)
+				var frame wire.Response
+				require.NoError(t, json.Unmarshal(line, &frame))
+				var meta wire.ResponseE2EE
+				require.NoError(t, json.Unmarshal(frame["_e2ee"], &meta))
+				final = meta.Final
+				if opener == nil {
+					opener, e = wire.NewBoundResponseOpenerFor(wire.ProfileChat, priv, frame)
+					require.NoError(t, e)
+				}
+				opened, e := opener.OpenFrame(frame)
+				require.NoError(t, e)
+				if choices := opened["choices"]; len(choices) > 0 {
+					var c []struct{ Message, Delta struct{ Content string } }
+					require.NoError(t, json.Unmarshal(choices, &c))
+					for _, x := range c {
+						text.WriteString(x.Message.Content + x.Delta.Content)
+					}
+				}
+				frames = append(frames, frame)
+				if !stream {
+					break
+				}
+			}
+			require.True(t, final, "no authenticated final frame")
+			require.NotEmpty(t, strings.TrimSpace(text.String()))
+			key := res.Header.Get("ZG-Res-Key")
+			require.Regexp(t, "^[a-fA-F0-9-]{36}$", key)
+			raw, _ := devGet(t, "/proxy/signature/"+key)
+			var s struct {
+				proof.ChatSignature
+				Route proof.ChatSignature `json:"routing_proof"`
+			}
+			require.NoError(t, json.Unmarshal(raw, &s))
+			check := func(sig proof.ChatSignature) error {
+				if stream {
+					return sig.VerifyE2EEStream(sealed, frames, v.SignerAddr, devRecover)
+				}
+				return sig.VerifyE2EE(sealed, frames[0], v.SignerAddr, devRecover)
+			}
+			require.NoError(t, check(s.ChatSignature))
+			wrong := s.ChatSignature
+			wrong.Text += "0"
+			require.Error(t, check(wrong))
+			require.True(t, devRoute(s.Text, s.Route, v.SignerAddr, leaf))
+			require.False(t, devRoute(s.Text, prior, v.SignerAddr, leaf))
+			prior = s.Route
+			for _, mutate := range []func(*proof.ChatSignature){
+				func(p *proof.ChatSignature) { p.Signature = "0x00" },
+				func(p *proof.ChatSignature) { p.Text = strings.Replace(p.Text, "relay0g", "other", 1) },
+				func(p *proof.ChatSignature) { p.Text = strings.Replace(p.Text, leaf, strings.Repeat("0", 64), 1) },
+			} {
+				bad := s.Route
+				mutate(&bad)
+				require.False(t, devRoute(s.Text, bad, v.SignerAddr, leaf))
+			}
+			t.Logf("opened %d frame(s), verified bound response, main and nested signatures, rejected mismatched proofs", len(frames))
+		})
+	}
+}
+
+// TestDevAsyncImage exercises the complete paid asynchronous image path.
+// It requires the dedicated image profile and one real image generation.
+func TestDevAsyncImage(t *testing.T) {
+	if os.Getenv("DEV_GATEWAY") != "1" || os.Getenv("DEV_ASYNC_IMAGE") != "1" {
+		t.Skip("opt-in dev image test")
+	}
+	v := devIdentity(t)
+	leaf := os.Getenv("DEV_LEAF")
+	require.Len(t, leaf, 64)
+	priv, pub, e := pc.GenerateRecipientKey()
+	require.NoError(t, e)
+	msg := wire.Request{"model": json.RawMessage(`"minimax-image-01"`), "prompt": json.RawMessage(`"A single green leaf"`), "n": json.RawMessage("1"), "response_format": json.RawMessage(`"b64_json"`)}
+	msg, e = wire.AttachAsyncBind(msg, priv)
+	require.NoError(t, e)
+	sealed, e := wire.SealRequestFor(wire.ProfileAsyncImage, v.EncPub, msg, nil, v.SignerAddr, pub)
+	require.NoError(t, e)
+	data, e := json.Marshal(sealed)
+	require.NoError(t, e)
+	require.NotContains(t, string(data), "A single green leaf")
+	call := func(method, path string, body []byte, status int) ([]byte, string) {
+		t.Helper()
+		req, err := http.NewRequest(method, devBase+path, bytes.NewReader(body))
+		require.NoError(t, err)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", localBearer(t))
+		res, err := devHTTP.Do(req)
+		require.NoError(t, err)
+		defer res.Body.Close()
+		require.Equal(t, status, res.StatusCode)
+		raw, err := io.ReadAll(io.LimitReader(res.Body, 16<<20))
+		require.NoError(t, err)
+		return raw, res.Header.Get("ZG-Res-Key")
+	}
+	raw, _ := call("POST", "/async/images/generations", data, 202)
+	var job struct {
+		JobID string `json:"jobId"`
+	}
+	require.NoError(t, json.Unmarshal(raw, &job))
+	require.Regexp(t, "^[a-fA-F0-9-]{36}$", job.JobID)
+	path := "/async/jobs/" + job.JobID
+	for i := 0; i < 45; i++ {
+		time.Sleep(2 * time.Second)
+		result, key := call("GET", path, nil, 200)
+		var frame wire.Response
+		require.NoError(t, json.Unmarshal(result, &frame))
+		if len(frame["_e2ee"]) == 0 {
+			require.Contains(t, []string{`"pending"`, `"processing"`}, string(frame["status"]))
+			require.Empty(t, key)
+			continue
+		}
+		require.Regexp(t, "^[a-fA-F0-9-]{36}$", key)
+		require.False(t, bytes.Contains(result, []byte("b64_json")))
+		_, err := wire.OpenAsyncImageResult(priv, frame, "another-job")
+		require.Error(t, err)
+		other, _, err := pc.GenerateRecipientKey()
+		require.NoError(t, err)
+		_, err = wire.OpenAsyncImageResult(other, frame, job.JobID)
+		require.Error(t, err)
+		opened, err := wire.OpenAsyncImageResult(priv, frame, job.JobID)
+		require.NoError(t, err)
+		require.Equal(t, `"completed"`, string(opened["status"]))
+		require.True(t, bytes.Contains(opened["data"], []byte("b64_json")))
+		var usage struct {
+			Images int `json:"output_images"`
+		}
+		require.NoError(t, json.Unmarshal(frame["usage"], &usage))
+		require.Equal(t, 1, usage.Images)
+		sig, _ := devGet(t, "/proxy/signature/"+key)
+		var s struct {
+			proof.ChatSignature
+			Route proof.ChatSignature `json:"routing_proof"`
+		}
+		require.NoError(t, json.Unmarshal(sig, &s))
+		require.NoError(t, s.VerifyE2EE(sealed, frame, v.SignerAddr, devRecover))
+		require.True(t, devRoute(s.Text, s.Route, v.SignerAddr, leaf))
+		again, k := call("GET", path, nil, 200)
+		require.Equal(t, key, k)
+		require.True(t, bytes.Equal(result, again))
+		t.Log("one sealed image; wrong job and key rejected; both signatures and repeat read verified")
+		return
+	}
+	t.Fatal("timeout waiting for sealed image")
+}

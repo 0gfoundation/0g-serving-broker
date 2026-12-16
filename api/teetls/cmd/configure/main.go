@@ -19,10 +19,14 @@ type option struct {
 }
 
 func options(method string) ([]option, error) {
+	return requestOptions(method, option{Key: "RetryTimes", Value: "0"})
+}
+
+func requestOptions(method string, update option) ([]option, error) {
 	endpoint := os.Getenv("NEWAPI_URL") + "/api/option/"
 	var payload []byte
 	if method == http.MethodPut {
-		payload, _ = json.Marshal(option{Key: "RetryTimes", Value: "0"})
+		payload, _ = json.Marshal(update)
 	}
 	req, err := http.NewRequest(method, endpoint, bytes.NewReader(payload))
 	if err != nil {
@@ -59,6 +63,9 @@ func main() {
 			if err == nil {
 				for _, v := range values {
 					if v.Key == "RetryTimes" && v.Value == "0" {
+						if err := configureSpeech(values, os.Getenv("NEWAPI_TTS_RATIOS")); err != nil {
+							log.Fatal(err)
+						}
 						log.Print("New API RetryTimes=0 confirmed")
 						return
 					}

@@ -1,5 +1,6 @@
 """Build instrumented rc.45 drivers from the existing Router plugin sources."""
 import argparse
+import json
 import re
 from pathlib import Path
 
@@ -27,13 +28,14 @@ export function buildSubmitRequest(ctx) {
 }
 """
 
-VIDEO_HOOKS = """
+VIDEO_QUERY = """
 export function buildQueryRequest(ctx) {
   const request = originalQuery(ctx);
   request.headers["X-0G-Public-Task-Id"] = ctx.publicTaskId;
   return request;
 }
-export function buildContentRequest(ctx) {
+"""
+VIDEO_HOOKS = VIDEO_QUERY + """export function buildContentRequest(ctx) {
   const request = originalContent(ctx);
   const id = ctx.publicTaskId || ctx.taskId;
   if (!id || (ctx.artifactKey !== "video" && ctx.artifactKey !== "last_frame")) throw new Error("artifact_not_found");
@@ -69,6 +71,9 @@ def instrument(source, name):
     source = replace_once(source, match.group(0), f'version: "{version}"')
     source = replace_once(source, "export function buildSubmitRequest(ctx)", "function originalSubmit(ctx)")
     source += SUBMIT
+    if name == "openai-video":
+        source = replace_once(source, "export function buildQueryRequest(ctx)", "function originalQuery(ctx)")
+        return source + VIDEO_QUERY
     if name in SYNC:
         return source
     source = replace_once(source, "export function buildQueryRequest(ctx)", "function originalQuery(ctx)")
@@ -103,6 +108,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("plugins", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--openai-video-model", action="append", default=[])
     args = parser.parse_args()
     if args.plugins.resolve() == args.output.resolve():
         parser.error("use a separate output directory")
@@ -110,6 +116,13 @@ def main():
                for name in VIDEO + SYNC}
     native = Path(__file__).with_name("minimax-h3.js")
     sources["minimax-h3"] = instrument(native.read_text(), "minimax-h3")
+    if args.openai_video_model:
+        models = args.openai_video_model
+        if len(set(models)) != len(models) or any(not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._/-]*", m) for m in models):
+            parser.error("expected distinct explicit video model IDs")
+        source = native.with_name("openai-video.js").read_text()
+        source = replace_once(source, '["configured-video-model"]', json.dumps(models))
+        sources["openai-video"] = instrument(source, "openai-video")
     args.output.mkdir(parents=True, exist_ok=True)
     for name, source in sources.items():
         (args.output / (name + ".js")).write_text(source)

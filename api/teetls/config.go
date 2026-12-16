@@ -121,7 +121,11 @@ func Load(path string) (*Config, error) {
 		if v.Operations["/videos"] != "" && (cfg.TaskDirectory == "" || !strings.HasPrefix(cfg.TaskDirectory, "/")) {
 			return nil, errors.New("TeeTLS video requires an absolute TaskDirectory for encrypted receipts")
 		}
-		if v.Operations["/videos"] != "" && (v.VideoPollPrefix == "" || len(v.AssetHosts) == 0 || !slices.Contains([]string{"", "vidu", "minimax", "pixverse", "bailian", "seedance"}, v.VideoFormat) || !v.AllowConversion) {
+		if v.VideoFormat == "openai" {
+			if v.Operations["/videos"] != "/videos" || v.VideoPollPrefix != "/videos/" || len(v.VideoSubmitPaths) != 0 || origin.ForceQuery || origin.RawPath != "" || strings.Contains(v.Origin, "#") || !v.AllowConversion {
+				return nil, fmt.Errorf("invalid authenticated video route for %s", name)
+			}
+		} else if v.Operations["/videos"] != "" && (v.VideoPollPrefix == "" || len(v.AssetHosts) == 0 || !slices.Contains([]string{"", "vidu", "minimax", "pixverse", "bailian", "seedance"}, v.VideoFormat) || !v.AllowConversion) {
 			return nil, fmt.Errorf("invalid video plugin policy for %s", name)
 		}
 		if v.VideoPollPrefix != "" && (!validPath(v.VideoPollPrefix) || !strings.HasSuffix(v.VideoPollPrefix, "/")) {

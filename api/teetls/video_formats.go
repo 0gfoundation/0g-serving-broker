@@ -39,6 +39,18 @@ func videoResponse(format string, data []byte) (videoReply, error) {
 	}
 	var out videoReply
 	switch format {
+	case "openai":
+		out.id, _ = obj["id"].(string)
+		if !validTaskID(out.id) {
+			return videoReply{}, errors.New("invalid video id")
+		}
+		switch field("status") {
+		case "completed":
+			out.completed = true
+		case "queued", "in_progress", "failed", "cancelled", "canceled", "expired":
+		default:
+			return videoReply{}, errors.New("invalid video status")
+		}
 	case "bailian":
 		out.id = field("output", "task_id")
 		out.completed = field("output", "task_status") == "SUCCEEDED"
