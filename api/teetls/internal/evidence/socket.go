@@ -12,6 +12,8 @@ import (
 	"time"
 )
 
+var ErrReceiptGone = errors.New("video proof permanently unavailable")
+
 var validID = regexp.MustCompile("^[0-9a-f]{32}$")
 
 // Handler is served only over a Unix socket shared with the shell, never
@@ -86,6 +88,9 @@ func (c Client) call(ctx context.Context, op, id string, payload []byte, result 
 	defer resp.Body.Close()
 	if resp.StatusCode == 503 {
 		return ErrFull
+	}
+	if resp.StatusCode == http.StatusGone {
+		return ErrReceiptGone
 	}
 	if resp.StatusCode == 409 {
 		return ErrConflict

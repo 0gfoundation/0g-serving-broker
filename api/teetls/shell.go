@@ -77,7 +77,10 @@ func (s *Shell) Forward(req *http.Request, identity, billedModel string, publish
 // A response was received, but the shell could not deliver it.
 // Keep the original error for classification and the response boundary
 // for reconciliation. No unverified bytes or proof escape the shell.
-type upstreamResponseError struct{ error }
+type upstreamResponseError struct {
+	error
+	requestID string
+}
 
 func (e upstreamResponseError) Unwrap() error                { return e.error }
 func (upstreamResponseError) UpstreamResponseReceived() bool { return true }
@@ -186,7 +189,8 @@ func (s *Shell) forward(req *http.Request, identity, billedModel string, publish
 	outbound.Header.Set(evidence.Header, id)
 	// rc.45 submitContext exposes only Accept and Content-Type to task JS.
 	// Replace caller input, and consume this parameter inside the plugin.
-	if operation == "/videos" || vendor.InlineImage || vendor.PluginPaths[operation] != "" {
+	inlineImage := operation == "/images/generations" && vendor.InlineImage
+	if operation == "/videos" || inlineImage || vendor.PluginPaths[operation] != "" {
 		outbound.Header.Set("Accept", "application/json; zg-attempt="+id)
 	}
 	resp, err := s.client.Do(outbound)
@@ -211,7 +215,7 @@ func (s *Shell) forward(req *http.Request, identity, billedModel string, publish
 	}
 	defer func() {
 		if resultErr != nil {
-			resultErr = upstreamResponseError{resultErr}
+			resultErr = upstreamResponseError{resultErr, lineRequestID(resp.Header)}
 		}
 	}()
 	var publicTaskID, speechURLHash string
@@ -241,7 +245,7 @@ func (s *Shell) forward(req *http.Request, identity, billedModel string, publish
 		return nil
 	}
 	if isStream(resp.Header.Get("Content-Type")) {
-		if operation == "/videos" || vendor.InlineImage {
+		if operation == "/videos" || inlineImage {
 			resp.Body.Close()
 			return nil, errors.New("unexpected event stream")
 		}
@@ -270,7 +274,7 @@ func (s *Shell) forward(req *http.Request, identity, billedModel string, publish
 			return nil, err
 		}
 	}
-	if vendor.InlineImage && operation == "/images/generations" {
+	if inlineImage {
 		imageRecord = new(evidence.Record)
 		data, *imageRecord, err = s.inlineImage(req.Context(), id, data)
 		if err != nil {

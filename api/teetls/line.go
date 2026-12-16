@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -253,6 +254,26 @@ func writeQuote(w http.ResponseWriter, q string, sig []byte) {
 	_, _ = io.WriteString(w, q)
 }
 
+var safeLineID = regexp.MustCompile(`^[a-zA-Z0-9_.:-]{1,256}$`)
+
+func lineRequestID(header http.Header) string {
+	if values := header.Values("X-Oneapi-Request-Id"); len(values) == 1 && safeLineID.MatchString(values[0]) {
+		return values[0]
+	}
+	return ""
+}
+
+// Never forward vendor error bodies. They can contain credentials or plaintext.
+func lineFailure(w http.ResponseWriter, status int, code string, id string, received bool) {
+	if id != "" {
+		w.Header().Set("X-Oneapi-Request-Id", id)
+	}
+	w.Header().Del("ZG-Res-Key")
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	lineJSON(w, map[string]any{"error": map[string]any{"code": code, "message": http.StatusText(status), "upstream_response_received": received}})
+}
+
 func (l *Line) submit(w http.ResponseWriter, r *http.Request) {
 	op := strings.TrimPrefix(r.URL.Path, "/v1")
 	pluginPath := ""
@@ -343,13 +364,26 @@ func (l *Line) submit(w http.ResponseWriter, r *http.Request) {
 		if e, ok := err.(interface{ Status() int }); ok && (e.Status() == 400 || e.Status() == 503) {
 			status = e.Status()
 		}
-		w.WriteHeader(status)
+		var received upstreamResponseError
+		if errors.As(err, &received) {
+			lineFailure(w, 502, "upstream_response_unverified", received.requestID, true)
+		} else {
+			lineFailure(w, status, "relay_failed", "", false)
+		}
 		return
 	}
 	defer resp.Body.Close()
-	copySelected(w.Header(), resp.Header, "X-Oneapi-Request-Id", "Retry-After")
+	rid := lineRequestID(resp.Header)
+	if rid != "" {
+		w.Header().Set("X-Oneapi-Request-Id", rid)
+	}
+	copySelected(w.Header(), resp.Header, "Retry-After")
 	if resp.StatusCode/100 != 2 {
-		w.WriteHeader(resp.StatusCode)
+		status := resp.StatusCode
+		if status < 400 || status > 599 {
+			status = 502
+		}
+		lineFailure(w, status, "upstream_rejected", rid, true)
 		return
 	}
 	publish := func(sum, text string) error {
@@ -365,7 +399,7 @@ func (l *Line) submit(w http.ResponseWriter, r *http.Request) {
 	if op == "/chat/completions" || op == "/messages" || op == "/responses" {
 		var input struct{ Stream bool }
 		if json.Unmarshal(data, &input) != nil || input.Stream != stream {
-			w.WriteHeader(502)
+			lineFailure(w, 502, "unexpected_response_format", rid, true)
 			return
 		}
 	}
@@ -381,11 +415,10 @@ func (l *Line) submit(w http.ResponseWriter, r *http.Request) {
 		b, text, err = seal.single(b)
 	}
 	if err == nil && op == "/videos" {
-		b, err = l.registerVideo(b, route.vendor, model, id, digest(raw))
+		b, err = l.registerVideo(b, route.vendor, model, id, digest(raw), rid)
 	}
 	if err != nil || publish(digest(b), text) != nil {
-		w.Header().Del("ZG-Res-Key")
-		w.WriteHeader(502)
+		lineFailure(w, 502, "response_delivery_failed", rid, true)
 		return
 	}
 	w.WriteHeader(resp.StatusCode)

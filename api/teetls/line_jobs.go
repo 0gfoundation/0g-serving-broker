@@ -19,12 +19,14 @@ import (
 	"time"
 
 	"github.com/0gfoundation/0g-pc-e2ee/protocol/wire"
+	"github.com/0glabs/0g-serving-broker/teetls/internal/evidence"
 	"github.com/google/uuid"
 )
 
 // The Router authorizes end users. Each journal belongs to one line token,
 // not to a user-supplied vendor or identity header.
 type lineJob struct {
+	CheckpointPending                                     bool `json:"-"`
 	ID, Vendor, Model, Route, RequestHash, ProofID, Owner string
 	Created, Expires                                      time.Time
 	Video, Done                                           bool
@@ -39,6 +41,7 @@ type lineJobs struct {
 	index           map[string]string
 	limit, reserved int
 	workers         chan struct{}
+	videoWorkers    chan struct{}
 }
 
 func (l *Line) openJobs() error {
@@ -55,7 +58,7 @@ func (l *Line) openJobs() error {
 	if err != nil {
 		return err
 	}
-	j := &lineJobs{disk: &taskDisk{cfg.JobsDirectory, box}, limit: cfg.MaxJobs, items: map[string]lineJob{}, index: map[string]string{}, workers: make(chan struct{}, 8)}
+	j := &lineJobs{disk: &taskDisk{cfg.JobsDirectory, box}, limit: cfg.MaxJobs, items: map[string]lineJob{}, index: map[string]string{}, workers: make(chan struct{}, 8), videoWorkers: make(chan struct{}, 8)}
 	if j.limit == 0 {
 		j.limit = l.shell.config.videoTaskLimit()
 	}
@@ -123,12 +126,17 @@ func (j *lineJobs) load(key string) (x lineJob, err error) {
 		return x, err
 	}
 	err = json.Unmarshal(b, &x)
+	// JSON null decodes to a non-empty RawMessage. Never treat that as a
+	// signed result or authorize a download on restart.
+	if bytes.Equal(x.Proof, []byte("null")) {
+		x.Proof = nil
+	}
 	return x, err
 }
 func (j *lineJobs) remember(x lineJob) {
 	x.Result = nil
 	j.items[x.ID] = x
-	if x.Done && len(x.Proof) > 0 {
+	if x.Done && (x.Video || len(x.Proof) > 0) {
 		j.index[x.ProofID] = x.ID
 	}
 }
@@ -165,8 +173,13 @@ func (l *Line) jobProof(w http.ResponseWriter, id string) bool {
 	j.Lock()
 	x, ok := j.items[j.index[id]]
 	j.Unlock()
-	if !ok || len(x.Proof) == 0 || !x.Expires.After(time.Now()) {
+	if !ok {
 		return false
+	}
+	// A failed terminal job must not fall through to the cached creation proof.
+	if len(x.Proof) == 0 || !x.Expires.After(time.Now()) {
+		w.WriteHeader(http.StatusNotFound)
+		return true
 	}
 	lineJSON(w, x.Proof)
 	return true
@@ -176,7 +189,7 @@ func (l *Line) newJob(id, vendor, model, key, hash string) lineJob {
 	return lineJob{ID: id, Vendor: vendor, Model: model, Route: videoRouteHash(l.shell.config.Vendors[vendor]), ProofID: key, RequestHash: hash, Owner: l.owner(), Created: now, Expires: now.Add(24 * time.Hour)}
 }
 
-func (l *Line) registerVideo(data []byte, vendor, model, key, hash string) ([]byte, error) {
+func (l *Line) registerVideo(data []byte, vendor, model, key, hash, requestID string) ([]byte, error) {
 	var obj map[string]json.RawMessage
 	var id string
 	if json.Unmarshal(data, &obj) != nil || json.Unmarshal(obj["id"], &id) != nil || !brokerTaskPattern.MatchString(id) {
@@ -184,6 +197,7 @@ func (l *Line) registerVideo(data []byte, vendor, model, key, hash string) ([]by
 	}
 	x := l.newJob(taskPrefix+id, vendor, model, key, hash)
 	x.Video = true
+	x.RequestID = requestID
 	obj["id"], _ = json.Marshal(x.ID)
 	b, err := json.Marshal(obj)
 	if err != nil {
@@ -222,6 +236,14 @@ func (l *Line) pollVideo(ctx context.Context, x lineJob) ([]byte, error) {
 		return data, nil
 	case "completed":
 		receipt, err := l.shell.claimDigest(x.Vendor, id, x.Model, digest([]byte(x.ID)), x.RequestHash, data)
+		if errors.Is(err, evidence.ErrReceiptGone) {
+			// Keep identifiers for reconciliation, but never publish the unproven result.
+			data, err = json.Marshal(map[string]any{"id": x.ID, "object": "video", "model": x.Model, "status": "failed", "error": map[string]string{"code": "video_proof_unavailable", "message": "Video completed without recoverable proof"}})
+			if err != nil {
+				return nil, err
+			}
+			break
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -248,15 +270,31 @@ func (l *Line) ack(x lineJob) {
 	if x.AckKey == "" {
 		return
 	}
-	if _, err := l.shell.control.Video(l.ctx, x.AckKey, x.AckBinding, "", true); err != nil {
+	if _, err := l.shell.control.Video(l.ctx, x.AckKey, x.AckBinding, "", true); err != nil && !errors.Is(err, evidence.ErrReceiptGone) {
 		return
 	}
-	l.jobs.Lock()
-	if current, ok := l.jobs.items[x.ID]; ok {
-		current.AckKey = ""
-		l.jobs.items[x.ID] = current
+	// A retry may hold only the memory index. Reload the terminal body before
+	// rewriting the checkpoint. A failed write keeps the idempotent ACK queued.
+	j := l.jobs
+	j.Lock()
+	defer j.Unlock()
+	current, ok := j.items[x.ID]
+	if !ok || current.AckKey != x.AckKey || current.AckBinding != x.AckBinding {
+		return
 	}
-	l.jobs.Unlock()
+	key := digest([]byte(x.ID))
+	stored, err := j.load(key)
+	if err != nil || !stored.Done || stored.ProofID != x.ProofID {
+		log.Print("TeeTLS video ACK checkpoint unavailable")
+		return
+	}
+	stored.AckKey, stored.AckBinding = "", ""
+	b, err := json.Marshal(stored)
+	if err != nil || j.disk.write(key, b) != nil {
+		log.Print("TeeTLS video ACK checkpoint write failed")
+		return
+	}
+	j.remember(stored)
 }
 func (l *Line) maintainJobs() {
 	j := l.jobs
@@ -286,19 +324,21 @@ func (l *Line) maintainJobs() {
 			select {
 			case <-l.ctx.Done():
 				return
-			case j.workers <- struct{}{}:
+			case j.videoWorkers <- struct{}{}:
 			}
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				defer func() { <-j.workers }()
+				defer func() { <-j.videoWorkers }()
 				if x.Done {
 					l.ack(x)
 					return
 				}
 				ctx, cancel := context.WithTimeout(l.ctx, 15*time.Second)
 				defer cancel()
-				_, _ = l.pollVideo(ctx, x)
+				if _, err := l.pollVideo(ctx, x); err != nil && l.ctx.Err() == nil {
+					log.Printf("TeeTLS video poll failed, retrying task=%s", x.ID)
+				}
 			}()
 		}
 		wg.Wait()
@@ -340,6 +380,10 @@ func (l *Line) readJob(w http.ResponseWriter, r *http.Request) bool {
 	}
 	if suffix != "" {
 		w.WriteHeader(404)
+		return true
+	}
+	if x.CheckpointPending {
+		lineFailure(w, 503, "checkpoint_pending", x.RequestID, x.RequestID != "")
 		return true
 	}
 	if !x.Done {
@@ -399,23 +443,56 @@ func (l *Line) enqueueImage(w http.ResponseWriter, r *http.Request, vendor, mode
 		if err := l.processImage(&x, r.WithContext(l.ctx), s); err != nil {
 			x.fail()
 		}
-		if err := j.save(x); err != nil {
-			log.Print("TeeTLS image checkpoint unavailable")
-		}
+		j.checkpointImage(l.ctx, x)
 	}(x)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusAccepted)
 	lineJSON(w, map[string]string{"jobId": x.ID, "status": "pending"})
 }
 
+// Keep a bounded number of results in their worker slots during storage
+// outages. Never resubmit the paid request. Readers see 503 until durable.
+func (j *lineJobs) checkpointImage(ctx context.Context, x lineJob) {
+	for delay := 100 * time.Millisecond; ; delay = min(2*delay, 30*time.Second) {
+		if err := j.save(x); err == nil {
+			return
+		}
+		j.Lock()
+		current, ok := j.items[x.ID]
+		if !ok || current.Done || current.ProofID != x.ProofID || !time.Now().Before(x.Expires) {
+			j.Unlock()
+			return
+		}
+		if !current.CheckpointPending {
+			log.Printf("TeeTLS image checkpoint unavailable job=%s", traceID(x.ID))
+		}
+		current.CheckpointPending = true
+		current.RequestID = x.RequestID
+		j.items[x.ID] = current
+		j.Unlock()
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(delay):
+		}
+		if !time.Now().Before(x.Expires) {
+			return
+		}
+	}
+}
+
 func (l *Line) processImage(x *lineJob, r *http.Request, s *sealedTurn) error {
 	var fp string
 	resp, err := l.shell.Forward(r, x.Vendor, x.Model, func(f string) { fp = f })
 	if err != nil {
+		var received upstreamResponseError
+		if errors.As(err, &received) {
+			x.RequestID = received.requestID
+		}
 		return err
 	}
 	defer resp.Body.Close()
-	x.RequestID = resp.Header.Get("X-Oneapi-Request-Id")
+	x.RequestID = lineRequestID(resp.Header)
 	raw, err := readBounded(resp.Body, l.shell.config.MaxBodyBytes)
 	var images struct {
 		Data []struct {

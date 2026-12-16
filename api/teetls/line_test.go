@@ -419,3 +419,86 @@ func testLineMedia(t *testing.T, h *Line) {
 		})
 	}
 }
+
+func TestMixedInlineChat(t *testing.T) {
+	h, lab := setupLine(t, false)
+	v := lab.cfg.Vendors["alpha"]
+	v.AllowConversion = true
+	v.AssetHosts = []string{"cdn.alpha.test"}
+	v.InlineImage = true
+	lab.cfg.Vendors["alpha"] = v
+	w := invoke(h, "/v1/chat/completions", `{"model":"gpt-4o","stream":true,"messages":[{"role":"user","content":"hello"}]}`, lineSecret, "")
+	require.Equal(t, 200, w.Code)
+	require.Contains(t, w.Body.String(), "[DONE]")
+	signedText(t, h, w.Header().Get("ZG-Res-Key"))
+	require.Equal(t, int32(1), lab.hits["alpha"].Load())
+}
+
+func TestLineControlGuards(t *testing.T) {
+	h, lab := setupLine(t, false)
+	h.readKey = strings.Repeat("r", 32)
+	for _, path := range []string{"/api/log/", "/api/task"} {
+		for _, token := range []string{"", lineSecret} {
+			require.Equal(t, 401, invoke(h, path, "", token, "").Code)
+		}
+		require.NotEqual(t, 401, invoke(h, path, "", h.readKey, "").Code)
+	}
+	_, err := h.filter("/api/pricing", []byte(`{"success":true,"group_ratio":{"line":0},"data":[]}`), "", nil)
+	require.Error(t, err)
+	_, pub, err := pc.GenerateRecipientKey()
+	must(t, err)
+	sealed, err := wire.SealRequestFor(wire.ProfileChat, h.signer.EncPublicKey, wire.Request{"model": json.RawMessage(`"gpt-4o"`), "messages": json.RawMessage(`[{"role":"user","content":"hello"}]`)}, nil, h.signer.Address.Hex(), pub)
+	must(t, err)
+	var env fields
+	must(t, json.Unmarshal(sealed["_e2ee"], &env))
+	env["key_id"] = json.RawMessage(`"AAAAAAAAAAA"`)
+	sealed["_e2ee"], err = json.Marshal(env)
+	must(t, err)
+	raw, err := json.Marshal(sealed)
+	must(t, err)
+	require.Equal(t, 409, invoke(h, "/v1/chat/completions", string(raw), lineSecret, "").Code)
+	require.Zero(t, lab.hits["alpha"].Load())
+}
+
+func TestLinePaidFailure(t *testing.T) {
+	h, lab := setupLine(t, false)
+	lab.mode.Store(14)
+	w := invoke(h, "/v1/chat/completions", `{"model":"gpt-4o","messages":[{"role":"user","content":"private"}]}`, lineSecret, "")
+	require.Equal(t, 502, w.Code)
+	require.Equal(t, "local-123", w.Header().Get("X-Oneapi-Request-Id"))
+	require.Contains(t, w.Body.String(), `"upstream_response_received":true`)
+	require.NotContains(t, w.Body.String(), "private")
+	require.Empty(t, w.Header().Get("ZG-Res-Key"))
+	require.Empty(t, lineRequestID(http.Header{"X-Oneapi-Request-Id": []string{"a", "b"}}))
+	require.Empty(t, lineRequestID(http.Header{"X-Oneapi-Request-Id": []string{"bad id"}}))
+}
+
+func TestLineImageCheckpointRetry(t *testing.T) {
+	h, lab := setupLine(t, false)
+	j := h.jobs
+	x := h.newJob("image", "alpha", "gpt-image-1", "proof", "hash")
+	must(t, j.save(x))
+	r := httptest.NewRequest("POST", lab.cfg.Vendors["alpha"].Origin+"/images/generations", strings.NewReader(`{"model":"gpt-image-1","prompt":"square"}`))
+	r.Header.Set("Content-Type", "application/json")
+	must(t, h.processImage(&x, r, nil))
+	dir := j.disk.dir
+	must(t, os.Rename(dir, dir+"-paused"))
+	defer os.Rename(dir+"-paused", dir)
+	done := make(chan struct{})
+	go func() { defer close(done); j.checkpointImage(t.Context(), x) }()
+	path := "/v1/async/jobs/image"
+	require.Eventually(t, func() bool { return invoke(h, path, "", lineSecret, "").Code == 503 }, time.Second, time.Millisecond)
+	w := invoke(h, path, "", lineSecret, "")
+	require.Equal(t, "local-123", w.Header().Get("X-Oneapi-Request-Id"))
+	require.Empty(t, w.Header().Get("ZG-Res-Key"))
+	must(t, os.Rename(dir+"-paused", dir))
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("no recovery")
+	}
+	w = invoke(h, path, "", lineSecret, "")
+	require.Equal(t, "completed", strFrom(t, w, "status"))
+	require.Equal(t, "proof", w.Header().Get("ZG-Res-Key"))
+	require.Equal(t, int32(1), lab.hits["alpha"].Load())
+}

@@ -40,13 +40,13 @@ func (t *videoTasks) receipt(key, binding, jobHash string, ack bool) (evidence.R
 	var empty evidence.Record
 	now := time.Now()
 	if job == nil || !now.Before(job.Expires) {
-		return empty, errors.New("unknown video task")
+		return empty, evidence.ErrReceiptGone
 	}
 	if ack && job.Ack == binding {
 		return empty, nil
 	}
 	if job.Receipt == nil || !now.Before(job.Receipt.Deadline) {
-		return empty, errors.New("video receipt unavailable")
+		return empty, evidence.ErrReceiptGone
 	}
 	next := *job
 	proof := *job.Receipt
@@ -67,7 +67,7 @@ func (t *videoTasks) receipt(key, binding, jobHash string, ack bool) (evidence.R
 			return empty, err
 		}
 	} else if proof.Binding != binding || proof.JobHash != jobHash {
-		return empty, errors.New("video receipt already bound")
+		return empty, evidence.ErrReceiptGone
 	}
 	return proof.Record, nil
 }
@@ -93,6 +93,10 @@ func (e *Egress) videoControl(w http.ResponseWriter, r *http.Request) {
 		jobHash = string(raw)
 	}
 	result, err := e.tasks.receipt(key, binding, jobHash, ack)
+	if errors.Is(err, evidence.ErrReceiptGone) {
+		w.WriteHeader(http.StatusGone)
+		return
+	}
 	if err != nil {
 		w.WriteHeader(409)
 		return
@@ -132,7 +136,7 @@ func (s *Shell) claimDigest(identity, id, model, jobHash, reqHash string, reply 
 	origin, _ := url.Parse(v.Origin)
 	fp, valid := tee.NormalizeCertFingerprint(result.Fingerprint)
 	if !valid || result.Status != 200 || result.Operation != "/videos" || result.Model != model || result.PublicTaskID != public || result.Vendor != identity || result.BrokerRequestHash != reqHash || result.ResponseHash == "" || !strings.EqualFold(result.Host, origin.Hostname()) {
-		return proof, errors.New("mismatched video receipt")
+		return proof, evidence.ErrReceiptGone
 	}
 	return VideoProof{fp, key, binding, s}, nil
 }
