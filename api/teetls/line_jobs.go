@@ -364,7 +364,7 @@ func (l *Line) readJob(w http.ResponseWriter, r *http.Request) bool {
 	}
 	id, suffix, _ := strings.Cut(id, "/")
 	x, ok := l.jobs.get(id)
-	if !ok || x.Video != video || x.Owner != l.owner() || r.Header.Get("X-0G-Upstream") != "" && r.Header.Get("X-0G-Upstream") != x.Vendor {
+	if !ok || x.Video != video || x.Owner != l.owner() || !matchesUpstream(r.Header, x.Vendor) {
 		w.WriteHeader(404)
 		return true
 	}

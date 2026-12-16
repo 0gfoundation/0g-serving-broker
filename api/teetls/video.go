@@ -23,8 +23,8 @@ import (
 
 const taskHeader = "X-0G-Public-Task-Id"
 
-// Router stores provider IDs up to 36 bytes. New API generates a 37-byte
-// task_<32 alphanumeric> handle. Only expose the reversible 32-byte suffix.
+// Internally the adapter uses a 32-byte suffix. The standalone line restores
+// the New API task_ prefix for public responses and reconciliation.
 const taskPrefix = "task_"
 
 var brokerTaskPattern = regexp.MustCompile("^[a-zA-Z0-9]{32}$")

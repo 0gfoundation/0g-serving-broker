@@ -207,6 +207,9 @@ func newLabWithTasks(t *testing.T, real bool, dir string) *lab {
 				if mode == 15 || mode == 16 {
 					id = fmt.Sprintf("reply-%d", l.ordinal.Add(1))
 				}
+				if mode == 22 {
+					in.Stream = !in.Stream
+				}
 				if in.Stream {
 					w.Header().Set("Content-Type", "text/event-stream")
 					fmt.Fprintf(w, "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"content\":%q},\"finish_reason\":null}]}\n\n", id)

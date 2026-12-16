@@ -63,7 +63,7 @@ func lineCatalog(c *Config) (map[string]lineRoute, error) {
 		if v.Operations["/videos"] != "" && c.VideoReadySeconds < 30 {
 			return nil, errors.New("video proof lifetime must cover poll/recovery")
 		}
-		if v.PluginPaths["/audio/speech"] != "" && !strings.HasSuffix(v.PluginPaths["/audio/speech"], "/v1/audio/speech") {
+		if path := v.PluginPaths["/audio/speech"]; path != "" && (!validPath(path) || strings.HasPrefix(path, "/v1/proxy/") || !strings.HasSuffix(path, "/v1/audio/speech")) {
 			return nil, errors.New("invalid speech plugin path")
 		}
 		if v.TokenEnv != "" || len(v.PluginModels) > 0 || v.PluginTokenEnv != "" {
@@ -274,10 +274,15 @@ func lineFailure(w http.ResponseWriter, status int, code string, id string, rece
 	lineJSON(w, map[string]any{"error": map[string]any{"code": code, "message": http.StatusText(status), "upstream_response_received": received}})
 }
 
+func matchesUpstream(h http.Header, vendor string) bool {
+	values := h.Values("X-0G-Upstream")
+	return len(values) == 0 || len(values) == 1 && (values[0] == "" || values[0] == vendor)
+}
+
 func (l *Line) submit(w http.ResponseWriter, r *http.Request) {
 	op := strings.TrimPrefix(r.URL.Path, "/v1")
 	pluginPath := ""
-	if !strings.HasPrefix(r.URL.Path, "/v1/") {
+	if r.URL.Path != "/v1/audio/speech" && strings.HasSuffix(r.URL.Path, "/v1/audio/speech") {
 		pluginPath = r.URL.Path
 		op = "/audio/speech"
 	}
@@ -319,8 +324,7 @@ func (l *Line) submit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	route, ok := l.catalog[model]
-	upstream := r.Header.Get("X-0G-Upstream")
-	if !ok || !slices.Contains(route.ops, op) || len(r.Header.Values("X-0G-Upstream")) > 1 || upstream != "" && upstream != route.vendor {
+	if !ok || !slices.Contains(route.ops, op) || !matchesUpstream(r.Header, route.vendor) {
 		w.WriteHeader(403)
 		return
 	}

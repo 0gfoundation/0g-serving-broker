@@ -519,7 +519,11 @@ func TestLineLogScope(t *testing.T) {
 			if r.Header.Get("Authorization") != "Bearer admin-only" || len(q["token_name"]) != 1 || q.Get("token_name") != "line-name" {
 				t.Error("unscoped query")
 			}
-			fmt.Fprint(w, `{"success":true,"data":{"total":1,"items":[{"token_name":"line-name","request_id":"abc","quota":1}]}}`)
+			token, id := "line-name", "abc"
+			if q.Get("request_id") == "wrong-token" {
+				token, id = "another-line", "wrong-token"
+			}
+			fmt.Fprintf(w, `{"success":true,"data":{"total":1,"items":[{"token_name":%q,"request_id":%q,"quota":1}]}}`, token, id)
 		default:
 			t.Error("unexpected endpoint")
 		}
@@ -530,6 +534,9 @@ func TestLineLogScope(t *testing.T) {
 		w := invoke(h, "/api/log/?"+query, "", h.readKey, "")
 		require.Equal(t, 200, w.Code)
 		require.Contains(t, w.Body.String(), `"request_id":"abc"`)
+	}
+	for _, id := range []string{"different", "wrong-token"} {
+		require.Equal(t, 502, invoke(h, "/api/log/?type=2&p=1&page_size=10&request_id="+id, "", h.readKey, "").Code)
 	}
 	require.Equal(t, 400, invoke(h, "/api/log/?type=2&p=1&page_size=100&token_name=other&start_timestamp=1&end_timestamp=2", "", h.readKey, "").Code)
 }
@@ -579,4 +586,60 @@ func TestLinePricingAndProofIsolation(t *testing.T) {
 	require.NotContains(t, string(raw), "unavailable")
 	h.proofs["expired"] = cachedProof{body: []byte(`{"text":"expired"}`), expires: time.Now().Add(-time.Second)}
 	require.Equal(t, 404, invoke(h, "/v1/signature/expired", "", lineSecret, "").Code)
+}
+
+func TestLineSpeechPluginPrefix(t *testing.T) {
+	h, lab := setupLine(t, false)
+	for _, path := range []string{"/v1/plugin/v1/audio/speech", "/tts/v1/audio/speech"} {
+		v := lab.cfg.Vendors["alpha"]
+		v.PluginPaths = map[string]string{"/audio/speech": path}
+		lab.cfg.Vendors["alpha"] = v
+		_, err := lineCatalog(lab.cfg)
+		must(t, err)
+		relay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != path {
+				t.Error("wrong New API plugin path")
+			}
+			w.Header().Set("X-Oneapi-Request-Id", "tts-request")
+			w.WriteHeader(429)
+		}))
+		lab.cfg.NewAPI = relay.URL
+		const raw = `{"model":"tts-1","input":"hello","voice":"alloy"}`
+		w := invoke(h, path, raw, lineSecret, "")
+		require.Equal(t, 429, w.Code)
+		require.Equal(t, "tts-request", w.Header().Get("X-Oneapi-Request-Id"))
+		require.Equal(t, 404, invoke(h, "/other/v1/audio/speech", raw, lineSecret, "").Code)
+		relay.Close()
+	}
+}
+
+func TestLineStreamMismatch(t *testing.T) {
+	h, lab := setupLine(t, false)
+	lab.mode.Store(22)
+	for _, stream := range []bool{true, false} {
+		raw := fmt.Sprintf(`{"model":"gpt-4o","stream":%t,"messages":[{"role":"user","content":"hello"}]}`, stream)
+		w := invoke(h, "/v1/chat/completions", raw, lineSecret, "")
+		require.Equal(t, 502, w.Code)
+		require.Contains(t, w.Body.String(), "unexpected_response_format")
+		require.Equal(t, "local-123", w.Header().Get("X-Oneapi-Request-Id"))
+		require.Empty(t, w.Header().Get("ZG-Res-Key"))
+		require.Empty(t, h.proofs)
+		require.Zero(t, h.reserved)
+	}
+}
+
+func TestLineDuplicateUpstream(t *testing.T) {
+	h, _ := setupLine(t, false)
+	x := h.newJob("id", "alpha", "studio-video", "key", "hash")
+	x.Video = true
+	must(t, h.jobs.save(x))
+	for _, suffix := range []string{"", "/content"} {
+		req := httptest.NewRequest("GET", "/v1/videos/id"+suffix, nil)
+		req.Header.Set("Authorization", "Bearer "+lineSecret)
+		req.Header.Add("X-0G-Upstream", "alpha")
+		req.Header.Add("X-0G-Upstream", "beta")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		require.Equal(t, 404, w.Code)
+	}
 }
