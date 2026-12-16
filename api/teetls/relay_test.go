@@ -289,7 +289,9 @@ func newLabWithTasks(t *testing.T, real bool, dir string) *lab {
 		t.Cleanup(func() { h.Close() })
 	} else {
 		relay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("X-Oneapi-Request-Id", "local-123")
+			if l.mode.Load() != 23 {
+				w.Header().Set("X-Oneapi-Request-Id", "local-123")
+			}
 			name := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer line-")
 			name = strings.TrimSuffix(name, "-router")
 			r.Header.Set("Authorization", "Bearer vendor-"+name)

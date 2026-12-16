@@ -26,7 +26,7 @@ import (
 // The Router authorizes end users. Each journal belongs to one line token,
 // not to a user-supplied vendor or identity header.
 type lineJob struct {
-	CheckpointPending                                     bool `json:"-"`
+	CheckpointPending, ResponseReceived                   bool `json:"-"`
 	ID, Vendor, Model, Route, RequestHash, ProofID, Owner string
 	Created, Expires                                      time.Time
 	Video, Done                                           bool
@@ -391,7 +391,7 @@ func (l *Line) readJob(w http.ResponseWriter, r *http.Request) bool {
 		return true
 	}
 	if x.CheckpointPending {
-		lineFailure(w, 503, "checkpoint_pending", x.RequestID, x.RequestID != "")
+		lineFailure(w, 503, "checkpoint_pending", x.RequestID, x.ResponseReceived)
 		return true
 	}
 	if !x.Done {
@@ -476,6 +476,7 @@ func (j *lineJobs) checkpointImage(ctx context.Context, x lineJob) {
 		}
 		current.CheckpointPending = true
 		current.RequestID = x.RequestID
+		current.ResponseReceived = x.ResponseReceived
 		j.items[x.ID] = current
 		j.Unlock()
 		select {
@@ -495,11 +496,13 @@ func (l *Line) processImage(x *lineJob, r *http.Request, s *sealedTurn) error {
 	if err != nil {
 		var received upstreamResponseError
 		if errors.As(err, &received) {
+			x.ResponseReceived = true
 			x.RequestID = received.requestID
 		}
 		return err
 	}
 	defer resp.Body.Close()
+	x.ResponseReceived = true
 	x.RequestID = lineRequestID(resp.Header)
 	raw, err := readBounded(resp.Body, l.shell.config.MaxBodyBytes)
 	var images struct {

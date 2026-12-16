@@ -474,7 +474,15 @@ func TestLinePaidFailure(t *testing.T) {
 }
 
 func TestLineImageCheckpointRetry(t *testing.T) {
+	for _, mode := range []int32{0, 23} {
+		t.Run(fmt.Sprint(mode), func(t *testing.T) {
+			testCheckpointRetry(t, mode)
+		})
+	}
+}
+func testCheckpointRetry(t *testing.T, mode int32) {
 	h, lab := setupLine(t, false)
+	lab.mode.Store(mode)
 	j := h.jobs
 	x := h.newJob("image", "alpha", "gpt-image-1", "proof", "hash")
 	must(t, j.save(x))
@@ -489,7 +497,12 @@ func TestLineImageCheckpointRetry(t *testing.T) {
 	path := "/v1/async/jobs/image"
 	require.Eventually(t, func() bool { return invoke(h, path, "", lineSecret, "").Code == 503 }, time.Second, time.Millisecond)
 	w := invoke(h, path, "", lineSecret, "")
-	require.Equal(t, "local-123", w.Header().Get("X-Oneapi-Request-Id"))
+	require.Contains(t, w.Body.String(), `"upstream_response_received":true`)
+	if mode == 23 {
+		require.Empty(t, w.Header().Get("X-Oneapi-Request-Id"))
+	} else {
+		require.Equal(t, "local-123", w.Header().Get("X-Oneapi-Request-Id"))
+	}
 	require.Empty(t, w.Header().Get("ZG-Res-Key"))
 	must(t, os.Rename(dir+"-paused", dir))
 	select {
@@ -577,12 +590,13 @@ func TestAsyncFormatBeforeDispatch(t *testing.T) {
 
 func TestLinePricingAndProofIsolation(t *testing.T) {
 	h, _ := setupLine(t, false)
-	feed := `{"success":true,"group_ratio":{"line":1},"data":[{"model_name":"gpt-4o","enable_groups":["other"],"supported_endpoint_types":["openai"],"description":"unavailable"},{"model_name":"gpt-4o","enable_groups":["line"],"supported_endpoint_types":["openai"],"description":"visible"}]}`
+	feed := `{"success":true,"group_ratio":{"line":1},"data":[{"model_name":"gpt-4o","enable_groups":["other"],"supported_endpoint_types":["openai"],"description":"unavailable"},{"model_name":"gpt-4o","enable_groups":["line"],"supported_endpoint_types":["openai"],"description":"visible"},{"model_name":"tts-1","enable_groups":["all"],"supported_endpoint_types":["audio-speech"],"description":"everyone"}]}`
 	result, err := h.filter("/api/pricing", []byte(feed), "", nil)
 	must(t, err)
 	raw, err := json.Marshal(result)
 	must(t, err)
 	require.Contains(t, string(raw), "visible")
+	require.Contains(t, string(raw), "everyone")
 	require.NotContains(t, string(raw), "unavailable")
 	h.proofs["expired"] = cachedProof{body: []byte(`{"text":"expired"}`), expires: time.Now().Add(-time.Second)}
 	require.Equal(t, 404, invoke(h, "/v1/signature/expired", "", lineSecret, "").Code)
@@ -642,4 +656,38 @@ func TestLineDuplicateUpstream(t *testing.T) {
 		h.ServeHTTP(w, req)
 		require.Equal(t, 404, w.Code)
 	}
+}
+
+func TestAsyncImageUnverifiedReconciliation(t *testing.T) {
+	h, lab := setupLine(t, false)
+	lab.mode.Store(14)
+	w := invoke(h, "/v1/async/images/generations", `{"model":"gpt-image-1","prompt":"square"}`, lineSecret, "")
+	require.Equal(t, 202, w.Code)
+	id := strFrom(t, w, "jobId")
+	path := "/v1/async/jobs/" + id
+	require.Eventually(t, func() bool { x, _ := h.jobs.get(id); return x.Done }, 3*time.Second, 10*time.Millisecond)
+	x, _ := h.jobs.get(id)
+	require.True(t, x.ResponseReceived)
+	restored, err := NewLine(t.Context(), lab.cfg, h.signer)
+	must(t, err)
+	for _, line := range []*Line{h, restored} {
+		w = invoke(line, path, "", lineSecret, "")
+		require.Equal(t, "failed", strFrom(t, w, "status"))
+		require.Equal(t, "local-123", w.Header().Get("X-Oneapi-Request-Id"))
+		require.Empty(t, w.Header().Get("ZG-Res-Key"))
+		require.Equal(t, 404, invoke(line, "/v1/signature/"+x.ProofID, "", lineSecret, "").Code)
+	}
+	require.Equal(t, int32(1), lab.hits["alpha"].Load())
+}
+
+func TestExplicitEmptyUpstream(t *testing.T) {
+	h, lab := setupLine(t, false)
+	req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"gpt-4o","messages":[{"role":"user","content":"hello"}]}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+lineSecret)
+	req.Header.Set("X-0G-Upstream", "")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	require.Equal(t, 403, w.Code)
+	require.Zero(t, lab.hits["alpha"].Load())
 }

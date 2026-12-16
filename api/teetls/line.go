@@ -276,7 +276,7 @@ func lineFailure(w http.ResponseWriter, status int, code string, id string, rece
 
 func matchesUpstream(h http.Header, vendor string) bool {
 	values := h.Values("X-0G-Upstream")
-	return len(values) == 0 || len(values) == 1 && (values[0] == "" || values[0] == vendor)
+	return len(values) == 0 || len(values) == 1 && values[0] == vendor
 }
 
 func (l *Line) submit(w http.ResponseWriter, r *http.Request) {
