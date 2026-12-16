@@ -1,9 +1,11 @@
 package teetls
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -90,4 +92,33 @@ func TestLineVideoPoll(t *testing.T) {
 	require.Equal(t, 404, invoke(restored, "/v1/signature/"+ids[0], "", lineSecret, "").Code)
 	require.Equal(t, 409, invoke(restored, "/v1/videos/"+ids[0]+"/content", "", lineSecret, "").Code)
 	require.Equal(t, 200, invoke(restored, "/v1/signature/"+ids[1], "", lineSecret, "").Code)
+}
+
+func TestVideoFailureRedaction(t *testing.T) {
+	h, lab := setupLine(t, false)
+	id := taskPrefix + strings.Repeat("c", 32)
+	relay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"id":"%s","status":"failed","error":"vendor detail","asset":"vendor detail"}`, id)
+	}))
+	t.Cleanup(relay.Close)
+	lab.cfg.NewAPI = relay.URL
+	x := h.newJob(id, "alpha", "studio-video", "proof", "hash")
+	x.Video = true
+	must(t, h.jobs.save(x))
+	_, err := h.pollVideo(t.Context(), x)
+	must(t, err)
+	stored, err := h.jobs.load(digest([]byte(id)))
+	must(t, err)
+	require.NotContains(t, string(stored.Result), "vendor detail")
+	w := invoke(h, "/v1/videos/"+id, "", lineSecret, "")
+	require.Equal(t, "failed", strFrom(t, w, "status"))
+	require.NotContains(t, w.Body.String(), "vendor detail")
+	page := fmt.Sprintf(`{"success":true,"data":{"items":[{"task_id":"%s","status":"FAILURE","fail_reason":"vendor detail","quota":15}]}}`, id)
+	result, err := h.filter("/api/task", []byte(page), "", url.Values{"task_id": {id}})
+	must(t, err)
+	data, err := json.Marshal(result)
+	must(t, err)
+	require.NotContains(t, string(data), "vendor detail")
+	require.Contains(t, string(data), "video_task_failed")
+	require.Contains(t, string(data), `"quota":15`)
 }

@@ -337,6 +337,10 @@ func (l *Line) submit(w http.ResponseWriter, r *http.Request) {
 	req.Header.Set("X-0G-Local-Proof-Key", id)
 	req.Header.Del("X-0G-Local-Job")
 	if async {
+		if !validAsyncImageFormat(ct, data, v.InlineImage && op == "/images/generations") {
+			lineFailure(w, 400, "unsupported_async_image_format", "", false)
+			return
+		}
 		l.enqueueImage(w, req, route.vendor, model, id, digest(raw), seal)
 		return
 	}

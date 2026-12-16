@@ -256,6 +256,11 @@ func (l *Line) pollVideo(ctx context.Context, x lineJob) ([]byte, error) {
 		}
 		x.AckKey, x.AckBinding = receipt.key, receipt.binding
 	case "failed":
+		// The vendor envelope can echo input, signed asset URLs and diagnostics.
+		data, err = json.Marshal(map[string]string{"status": "failed", "object": "video", "id": x.ID, "model": x.Model})
+		if err != nil {
+			return nil, err
+		}
 	default:
 		return nil, errInvalidFrame
 	}

@@ -122,7 +122,11 @@ func (l *Line) filter(path string, raw []byte, name string, q url.Values) (any, 
 				if str(item["task_id"]) != q.Get("task_id") {
 					return nil, bad
 				}
-				page.Items[i] = only(item, "task_id status quota finish_time fail_reason")
+				row := only(item, "task_id status quota finish_time")
+				if str(item["fail_reason"]) != "" {
+					row["fail_reason"] = json.RawMessage(`"video_task_failed"`)
+				}
+				page.Items[i] = row
 			} else {
 				if str(item["token_name"]) != name || q.Get("request_id") != "" && q.Get("request_id") != str(item["request_id"]) {
 					return nil, bad

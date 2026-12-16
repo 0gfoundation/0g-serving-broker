@@ -23,7 +23,7 @@
 | GET `/api/log/`、`/api/task` | 独立只读入口令牌，分别限定消费日志查询和本线路已登记的视频任务 |
 | POST `/v1/chat/completions`、`/v1/messages`、`/v1/responses` | 支持普通和 SSE。密封协议覆盖 Chat 与 Messages |
 | POST `/v1/embeddings`、`/v1/audio/transcriptions`、`/v1/audio/speech` | 向量、转写、语音合成。支持密封向量和协议定义的 JSON 转写请求。插件前缀仅接受配置的 TTS 路径 |
-| POST `/v1/images/generations`、`/v1/images/edits` | 同步图像请求。异步用 `/v1/async/images/generations` 或 `/v1/async/images/edits`，轮询 `/v1/async/jobs/{id}`。异步需要 b64_json。密封图片仅支持生成 |
+| POST `/v1/images/generations`、`/v1/images/edits` | 同步图像请求。异步用 `/v1/async/images/generations` 或 `/v1/async/images/edits`，轮询 `/v1/async/jobs/{id}`。异步结果需要 b64_json。仅当模型默认返回该格式时才省略 response_format。显式指定 url 仅适用于启用 InlineImage 的生成接口，转换为 b64_json 后交付。密封图片仅支持生成 |
 | POST `/v1/videos`，GET `/v1/videos/{id}` 和 `/v1/videos/{id}/content` | 原样保留 New API 的 task_ 公开 ID。只提供主视频下载。视频不接受密封输入 |
 | GET `/v1/quote?legacy=false`、`/v1/e2ee/pubkey` | 只读身份信息。独立验证 Quote 签名、DCAP、部署身份、度量值和公钥绑定。历史兼容参数 legacy 缺省为 true |
 | GET `/v1/signature/{key}` | 用线路令牌查询 ZG-Res-Key。普通响应为五段路由证明，密封响应校验主签名和 routing_proof，两者必须绑定相同的密文摘要 |
@@ -44,12 +44,12 @@
 
 图片落盘失败时，原工作槽保留结果并以退避方式重试写入，直到写入成功、任务过期或进程退出。查询返回 503 和 checkpoint_pending。仅重试查询，不重新提交图片。若进程在此期间退出，未持久化的结果和请求 ID 可能丢失。
 
-同步请求的上游错误以脱敏 JSON 和状态码返回。若 New API 提供有效的 X-Oneapi-Request-Id，验证失败时也保留它。upstream_response_received 表示是否已收到 New API 的响应，无法据此判断厂商是否扣款。对账后再决定是否重试。
+同步请求的上游错误以脱敏 JSON 和状态码返回。若 New API 提供有效的 X-Oneapi-Request-Id，验证失败时也保留它。upstream_response_received 表示是否已收到 New API 的响应，无法据此判断厂商是否扣款。视频失败时只返回必要的任务字段，对账接口将非空的厂商失败原因替换为 video_task_failed。对账后再决定是否重试。
 
 ## 独立部署顺序
 
 1. 参考 [line.example.json](deploy/line.example.json) 和 [line.channels.toml](deploy/line.channels.toml) 对齐 New API 分组、别名、模型映射、厂商路径及证据头。一个厂商有多种操作时，逐模型列出 Capabilities。旧版 routes.example.json、plugins.example.json、channels.media.toml 等保留用于旧协议适配器回归，不能直接作为独立入口配置。
-   New API 可能将媒体模型默认发布为 `openai`。必须给模型配置与真实服务一致的 endpoints，例如 `{"openai-video":"/v1/videos"}`、`{"audio-speech":"/v1/audio/speech"}`、`{"image-generation":"/v1/images/generations","image-edit":"/v1/images/edits"}`。价格接口只发布 New API 与本地 Capabilities 的交集。同步后逐项核对 `/v1/models` 和 `/api/pricing`，勿以调用成功推断模型能被 Router 导入。Router 对视频还要求对应的插件计费模式和价格标签，示例联测的固定单价只适用于隔离测试。
+   New API 可能将媒体模型默认发布为 `openai`。必须给模型配置与真实服务一致的 endpoints，例如 `{"openai-video":"/v1/videos"}`、`{"audio-speech":"/v1/audio/speech"}`、`{"image-generation":"/v1/images/generations"}`。接入 Router 时，图片生成和编辑要分成两个模型名，例如 `studio-image@alpha` 和 `studio-image-edit@alpha`，各自配置价格、Capabilities、模型映射和端点。编辑模型只声明 `{"image-edit":"/v1/images/edits"}`。同一个别名同时声明两项时 Router 只导入编辑行。价格接口只发布 New API 与本地 Capabilities 的交集。同步后逐项核对 `/v1/models` 和 `/api/pricing`，勿以调用成功推断模型能被 Router 导入。Router 对视频还要求对应的插件计费模式和价格标签，示例联测的固定单价只适用于隔离测试。
 2. 从 api 目录执行 `docker build -f teetls/deploy/Dockerfile --build-arg ROUTES=teetls/deploy/line.example.json -t teetls-line:local .`。实际部署替换为审核后的配置，镜像内只放环境变量名，所有秘密留在构建上下文之外。固定镜像摘要并记录最终部署清单和插件清单。
 3. [compose.line.yaml](deploy/compose.line.yaml) 为独立栈。先启动 newapi-db 和 new-api，在内部网络完成 New API 初始化，配置令牌、单一分组、渠道、插件和价格，再启动 configure、egress、shell。首次启动前准备 PostgreSQL 密码、会话与加密密钥、配置管理员凭据、线路与只读凭据。配置接口与数据库均不发布宿主端口。将独立 HTTPS 入口接到 frontend 网络的 shell:3080，验证 New API 无法直接访问厂商，只有 Egress 可出站。
 4. Shell 读取 TEETLS_LINE_TOKEN 和 TEETLS_READ_TOKEN（不同的随机值，各至少 32 字节），内部使用独立的 NEWAPI_LINE_TOKEN 和最小权限的 NEWAPI_READ_TOKEN。configure 单独使用 NEWAPI_ADMIN_USER 和 NEWAPI_ADMIN_TOKEN。语音按字符计量可配置 NEWAPI_TTS_RATIOS，具体费率根据实际报价设定。Shell 和 Egress 分别使用不同的 TEETLS_JOBS_KEY 和 TEETLS_TASK_KEY，各自为稳定的 32 字节随机值，采用 64 位十六进制表示。

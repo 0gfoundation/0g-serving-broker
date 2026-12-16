@@ -130,3 +130,57 @@ func defaultMediaModel(contentType string, body []byte, model string) ([]byte, e
 	}
 	return nil, errors.New("unsupported media input")
 }
+
+// The async journal stores image bytes. Only an inline adapter can redeem
+// a URL. Omission is for providers whose native default already supplies bytes.
+func validAsyncImageFormat(ct string, body []byte, inline bool) bool {
+	kind, params, err := mime.ParseMediaType(ct)
+	if err != nil {
+		return false
+	}
+	var format string
+	switch kind {
+	case "application/json":
+		var fields map[string]json.RawMessage
+		if json.Unmarshal(body, &fields) != nil {
+			return false
+		}
+		raw, found := fields["response_format"]
+		if !found {
+			return true
+		}
+		if json.Unmarshal(raw, &format) != nil {
+			return false
+		}
+	case "multipart/form-data":
+		parts := multipart.NewReader(bytes.NewReader(body), params["boundary"])
+		seen := false
+		for {
+			part, err := parts.NextPart()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				return false
+			}
+			if part.FormName() != "response_format" {
+				continue
+			}
+			if seen || part.FileName() != "" {
+				return false
+			}
+			seen = true
+			value, err := readBounded(part, 32)
+			if err != nil {
+				return false
+			}
+			format = string(value)
+		}
+		if !seen {
+			return true
+		}
+	default:
+		return false
+	}
+	return format == "b64_json" || inline && format == "url"
+}

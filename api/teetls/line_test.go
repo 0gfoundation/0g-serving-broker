@@ -543,3 +543,40 @@ func TestLineOrphanCleanup(t *testing.T) {
 	_, err = os.Stat(file)
 	require.ErrorIs(t, err, os.ErrNotExist)
 }
+
+func TestAsyncFormatBeforeDispatch(t *testing.T) {
+	h, lab := setupLine(t, false)
+	raw := `{"model":"gpt-image-1","response_format":"url","prompt":"drawing"}`
+	require.True(t, validAsyncImageFormat("application/json", []byte(raw), true))
+	require.Equal(t, 400, invoke(h, "/v1/async/images/generations", raw, lineSecret, "").Code)
+	for _, formats := range [][]string{{"url"}, {"url", "b64_json"}, {"b64_json", "url"}} {
+		var b bytes.Buffer
+		m := multipart.NewWriter(&b)
+		must(t, m.WriteField("model", "gpt-image-1"))
+		for _, s := range formats {
+			must(t, m.WriteField("response_format", s))
+		}
+		must(t, m.Close())
+		r := httptest.NewRequest("POST", "/v1/async/images/edits", &b)
+		r.Header.Set("Authorization", "Bearer "+lineSecret)
+		r.Header.Set("Content-Type", m.FormDataContentType())
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		require.Equal(t, 400, w.Code)
+	}
+	require.Empty(t, h.jobs.items)
+	require.Zero(t, lab.hits["alpha"].Load())
+}
+
+func TestLinePricingAndProofIsolation(t *testing.T) {
+	h, _ := setupLine(t, false)
+	feed := `{"success":true,"group_ratio":{"line":1},"data":[{"model_name":"gpt-4o","enable_groups":["other"],"supported_endpoint_types":["openai"],"description":"unavailable"},{"model_name":"gpt-4o","enable_groups":["line"],"supported_endpoint_types":["openai"],"description":"visible"}]}`
+	result, err := h.filter("/api/pricing", []byte(feed), "", nil)
+	must(t, err)
+	raw, err := json.Marshal(result)
+	must(t, err)
+	require.Contains(t, string(raw), "visible")
+	require.NotContains(t, string(raw), "unavailable")
+	h.proofs["expired"] = cachedProof{body: []byte(`{"text":"expired"}`), expires: time.Now().Add(-time.Second)}
+	require.Equal(t, 404, invoke(h, "/v1/signature/expired", "", lineSecret, "").Code)
+}
