@@ -414,7 +414,11 @@ in strict mode recorded as `INVALID_SIG`. Unlike in a response header,
 defer — never decide — payment, and neither can replace a final verdict
 already recorded. If the verifier is unreachable the gate falls back to the
 header-recorded verdicts; in strict mode a request with none recorded is
-parked for that round instead of settling.
+parked for that round instead of settling. A 200 that omits a request, or gives
+it an empty or unrecognized verdict, is treated the same way for that request:
+in strict mode it is parked if it has no recorded verdict, however old it is,
+since only an explicit `UNKNOWN` says the record is lost. Nothing is written,
+so the next check that gives a valid verdict decides.
 
 Relevant code:
 [`gateSettlementWithSpml` / `resolveSpmlVerdicts` / `partitionSpmlRequests`](../../api/inference/internal/ctrl/settlement_spml.go);
@@ -693,6 +697,7 @@ settles.
 | `PENDING`    | header: valid; check: unsigned | settled | parked, re-gated later | parked, re-gated later — never aged out |
 | `UNKNOWN` (check only), row `PENDING` | — | settled | settled as `UNVERIFIED_LOST` (fail-open, not paid out) | parked; **voided** once older than `pendingMaxAgeSeconds` |
 | `UNKNOWN` (check only), row has no verdict | — | settled | settled (fail-open) | recorded `PENDING` and parked; **voided** once older than `pendingMaxAgeSeconds` |
+| check omits the hash, or answers it empty or unrecognized; row has no verdict | — | settled | settled (fail-open) | parked, re-gated later — never aged out |
 | `REJECT`, `rejectGatesSettlement` off | valid | settled | settled — user charged, **not paid out** to the node | settled — user charged, **not paid out** to the node |
 | `REJECT`, `rejectGatesSettlement` on | valid | settled | **voided** | **voided** |
 | `VOID`       | valid   | settled | **voided** | **voided** |

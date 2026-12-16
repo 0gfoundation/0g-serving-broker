@@ -62,7 +62,9 @@ type spmlCheckResponse struct {
 // path. If the verifier is unreachable the gate falls back to the verdicts
 // recorded from response headers. A request without one settles (fail-open)
 // outside strict mode; in strict mode it is parked for the round like a
-// PENDING one, since strict mode settles nothing unaudited.
+// PENDING one, since strict mode settles nothing unaudited. The same goes for
+// a request a successful answer omits, or gives an empty or unrecognized
+// verdict.
 //
 // With payout on, a request that would settle and be paid out but has no
 // node attribution (the ZG-Node write failed and no settlement check has
@@ -86,16 +88,6 @@ func (c *Ctrl) gateSettlementWithSpml(ctx context.Context, reqs []model.Request)
 		if err != nil {
 			c.logger.Warnf("Spml: settlement check against %s failed (falling back to recorded verdicts): %v",
 				c.spmlVerifierURL, err)
-			if c.spmlStrictVerdict {
-				// A row with no recorded verdict (the write of its header
-				// verdict failed) has nothing to fall back to. Parked for this
-				// round only: nothing is written, the next check decides.
-				for i := range reqs {
-					if reqs[i].Verdict == "" {
-						reqs[i].Verdict = constant.SpmlVerdictPending
-					}
-				}
-			}
 		} else {
 			reqs = backfillNodes(reqs, results, c.db.UpdateRequestNode, c.logger.Warnf)
 			var changed map[string]string
@@ -131,6 +123,24 @@ func (c *Ctrl) gateSettlementWithSpml(ctx context.Context, reqs []model.Request)
 						len(unknown), unknown, c.spmlPendingMaxAge)
 				}
 			}
+		}
+	}
+
+	if c.spmlStrictVerdict {
+		// Strict mode settles nothing unaudited, whatever left the row without
+		// a verdict: the check failed, or answered and omitted the hash, or
+		// gave it an empty or unrecognized verdict. Parked for this round only:
+		// nothing is written, the next check decides.
+		var unaudited []string
+		for i := range reqs {
+			if v := reqs[i].Verdict; v != constant.SpmlVerdictPending && !isFinalSpmlVerdict(v) {
+				reqs[i].Verdict = constant.SpmlVerdictPending
+				unaudited = append(unaudited, reqs[i].RequestHash)
+			}
+		}
+		if len(unaudited) > 0 {
+			c.logger.Warnf("Spml: %d request(s) %v have no verdict recorded and the settlement check gave none; strict mode parks them until it does",
+				len(unaudited), unaudited)
 		}
 	}
 
@@ -365,7 +375,8 @@ func isFinalSpmlVerdict(v string) bool {
 //     lost never comes back and the fee would otherwise count against the
 //     user's balance for good. A zero pendingCutoff, or a row without a
 //     creation time, never expires;
-//   - absent from results: left untouched.
+//   - absent from results, or an empty or unrecognized verdict: left
+//     untouched (in strict mode the gate then parks a row with no verdict).
 //
 // Only an UNKNOWN answer ages a request out. One the spml answers PENDING for
 // has an audit running and stays parked however old it is.
@@ -393,7 +404,7 @@ func resolveSpmlVerdicts(reqs []model.Request, results map[string]spmlVerdictRes
 		case constant.SpmlVerdictPending:
 			verdict = constant.SpmlVerdictPending
 		case constant.SpmlVerdictUnknown:
-			if req.Verdict != constant.SpmlVerdictPending && !(strict && req.Verdict == "") {
+			if req.Verdict != constant.SpmlVerdictPending && !(strict && !isFinalSpmlVerdict(req.Verdict)) {
 				continue
 			}
 			if !strict {
