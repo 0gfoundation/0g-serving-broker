@@ -245,10 +245,11 @@ func TestGateParksRowsAnIncompleteCheckLeavesUnauditedInStrictMode(t *testing.T)
 				teeService: &tee.TeeService{ProviderSigner: key}, spmlVerdictFilter: true, spmlStrictVerdict: strict}
 			got := fmt.Sprint(requestHashes(c.gateSettlementWithSpml(context.Background(), []model.Request{
 				{RequestHash: "gap"},
+				{RequestHash: "odd", Verdict: "MAYBE"}, // a stored word that is no verdict
 				{RequestHash: "passed", Verdict: constant.SpmlVerdictPass},
 			})))
 			srv.Close()
-			want := "[gap passed]"
+			want := "[gap odd passed]"
 			if strict {
 				want = "[passed]"
 			}
