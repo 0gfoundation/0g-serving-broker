@@ -149,7 +149,7 @@ func videoInput(contentType string, body []byte, limit int64, format, model stri
 		}
 		hasFrame = true
 		if obj, ok := ref.(map[string]any); ok {
-			if file, ok := obj["file_id"].(string); ok && validTaskID(file) && obj["image_url"] == nil && model == "MiniMax-H3" {
+			if file, ok := obj["file_id"].(string); ok && validTaskID(file) && obj["image_url"] == nil && format == "minimax" && model == "MiniMax-H3" {
 				metadata["first_frame_file_id"] = file
 				delete(fields, name)
 				continue
@@ -162,6 +162,14 @@ func videoInput(contentType string, body []byte, limit int64, format, model stri
 		link, ok := ref.(string)
 		if !ok || !safeImage(link) {
 			return nil, errors.New("invalid video image reference")
+		}
+		// The OpenAI plugin consumes the validated top-level reference directly.
+		if format == "openai" {
+			if name == "image" {
+				fields["input_reference"] = fields[name]
+				delete(fields, name)
+			}
+			continue
 		}
 		items, ok := metadata["content"].([]any)
 		if !ok && metadata["content"] != nil {

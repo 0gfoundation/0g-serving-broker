@@ -7,10 +7,11 @@ const protocol = plugin.protocols.openai_video;
 const model = plugin.meta.models[0];
 const ctx = {model, apiKey:"test-only", baseUrl:"http://egress:8080/studio",
   publicTaskId:"task_" + "a".repeat(32), taskId:"job_42",
-  body:{kind:"json",value:{model,seconds:4,prompt:"paper square"}},
+  body:{kind:"json",value:{model,seconds:4,prompt:"paper square",input_reference:{image_url:"https://example.invalid/frame.png"}}},
   requestHeaders:{Accept:"application/json; zg-attempt=" + "b".repeat(32)}};
 ctx.requestBody = protocol.decodeRequest(ctx).requestBody;
 const submit = plugin.buildSubmitRequest(ctx);
+assert.deepEqual(submit.body.input_reference,ctx.body.value.input_reference);
 assert.equal(submit.url,ctx.baseUrl + "/videos");
 assert.equal(submit.headers["X-0G-Proof-Request-Id"],"b".repeat(32));
 assert.equal(submit.headers["X-0G-Public-Task-Id"],ctx.publicTaskId);

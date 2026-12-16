@@ -109,3 +109,38 @@ func TestAuthenticatedVideoConfig(t *testing.T) {
 		require.Error(t, err)
 	}
 }
+
+func TestOpenAIReferencePreserved(t *testing.T) {
+	for _, ref := range []string{`"https://example.test/frame.png"`, `{"image_url":"https://example.test/frame.png"}`, `{"image_url":{"url":"https://example.test/frame.png"}}`} {
+		raw := `{"seconds":4,"input_reference":` + ref + `}`
+		got, err := videoInput("application/json", []byte(raw), 4096, "openai", "video")
+		require.NoError(t, err)
+		require.JSONEq(t, raw, string(got))
+	}
+	_, err := videoInput("application/json", []byte(`{"seconds":4,"input_reference":{"file_id":"file"}}`), 4096, "openai", "video")
+	require.Error(t, err)
+}
+
+func TestCDNErrorSanitized(t *testing.T) {
+	l := newLab(t, false)
+	l.cfg.Vendors["alpha"].Operations["/videos"] = "/jobs"
+	id := strings.Repeat("a", 32)
+	l.e.tasks.entries[taskKey("alpha", taskPrefix+id)] = &videoBinding{Asset: "https://alpha.test/cdn-error", Expires: time.Now().Add(time.Hour)}
+	for _, status := range []int{502, 416} {
+		r := httptest.NewRequest("GET", "https://alpha.test/videos/"+id+"/content", nil)
+		if status == 416 {
+			r.Header.Set("Range", "bytes=8-")
+		}
+		resp, err := l.shell.Forward(r, "alpha", "", nil)
+		require.NoError(t, err)
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		require.NoError(t, err)
+		require.Equal(t, status, resp.StatusCode)
+		require.NotContains(t, string(body), "private")
+		require.NotEqual(t, "text/html", resp.Header.Get("Content-Type"))
+		if status == 416 {
+			require.Equal(t, "bytes */7", resp.Header.Get("Content-Range"))
+		}
+	}
+}

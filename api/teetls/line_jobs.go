@@ -71,7 +71,10 @@ func (l *Line) openJobs() error {
 		return err
 	}
 	for _, f := range files {
-		if strings.HasPrefix(f.Name(), ".pending-") {
+		if strings.HasPrefix(f.Name(), ".pending-") && f.Type().IsRegular() {
+			if err := os.Remove(filepath.Join(j.disk.dir, f.Name())); err != nil {
+				return err
+			}
 			continue
 		}
 		if !f.Type().IsRegular() || len(f.Name()) != 64 {

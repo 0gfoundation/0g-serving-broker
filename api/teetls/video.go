@@ -236,7 +236,7 @@ func (e *Egress) fetchVideo(w http.ResponseWriter, r *http.Request, name string,
 		http.Error(w, "unverified task transport", 502)
 		return
 	}
-	if authenticated && resp.StatusCode != 200 && resp.StatusCode != 206 {
+	if content && resp.StatusCode != 200 && resp.StatusCode != 206 {
 		if resp.StatusCode == 416 {
 			copySelected(w.Header(), resp.Header, "Content-Range")
 			w.WriteHeader(416)

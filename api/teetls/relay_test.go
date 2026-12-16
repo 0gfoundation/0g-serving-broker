@@ -118,6 +118,17 @@ func newLabWithTasks(t *testing.T, real bool, dir string) *lab {
 				fmt.Fprint(w, "mock-clip")
 				return
 			}
+			if r.URL.Path == "/cdn-error" {
+				w.Header().Set("Content-Type", "text/html")
+				if r.Header.Get("Range") != "" {
+					w.Header().Set("Content-Range", "bytes */7")
+					w.WriteHeader(416)
+				} else {
+					w.WriteHeader(403)
+				}
+				fmt.Fprint(w, "private vendor diagnostic")
+				return
+			}
 			if r.URL.Path == "/expired" {
 				w.WriteHeader(http.StatusGone)
 				return

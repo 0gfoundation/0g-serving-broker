@@ -502,3 +502,44 @@ func TestLineImageCheckpointRetry(t *testing.T) {
 	require.Equal(t, "proof", w.Header().Get("ZG-Res-Key"))
 	require.Equal(t, int32(1), lab.hits["alpha"].Load())
 }
+
+func TestLineLogScope(t *testing.T) {
+	h, lab := setupLine(t, false)
+	h.admin = "admin-only"
+	h.readKey = strings.Repeat("r", 32)
+	relay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/usage/token/":
+			if r.Header.Get("Authorization") != "Bearer line-alpha" {
+				t.Error("missing line credential")
+			}
+			fmt.Fprint(w, `{"code":true,"data":{"name":"line-name"}}`)
+		case "/api/log/":
+			q := r.URL.Query()
+			if r.Header.Get("Authorization") != "Bearer admin-only" || len(q["token_name"]) != 1 || q.Get("token_name") != "line-name" {
+				t.Error("unscoped query")
+			}
+			fmt.Fprint(w, `{"success":true,"data":{"total":1,"items":[{"token_name":"line-name","request_id":"abc","quota":1}]}}`)
+		default:
+			t.Error("unexpected endpoint")
+		}
+	}))
+	t.Cleanup(relay.Close)
+	lab.cfg.NewAPI = relay.URL
+	for _, query := range []string{"type=2&p=1&page_size=10&request_id=abc", "type=2&p=1&page_size=100&token_name=line-name&start_timestamp=1&end_timestamp=2"} {
+		w := invoke(h, "/api/log/?"+query, "", h.readKey, "")
+		require.Equal(t, 200, w.Code)
+		require.Contains(t, w.Body.String(), `"request_id":"abc"`)
+	}
+	require.Equal(t, 400, invoke(h, "/api/log/?type=2&p=1&page_size=100&token_name=other&start_timestamp=1&end_timestamp=2", "", h.readKey, "").Code)
+}
+
+func TestLineOrphanCleanup(t *testing.T) {
+	h, lab := setupLine(t, false)
+	file := h.jobs.disk.dir + "/.pending-12345"
+	must(t, os.WriteFile(file, []byte("interrupted"), 0600))
+	_, err := NewLine(t.Context(), lab.cfg, h.signer)
+	must(t, err)
+	_, err = os.Stat(file)
+	require.ErrorIs(t, err, os.ErrNotExist)
+}
