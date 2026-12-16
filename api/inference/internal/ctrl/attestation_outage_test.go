@@ -222,3 +222,21 @@ func TestRegistryNodeCountIsObserved(t *testing.T) {
 		}
 	}
 }
+
+// The text chainSigner returns for a wrong node count must match no signer,
+// not even a record that spells it out: tappscan cannot fake this check.
+func TestRegistryNodeCountCannotBeEchoedByTheRecord(t *testing.T) {
+	for _, nodes := range [][]string{nil, {fxSigner, "0x" + strings.Repeat("33", 20)}} {
+		r := newOutageRig(t)
+		r.nodes = nodes
+		echo, err := r.a.scan.chainSigner(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		st := currentStatus(r.record)
+		st["signer"], st["attested"].(map[string]any)["attested_signer"] = echo, echo
+		if blocked, why := r.poll(t); !blocked || !strings.Contains(why, "chain_signer") {
+			t.Errorf("%d nodes, record signer %q: blocked = %v (%s)", len(nodes), echo, blocked, why)
+		}
+	}
+}

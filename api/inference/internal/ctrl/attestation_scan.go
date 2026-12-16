@@ -388,7 +388,9 @@ func evaluateScanRecord(raw []byte, in scanInputs) scanEval {
 	if !ev.checks.Record {
 		fail("record", fmt.Sprintf("error=%s verifier_fault=%v", string(st.Error), st.VerifierFault))
 	}
-	ev.checks.ChainSigner = in.chainErr == nil && eqHex(st.Signer, in.chainSigner)
+	// chainSigner names a wrong node count in words; only an address can match,
+	// or a record could echo those words as its signer.
+	ev.checks.ChainSigner = in.chainErr == nil && common.IsHexAddress(in.chainSigner) && eqHex(st.Signer, in.chainSigner)
 	if !ev.checks.ChainSigner {
 		fail("chain_signer", fmt.Sprintf("record %s vs chain %s", st.Signer, ev.facts.ChainSigner))
 	}

@@ -40,7 +40,7 @@ type attestedSpml struct {
 	// that is still within MaxAge. A poll that observed everything and found
 	// a mismatch carries nothing: the gates engage at once.
 	goodAt     time.Time
-	unobserved bool // this poll failed to fetch the record, read the registry or probe the live key
+	unobserved bool // failed reads are all that was wrong with this poll (see couldNotObserve)
 }
 
 type spmlAttestor struct {
