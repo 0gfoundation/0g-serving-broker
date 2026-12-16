@@ -1,0 +1,421 @@
+package teetls
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	pc "github.com/0gfoundation/0g-pc-e2ee/protocol/crypto"
+	"github.com/0gfoundation/0g-pc-e2ee/protocol/proof"
+	"github.com/0gfoundation/0g-pc-e2ee/protocol/wire"
+	"github.com/0glabs/0g-serving-broker/common/config"
+	applog "github.com/0glabs/0g-serving-broker/common/log"
+	"github.com/0glabs/0g-serving-broker/common/tee"
+	"github.com/ethereum/go-ethereum/accounts"
+	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/stretchr/testify/require"
+)
+
+const lineSecret = "dedicated-router-fixture-0123456789abcdef"
+
+func setupLine(t *testing.T, real bool) (*Line, *lab) {
+	t.Helper()
+	lab := newLab(t, real)
+	cfg := lab.cfg
+	cfg.Line = &LineConfig{TokenEnv: "TEST_LINE", AccessEnv: "TEST_ACCESS", Group: "line", JobsDirectory: t.TempDir()}
+	t.Setenv("TEST_ACCESS", lineSecret)
+	t.Setenv("TEETLS_JOBS_KEY", strings.Repeat("ab", 32))
+	t.Setenv("TEST_LINE", "line-alpha")
+	if real {
+		b, err := os.ReadFile("/tmp/line-token")
+		must(t, err)
+		t.Setenv("TEST_LINE", string(b))
+		cfg.Line.ReadEnv = "TEST_READ_ACCESS"
+		cfg.Line.AdminEnv = "TEST_READ_UPSTREAM"
+		t.Setenv(cfg.Line.ReadEnv, strings.Repeat("r", 32))
+		t.Setenv(cfg.Line.AdminEnv, os.Getenv("TEETLS_TEST_ADMIN"))
+		for name := range cfg.Vendors {
+			if name != "alpha" && name != "beta" {
+				delete(cfg.Vendors, name)
+			}
+		}
+	}
+	for _, name := range []string{"alpha", "beta"} {
+		v := cfg.Vendors[name]
+		alias := "gpt-4o"
+		if real {
+			alias += "@" + name
+		} else if name == "beta" {
+			delete(cfg.Vendors, name)
+			continue
+		}
+		v.Models = map[string]string{alias: "gpt-4o"}
+		v.Operations = map[string]string{"/chat/completions": "/chat/completions"}
+		v.Capabilities = map[string][]string{alias: {"/chat/completions"}}
+		if name == "alpha" {
+			for model, op := range map[string]string{"text-embedding-3-small": "/embeddings", "tts-1": "/audio/speech", "whisper-1": "/audio/transcriptions"} {
+				v.Models[model] = model
+				v.Operations[op] = op
+				v.Capabilities[model] = []string{op}
+			}
+			v.Operations["/images/edits"] = "/images/edits"
+			v.Models["gpt-image-1"] = "gpt-image-1"
+			v.Operations["/images/generations"] = "/images/generations"
+			v.Capabilities["gpt-image-1"] = []string{"/images/generations", "/images/edits"}
+			v.Models["studio-video"] = "studio-video"
+			v.VideoFormat = "openai"
+			v.VideoPollPrefix = "/videos/"
+			v.Operations["/videos"] = "/videos"
+			v.Capabilities["studio-video"] = []string{"/videos"}
+		}
+		cfg.Vendors[name] = v
+	}
+	lab.e.downloadKeys = map[string]string{"alpha": "vendor-alpha"}
+	logger, err := applog.GetLogger(&config.LoggerConfig{Level: "error", Format: applog.TextLogFormat})
+	must(t, err)
+	identity, err := tee.NewTeeService(tee.Mock, logger)
+	must(t, err)
+	identity.E2EEFeatures = []string{wire.FeatureResponseBind}
+	must(t, identity.SyncQuote(t.Context(), false))
+	h, err := NewLine(t.Context(), cfg, identity)
+	must(t, err)
+	return h, lab
+}
+func invoke(h http.Handler, path, body, token, upstream string) *httptest.ResponseRecorder {
+	method := "POST"
+	if body == "" {
+		method = "GET"
+	}
+	r := httptest.NewRequest(method, path, strings.NewReader(body))
+	r.Header.Set("Content-Type", "application/json")
+	r.Header.Set("Range", "bytes=0-3")
+	if token != "" {
+		r.Header.Set("Authorization", "Bearer "+token)
+	}
+	if upstream != "" {
+		r.Header.Set("X-0G-Upstream", upstream)
+	}
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	return w
+}
+func signedText(t *testing.T, h *Line, id string) (string, string) {
+	t.Helper()
+	w := invoke(h, "/v1/signature/"+id, "", lineSecret, "")
+	require.Equal(t, 200, w.Code)
+	type sig struct{ Text, Signature string }
+	var data struct {
+		sig
+		Route sig `json:"routing_proof"`
+	}
+	must(t, json.Unmarshal(w.Body.Bytes(), &data))
+	for _, v := range []sig{data.sig, data.Route} {
+		if v.Text == "" {
+			continue
+		}
+		b, err := hexutil.Decode(v.Signature)
+		must(t, err)
+		b[64] -= 27
+		pk, err := crypto.SigToPub(accounts.TextHash([]byte(v.Text)), b)
+		must(t, err)
+		require.Equal(t, h.signer.Address, crypto.PubkeyToAddress(*pk))
+	}
+	return data.Text, data.Route.Text
+}
+func TestStandaloneLine(t *testing.T) {
+	h, lab := setupLine(t, false)
+	for _, path := range []string{"/v1/quote?legacy=false", "/v1/e2ee/pubkey"} {
+		w := invoke(h, path, "", "", "")
+		require.Equal(t, 200, w.Code)
+		if strings.Contains(path, "quote") {
+			require.NotEmpty(t, w.Header().Get("ZG-Quote-Signature"))
+		}
+	}
+	const path = "/v1/chat/completions"
+	const req = `{"model":"gpt-4o","messages":[{"role":"user","content":"hello"}]}`
+	require.Equal(t, 401, invoke(h, path, req, "", "").Code)
+	require.Equal(t, 403, invoke(h, path, req, lineSecret, "beta").Code)
+	require.Equal(t, 403, invoke(h, "/v1/embeddings", req, lineSecret, "").Code)
+	require.Equal(t, 404, invoke(h, "/v1/proxy/chat/completions", req, lineSecret, "").Code)
+	require.Zero(t, lab.hits["alpha"].Load())
+	w := invoke(h, path, req, lineSecret, "alpha")
+	require.Equal(t, 200, w.Code)
+	text, _ := signedText(t, h, w.Header().Get("ZG-Res-Key"))
+	require.Equal(t, tee.FormatRoutingProofText(digest([]byte(req)), digest(w.Body.Bytes()), "centralized", "alpha", lab.fp["alpha"]), text)
+}
+func TestSealedLine(t *testing.T) {
+	h, lab := setupLine(t, false)
+	testSealRoundtrip(t, h, lab, "gpt-4o", "alpha")
+}
+func testSealRoundtrip(t *testing.T, h *Line, lab *lab, model, vendor string) {
+	modelJSON, err := json.Marshal(model)
+	must(t, err)
+	for _, stream := range []bool{false, true} {
+		priv, pub, err := pc.GenerateRecipientKey()
+		must(t, err)
+		msg := wire.Request{"model": modelJSON, "messages": json.RawMessage(`[{"role":"user","content":"private-message"}]`), "stream": json.RawMessage(fmt.Sprint(stream))}
+		msg, err = wire.AttachResponseBind(wire.ProfileChat, msg, priv)
+		must(t, err)
+		sealed, err := wire.SealRequestFor(wire.ProfileChat, h.signer.EncPublicKey, msg, nil, h.signer.Address.Hex(), pub)
+		must(t, err)
+		b, err := json.Marshal(sealed)
+		must(t, err)
+		w := invoke(h, "/v1/chat/completions", string(b), lineSecret, vendor)
+		require.Equal(t, 200, w.Code)
+		require.NotContains(t, w.Body.String(), "private-message")
+		var opener *wire.ResponseOpener
+		var frames []map[string]json.RawMessage
+		for _, raw := range bytes.Split(w.Body.Bytes(), []byte("\n")) {
+			raw = bytes.TrimSpace(bytes.TrimPrefix(raw, []byte("data: ")))
+			if len(raw) == 0 || string(raw) == "[DONE]" {
+				continue
+			}
+			var frame wire.Response
+			must(t, json.Unmarshal(raw, &frame))
+			if opener == nil {
+				opener, err = wire.NewBoundResponseOpenerFor(wire.ProfileChat, priv, frame)
+				must(t, err)
+			}
+			out, err := opener.OpenFrame(frame)
+			must(t, err)
+			if len(frames) == 0 {
+				require.Contains(t, string(out["choices"]), "private-message")
+			}
+			frames = append(frames, frame)
+		}
+		require.NotEmpty(t, frames)
+		text, route := signedText(t, h, w.Header().Get("ZG-Res-Key"))
+		var want string
+		if stream {
+			want, err = proof.SignedTextE2EEStream(sealed, frames)
+		} else {
+			want, err = proof.SignedTextE2EE(sealed, frames[0])
+		}
+		must(t, err)
+		require.Equal(t, want, text)
+		a := strings.Split(text, ":")
+		require.Equal(t, tee.FormatRoutingProofText(a[1], a[2], "centralized", vendor, lab.fp[vendor]), route)
+	}
+}
+func TestStandaloneAsyncImage(t *testing.T) {
+	h, lab := setupLine(t, false)
+	raw := `{"model":"gpt-image-1","prompt":"square"}`
+	w := invoke(h, "/v1/async/images/generations", raw, lineSecret, "")
+	require.Equal(t, 202, w.Code)
+	id := strFrom(t, w, "jobId")
+	path := "/v1/async/jobs/" + id
+	require.Equal(t, 401, invoke(h, path, "", "other", "").Code)
+	require.Eventually(t, func() bool { w = invoke(h, path, "", lineSecret, ""); return w.Header().Get("ZG-Res-Key") != "" }, time.Second*3, 10*time.Millisecond)
+	var obj fields
+	must(t, json.Unmarshal(w.Body.Bytes(), &obj))
+	text, _ := signedText(t, h, w.Header().Get("ZG-Res-Key"))
+	require.Contains(t, text, digest(obj["data"]))
+	restored, err := NewLine(t.Context(), lab.cfg, h.signer)
+	must(t, err)
+	require.Equal(t, w.Body.String(), invoke(restored, path, "", lineSecret, "").Body.String())
+	require.Equal(t, int32(1), lab.hits["alpha"].Load())
+}
+func strFrom(t *testing.T, w *httptest.ResponseRecorder, key string) string {
+	var obj fields
+	must(t, json.Unmarshal(w.Body.Bytes(), &obj))
+	s := str(obj[key])
+	require.NotEmpty(t, s)
+	return s
+}
+
+func TestLineNewAPI(t *testing.T) {
+	if os.Getenv("TEETLS_LINE_TEST") != "1" {
+		t.Skip("isolated line Compose only")
+	}
+	h, lab := setupLine(t, true)
+	for _, path := range []string{"/v1/models", "/api/pricing", "/api/usage/token/"} {
+		w := invoke(h, path, "", lineSecret, "")
+		require.Equal(t, 200, w.Code, path)
+		if path == "/api/pricing" {
+			for _, kind := range []string{"audio-speech", "audio-transcription", "embedding", "image-generation", "image-edit", "openai-video"} {
+				require.Contains(t, w.Body.String(), kind)
+			}
+		}
+		if path != "/api/usage/token/" {
+			require.Contains(t, w.Body.String(), "gpt-4o@alpha")
+			require.Contains(t, w.Body.String(), "gpt-4o@beta")
+		}
+	}
+	for _, name := range []string{"alpha", "beta"} {
+		for _, stream := range []bool{false, true} {
+			req := fmt.Sprintf(`{"model":"gpt-4o@%s","messages":[{"role":"user","content":"hello"}],"stream":%t}`, name, stream)
+			w := invoke(h, "/v1/chat/completions", req, lineSecret, "")
+			require.Equal(t, 200, w.Code)
+			if !stream {
+				rid := w.Header().Get("X-Oneapi-Request-Id")
+				require.NotEmpty(t, rid)
+				path := "/api/log/?type=2&p=1&page_size=10&request_id=" + rid
+				require.Equal(t, 401, invoke(h, path, "", lineSecret, "").Code)
+				logs := invoke(h, path, "", strings.Repeat("r", 32), "")
+				require.Equal(t, 200, logs.Code)
+				require.Contains(t, logs.Body.String(), rid)
+			}
+			text, _ := signedText(t, h, w.Header().Get("ZG-Res-Key"))
+			require.Contains(t, text, ":"+name+":"+lab.fp[name])
+		}
+	}
+	testLineMedia(t, h)
+	testSealRoundtrip(t, h, lab, "gpt-4o@beta", "beta")
+	req := `{"model":"studio-video","prompt":"square","seconds":"4"}`
+	w := invoke(h, "/v1/videos", req, lineSecret, "")
+	require.Equal(t, 200, w.Code)
+	id := strFrom(t, w, "id")
+	require.True(t, strings.HasPrefix(id, "task_"))
+	key := w.Header().Get("ZG-Res-Key")
+	require.Eventually(t, func() bool { x, _ := h.jobs.get(id); return x.Done }, 80*time.Second, time.Second)
+	status := invoke(h, "/v1/videos/"+id, "", lineSecret, "")
+	require.Equal(t, "completed", strFrom(t, status, "status"))
+	text, _ := signedText(t, h, key)
+	require.Equal(t, tee.FormatRoutingProofText(digest([]byte(req)), digest(status.Body.Bytes()), "centralized", "alpha", lab.fp["alpha"]), text)
+	task := invoke(h, "/api/task?p=1&page_size=20&task_id="+id, "", strings.Repeat("r", 32), "")
+	require.Equal(t, 200, task.Code)
+	require.Contains(t, task.Body.String(), id)
+	require.NotContains(t, task.Body.String(), "job_42")
+	restored, err := NewLine(t.Context(), lab.cfg, h.signer)
+	must(t, err)
+	w = invoke(restored, "/v1/videos/"+id+"/content", "", lineSecret, "")
+	require.Equal(t, 206, w.Code)
+	require.Equal(t, "clip", w.Body.String())
+}
+
+func TestSealedAsyncLine(t *testing.T) {
+	h, lab := setupLine(t, false)
+	priv, pub, err := pc.GenerateRecipientKey()
+	must(t, err)
+	msg := wire.Request{"model": json.RawMessage(`"gpt-image-1"`), "prompt": json.RawMessage(`"blue square"`), "n": json.RawMessage("1"), "response_format": json.RawMessage(`"b64_json"`)}
+	msg, err = wire.AttachAsyncBind(msg, priv)
+	must(t, err)
+	sealed, err := wire.SealRequestFor(wire.ProfileAsyncImage, h.signer.EncPublicKey, msg, nil, h.signer.Address.Hex(), pub)
+	must(t, err)
+	data, err := json.Marshal(sealed)
+	must(t, err)
+	w := invoke(h, "/v1/async/images/generations", string(data), lineSecret, "")
+	require.Equal(t, 202, w.Code)
+	id := strFrom(t, w, "jobId")
+	require.Eventually(t, func() bool {
+		w = invoke(h, "/v1/async/jobs/"+id, "", lineSecret, "")
+		return w.Header().Get("ZG-Res-Key") != ""
+	}, time.Second*3, 10*time.Millisecond)
+	require.NotContains(t, w.Body.String(), "b64_json")
+	var frame wire.Response
+	must(t, json.Unmarshal(w.Body.Bytes(), &frame))
+	_, err = wire.OpenAsyncImageResult(priv, frame, "another-job")
+	require.Error(t, err)
+	opened, err := wire.OpenAsyncImageResult(priv, frame, id)
+	must(t, err)
+	require.Contains(t, string(opened["data"]), "b64_json")
+	text, route := signedText(t, h, w.Header().Get("ZG-Res-Key"))
+	want, err := proof.SignedTextE2EE(sealed, frame)
+	must(t, err)
+	require.Equal(t, want, text)
+	require.Contains(t, route, lab.fp["alpha"])
+}
+
+func TestLineConfig(t *testing.T) {
+	cfg, err := Load("deploy/line.example.json")
+	must(t, err)
+	catalog, err := lineCatalog(cfg)
+	must(t, err)
+	require.Len(t, catalog, 3)
+	require.Equal(t, "zhipu", catalog["glm-5.2@zhipu"].vendor)
+	z := cfg.Vendors["zhipu"]
+	z.Models["other@aliyun"] = "other"
+	_, err = lineCatalog(cfg)
+	require.Error(t, err)
+	delete(z.Models, "other@aliyun")
+	z.Models["other"] = "other"
+	a := cfg.Vendors["aliyun"]
+	a.Models["other"] = "other"
+	a.Capabilities["other"] = []string{"/chat/completions"}
+	_, err = lineCatalog(cfg)
+	require.Error(t, err)
+}
+
+func TestStandaloneLineRejectsWrongEvidence(t *testing.T) {
+	h, lab := setupLine(t, false)
+	const path = "/v1/chat/completions"
+	const raw = `{"model":"gpt-4o","messages":[{"role":"user","content":"hello"}]}`
+	lab.mode.Store(14)
+	w := invoke(h, path, raw, lineSecret, "")
+	require.Equal(t, 502, w.Code)
+	require.Empty(t, w.Header().Get("ZG-Res-Key"))
+	require.Empty(t, h.proofs)
+	require.Zero(t, h.reserved)
+	require.Zero(t, lab.e.store.Stats().Active)
+}
+
+func TestLineRecoveredImageNeverResubmits(t *testing.T) {
+	h, lab := setupLine(t, false)
+	job := h.newJob("image", "alpha", "gpt-image-1", "key", "hash")
+	must(t, h.jobs.save(job))
+	restored, err := NewLine(t.Context(), lab.cfg, h.signer)
+	must(t, err)
+	w := invoke(restored, "/v1/async/jobs/image", "", lineSecret, "")
+	require.Equal(t, "failed", strFrom(t, w, "status"))
+	require.Zero(t, lab.hits["alpha"].Load())
+	t.Setenv("TEETLS_JOBS_KEY", strings.Repeat("af", 32))
+	_, err = NewLine(t.Context(), lab.cfg, h.signer)
+	require.Error(t, err)
+}
+
+func TestLineMedia(t *testing.T) {
+	h, _ := setupLine(t, false)
+	testLineMedia(t, h)
+}
+
+func testLineMedia(t *testing.T, h *Line) {
+	for _, tc := range []struct{ op, body string }{
+		{"/embeddings", `{"model":"text-embedding-3-small","input":"hello"}`},
+		{"/audio/speech", `{"model":"tts-1","input":"hello","voice":"alloy"}`},
+		{"/images/generations", `{"model":"gpt-image-1","prompt":"square","n":1}`},
+		{"/audio/transcriptions", ""}, {"/images/edits", ""},
+	} {
+		t.Run(tc.op, func(t *testing.T) {
+			var w *httptest.ResponseRecorder
+			raw := []byte(tc.body)
+			if tc.body == "" {
+				var b bytes.Buffer
+				m := multipart.NewWriter(&b)
+				if tc.op == "/audio/transcriptions" {
+					must(t, m.WriteField("model", "whisper-1"))
+					file, err := m.CreateFormFile("file", "test.wav")
+					must(t, err)
+					_, err = file.Write(wav())
+					must(t, err)
+				} else {
+					must(t, m.WriteField("model", "gpt-image-1"))
+					must(t, m.WriteField("prompt", "square"))
+					f, err := m.CreateFormFile("image", "test.png")
+					must(t, err)
+					_, err = f.Write([]byte("\x89PNG\r\n\x1a\nmock"))
+					must(t, err)
+				}
+				must(t, m.Close())
+				raw = b.Bytes()
+				req := httptest.NewRequest("POST", "/v1"+tc.op, bytes.NewReader(raw))
+				req.Header.Set("Content-Type", m.FormDataContentType())
+				req.Header.Set("Authorization", "Bearer "+lineSecret)
+				w = httptest.NewRecorder()
+				h.ServeHTTP(w, req)
+			} else {
+				w = invoke(h, "/v1"+tc.op, tc.body, lineSecret, "")
+			}
+			require.Equal(t, 200, w.Code)
+			text, _ := signedText(t, h, w.Header().Get("ZG-Res-Key"))
+			require.True(t, strings.HasPrefix(text, digest(raw)+":"+digest(w.Body.Bytes())+":centralized:alpha:"))
+		})
+	}
+}

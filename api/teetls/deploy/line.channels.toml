@@ -1,0 +1,20 @@
+# New API channel fragments. Replace example names and prices before use.
+[[channel]]
+name = "line-aliyun"
+type = 1
+group = "teetls"
+base_url = "http://egress:8080/aliyun"
+key_env = "NEWAPI_UPSTREAM_ALIYUN_KEY"
+models = ["glm-5.2@aliyun", "text-embedding-v4@aliyun"]
+model_mapping = { "glm-5.2@aliyun" = "glm-5.2", "text-embedding-v4@aliyun" = "text-embedding-v4" }
+header_override = { "X-0G-Proof-Request-Id" = "{client_header:X-0G-Proof-Request-Id}" }
+
+[[channel]]
+name = "line-zhipu"
+type = 1
+group = "teetls"
+base_url = "http://egress:8080/zhipu"
+key_env = "NEWAPI_UPSTREAM_ZHIPU_KEY"
+models = ["glm-5.2@zhipu"]
+model_mapping = { "glm-5.2@zhipu" = "glm-5.2" }
+header_override = { "X-0G-Proof-Request-Id" = "{client_header:X-0G-Proof-Request-Id}" }

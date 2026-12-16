@@ -1,0 +1,393 @@
+package teetls
+
+import (
+	"bytes"
+	"context"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"mime"
+	"net/http"
+	"net/url"
+	"os"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/0gfoundation/0g-pc-e2ee/protocol/wire"
+	"github.com/0glabs/0g-serving-broker/common/tee"
+	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/google/uuid"
+)
+
+// One configured line represents one trusted Router tenant. Router owns end
+// user authorization. The upstream New API token never crosses this boundary.
+type LineConfig struct {
+	AccessEnv     string
+	TokenEnv      string
+	ReadEnv       string
+	AdminEnv      string
+	Group         string
+	JobsDirectory string
+	MaxJobs       int
+}
+
+type lineRoute struct {
+	vendor string
+	ops    []string
+}
+type Line struct {
+	*pluginHandler
+	ctx            context.Context
+	catalog        map[string]lineRoute
+	readKey, admin string
+	tokenVendor    string
+	jobs           *lineJobs
+}
+
+func lineCatalog(c *Config) (map[string]lineRoute, error) {
+	cfg := c.Line
+	if len(c.Vendors) == 0 || cfg == nil || cfg.TokenEnv == "" || cfg.AccessEnv == "" || cfg.Group == "" || c.PluginAccessEnv != "" || (cfg.AdminEnv == "") != (cfg.ReadEnv == "") || cfg.MaxJobs < 0 || cfg.MaxJobs > 100000 {
+		return nil, errors.New("invalid Line credentials, limits or group")
+	}
+	routes := map[string]lineRoute{}
+	for name, v := range c.Vendors {
+		if !identifier.MatchString(name) || len(v.Models) == 0 {
+			return nil, errors.New("invalid line vendor")
+		}
+		if v.Operations["/videos"] != "" && c.VideoReadySeconds < 30 {
+			return nil, errors.New("video proof lifetime must cover poll/recovery")
+		}
+		if v.PluginPaths["/audio/speech"] != "" && !strings.HasSuffix(v.PluginPaths["/audio/speech"], "/v1/audio/speech") {
+			return nil, errors.New("invalid speech plugin path")
+		}
+		if v.TokenEnv != "" || len(v.PluginModels) > 0 || v.PluginTokenEnv != "" {
+			return nil, fmt.Errorf("use a single line credential for %s", name)
+		}
+		for model, wireName := range v.Models {
+			base, alias, has := strings.Cut(model, "@")
+			if _, dup := routes[model]; dup || base == "" || strings.TrimSpace(model) != model || (has && alias != name) || (wireName != model && !v.AllowConversion) {
+				return nil, fmt.Errorf("ambiguous or invalid alias %q", model)
+			}
+			ops := v.Capabilities[model]
+			if len(ops) == 0 && len(v.Operations) == 1 {
+				for op := range v.Operations {
+					ops = []string{op}
+				}
+			}
+			if len(ops) == 0 {
+				return nil, fmt.Errorf("missing capabilities for %s", model)
+			}
+			for _, op := range ops {
+				switch op {
+				case "/chat/completions", "/responses", "/messages", "/embeddings", "/images/generations", "/images/edits", "/audio/speech", "/audio/transcriptions", "/videos":
+				default:
+					return nil, fmt.Errorf("unsupported operation %q", op)
+				}
+				if v.Operations[op] == "" || op == "/videos" && cfg.JobsDirectory == "" {
+					return nil, fmt.Errorf("incomplete line route %s %s", model, op)
+				}
+			}
+			routes[model] = lineRoute{name, ops}
+		}
+		for model := range v.Capabilities {
+			if v.Models[model] == "" {
+				return nil, fmt.Errorf("undeclared model %q", model)
+			}
+		}
+	}
+	return routes, nil
+}
+
+func NewLine(ctx context.Context, c *Config, t *tee.TeeService) (*Line, error) {
+	routes, err := lineCatalog(c)
+	if err != nil {
+		return nil, err
+	}
+	s, err := NewShell(c)
+	if err != nil {
+		return nil, err
+	}
+	a := c.Line
+	secret, read, admin := os.Getenv(a.AccessEnv), os.Getenv(a.ReadEnv), os.Getenv(a.AdminEnv)
+	if a.ReadEnv != "" && read == "" || !distinctTokens(secret, os.Getenv(a.TokenEnv), read, admin) {
+		return nil, errors.New("missing or reused supply line credentials")
+	}
+	p := &pluginHandler{shell: s, signer: t, secret: secret, proofs: make(map[string]cachedProof)}
+	l := &Line{pluginHandler: p, ctx: ctx, catalog: routes, readKey: read, admin: admin}
+	for vendor := range c.Vendors {
+		l.tokenVendor = vendor
+		break
+	}
+	if a.JobsDirectory != "" {
+		if err := l.openJobs(); err != nil {
+			return nil, err
+		}
+	}
+	return l, nil
+}
+
+func distinctTokens(access, token, read, admin string) bool {
+	if len(access) < 32 || token == "" || (read != "" || admin != "") && (len(read) < 32 || admin == "") {
+		return false
+	}
+	seen := make(map[string]bool)
+	for _, key := range []string{access, token, read, admin} {
+		if key == "" {
+			continue
+		}
+		id := strings.TrimPrefix(key, "sk-")
+		if id == "" || strings.ContainsAny(key, " \t\r\n") || seen[id] {
+			return false
+		}
+		seen[id] = true
+	}
+	return true
+}
+func lineJSON(w http.ResponseWriter, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func authorized(r *http.Request, key string) bool {
+	return key != "" && len(r.Header.Values("Authorization")) == 1 && subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+key)) == 1
+}
+
+func (l *Line) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	path := r.URL.Path
+	if r.URL.RawPath != "" || !validPath(path) || len(r.Header.Values("Content-Type")) > 1 {
+		w.WriteHeader(400)
+		return
+	}
+	if r.Method == http.MethodGet {
+		switch path {
+		case "/v1/quote":
+			legacy := true
+			if ver := r.URL.Query().Get("report_data_version"); ver != "" {
+				if ver != "2" {
+					w.WriteHeader(400)
+					return
+				}
+				q, sig := l.signer.GetStateQuote()
+				if q == "" || len(sig) != 65 {
+					w.WriteHeader(404)
+					return
+				}
+				writeQuote(w, q, sig)
+				return
+			}
+			if param := r.URL.Query().Get("legacy"); param != "" {
+				var err error
+				legacy, err = strconv.ParseBool(param)
+				if err != nil {
+					w.WriteHeader(400)
+					return
+				}
+			}
+			writeQuote(w, l.signer.GetQuote(legacy), l.signer.GetQuoteSignature(legacy))
+			return
+		case "/v1/e2ee/pubkey":
+			b64 := base64.RawURLEncoding
+			lineJSON(w, map[string]any{"v": wire.Version, "kem_id": wire.KEMID, "enc_pub": b64.EncodeToString(l.signer.EncPublicKey), "key_id": b64.EncodeToString(l.signer.KeyID), "signer_address": l.signer.Address.Hex()})
+			return
+		case "/api/pricing":
+			l.meta(w, r)
+			return
+		case "/api/log/", "/api/task":
+			if !authorized(r, l.readKey) {
+				w.WriteHeader(401)
+				return
+			}
+			l.meta(w, r)
+			return
+		}
+	}
+	if !authorized(r, l.secret) {
+		w.WriteHeader(401)
+		return
+	}
+	if r.Method == http.MethodGet {
+		switch path {
+		case "/api/usage/token/", "/v1/models":
+			l.meta(w, r)
+			return
+		}
+		if id, ok := strings.CutPrefix(path, "/v1/signature/"); ok {
+			if l.jobProof(w, id) {
+				return
+			}
+			l.mu.Lock()
+			proof, found := l.proofs[id]
+			l.mu.Unlock()
+			if found && time.Now().Before(proof.expires) {
+				lineJSON(w, json.RawMessage(proof.body))
+				return
+			}
+
+			w.WriteHeader(404)
+			return
+		}
+		if l.readJob(w, r) {
+			return
+		}
+	}
+	if strings.HasPrefix(path, "/v1/proxy/") || r.Method != http.MethodPost || !strings.HasPrefix(path, "/v1/") && !strings.HasSuffix(path, "/v1/audio/speech") {
+		w.WriteHeader(404)
+		return
+	}
+	l.submit(w, r)
+}
+
+func writeQuote(w http.ResponseWriter, q string, sig []byte) {
+	if len(sig) != 65 || q == "" {
+		w.WriteHeader(503)
+		return
+	}
+	w.Header().Set("ZG-Quote-Signature", hexutil.Encode(sig))
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = io.WriteString(w, q)
+}
+
+func (l *Line) submit(w http.ResponseWriter, r *http.Request) {
+	op := strings.TrimPrefix(r.URL.Path, "/v1")
+	pluginPath := ""
+	if !strings.HasPrefix(r.URL.Path, "/v1/") {
+		pluginPath = r.URL.Path
+		op = "/audio/speech"
+	}
+	async := op == "/async/images/generations" || op == "/async/images/edits"
+	if async {
+		op = strings.TrimPrefix(op, "/async")
+		if l.jobs == nil {
+			w.WriteHeader(404)
+			return
+		}
+	}
+	cfg := l.shell.config
+	raw, err := readBounded(r.Body, cfg.MaxBodyBytes)
+	if err != nil {
+		w.WriteHeader(413)
+		return
+	}
+	ct := r.Header.Get("Content-Type")
+	media, _, _ := mime.ParseMediaType(ct)
+	data := raw
+	var seal *sealedTurn
+	if media == "application/json" {
+		data, ct, seal, err = l.openTurn(op, raw, async)
+		if err != nil {
+			if errors.Is(err, errStaleKey) {
+				w.WriteHeader(409)
+			} else {
+				w.WriteHeader(400)
+			}
+			return
+		}
+	} else if media != "multipart/form-data" || !(op == "/videos" || op == "/audio/transcriptions" || op == "/images/edits") {
+		w.WriteHeader(415)
+		return
+	}
+	model, err := modelFromBody(ct, data)
+	if err != nil {
+		w.WriteHeader(400)
+		return
+	}
+	route, ok := l.catalog[model]
+	upstream := r.Header.Get("X-0G-Upstream")
+	if !ok || !slices.Contains(route.ops, op) || len(r.Header.Values("X-0G-Upstream")) > 1 || upstream != "" && upstream != route.vendor {
+		w.WriteHeader(403)
+		return
+	}
+	v := cfg.Vendors[route.vendor]
+	if pluginPath != "" && v.PluginPaths[op] != pluginPath {
+		w.WriteHeader(404)
+		return
+	}
+	req := r.Clone(r.Context())
+	req.URL, _ = url.Parse(v.Origin + op)
+	req.Header.Set("Content-Type", ct)
+	req.Body = io.NopCloser(bytes.NewReader(data))
+	id := uuid.NewString()
+	req.Header.Set("X-0G-Local-Proof-Key", id)
+	req.Header.Del("X-0G-Local-Job")
+	if async {
+		l.enqueueImage(w, req, route.vendor, model, id, digest(raw), seal)
+		return
+	}
+	if op == "/videos" {
+		if !l.jobs.reserve() {
+			w.WriteHeader(503)
+			return
+		}
+		defer l.jobs.release()
+	}
+	if !l.reserveProof(time.Now()) {
+		w.WriteHeader(503)
+		return
+	}
+	published := false
+	defer func() {
+		if !published {
+			l.releaseProof()
+		}
+	}()
+	var fp string
+	resp, err := l.shell.Forward(req, route.vendor, model, func(s string) { fp = s })
+	if err != nil {
+		status := 502
+		if e, ok := err.(interface{ Status() int }); ok && (e.Status() == 400 || e.Status() == 503) {
+			status = e.Status()
+		}
+		w.WriteHeader(status)
+		return
+	}
+	defer resp.Body.Close()
+	copySelected(w.Header(), resp.Header, "X-Oneapi-Request-Id", "Retry-After")
+	if resp.StatusCode/100 != 2 {
+		w.WriteHeader(resp.StatusCode)
+		return
+	}
+	publish := func(sum, text string) error {
+		proof, err := makeProof(l.signer, digest(raw), sum, route.vendor, fp, text)
+		if err != nil {
+			return err
+		}
+		l.publish(id, proof)
+		published = true
+		return nil
+	}
+	stream := isStream(resp.Header.Get("Content-Type"))
+	if op == "/chat/completions" || op == "/messages" || op == "/responses" {
+		var input struct{ Stream bool }
+		if json.Unmarshal(data, &input) != nil || input.Stream != stream {
+			w.WriteHeader(502)
+			return
+		}
+	}
+	w.Header().Set("ZG-Res-Key", id)
+	copySelected(w.Header(), resp.Header, "Content-Type")
+	if stream {
+		l.sendStream(w, resp, seal, publish)
+		return
+	}
+	b, err := readBounded(resp.Body, cfg.MaxBodyBytes)
+	var text string
+	if err == nil && seal != nil {
+		b, text, err = seal.single(b)
+	}
+	if err == nil && op == "/videos" {
+		b, err = l.registerVideo(b, route.vendor, model, id, digest(raw))
+	}
+	if err != nil || publish(digest(b), text) != nil {
+		w.Header().Del("ZG-Res-Key")
+		w.WriteHeader(502)
+		return
+	}
+	w.WriteHeader(resp.StatusCode)
+	_, _ = w.Write(b)
+}
