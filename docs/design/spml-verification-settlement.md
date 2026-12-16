@@ -654,8 +654,12 @@ spml:
 A poll that could not observe keeps the last verification that passed, and its TLS pin, until
 `maxAgeSeconds` after that verification. That is a poll whose only faults are reads that failed
 (tappscan, the registry, the verifier's TLS port, its `/v1/attestation`): each failed read is
-replaced by the value that would pass and the record is evaluated again. A poll that observed a
-mismatch drops the verification at once, whatever else failed to read beside it. Malformed `verifierAddress`, `verifierKeyPin`,
+replaced by the value that would pass and the record is evaluated again. When it is tappscan's
+record that could not be fetched, the last record that passed stands in for it, so the registry's
+signer, the live TLS key and the reported verdict key are still checked. A poll that observed a
+mismatch drops the verification at once, whatever else failed to read beside it; a registry that
+lists no node or several is such a mismatch, not a failed read. So redeploying the verifier on a new
+TLS key while tappscan is down blocks settlement until tappscan is back with the new record. Malformed `verifierAddress`, `verifierKeyPin`,
 `attestation.onFail`, `tappscan.pubkeyPin` and URLs are refused when the config is
 validated instead of at boot.
 

@@ -68,8 +68,8 @@ func TestFailedReadsDoNotHideAnObservedMismatch(t *testing.T) {
 	for rn, failRead := range reads {
 		in := good()
 		failRead(&in)
-		if !couldNotObserve(raw, in, nil) {
-			t.Errorf("%s read failed alone: must count as unobserved", rn)
+		if un, why := couldNotObserve(raw, in, nil, nil); !un {
+			t.Errorf("%s read failed alone: must count as unobserved (%s)", rn, why)
 		}
 		for mn, mismatch := range mismatches {
 			in := good()
@@ -80,16 +80,16 @@ func TestFailedReadsDoNotHideAnObservedMismatch(t *testing.T) {
 			hidden := (rn == "registry" && mn == "another signer") ||
 				(rn == "tls" && (mn == "another tls key" || mn == "another verdict")) ||
 				(rn == "verdict" && mn == "another verdict")
-			if got := couldNotObserve(raw, in, nil); got != hidden {
+			if got, _ := couldNotObserve(raw, in, nil, nil); got != hidden {
 				t.Errorf("%s read failed next to %q: unobserved = %v, want %v", rn, mn, got, hidden)
 			}
 		}
 	}
-	if in := good(); couldNotObserve(raw, in, nil) {
+	if un, _ := couldNotObserve(raw, good(), nil, nil); un {
 		t.Error("a poll that read everything is observed")
 	}
-	if in := good(); !couldNotObserve(nil, in, boom) {
-		t.Error("no record: nothing was observed")
+	if un, _ := couldNotObserve(nil, good(), boom, nil); !un {
+		t.Error("no record and none verified before: nothing to hold the reads against")
 	}
 }
 
