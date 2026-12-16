@@ -50,6 +50,10 @@ type scanSource struct {
 
 	mu   sync.Mutex
 	last *scanEval
+	// lastGood is the last evaluation that passed. While tappscan cannot be
+	// fetched, what the broker reads for itself is held against its record.
+	// Only the poll loop touches it.
+	lastGood *scanEval
 }
 
 // scanChecks is the check table of the design's §2, in that order. Every field
@@ -208,6 +212,8 @@ func mustABI(s string) abi.ABI {
 
 // chainSigner reads the app's current node list off the TappRegistry. Exactly
 // one node is accepted: with several, one bad quote could hide behind a good one.
+// Any other count is an answer, not a failed read, so it is returned as a value
+// that matches no signer rather than as an error (see couldNotObserve).
 func (s *scanSource) chainSigner(ctx context.Context) (string, error) {
 	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
@@ -231,7 +237,7 @@ func (s *scanSource) chainSigner(ctx context.Context) (string, error) {
 	}
 	nodes, _ := vals[0].([]common.Address)
 	if len(nodes) != 1 {
-		return "", fmt.Errorf("registry lists %d nodes for %s; exactly 1 accepted", len(nodes), s.cfg.AppID)
+		return fmt.Sprintf("%d nodes listed, exactly 1 accepted", len(nodes)), nil
 	}
 	return strings.ToLower(nodes[0].Hex()), nil
 }
@@ -464,13 +470,16 @@ func (s *scanSource) verifyOnce(ctx context.Context) attestedSpml {
 		in.verdictErr = nil
 	}
 	ev := evaluateScanRecord(raw, in)
-	if ferr != nil {
-		ev.detail = "tappscan fetch failed; " + ev.detail
-	}
 	// What could not be observed is kept out of the public statement
 	// (evaluateScanRecord) and logged here in full.
-	unobserved := couldNotObserve(raw, in, ferr)
-	if unobserved && s.logger != nil {
+	unobserved, mismatch := couldNotObserve(raw, in, ferr, s.lastGood)
+	if ferr != nil {
+		ev.detail = "tappscan fetch failed; " + ev.detail
+		if mismatch != "" {
+			ev.detail += "; against the last verified record: " + mismatch
+		}
+	}
+	if (unobserved || ferr != nil) && s.logger != nil {
 		s.logger.Warnf("Spml attestation: poll could not observe everything: tappscan fetch: %v; registry read: %v; live TLS probe: %v; verdict address read: %v",
 			ferr, in.chainErr, in.liveErr, in.verdictErr)
 	}
@@ -479,6 +488,7 @@ func (s *scanSource) verifyOnce(ctx context.Context) attestedSpml {
 	s.mu.Unlock()
 	var pin []byte
 	if ev.ok {
+		s.lastGood = &ev
 		pin, _ = hex.DecodeString(strings.TrimPrefix(ev.tlsKey, "0x"))
 	}
 	return attestedSpml{pin: pin, checkedAt: now, ok: ev.ok, detail: ev.detail, unobserved: unobserved}
@@ -489,14 +499,18 @@ func (s *scanSource) verifyOnce(ctx context.Context) attestedSpml {
 // read that failed next to a check that did observe a mismatch (another TLS
 // key, another image, another signer) must drop it at once, or a host could
 // buy itself the max age by failing one probe. Each failed read is replaced by
-// the value that would pass and the record is evaluated again. Without the
-// record itself nothing was observed.
-func couldNotObserve(raw []byte, in scanInputs, ferr error) bool {
+// the value that would pass and the record is evaluated again. A record that
+// could not be fetched is replaced by the last one that passed, as of the
+// moment it passed: that it aged since is not a mismatch, the max age bounds
+// it. mismatch names what was observed when the answer is no.
+func couldNotObserve(raw []byte, in scanInputs, ferr error, lastGood *scanEval) (unobserved bool, mismatch string) {
 	if ferr != nil {
-		return true
-	}
-	if in.chainErr == nil && in.liveErr == nil && in.verdictErr == nil {
-		return false
+		if lastGood == nil {
+			return true, "" // nothing to hold the reads against, nor to carry forward
+		}
+		raw, in.pinOK, in.now = lastGood.raw, true, lastGood.observedAt
+	} else if in.chainErr == nil && in.liveErr == nil && in.verdictErr == nil {
+		return false, "" // everything was read: the poll's own result stands
 	}
 	rec := evaluateScanRecord(raw, in)
 	if in.chainErr != nil {
@@ -508,7 +522,11 @@ func couldNotObserve(raw []byte, in scanInputs, ferr error) bool {
 	if in.verdictErr != nil {
 		in.verdictErr, in.liveVerdict = nil, in.expectedVerdict
 	}
-	return evaluateScanRecord(raw, in).ok
+	ev := evaluateScanRecord(raw, in)
+	if ev.ok {
+		return true, ""
+	}
+	return false, ev.detail
 }
 
 // scanStatement is the signed document served by /v1/attestation/spml/scan.

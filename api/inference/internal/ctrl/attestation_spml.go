@@ -155,7 +155,7 @@ func (a *spmlAttestor) verifyOnce(ctx context.Context) {
 
 // record makes one poll's result the current snapshot.
 func (a *spmlAttestor) record(next attestedSpml) {
-	prev := a.current()
+	prev, wasFresh := a.current(), a.fresh()
 	if next.ok {
 		next.goodAt = next.checkedAt
 	} else if next.unobserved {
@@ -163,8 +163,9 @@ func (a *spmlAttestor) record(next attestedSpml) {
 	}
 	a.snap.Store(next)
 	// Every state flip gets a loud line — it is the only operator-visible
-	// signal (design §14).
-	if prev.ok != next.ok {
+	// signal (design §14). A verification carried through failed polls and then
+	// dropped is one too, though ok was false before and after.
+	if prev.ok != next.ok || wasFresh && !a.fresh() {
 		if next.ok {
 			a.logger.Infof("Spml attestation OK: pin=%x (%s)", next.pin, next.detail)
 		} else {
