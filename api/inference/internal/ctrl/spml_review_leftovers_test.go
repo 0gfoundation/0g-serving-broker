@@ -225,6 +225,46 @@ func TestGateParksUnrecordedVerdictsWhenTheCheckFailsInStrictMode(t *testing.T) 
 	}
 }
 
+// The same rule when the check answers 200 but audits nothing for the row:
+// omitted, empty, unrecognized, or no results at all. Strict parks it without
+// writing a verdict and settles the audited row beside it.
+func TestGateParksRowsAnIncompleteCheckLeavesUnauditedInStrictMode(t *testing.T) {
+	key, _ := crypto.GenerateKey()
+	for name, body := range map[string]string{
+		"missing":      `{"results":{}}`,
+		"null":         `{"results":null}`,
+		"empty":        `{"results":{"gap":{"verdict":""}}}`,
+		"unrecognized": `{"results":{"gap":{"verdict":"MAYBE"}}}`,
+	} {
+		for _, strict := range []bool{true, false} {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte(body))
+			}))
+			d, stmts := dryRunDB(t)
+			c := &Ctrl{logger: testLogger(), db: d, httpClient: srv.Client(), spmlVerifierURL: srv.URL,
+				teeService: &tee.TeeService{ProviderSigner: key}, spmlVerdictFilter: true, spmlStrictVerdict: strict}
+			got := fmt.Sprint(requestHashes(c.gateSettlementWithSpml(context.Background(), []model.Request{
+				{RequestHash: "gap"},
+				{RequestHash: "passed", Verdict: constant.SpmlVerdictPass},
+			})))
+			srv.Close()
+			want := "[gap passed]"
+			if strict {
+				want = "[passed]"
+			}
+			if got != want {
+				t.Errorf("%s strict=%v: settleable %v, want %s", name, strict, got, want)
+			}
+			if parked := strings.Contains(strings.Join(*stmts, "\n"), "skip_until"); parked != strict {
+				t.Errorf("%s strict=%v: parked=%v", name, strict, parked)
+			}
+			if w := verdictWrites(*stmts); len(w) != 0 {
+				t.Errorf("%s strict=%v: wrote verdicts %v", name, strict, w)
+			}
+		}
+	}
+}
+
 // A01–A03 and review item 3: the gate and the pin follow the last verification
 // that passed, for MaxAge. A poll that could not observe keeps it; one that
 // observed a mismatch, or MaxAge running out, ends it; warn-only never gates.

@@ -25,7 +25,8 @@ import (
 type gateFixture struct {
 	c       *Ctrl
 	answers map[string]spmlVerdictResult
-	down    bool // the settlement check answers 503
+	down    bool            // the settlement check answers 503
+	omit    map[string]bool // hashes a 200 answer leaves out
 	sign    func(verdict, hash string) string
 }
 
@@ -59,6 +60,9 @@ func setupGate(t *testing.T) *gateFixture {
 		}
 		out := spmlCheckResponse{Results: map[string]spmlVerdictResult{}}
 		for _, h := range body.RequestHashes {
+			if f.omit[h] {
+				continue
+			}
 			a, ok := f.answers[h]
 			if !ok {
 				a = spmlVerdictResult{Verdict: constant.SpmlVerdictUnknown}
@@ -332,5 +336,56 @@ func TestGateHoldsPayableRowWithoutNodeUntilTheCheckNamesIt(t *testing.T) {
 	f.c.spmlPayoutEnabled = false
 	if got = f.gate(t); len(got) != 1 || got[0] != "young" {
 		t.Fatalf("payout off: settleable = %v, want [young]", got)
+	}
+}
+
+// A 200 that leaves a hash out, or answers it with nothing usable, audits
+// nothing. In strict mode such a row used to settle when it had no recorded
+// verdict. It is parked unwritten while the rest of the batch settles, and
+// settles once the check gives a valid verdict.
+func TestGateParksRowsTheCheckDidNotAnswerInStrictMode(t *testing.T) {
+	f := setupGate(t)
+	f.c.spmlPendingMaxAge = 24 * time.Hour
+	for _, h := range []string{"healthy", "empty", "unrecognized"} {
+		f.seed(t, h, "", 0)
+	}
+	f.seed(t, "missing", "", 25*time.Hour) // past the age-out: an omission is not an UNKNOWN, so not voided
+	f.seed(t, "recorded", constant.SpmlVerdictPass, 0) // audited already: the gap changes nothing
+	signed := func(h string) spmlVerdictResult {
+		return spmlVerdictResult{Verdict: constant.SpmlVerdictPass, Sig: f.sign(constant.SpmlVerdictPass, h)}
+	}
+	f.answers["healthy"] = signed("healthy")
+	f.answers["empty"] = spmlVerdictResult{}
+	f.answers["unrecognized"] = spmlVerdictResult{Verdict: "MAYBE", Sig: f.sign("MAYBE", "unrecognized")}
+	f.omit = map[string]bool{"missing": true, "recorded": true}
+
+	got := f.gate(t)
+	if len(got) != 2 || got[0] != "healthy" || got[1] != "recorded" {
+		t.Fatalf("settleable = %v, want [healthy recorded]", got)
+	}
+	if err := f.c.db.DeleteSettledRequestsByHashes(got, nil); err != nil {
+		t.Fatal(err)
+	}
+	parked := []string{"empty", "missing", "unrecognized"}
+	for _, h := range parked {
+		r := f.row(t, h)
+		if r == nil || r.Verdict != "" || r.SkipUntil == nil || !r.SkipUntil.After(time.Now()) {
+			t.Fatalf("%s = %+v; want kept, parked, and no verdict written", h, r)
+		}
+		f.answers[h] = signed(h)
+		if err := testGorm.Model(&model.Request{}).Where("request_hash = ?", h).
+			UpdateColumn("skip_until", time.Now().Add(-time.Second)).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	f.omit = nil
+	if got = f.gate(t); len(got) != 3 || got[0] != parked[0] || got[1] != parked[1] || got[2] != parked[2] {
+		t.Fatalf("after a valid retry: settleable = %v, want %v", got, parked)
+	}
+	for _, h := range parked {
+		if r := f.row(t, h); r == nil || r.Verdict != constant.SpmlVerdictPass {
+			t.Errorf("%s after the retry = %+v; want PASS recorded", h, r)
+		}
 	}
 }

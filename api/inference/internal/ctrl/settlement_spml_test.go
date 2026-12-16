@@ -521,6 +521,8 @@ func TestResolveSpmlVerdictsAgesOutUnknownInStrictMode(t *testing.T) {
 		{"no recorded verdict, younger: parked as PENDING", "", &young, unknown, true, cutoff, constant.SpmlVerdictPending, false},
 		{"no recorded verdict, older: voided", "", &old, unknown, true, cutoff, "", true},
 		{"no recorded verdict, PENDING answer, older: parked", "", &old, pending, true, cutoff, constant.SpmlVerdictPending, false},
+		{"unrecognized recorded verdict, younger: parked as PENDING", "MAYBE", &young, unknown, true, cutoff, constant.SpmlVerdictPending, false},
+		{"unrecognized recorded verdict, older: voided", "MAYBE", &old, unknown, true, cutoff, "MAYBE", true},
 		{"a recorded final verdict is not aged out", constant.SpmlVerdictPass, &old, unknown, true, cutoff, constant.SpmlVerdictPass, false},
 		{"non-strict unchanged: old PENDING settles as UNVERIFIED_LOST", constant.SpmlVerdictPending, &old, unknown, false, cutoff, constant.SpmlVerdictUnverifiedLost, false},
 		{"non-strict unchanged: young PENDING settles as UNVERIFIED_LOST", constant.SpmlVerdictPending, &young, unknown, false, cutoff, constant.SpmlVerdictUnverifiedLost, false},
