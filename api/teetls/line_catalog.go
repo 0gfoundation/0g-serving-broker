@@ -182,8 +182,21 @@ func (l *Line) filter(path string, raw []byte, name string, q url.Values) (any, 
 			op := endpointOps[kind]
 			endpoint := endpoints[kind]
 			plugin := l.shell.config.Vendors[route.vendor].PluginPaths["/audio/speech"]
-			if plugin != "" && str(endpoint["path"]) == plugin {
-				op = "/audio/speech"
+			// Router dispatches speech to the advertised path. A named
+			// endpoint alone cannot authorize a different plugin prefix.
+			path, method := str(endpoint["path"]), str(endpoint["method"])
+			if op == "/audio/speech" || strings.HasSuffix(path, "/v1/audio/speech") {
+				if method != "" && !strings.EqualFold(method, http.MethodPost) {
+					continue
+				}
+				if path != "" && path != "/v1/audio/speech" {
+					if path != plugin || !strings.EqualFold(method, http.MethodPost) {
+						continue
+					}
+					op = "/audio/speech"
+				} else if op != "/audio/speech" {
+					continue
+				}
 			}
 			if op == "" || !slices.Contains(route.ops, op) {
 				continue

@@ -63,7 +63,7 @@ func lineCatalog(c *Config) (map[string]lineRoute, error) {
 		if v.Operations["/videos"] != "" && c.VideoReadySeconds < 30 {
 			return nil, errors.New("video proof lifetime must cover poll/recovery")
 		}
-		if path := v.PluginPaths["/audio/speech"]; path != "" && (!validPath(path) || strings.HasPrefix(path, "/v1/proxy/") || !strings.HasSuffix(path, "/v1/audio/speech")) {
+		if path := v.PluginPaths["/audio/speech"]; path != "" && (!validPath(path) || strings.HasPrefix(path, "/v1/proxy/") || !speechPluginPath.MatchString(path) || strings.Contains(path, "/./")) {
 			return nil, errors.New("invalid speech plugin path")
 		}
 		if v.TokenEnv != "" || len(v.PluginModels) > 0 || v.PluginTokenEnv != "" {
@@ -253,6 +253,8 @@ func writeQuote(w http.ResponseWriter, q string, sig []byte) {
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = io.WriteString(w, q)
 }
+
+var speechPluginPath = regexp.MustCompile(`^(/[A-Za-z0-9._-]+)*/v1/audio/speech$`)
 
 var safeLineID = regexp.MustCompile(`^[a-zA-Z0-9_.:-]{1,256}$`)
 

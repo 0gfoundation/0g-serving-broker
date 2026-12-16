@@ -611,7 +611,11 @@ func TestLineSpeechPluginPrefix(t *testing.T) {
 		_, err := lineCatalog(lab.cfg)
 		must(t, err)
 		relay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path != path {
+			if r.URL.Path == "/api/pricing" {
+				fmt.Fprintf(w, `{"success":true,"group_ratio":{"line":1},"supported_endpoint":{"audio-speech":{"path":%q,"method":"POST"}},"data":[{"model_name":"tts-1","enable_groups":["line"],"supported_endpoint_types":["audio-speech"]}]}`, path)
+				return
+			}
+			if r.URL.Path != path || r.Method != "POST" {
 				t.Error("wrong New API plugin path")
 			}
 			w.Header().Set("X-Oneapi-Request-Id", "tts-request")
@@ -619,7 +623,15 @@ func TestLineSpeechPluginPrefix(t *testing.T) {
 		}))
 		lab.cfg.NewAPI = relay.URL
 		const raw = `{"model":"tts-1","input":"hello","voice":"alloy"}`
-		w := invoke(h, path, raw, lineSecret, "")
+		pricing := invoke(h, "/api/pricing", "", "", "")
+		require.Equal(t, 200, pricing.Code)
+		var feed struct {
+			Endpoints map[string]fields `json:"supported_endpoint"`
+		}
+		must(t, json.Unmarshal(pricing.Body.Bytes(), &feed))
+		discovered := str(feed.Endpoints["audio-speech"]["path"])
+		require.Equal(t, path, discovered)
+		w := invoke(h, discovered, raw, lineSecret, "")
 		require.Equal(t, 429, w.Code)
 		require.Equal(t, "tts-request", w.Header().Get("X-Oneapi-Request-Id"))
 		require.Equal(t, 404, invoke(h, "/other/v1/audio/speech", raw, lineSecret, "").Code)
@@ -690,4 +702,44 @@ func TestExplicitEmptyUpstream(t *testing.T) {
 	h.ServeHTTP(w, req)
 	require.Equal(t, 403, w.Code)
 	require.Zero(t, lab.hits["alpha"].Load())
+}
+
+func TestSpeechPricingRouteMatch(t *testing.T) {
+	h, lab := setupLine(t, false)
+	const plugin = "/tts/v1/audio/speech"
+	for _, tc := range []struct {
+		local, kind, path, method string
+		admit                     bool
+	}{
+		{"", "audio-speech", "/v1/audio/speech", "", true},
+		{"", "audio-speech", "/v1/audio/speech", "GET", false},
+		{"", "audio-speech", plugin, "POST", false},
+		{plugin, "audio-speech", "/wrong/v1/audio/speech", "POST", false},
+		{plugin, "audio-speech", plugin, "GET", false},
+		{plugin, "audio-speech", plugin, "", false},
+		{plugin, "audio-speech", plugin, "POST", true},
+		{plugin, "custom", plugin, "post", true},
+		{plugin, "custom", plugin, "GET", false},
+	} {
+		v := lab.cfg.Vendors["alpha"]
+		v.PluginPaths = map[string]string{"/audio/speech": tc.local}
+		lab.cfg.Vendors["alpha"] = v
+		raw := fmt.Sprintf(`{"success":true,"group_ratio":{"line":1},"supported_endpoint":{%q:{"path":%q,"method":%q}},"data":[{"model_name":"tts-1","enable_groups":["line"],"supported_endpoint_types":[%q]}]}`, tc.kind, tc.path, tc.method, tc.kind)
+		result, err := h.filter("/api/pricing", []byte(raw), "", nil)
+		must(t, err)
+		b, err := json.Marshal(result)
+		must(t, err)
+		require.Equal(t, tc.admit, strings.Contains(string(b), "tts-1"), tc)
+		require.Equal(t, tc.admit, strings.Contains(string(b), tc.path), tc)
+	}
+}
+
+func TestEquivalentLineKeysRejected(t *testing.T) {
+	h, lab := setupLine(t, false)
+	for _, pair := range [][2]string{{lineSecret, "sk-" + lineSecret}, {"sk-" + lineSecret, lineSecret}} {
+		t.Setenv(lab.cfg.Line.AccessEnv, pair[0])
+		t.Setenv(lab.cfg.Line.TokenEnv, pair[1])
+		_, err := NewLine(t.Context(), lab.cfg, h.signer)
+		require.ErrorContains(t, err, "reused supply line credentials")
+	}
 }
