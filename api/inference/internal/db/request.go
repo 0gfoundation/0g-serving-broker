@@ -317,11 +317,14 @@ func (d *DB) CountUniqueUsersLast24h() (int64, error) {
 	return count, err
 }
 
-// DeleteRequestsByHashes deletes specific requests by their hashes
+// DeleteRequestsByHashes deletes specific requests by their hashes, except those
+// a settlement has reserved: the debit may already be on chain, and it is
+// allocated over the reserved rows. The caller's decision applies to such a row
+// once the reservation is released.
 func (d *DB) DeleteRequestsByHashes(requestHashes []string) error {
 	if len(requestHashes) == 0 {
 		return nil
 	}
 
-	return d.db.Where("request_hash IN ?", requestHashes).Delete(&model.Request{}).Error
+	return d.db.Where("request_hash IN ? AND settling = ?", requestHashes, false).Delete(&model.Request{}).Error
 }

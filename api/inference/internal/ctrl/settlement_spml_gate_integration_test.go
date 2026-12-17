@@ -389,3 +389,39 @@ func TestGateParksRowsTheCheckDidNotAnswerInStrictMode(t *testing.T) {
 		}
 	}
 }
+
+// A row a settlement has reserved is kept whatever the gate decides about it:
+// its debit may already be on chain, and the receipt is allocated over the
+// reserved rows. The decision is not lost. The first gate after the reservation
+// is released voids the row. An unreserved row in the same batch goes at once.
+func TestGateKeepsAReservedRowUntilItsSettlementIsResolved(t *testing.T) {
+	f := setupGate(t)
+	for _, h := range []string{"reserved", "free"} {
+		f.seed(t, h, constant.SpmlVerdictPending, 0)
+		f.answers[h] = spmlVerdictResult{Verdict: constant.SpmlVerdictVoid, Sig: f.sign(constant.SpmlVerdictVoid, h)}
+	}
+	listed := []model.Request{*f.row(t, "reserved"), *f.row(t, "free")} // read before the reservation
+	pending := []model.PendingSettlement{{TxHash: "tx", UserAddress: "0xuser", Nonce: "1", TotalFee: "100", Status: "pending", RequestHashes: `["reserved"]`}}
+	if err := f.c.db.ReserveSettlementBatch(pending, model.SettlementBroadcast{TxHash: "tx", Signed: []byte{1}}); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := f.c.gateSettlementWithSpml(context.Background(), listed); len(got) != 0 {
+		t.Fatalf("settleable = %v, want none", requestHashes(got))
+	}
+	if r := f.row(t, "reserved"); r == nil || !r.Settling {
+		t.Fatalf("reserved row after the gate: %+v, want it kept and still reserved", r)
+	}
+	if r := f.row(t, "free"); r != nil {
+		t.Fatalf("unreserved VOID row survived: %+v", r)
+	}
+
+	if err := f.c.db.ResolvePendingSettlement(pending[0].ID, "failed", func(tx *db.DB) error {
+		return tx.MarkRequestsSettling([]string{"reserved"}, false)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.gate(t); len(got) != 0 || f.row(t, "reserved") != nil {
+		t.Fatalf("after the release: settleable %v, row %+v, want it voided", got, f.row(t, "reserved"))
+	}
+}
