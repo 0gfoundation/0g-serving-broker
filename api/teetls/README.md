@@ -14,7 +14,7 @@
 - [line.go](line.go) 只接受配置的模型和操作组合。与 Standard 一样使用 `Authorization: Bearer <线路令牌>` 和 JSON 或 multipart 中的 `model`。两个上游同名时示例为 `glm-5.2@aliyun` 和 `glm-5.2@zhipu`。允许唯一的裸模型名。存在 `X-0G-Upstream` 时必须匹配，不能用它覆盖路由。服务类型由 URL 路径决定。
 - New API 按原始别名选渠道并映射真实模型，Egress 核对实际渠道、路径、模型、证书和尝试 ID。每个别名只配置一个渠道。配置程序将 RetryTimes 置零并回读；该选项本身不验证渠道映射。
 - 线路密钥只给可信调用系统。**同一令牌代表一个租户**，可以读取这一线路的任务。用户级鉴权、任务归属、余额、扣费与重试由接入方负责。不要将线路密钥分发给终端用户。独立测试使用合成数据。
-- 这套代码提供证明和签名。Gateway 的白名单、审批策略和验证结果由后续接入负责。没有修改 Router、Gateway 或合约。现有 Standard Line 不会因为服务返回签名就自动成为 Verified，现有密封客户端也可能过滤普通供给线地址。
+- Router 的 `tee_enabled` 默认关闭，Gateway 默认不加载 TeeTLS 信任策略。两端都显式配置后，Gateway 才会选择匹配的密封线路，验证 Quote、响应签名和路由证明。多厂商密封线路使用 `模型@厂商` 别名，避免缺失厂商标识。
 
 | 接口 | 凭据与处理 |
 | --- | --- |
@@ -50,7 +50,7 @@
 
 1. 参考 [line.example.json](deploy/line.example.json) 和 [line.channels.toml](deploy/line.channels.toml) 对齐 New API 分组、别名、模型映射、厂商路径及证据头。一个厂商有多种操作时，逐模型列出 Capabilities。旧版 routes.example.json、plugins.example.json、channels.media.toml 等保留用于旧协议适配器回归，不能直接作为独立入口配置。
    New API 可能将媒体模型默认发布为 `openai`。必须给模型配置与真实服务一致的 endpoints，例如 `{"openai-video":"/v1/videos"}`、`{"audio-speech":"/v1/audio/speech"}`、`{"image-generation":"/v1/images/generations"}`。接入 Router 时，图片生成和编辑要分成两个模型名，例如 `studio-image@alpha` 和 `studio-image-edit@alpha`，各自配置价格、Capabilities、模型映射和端点。编辑模型只声明 `{"image-edit":"/v1/images/edits"}`。同一个别名同时声明两项时 Router 只导入编辑行。价格接口只发布 New API 与本地 Capabilities 的交集。同步后逐项核对 `/v1/models` 和 `/api/pricing`，勿以调用成功推断模型能被 Router 导入。Router 对视频还要求对应的插件计费模式和价格标签，示例联测的固定单价只适用于隔离测试。
-2. 从 api 目录执行 `docker build -f teetls/deploy/Dockerfile --build-arg ROUTES=teetls/deploy/line.example.json -t teetls-line:local .`。实际部署替换为审核后的配置，镜像内只放环境变量名，所有秘密留在构建上下文之外。固定镜像摘要并记录最终部署清单和插件清单。
+2. 发布流水线将该环境审核后的路由文件单独放到 `api/teetls/deploy/production/line.json`，从 api 目录执行 `docker build -f teetls/deploy/Dockerfile -t teetls-line .`。该目录由 Git 忽略。可用 `--build-arg ROUTES=teetls/deploy/production/<文件名>.json` 指定同目录文件。缺文件则构建失败。示例、联测目录和测试源码排除在构建上下文之外。只填写密钥变量名，秘密通过各环境的密钥管理系统注入。固定镜像摘要并记录最终部署清单和插件清单。
 3. [compose.line.yaml](deploy/compose.line.yaml) 为独立栈。先启动 newapi-db 和 new-api，在内部网络完成 New API 初始化，配置令牌、单一分组、渠道、插件和价格，再启动 configure、egress、shell。首次启动前准备 PostgreSQL 密码、会话与加密密钥、配置管理员凭据、线路与只读凭据。配置接口与数据库均不发布宿主端口。将独立 HTTPS 入口接到 frontend 网络的 shell:3080，验证 New API 无法直接访问厂商，只有 Egress 可出站。
 4. Shell 读取 TEETLS_LINE_TOKEN 和 TEETLS_READ_TOKEN（不同的随机值，各至少 32 字节），内部使用独立的 NEWAPI_LINE_TOKEN 和最小权限的 NEWAPI_READ_TOKEN。configure 单独使用 NEWAPI_ADMIN_USER 和 NEWAPI_ADMIN_TOKEN。语音按字符计量可配置 NEWAPI_TTS_RATIOS，具体费率根据实际报价设定。Shell 和 Egress 分别使用不同的 TEETLS_JOBS_KEY 和 TEETLS_TASK_KEY，各自为稳定的 32 字节随机值，采用 64 位十六进制表示。
 5. 独立 Staging 先验证身份，再检查模型目录、价格、鉴权和错误厂商拒绝。随后用小额请求测试明文、密封、流式、媒体、重启和对账。核验实际打包配置和运行时差异后再决定是否接入 Router。不要用待验服务自己返回的度量值作为白名单。
@@ -61,6 +61,6 @@
 
 ### Gateway 只读查询
 
-在配置的 `Line` 中加入 `"ProofEnv": "TEETLS_PROOF_TOKEN"`，并在 Shell 和 Gateway 的密钥管理中设置同一个随机值，长度至少 32 字节，与线路、账单和 New API 令牌分开。Gateway 仅可用此令牌执行 `GET /v1/signature/{key}`。不配置 `ProofEnv` 时沿用原来的线路认证。不要把推理或账单令牌配置给 Gateway。
+示例已声明 `"ProofEnv": "TEETLS_PROOF_TOKEN"`。启用时必须提供此变量，并在 Shell 和 Gateway 的密钥管理中设置同一个随机值，长度至少 32 字节，与线路、账单和 New API 令牌分开。Gateway 仅可用此令牌执行 `GET /v1/signature/{key}`。不配置 `ProofEnv` 时沿用原来的线路认证。不要把推理或账单令牌配置给 Gateway。
 
 Router 的 server 和 worker 对同一线路设置 `tee_enabled: true`，聊天和同步图片生成模型才会在路由预览中声明密封能力。同步图片密封要求 b64_json，按实际交付的图片数填充 usage.output_images，并保留其他用量字段。Gateway 还需要独立配置 `ZG_GATEWAY_TEETLS_LINES_FILE`。切换配置时等 worker 刷新模型后再放量。

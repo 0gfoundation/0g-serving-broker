@@ -330,6 +330,7 @@ func TestLineConfig(t *testing.T) {
 	catalog, err := lineCatalog(cfg)
 	must(t, err)
 	require.Len(t, catalog, 3)
+	require.Equal(t, "TEETLS_PROOF_TOKEN", cfg.Line.ProofEnv)
 	require.Equal(t, "zhipu", catalog["glm-5.2@zhipu"].vendor)
 	z := cfg.Vendors["zhipu"]
 	z.Models["other@aliyun"] = "other"
