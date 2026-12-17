@@ -2,6 +2,7 @@ package config
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -4332,6 +4333,68 @@ spml:
 		if err == nil || !strings.Contains(err.Error(), "verifierCutBps") {
 			t.Errorf("verifierCutBps=%s must be refused, got: %v", bps, err)
 		}
+	}
+}
+
+// With payout on the spml recomputes each fee from the flat on-chain price, so
+// any other pricing is refused — in the main file, in an overlay read at startup,
+// and by the check the admin PUT runs on the merged config before it writes it.
+// With payout off there is no invoice, and the pricing stays the operator's choice.
+func TestSPML_PayoutRequiresFlatNativePricing(t *testing.T) {
+	base := func(payout bool) string {
+		return spmlConfig(t, fmt.Sprintf(`
+  type: "chatbot"
+  inputPrice: "1"
+  outputPrice: "1"
+priceFeed:
+  sources: ["coingecko"]
+  updateInterval: "1h"
+  stalenessThreshold: "2h"
+spml:
+  verifierUrl: "http://verifier:8200"
+  verifierAddress: "0x1111111111111111111111111111111111111111"
+  payout:
+    enabled: %v
+`, payout))
+	}
+	const tiers = "tieredPricing:\n  enabled: true\n  tiers:\n    - {maxInputTokens: 0, inputMultiplier: 2, outputMultiplier: 2}\n"
+	usd := func(spelling string) string {
+		return "service:\n  priceDenomination: " + spelling + "\n  inputPrice: \"\"\n  outputPrice: \"\"\n  inputPriceUSDPerMillionTokens: \"1\"\n  outputPriceUSDPerMillionTokens: \"1\"\n"
+	}
+	for _, tc := range []struct {
+		name, pricing string
+		payout        bool
+		refused       string // named in the error; "" = loads
+	}{
+		{"flat", "", true, ""},
+		{"tiers", tiers, true, "tieredPricing"},
+		{"USD", usd("USD"), true, "priceDenomination"},
+		{"usd", usd("usd"), true, "priceDenomination"},
+		{"Usd", usd("Usd"), true, "priceDenomination"},
+		{"tiers, payout off", tiers, false, ""},
+		{"usd, payout off", usd("usd"), false, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			merged, _, err := ApplyOverlay([]byte(base(tc.payout)), []byte(tc.pricing))
+			if err != nil {
+				t.Fatal(err)
+			}
+			check := func(way string, err error) {
+				t.Helper()
+				if tc.refused == "" && err != nil {
+					t.Errorf("%s: should load, got: %v", way, err)
+				}
+				if tc.refused != "" && (err == nil || !strings.Contains(err.Error(), tc.refused) || !strings.Contains(err.Error(), "spml.payout.enabled")) {
+					t.Errorf("%s: want a refusal naming %s and spml.payout.enabled, got: %v", way, tc.refused, err)
+				}
+			}
+			check("admin PUT", ValidateConfigContent(merged))
+			t.Setenv("CONFIG_FILE", writeTestConfig(t, string(merged)))
+			check("main file", loadConfig(defaultConfig()))
+			t.Setenv("CONFIG_FILE", writeTestConfig(t, base(tc.payout)))
+			writeOverlay(t, tc.pricing)
+			check("overlay at startup", loadConfig(defaultConfig()))
+		})
 	}
 }
 
