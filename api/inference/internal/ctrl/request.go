@@ -62,7 +62,10 @@ func (c *Ctrl) ListRequest(q model.RequestListOptions) ([]model.Request, string,
 	return list, fee.String(), nil
 }
 
-// ValidateSession validates the session token and signature
+// ValidateSession validates the session token and signature, and returns the
+// user's address in checksummed form whatever case the token used. That is the
+// form the contract sync stores accounts in, so one wallet has one spelling in
+// every row, limiter key and log line written from here on.
 func (c *Ctrl) ValidateSession(ctx *gin.Context) (string, error) {
 	authHeader := ctx.GetHeader("Authorization")
 	if authHeader == "" || !strings.HasPrefix(authHeader, "Bearer app-sk-") {
@@ -86,6 +89,7 @@ func (c *Ctrl) ValidateSession(ctx *gin.Context) (string, error) {
 	if err := json.Unmarshal([]byte(tokenStr), &token); err != nil {
 		return "", errors.Wrap(err, "invalid session token format in Authorization")
 	}
+	// As submitted: the signature covers the token text, so checks use it verbatim.
 	address := token.Address
 
 	// Validate provider matches this provider
@@ -127,7 +131,7 @@ func (c *Ctrl) ValidateSession(ctx *gin.Context) (string, error) {
 	if _, found := c.sessionCache.Get(cacheKey); found {
 		// Cache key already contains all verification data (address, nonce, token hash, signature hash)
 		// If found, it means this exact combination was already validated
-		return address, nil
+		return common.HexToAddress(address).Hex(), nil
 	}
 
 	// Verify signature following the same pattern as verifySignature in setup.go
@@ -168,7 +172,7 @@ func (c *Ctrl) ValidateSession(ctx *gin.Context) (string, error) {
 	}, cache.DefaultExpiration)
 
 	// Session is valid
-	return address, nil
+	return recoveredAddr.Hex(), nil
 }
 
 // ValidateProviderAuth validates that the request is from the provider itself

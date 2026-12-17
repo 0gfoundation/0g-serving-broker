@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/testcontainers/testcontainers-go"
 	tcmysql "github.com/testcontainers/testcontainers-go/modules/mysql"
 	"gorm.io/driver/mysql"
@@ -93,7 +94,7 @@ func TestPrimaryPartialCannotReapplyPaidAmount(t *testing.T) {
 	if err != nil || len(rows) != 1 || rows[0].RequestHash != "unpaid" || rows[0].Settling {
 		t.Fatalf("wrong outstanding rows: %v, %v", rows, err)
 	}
-	if rows[0].Fee != "6" || c.groupRequestsByUser(rows)["alice"].TotalFee.String() != "2" {
+	if rows[0].Fee != "6" || c.groupRequestsByUser(rows)[common.HexToAddress("alice")].TotalFee.String() != "2" {
 		t.Fatalf("retry did not distinguish original fee from outstanding balance: %+v", rows[0])
 	}
 	if remaining, err := c.db.CalculateUnsettledFee("alice"); err != nil || remaining.String() != "2" {
