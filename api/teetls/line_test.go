@@ -743,3 +743,65 @@ func TestEquivalentLineKeysRejected(t *testing.T) {
 		require.ErrorContains(t, err, "reused supply line credentials")
 	}
 }
+
+func TestGatewayProofToken(t *testing.T) {
+	h, lab := setupLine(t, false)
+	lab.cfg.Line.ProofEnv = "TEST_PROOF"
+	for _, bad := range []string{"", "short", "sk-" + lineSecret} {
+		t.Setenv("TEST_PROOF", bad)
+		_, err := NewLine(t.Context(), lab.cfg, h.signer)
+		require.Error(t, err)
+	}
+	key := strings.Repeat("p", 32)
+	t.Setenv("TEST_PROOF", key)
+	line, err := NewLine(t.Context(), lab.cfg, h.signer)
+	must(t, err)
+	const path = "/v1/chat/completions"
+	const raw = `{"model":"gpt-4o","messages":[{"role":"user","content":"hello"}]}`
+	require.Equal(t, 401, invoke(line, path, raw, key, "").Code)
+	for _, p := range []string{"/api/log/", "/api/task", "/v1/models", "/v1/videos/id", "/v1/async/jobs/id"} {
+		require.Equal(t, 401, invoke(line, p, "", key, "").Code)
+	}
+	w := invoke(line, path, raw, lineSecret, "")
+	require.Equal(t, 200, w.Code)
+	proof := "/v1/signature/" + w.Header().Get("ZG-Res-Key")
+	require.Equal(t, 200, invoke(line, proof, "", key, "").Code)
+	require.Equal(t, 401, invoke(line, proof, "", "bad", "").Code)
+	require.Equal(t, 401, invoke(line, proof, raw, key, "").Code)
+}
+
+func TestLineSealedSyncImage(t *testing.T) {
+	h, _ := setupLine(t, false)
+	priv, pub, err := pc.GenerateRecipientKey()
+	must(t, err)
+	var msg wire.Request
+	must(t, json.Unmarshal([]byte(`{"model":"gpt-image-1","prompt":"square","response_format":"b64_json","n":2}`), &msg))
+	msg, err = wire.AttachResponseBind(wire.ProfileImage, msg, priv)
+	must(t, err)
+	sealed, err := wire.SealRequestFor(wire.ProfileImage, h.signer.EncPublicKey, msg, nil, h.signer.Address.Hex(), pub)
+	must(t, err)
+	b, err := json.Marshal(sealed)
+	must(t, err)
+	w := invoke(h, "/v1/images/generations", string(b), lineSecret, "")
+	require.Equal(t, 200, w.Code, w.Body.String())
+	var frame wire.Response
+	must(t, json.Unmarshal(w.Body.Bytes(), &frame))
+	require.NotContains(t, frame, "data")
+	require.JSONEq(t, `{"output_images":1,"total_tokens":2,"input_tokens":1,"output_tokens":1}`, string(frame["usage"]))
+	op, err := wire.NewBoundResponseOpenerFor(wire.ProfileImage, priv, frame)
+	must(t, err)
+	opened, err := op.OpenFrame(frame)
+	must(t, err)
+	require.Contains(t, string(opened["data"]), "b64_json")
+	text, _ := signedText(t, h, w.Header().Get("ZG-Res-Key"))
+	want, err := proof.SignedTextE2EE(sealed, frame)
+	must(t, err)
+	require.Equal(t, want, text)
+}
+
+func TestDeliveredImagesRejectsIncompleteOutput(t *testing.T) {
+	for _, raw := range []string{`{}`, `{"data":[]}`, `{"data":[{"url":"https://example.org/image"}]}`, `{"data":[{"b64_json":"!"}]}`, `{"data":[{"b64_json":"dGV4dA=="}]}`} {
+		_, err := deliveredImages([]byte(raw))
+		require.ErrorIs(t, err, errInvalidFrame)
+	}
+}

@@ -26,7 +26,7 @@
 | POST `/v1/images/generations`、`/v1/images/edits` | 同步图像请求。异步用 `/v1/async/images/generations` 或 `/v1/async/images/edits`，轮询 `/v1/async/jobs/{id}`。异步结果需要 b64_json。仅当模型默认返回该格式时才省略 response_format。显式指定 url 仅适用于启用 InlineImage 的生成接口，转换为 b64_json 后交付。密封图片仅支持生成 |
 | POST `/v1/videos`，GET `/v1/videos/{id}` 和 `/v1/videos/{id}/content` | 原样保留 New API 的 task_ 公开 ID。只提供主视频下载。视频不接受密封输入 |
 | GET `/v1/quote?legacy=false`、`/v1/e2ee/pubkey` | 只读身份信息。独立验证 Quote 签名、DCAP、部署身份、度量值和公钥绑定。历史兼容参数 legacy 缺省为 true |
-| GET `/v1/signature/{key}` | 用线路令牌查询 ZG-Res-Key。普通响应为五段路由证明，密封响应校验主签名和 routing_proof，两者必须绑定相同的密文摘要 |
+| GET `/v1/signature/{key}` | 用线路令牌或只读证明令牌查询 ZG-Res-Key。普通响应为五段路由证明，密封响应校验主签名和 routing_proof，两者必须绑定相同的密文摘要 |
 
 普通证据在内存中一次性领取，默认 4096 个槽，完成后保留 30 秒。已发布的普通签名默认缓存 20 分钟。证书指纹只能证明受信程序连接的直接 HTTPS 服务。配置中转站时不能推断其后端真实模型。
 
@@ -58,3 +58,9 @@
 ## 本地验证
 
 在 api/teetls 执行 `go test -race -count=1 -mod=readonly ./...` 和 `go vet -mod=readonly ./...`。入口测试在 [line_test.go](line_test.go)，对照协议测试在 [legacy_routes_test.go](legacy_routes_test.go)，后者不会编入运行程序。独立 Docker 联测见 [tests/local](tests/local/README.md)。
+
+### Gateway 只读查询
+
+在配置的 `Line` 中加入 `"ProofEnv": "TEETLS_PROOF_TOKEN"`，并在 Shell 和 Gateway 的密钥管理中设置同一个随机值，长度至少 32 字节，与线路、账单和 New API 令牌分开。Gateway 仅可用此令牌执行 `GET /v1/signature/{key}`。不配置 `ProofEnv` 时沿用原来的线路认证。不要把推理或账单令牌配置给 Gateway。
+
+Router 的 server 和 worker 对同一线路设置 `tee_enabled: true`，聊天和同步图片生成模型才会在路由预览中声明密封能力。同步图片密封要求 b64_json，按实际交付的图片数填充 usage.output_images，并保留其他用量字段。Gateway 还需要独立配置 `ZG_GATEWAY_TEETLS_LINES_FILE`。切换配置时等 worker 刷新模型后再放量。

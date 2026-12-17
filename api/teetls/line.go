@@ -29,6 +29,7 @@ import (
 // user authorization. The upstream New API token never crosses this boundary.
 type LineConfig struct {
 	AccessEnv     string
+	ProofEnv      string // optional read-only Gateway credential for /v1/signature/
 	TokenEnv      string
 	ReadEnv       string
 	AdminEnv      string
@@ -43,11 +44,11 @@ type lineRoute struct {
 }
 type Line struct {
 	*pluginHandler
-	ctx            context.Context
-	catalog        map[string]lineRoute
-	readKey, admin string
-	tokenVendor    string
-	jobs           *lineJobs
+	ctx                      context.Context
+	catalog                  map[string]lineRoute
+	readKey, admin, proofKey string
+	tokenVendor              string
+	jobs                     *lineJobs
 }
 
 func lineCatalog(c *Config) (map[string]lineRoute, error) {
@@ -115,11 +116,12 @@ func NewLine(ctx context.Context, c *Config, t *tee.TeeService) (*Line, error) {
 	}
 	a := c.Line
 	secret, read, admin := os.Getenv(a.AccessEnv), os.Getenv(a.ReadEnv), os.Getenv(a.AdminEnv)
-	if a.ReadEnv != "" && read == "" || !distinctTokens(secret, os.Getenv(a.TokenEnv), read, admin) {
+	proofKey := os.Getenv(a.ProofEnv)
+	if a.ProofEnv != "" && len(proofKey) < 32 || a.ReadEnv != "" && read == "" || !distinctTokens(secret, os.Getenv(a.TokenEnv), read, admin, proofKey) {
 		return nil, errors.New("missing or reused supply line credentials")
 	}
 	p := &pluginHandler{shell: s, signer: t, secret: secret, proofs: make(map[string]cachedProof)}
-	l := &Line{pluginHandler: p, ctx: ctx, catalog: routes, readKey: read, admin: admin}
+	l := &Line{pluginHandler: p, ctx: ctx, catalog: routes, readKey: read, admin: admin, proofKey: proofKey}
 	for vendor := range c.Vendors {
 		l.tokenVendor = vendor
 		break
@@ -132,12 +134,12 @@ func NewLine(ctx context.Context, c *Config, t *tee.TeeService) (*Line, error) {
 	return l, nil
 }
 
-func distinctTokens(access, token, read, admin string) bool {
+func distinctTokens(access, token, read, admin string, extra ...string) bool {
 	if len(access) < 32 || token == "" || (read != "" || admin != "") && (len(read) < 32 || admin == "") {
 		return false
 	}
 	seen := make(map[string]bool)
-	for _, key := range []string{access, token, read, admin} {
+	for _, key := range append([]string{access, token, read, admin}, extra...) {
 		if key == "" {
 			continue
 		}
@@ -208,7 +210,8 @@ func (l *Line) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if !authorized(r, l.secret) {
+	proofRead := r.Method == http.MethodGet && strings.HasPrefix(path, "/v1/signature/") && authorized(r, l.proofKey)
+	if !proofRead && !authorized(r, l.secret) {
 		w.WriteHeader(401)
 		return
 	}

@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -505,30 +504,18 @@ func (l *Line) processImage(x *lineJob, r *http.Request, s *sealedTurn) error {
 	x.ResponseReceived = true
 	x.RequestID = lineRequestID(resp.Header)
 	raw, err := readBounded(resp.Body, l.shell.config.MaxBodyBytes)
-	var images struct {
-		Data []struct {
-			B64 string `json:"b64_json"`
-		}
-	}
-	if err != nil || resp.StatusCode != 200 || json.Unmarshal(raw, &images) != nil || len(images.Data) == 0 {
+	if err != nil || resp.StatusCode != 200 {
 		return errInvalidFrame
 	}
-	for _, image := range images.Data {
-		decoded, err := base64.StdEncoding.DecodeString(image.B64)
-		if err != nil {
-			return errInvalidFrame
-		}
-		switch http.DetectContentType(decoded) {
-		case "image/png", "image/webp", "image/jpeg":
-		default:
-			return errInvalidFrame
-		}
+	count, err := deliveredImages(raw)
+	if err != nil {
+		return err
 	}
 	data, err := json.Marshal(json.RawMessage(raw))
 	if err != nil {
 		return err
 	}
-	body, err := json.Marshal(map[string]any{"status": "completed", "jobId": x.ID, "createdAt": x.Created, "updatedAt": time.Now(), "usage": map[string]int{"output_images": len(images.Data)}, "data": json.RawMessage(data)})
+	body, err := json.Marshal(map[string]any{"status": "completed", "jobId": x.ID, "createdAt": x.Created, "updatedAt": time.Now(), "usage": map[string]int{"output_images": count}, "data": json.RawMessage(data)})
 	if err != nil {
 		return err
 	}

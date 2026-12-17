@@ -147,6 +147,23 @@ func (s *sealedTurn) frame(data []byte, final bool) (wire.Response, error) {
 	if json.Unmarshal(data, &obj) != nil || obj == nil || obj["_e2ee"] != nil || obj["error"] != nil && string(obj["error"]) != "null" {
 		return nil, errInvalidFrame
 	}
+	if s.profile == wire.ProfileImage {
+		count, err := deliveredImages(data)
+		if err != nil {
+			return nil, err
+		}
+		usage := map[string]json.RawMessage{}
+		if raw := obj["usage"]; raw != nil && string(raw) != "null" {
+			if json.Unmarshal(raw, &usage) != nil || usage == nil {
+				return nil, errInvalidFrame
+			}
+		}
+		usage["output_images"], _ = json.Marshal(count)
+		obj["usage"], err = json.Marshal(usage)
+		if err != nil {
+			return nil, err
+		}
+	}
 	fields, err := wire.ResponseSealedFieldsForFrame(s.profile, obj)
 	if err != nil {
 		return nil, err

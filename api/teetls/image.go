@@ -143,3 +143,28 @@ func (s *Shell) inlineImage(ctx context.Context, id string, body []byte) ([]byte
 	}
 	return result, record, err
 }
+
+// Count only delivered inline images. The requested n and any provider
+// estimate can differ from the actual output, which is hidden after sealing.
+func deliveredImages(raw []byte) (int, error) {
+	var images struct {
+		Data []struct {
+			B64 string `json:"b64_json"`
+		}
+	}
+	if json.Unmarshal(raw, &images) != nil || len(images.Data) == 0 {
+		return 0, errInvalidFrame
+	}
+	for _, image := range images.Data {
+		decoded, err := base64.StdEncoding.DecodeString(image.B64)
+		if err != nil {
+			return 0, errInvalidFrame
+		}
+		switch http.DetectContentType(decoded) {
+		case "image/png", "image/webp", "image/jpeg":
+		default:
+			return 0, errInvalidFrame
+		}
+	}
+	return len(images.Data), nil
+}
