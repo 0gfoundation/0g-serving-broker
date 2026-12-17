@@ -546,6 +546,10 @@ func (c *Ctrl) applyExecutionResults(batch *SettlementBatch, execResult *execute
 // filterByGasProfitability removes users whose accumulated fee is below
 // minSettlementFee from the batch. Returns true if all users were filtered
 // (entire batch deferred, requests stay for next round).
+//
+// With SPML payout on, a user whose item collects the remainder of a partly
+// paid request is kept: the node's share accrues only once the whole fee is
+// paid, and part of it already is.
 func (c *Ctrl) filterByGasProfitability(batch *SettlementBatch) bool {
 	if len(batch.ExecutableItems) == 0 || c.minSettlementFee.Sign() <= 0 {
 		return len(batch.ExecutableItems) == 0
@@ -554,10 +558,21 @@ func (c *Ctrl) filterByGasProfitability(batch *SettlementBatch) bool {
 	c.logger.Infof("Per-user filter: minSettlementFee=%s, users=%d",
 		c.minSettlementFee.String(), len(batch.ExecutableItems))
 
+	collectsRemainder := make(map[common.Address]bool)
+	if c.spmlPayoutEnabled {
+		for _, outcome := range batch.Outcomes {
+			for _, req := range outcome.SettledRequests {
+				if req.SettlementRemaining != nil {
+					collectsRemainder[outcome.User] = true
+				}
+			}
+		}
+	}
+
 	filteredOutUsers := make(map[common.Address]bool)
 	var keptItems []contract.TEESettlementData
 	for _, item := range batch.ExecutableItems {
-		if item.TotalFee.Cmp(c.minSettlementFee) < 0 {
+		if item.TotalFee.Cmp(c.minSettlementFee) < 0 && !collectsRemainder[item.User] {
 			filteredOutUsers[item.User] = true
 			c.logger.Infof("Deferred user %s: fee=%s < minSettlementFee=%s",
 				item.User.Hex(), item.TotalFee.String(), c.minSettlementFee.String())
