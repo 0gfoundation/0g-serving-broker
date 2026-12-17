@@ -82,6 +82,7 @@ type Chain struct {
 	logs        []types.Log
 	settlements []Settlement
 	transfers   []Transfer
+	loseReply   bool
 }
 
 // NewChain starts a fake chain that lives as long as t.
@@ -170,6 +171,14 @@ func (c *Chain) Mine(n uint64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.head += n
+}
+
+// LoseNextSendReply makes the next transaction be mined as usual while its
+// sender gets an error: the connection broke before the node's answer arrived.
+func (c *Chain) LoseNextSendReply() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.loseReply = true
 }
 
 // Settlements are the settleFeesWithTEE transactions received so far, in order.
@@ -467,6 +476,10 @@ func (c *Chain) sendRawTransaction(params []json.RawMessage) (interface{}, error
 		BlockNumber:       new(big.Int).SetUint64(block),
 	}
 	c.head = block
+	if c.loseReply {
+		c.loseReply = false
+		return nil, fmt.Errorf("connection lost")
+	}
 	return tx.Hash(), nil
 }
 

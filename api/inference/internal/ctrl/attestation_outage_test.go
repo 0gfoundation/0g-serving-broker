@@ -26,6 +26,8 @@ import (
 // registry RPC, and the spml's own TLS port.
 type outageRig struct {
 	a            *spmlAttestor
+	cfg          config.SpmlAttestation
+	spmlURL      string
 	record       map[string]any
 	tappscanDown bool
 	registryDown bool
@@ -99,6 +101,7 @@ func newOutageRig(t *testing.T) *outageRig {
 		t.Fatal(err)
 	}
 	scan.verdictAddr = fxVerdict
+	r.cfg, r.spmlURL = cfg, spml.URL
 	r.a = newSpmlAttestor(cfg, testLogger())
 	r.a.scan = scan
 	return r

@@ -347,6 +347,24 @@ func TestLostVoucherResponseThenNewWork(t *testing.T) {
 	}
 }
 
+// The lost voucher is the node's only one: the work that came after it is a
+// hash the spml has no record of, so no later answer carries a voucher. The
+// payee is listed from the spml's voucher list in the next round.
+func TestLostVoucherResponseListsThePayeeWithoutAnotherVoucher(t *testing.T) {
+	f := setupReplay(t)
+	ctx := context.Background()
+
+	f.accrue(t, "100", replayH1)
+	*f.lose = 1
+	f.c.settleSpmlPayout(ctx) // the voucher for h1 is signed, its response is lost
+	f.accrue(t, "105", replayH1, db.CoveredEntry{Hash: "nope", Fee: "5", Cut: "0", Bps: "0"})
+	f.c.settleSpmlPayout(ctx) // h1 is named as already covered
+	f.check(t, "after the mixed invoice", "105", 1, "100", 0)
+
+	f.c.settleSpmlPayout(ctx) // the payee is listed; the unknown hash is un-accrued
+	f.check(t, "after the follow-up", "100", 0, "100", 1)
+}
+
 // checkCut asserts the verifier-cut row and the cut voucher the spml issued
 // ("" = none).
 func (f replayFixture) checkCut(t *testing.T, when, row, issued string) {
