@@ -2249,6 +2249,17 @@ func validateSPMLService(cfg *Config) error {
 	if bps := cfg.Spml.Payout.VerifierCutBps; bps < 0 || bps > 10000 {
 		return fmt.Errorf("invalid config: spml.payout.verifierCutBps=%d must be within 0..10000 — above that the node share goes negative and the spml refuses every invoice", bps)
 	}
+	// The spml recomputes every invoiced fee as tokens x on-chain price, so with
+	// payout on the broker has to bill exactly that: one flat native price. The
+	// denomination is upper-cased only after this runs, hence EqualFold.
+	if cfg.Spml.Payout.Enabled {
+		if strings.EqualFold(cfg.Service.PriceDenomination, constant.PriceDenominationUSD) {
+			return fmt.Errorf("invalid config: service.priceDenomination %q is not supported with spml.payout.enabled — the spml checks each invoiced fee against the on-chain price, not the live USD rate", cfg.Service.PriceDenomination)
+		}
+		if cfg.TieredPricing.Enabled {
+			return fmt.Errorf("invalid config: tieredPricing is not supported with spml.payout.enabled — the spml checks each invoiced fee against the flat on-chain price")
+		}
+	}
 	// SPML serves one model against one FP32 reference; per-model pricing
 	// describes a multi-model upstream, which this is not.
 	if len(cfg.Service.ModelPricing) > 0 {

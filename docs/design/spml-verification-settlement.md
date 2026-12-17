@@ -639,7 +639,8 @@ spml:
   # https verifierUrl unless attestation.enabled supplies the pin.
   verifierKeyPin: ""
   payout:
-    enabled: false       # accrue settled fees per node and invoice the verifier
+    enabled: false       # accrue settled fees per node and invoice the verifier;
+                         # needs flat native pricing (USD and tieredPricing are refused)
     verifierCutBps: 0    # the spml's cut of each settled fee, 0..10000
   attestation:
     enabled: false       # re-attest the verifier from tappscan's record
