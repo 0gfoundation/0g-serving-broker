@@ -419,7 +419,7 @@ func (c *Ctrl) handleChargingStreamResponse(ctx *gin.Context, resp *http.Respons
 	var silentReadBytes int64 = 0
 	const maxSilentReadBytes int64 = 10 * 1024 * 1024 // 10MB limit to prevent abuse
 
-	ctx.Stream(func(w io.Writer) bool {
+	step := func(w io.Writer) bool {
 		reader := bufio.NewReader(io.TeeReader(resp.Body, &rawBody))
 
 		for {
@@ -506,7 +506,16 @@ func (c *Ctrl) handleChargingStreamResponse(ctx *gin.Context, resp *http.Respons
 				}
 			}
 		}
-	})
+	}
+	if c.Service.IsSPML() {
+		// The usage an SPML request is billed and paid out from comes last, so its
+		// stream is read to the end independently of the client connection. step
+		// goes on reading once a write fails.
+		step(ctx.Writer)
+		ctx.Writer.Flush()
+	} else {
+		ctx.Stream(step)
+	}
 
 	// Process billing regardless of stream error
 	// If client disconnected but we continued reading, we have complete data for accurate billing
