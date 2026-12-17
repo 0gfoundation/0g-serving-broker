@@ -86,7 +86,7 @@ func lineCatalog(c *Config) (map[string]lineRoute, error) {
 			}
 			for _, op := range ops {
 				switch op {
-				case "/chat/completions", "/responses", "/messages", "/embeddings", "/images/generations", "/images/edits", "/audio/speech", "/audio/transcriptions", "/videos":
+				case "/chat/completions", "/responses", "/messages", "/decisions", "/embeddings", "/images/generations", "/images/edits", "/audio/speech", "/audio/transcriptions", "/videos":
 				default:
 					return nil, fmt.Errorf("unsupported operation %q", op)
 				}
@@ -346,6 +346,10 @@ func (l *Line) submit(w http.ResponseWriter, r *http.Request) {
 	req.Header.Set("X-0G-Local-Proof-Key", id)
 	req.Header.Del("X-0G-Local-Job")
 	if async {
+		if seal != nil && seal.route != nil && seal.route.Vendor != route.vendor {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
 		if !validAsyncImageFormat(ct, data, v.InlineImage && op == "/images/generations") {
 			lineFailure(w, 400, "unsupported_async_image_format", "", false)
 			return

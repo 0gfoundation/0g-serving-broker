@@ -24,6 +24,7 @@
 | POST `/v1/chat/completions`、`/v1/messages`、`/v1/responses` | 支持普通和 SSE。密封协议覆盖 Chat 与 Messages |
 | POST `/v1/embeddings`、`/v1/audio/transcriptions`、`/v1/audio/speech` | 向量、转写、语音合成。支持密封向量和协议定义的 JSON 转写请求。非标准语音端点需要在 New API 的 supported_endpoint 中声明 POST 方法，路径与本地 PluginPaths 精确一致才会发布 |
 | POST `/v1/images/generations`、`/v1/images/edits` | 同步图像请求。异步用 `/v1/async/images/generations` 或 `/v1/async/images/edits`，轮询 `/v1/async/jobs/{id}`。异步结果需要 b64_json。仅当模型默认返回该格式时才省略 response_format。显式指定 url 仅适用于启用 InlineImage 的生成接口，转换为 b64_json 后交付。密封图片仅支持生成 |
+| POST `/v1/decisions` | 支持密封 state 和 questions。需有实际提供该操作的 New API 渠道或插件和上游 |
 | POST `/v1/videos`，GET `/v1/videos/{id}` 和 `/v1/videos/{id}/content` | 原样保留 New API 的 task_ 公开 ID。只提供主视频下载。视频不接受密封输入 |
 | GET `/v1/quote?legacy=false`、`/v1/e2ee/pubkey` | 只读身份信息。独立验证 Quote 签名、DCAP、部署身份、度量值和公钥绑定。历史兼容参数 legacy 缺省为 true |
 | GET `/v1/signature/{key}` | 用线路令牌或只读证明令牌查询 ZG-Res-Key。普通响应为五段路由证明，密封响应校验主签名和 routing_proof，两者必须绑定相同的密文摘要 |
@@ -63,4 +64,10 @@
 
 示例已声明 `"ProofEnv": "TEETLS_PROOF_TOKEN"`。启用时必须提供此变量，并在 Shell 和 Gateway 的密钥管理中设置同一个随机值，长度至少 32 字节，与线路、账单和 New API 令牌分开。Gateway 仅可用此令牌执行 `GET /v1/signature/{key}`。不配置 `ProofEnv` 时沿用原来的线路认证。不要把推理或账单令牌配置给 Gateway。
 
-Router 的 server 和 worker 对同一线路设置 `tee_enabled: true`，聊天和同步图片生成模型才会在路由预览中声明密封能力。同步图片密封要求 b64_json，按实际交付的图片数填充 usage.output_images，并保留其他用量字段。Gateway 还需要独立配置 `ZG_GATEWAY_TEETLS_LINES_FILE`。切换配置时等 worker 刷新模型后再放量。
+Router 的 server 和 worker 对同一线路设置 `tee_enabled: true`，聊天、图片生成、语音转写、向量和 Decisions 可在路由预览中声明密封能力。同步图片密封要求 b64_json，按实际交付的图片数填充 usage.output_images，并保留其他用量字段。Gateway 还需要独立配置 `ZG_GATEWAY_TEETLS_LINES_FILE`。切换配置时等 worker 刷新模型后再放量。
+
+### 加密线路的模型准入
+
+- 每个专用模型别名只发布一种端点。Embedding 用 `embedding`，Decisions 用 `decisions`，均按输入 token 收费。Decisions 的输出倍率必须为零。渠道需要匹配实际协议和使用量字段。
+- 语音转写用 `audio-transcription`。目前导入 New API 按次收费的模型，Router 发布 `input_unit=request`，一笔成功调用按一次结算。不要将每秒单价填为按次价格。
+- 启用 `Line.JobsDirectory` 并提供 `TEETLS_JOBS_KEY` 后，Shell 通过价格接口声明 `async_images`。Router 对按张定价的生成模型开放密封异步任务，按 token 或分档计价的图片仍使用同步入口。Gateway 提交时将厂商和指纹白名单密封，Shell 在生成终态前检查该策略，结果由任务专用密钥绑定。升级顺序为 Shell、Router worker 和 server、Gateway，切换前更新 Gateway 中批准的部署度量。

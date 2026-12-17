@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -503,6 +504,9 @@ func (l *Line) processImage(x *lineJob, r *http.Request, s *sealedTurn) error {
 	defer resp.Body.Close()
 	x.ResponseReceived = true
 	x.RequestID = lineRequestID(resp.Header)
+	if s != nil && s.route != nil && !slices.Contains(s.route.Pins, fp) {
+		return errInvalidFrame
+	}
 	raw, err := readBounded(resp.Body, l.shell.config.MaxBodyBytes)
 	if err != nil || resp.StatusCode != 200 {
 		return errInvalidFrame

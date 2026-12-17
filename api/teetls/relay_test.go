@@ -172,6 +172,8 @@ func newLabWithTasks(t *testing.T, real bool, dir string) *lab {
 				fmt.Fprint(w, "clip")
 			case "/responses":
 				fmt.Fprint(w, `{"id":"resp_1","object":"response","status":"completed","model":"gpt-4o","output":[],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}`)
+			case "/decisions":
+				fmt.Fprint(w, `{"answers":{"task":{"choice":"a"}},"usage":{"input_tokens":15,"output_tokens":0}}`)
 			case "/embeddings":
 				fmt.Fprint(w, `{"object":"list","model":"text-embedding-3-small","data":[{"index":0,"object":"embedding","embedding":[1,2]}],"usage":{"prompt_tokens":1,"total_tokens":1}}`)
 			case "/audio/transcriptions":

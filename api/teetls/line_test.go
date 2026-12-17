@@ -66,6 +66,11 @@ func setupLine(t *testing.T, real bool) (*Line, *lab) {
 				v.Operations[op] = op
 				v.Capabilities[model] = []string{op}
 			}
+			if !real {
+				v.Models["vela"] = "vela"
+				v.Operations["/decisions"] = "/decisions"
+				v.Capabilities["vela"] = []string{"/decisions"}
+			}
 			v.Operations["/images/edits"] = "/images/edits"
 			v.Models["gpt-image-1"] = "gpt-image-1"
 			v.Operations["/images/generations"] = "/images/generations"
@@ -804,5 +809,78 @@ func TestDeliveredImagesRejectsIncompleteOutput(t *testing.T) {
 	for _, raw := range []string{`{}`, `{"data":[]}`, `{"data":[{"url":"https://example.org/image"}]}`, `{"data":[{"b64_json":"!"}]}`, `{"data":[{"b64_json":"dGV4dA=="}]}`} {
 		_, err := deliveredImages([]byte(raw))
 		require.ErrorIs(t, err, errInvalidFrame)
+	}
+}
+
+func TestLineSealedDecisions(t *testing.T) {
+	h, lab := setupLine(t, false)
+	priv, pub, err := pc.GenerateRecipientKey()
+	must(t, err)
+	var msg wire.Request
+	must(t, json.Unmarshal([]byte(`{"model":"vela","state":"private","questions":{"task":{"type":"choice","criteria":{"a":"yes","b":"no"}}}}`), &msg))
+	msg, err = wire.AttachResponseBind(wire.ProfileDecisions, msg, priv)
+	must(t, err)
+	sealed, err := wire.SealRequestFor(wire.ProfileDecisions, h.signer.EncPublicKey, msg, nil, h.signer.Address.Hex(), pub)
+	must(t, err)
+	raw, err := json.Marshal(sealed)
+	must(t, err)
+	require.NotContains(t, string(raw), "private")
+	w := invoke(h, "/v1/decisions", string(raw), lineSecret, "alpha")
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	b := w.Body.Bytes()
+	text, route := signedText(t, h, w.Header().Get("ZG-Res-Key"))
+	require.Contains(t, route, lab.fp["alpha"])
+	var frame wire.Response
+	must(t, json.Unmarshal(b, &frame))
+	want, err := proof.SignedTextE2EE(sealed, frame)
+	must(t, err)
+	require.Equal(t, want, text)
+	require.NotContains(t, frame, "answers")
+	op, err := wire.NewBoundResponseOpenerFor(wire.ProfileDecisions, priv, frame)
+	must(t, err)
+	out, err := op.OpenFrame(frame)
+	must(t, err)
+	require.Contains(t, string(out["answers"]), "choice")
+}
+
+func TestAsyncTeeRoutePolicy(t *testing.T) {
+	h, lab := setupLine(t, false)
+	for _, tc := range []struct{ vendor, pin, status string }{
+		{"beta", lab.fp["alpha"], "forbidden"},
+		{"alpha", strings.Repeat("0", 64), "failed"},
+		{"alpha", lab.fp["alpha"], "completed"},
+	} {
+		t.Run(tc.status, func(t *testing.T) {
+			priv, pub, err := pc.GenerateRecipientKey()
+			must(t, err)
+			policy, err := json.Marshal(asyncRoutePolicy{Vendor: tc.vendor, Pins: []string{tc.pin}})
+			must(t, err)
+			req := wire.Request{"model": json.RawMessage(`"gpt-image-1"`), "prompt": json.RawMessage(`"blue"`), "response_format": json.RawMessage(`"b64_json"`), "_teetls_route": policy}
+			req, err = wire.AttachAsyncBind(req, priv)
+			must(t, err)
+			fields := []string{"prompt", "_bind", "_teetls_route"}
+			sealed, err := wire.SealRequestFor(wire.ProfileAsyncImage, h.signer.EncPublicKey, req, fields, h.signer.Address.Hex(), pub)
+			must(t, err)
+			raw, err := json.Marshal(sealed)
+			must(t, err)
+			clear, _, _, err := h.openTurn("/images/generations", raw, true)
+			must(t, err)
+			require.NotContains(t, string(clear), "_teetls_route")
+			w := invoke(h, "/v1/async/images/generations", string(raw), lineSecret, "")
+			if tc.status == "forbidden" {
+				require.Equal(t, 403, w.Code)
+				return
+			}
+			require.Equal(t, 202, w.Code)
+			id := strFrom(t, w, "jobId")
+			require.Eventually(t, func() bool {
+				w = invoke(h, "/v1/async/jobs/"+id, "", lineSecret, "")
+				return strFrom(t, w, "status") == tc.status
+			}, 3*time.Second, 10*time.Millisecond)
+			if tc.status == "failed" {
+				require.Empty(t, w.Header().Get("ZG-Res-Key"))
+				require.NotContains(t, w.Body.String(), "data")
+			}
+		})
 	}
 }

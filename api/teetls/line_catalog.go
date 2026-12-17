@@ -12,7 +12,7 @@ import (
 var endpointOps = map[string]string{
 	"openai": "/chat/completions", "anthropic": "/messages", "openai-response": "/responses",
 	"image-edit": "/images/edits", "image-generation": "/images/generations", "openai-video": "/videos",
-	"audio-speech": "/audio/speech", "audio-transcription": "/audio/transcriptions", "embedding": "/embeddings",
+	"audio-speech": "/audio/speech", "audio-transcription": "/audio/transcriptions", "embedding": "/embeddings", "decisions": "/decisions",
 }
 
 func (l *Line) meta(w http.ResponseWriter, r *http.Request) {
@@ -212,6 +212,9 @@ func (l *Line) filter(path string, raw []byte, name string, q url.Values) (any, 
 		row := only(item, "model_name description tags quota_type model_price model_ratio completion_ratio billing_mode")
 		row["enable_groups"], _ = json.Marshal([]string{group})
 		row["supported_endpoint_types"], _ = json.Marshal(allowed)
+		if l.jobs != nil && slices.Contains(allowed, "image-generation") {
+			row["async_images"] = json.RawMessage("true")
+		}
 		out = append(out, row)
 	}
 	return map[string]any{"success": true, "group_ratio": map[string]float64{group: ratios[group]}, "data": out, "supported_endpoint": visible}, nil

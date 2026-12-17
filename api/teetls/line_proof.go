@@ -62,7 +62,13 @@ func makeProof(t *tee.TeeService, req, res, vendor, fp, sealed string) ([]byte, 
 	return json.Marshal(main)
 }
 
+type asyncRoutePolicy struct {
+	Vendor string   `json:"vendor"`
+	Pins   []string `json:"pins"`
+}
+
 type sealedTurn struct {
+	route   *asyncRoutePolicy
 	profile wire.Profile
 	request [32]byte
 	reply   *wire.ResponseSealer
@@ -90,6 +96,8 @@ func (l *Line) openTurn(op string, raw []byte, async bool) ([]byte, string, *sea
 		if async {
 			s.profile = wire.ProfileAsyncImage
 		}
+	case "/decisions":
+		s.profile = wire.ProfileDecisions
 	case "/embeddings":
 		s.profile = wire.ProfileEmbedding
 	case "/audio/transcriptions":
@@ -118,6 +126,16 @@ func (l *Line) openTurn(op string, raw []byte, async bool) ([]byte, string, *sea
 	opened, err := wire.OpenRequestFor(s.profile, l.signer.EncPrivateKey, env)
 	if err != nil {
 		return nil, ct, nil, err
+	}
+	// Only the submitting Gateway knows the expected vendor and pins. Keep
+	// them bound to this job and never send them to New API or the vendor.
+	if raw, ok := opened["_teetls_route"]; ok {
+		var policy asyncRoutePolicy
+		if !async || !slices.Contains(e.SealedFields, "_teetls_route") || json.Unmarshal(raw, &policy) != nil || policy.Vendor == "" || len(policy.Pins) == 0 {
+			return nil, ct, nil, errInvalidFrame
+		}
+		s.route = &policy
+		delete(opened, "_teetls_route")
 	}
 	if async {
 		s.bind, opened, err = wire.TakeAsyncBind(opened)
