@@ -772,6 +772,8 @@ func TestParamPlanOutcomeCellsMatchTheDesignNote(t *testing.T) {
 		{"glm-5.3", "0xd179f4526064846de9a9e9d93683af75cb72e503", paramnorm.EndpointMessages},
 		{"glm-5.3-flash", "0x2161583f7ba3a01c011987e418f8ce957649348c", paramnorm.EndpointChat},
 		{"glm-5.3-flash", "0x2161583f7ba3a01c011987e418f8ce957649348c", paramnorm.EndpointMessages},
+		{"glm-5.3-flash", "0xd14b937ad1c5d944124717bdc8d1c6e8d675150e", paramnorm.EndpointChat},
+		{"glm-5.3-flash", "0xd14b937ad1c5d944124717bdc8d1c6e8d675150e", paramnorm.EndpointMessages},
 	}
 	// Every row the built-in rules carry must be in the list above: a row the
 	// library adds is a new set of cells the note does not cover.
@@ -808,32 +810,43 @@ func TestParamPlanOutcomeCellsMatchTheDesignNote(t *testing.T) {
 				if out == "" || out == "avoid:no_rule" {
 					continue
 				}
-				got[r.model+" "+string(r.ep)+" "+out]++
+				// Counted by address: two rows of one model (glm-5.3-flash
+				// has two) are two sets of cells, each pinned on its own.
+				got[r.model+" "+shortAddress(r.address)+" "+string(r.ep)+" "+out]++
 			}
 		}
 	}
 	want := map[string]int{
-		"0GM-1.0-35B-A3B chat rewrite:chat_template_kwargs":     1,
-		"0GM-1.0-35B-A3B chat avoid:ignored":                    1,
-		"0GM-1.0-35B-A3B chat drop":                             2,
-		"0GM-1.0-35B-A3B messages drop":                         1,
-		"0GM-1.0-35B-A3B-SIA chat avoid:ignored":                6,
-		"0GM-1.0-35B-A3B-SIA chat rewrite:chat_template_kwargs": 1,
-		"0GM-1.0-35B-A3B-SIA chat avoid:rejected":               1,
-		"0GM-1.0-35B-A3B-SIA chat drop":                         2,
-		"Unlimited-OCR chat avoid:rejected":                     1,
-		"Unlimited-OCR chat drop":                               1,
-		"glm-5.3 chat avoid:ignored":                            4,
-		"glm-5.3 chat drop":                                     2,
-		"glm-5.3 chat rewrite:level:low":                        2,
-		"glm-5.3 chat rewrite:level:high":                       1,
-		"glm-5.3-flash chat avoid:ignored":                      6,
-		"glm-5.3-flash chat drop":                               1,
-		"glm-5.3-flash chat rewrite:level:low":                  2,
-		"glm-5.3-flash chat rewrite:level:high":                 1,
-		"glm-5.3-flash messages avoid:ignored":                  1,
-		"glm-5.3 messages avoid:ignored":                        1,
-		"glm-5.3-flash messages avoid:rejected":                 1,
+		"0GM-1.0-35B-A3B 0xf4fb…b250 chat rewrite:chat_template_kwargs":     1,
+		"0GM-1.0-35B-A3B 0xf4fb…b250 chat avoid:ignored":                    1,
+		"0GM-1.0-35B-A3B 0xf4fb…b250 chat drop":                             2,
+		"0GM-1.0-35B-A3B 0xf4fb…b250 messages drop":                         1,
+		"0GM-1.0-35B-A3B-SIA 0x15ad…eabe chat avoid:ignored":                6,
+		"0GM-1.0-35B-A3B-SIA 0x15ad…eabe chat rewrite:chat_template_kwargs": 1,
+		"0GM-1.0-35B-A3B-SIA 0x15ad…eabe chat avoid:rejected":               1,
+		"0GM-1.0-35B-A3B-SIA 0x15ad…eabe chat drop":                         2,
+		"Unlimited-OCR 0x54ac…bb4a chat avoid:rejected":                     1,
+		"Unlimited-OCR 0x54ac…bb4a chat drop":                               1,
+		"glm-5.3 0xd179…e503 chat avoid:ignored":                            4,
+		"glm-5.3 0xd179…e503 chat drop":                                     2,
+		"glm-5.3 0xd179…e503 chat rewrite:level:low":                        2,
+		"glm-5.3 0xd179…e503 chat rewrite:level:high":                       1,
+		"glm-5.3-flash 0x2161…348c chat avoid:ignored":                      6,
+		"glm-5.3-flash 0x2161…348c chat drop":                               1,
+		"glm-5.3-flash 0x2161…348c chat rewrite:level:low":                  2,
+		"glm-5.3-flash 0x2161…348c chat rewrite:level:high":                 1,
+		"glm-5.3-flash 0x2161…348c messages avoid:ignored":                  1,
+		"glm-5.3 0xd179…e503 messages avoid:ignored":                        1,
+		"glm-5.3-flash 0x2161…348c messages avoid:rejected":                 1,
+		// The second glm-5.3-flash row (library v0.5.0): its cells are the
+		// first row's (it writes no seed or top_k, which the first row
+		// supports: a value with no rule on a drop-class parameter is forwarded).
+		"glm-5.3-flash 0xd14b…150e chat avoid:ignored":      6,
+		"glm-5.3-flash 0xd14b…150e chat drop":               1,
+		"glm-5.3-flash 0xd14b…150e chat rewrite:level:low":  2,
+		"glm-5.3-flash 0xd14b…150e chat rewrite:level:high": 1,
+		"glm-5.3-flash 0xd14b…150e messages avoid:ignored":  1,
+		"glm-5.3-flash 0xd14b…150e messages avoid:rejected": 1,
 	}
 	for k, n := range want {
 		if got[k] != n {

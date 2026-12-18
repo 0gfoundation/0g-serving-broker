@@ -44,9 +44,10 @@ says which kind it was.
   model cannot name a row (on a wildcard entry, a client's model string with a
   space, `*` or non-ASCII) is skipped silently.
 - **Rules**: the ones compiled into the library (`paramnorm.BuiltinRules`).
-  They hold the public 0G Foundation broker rows, keyed by address: five for
-  chat, and three of them (`0GM-1.0-35B-A3B`, `glm-5.3`, `glm-5.3-flash`) for
-  `/messages`.
+  They hold the public 0G Foundation broker rows, keyed by address: six for
+  chat (five models, glm-5.3-flash at two addresses from library v0.5.0), and
+  four for `/messages` (`0GM-1.0-35B-A3B`, `glm-5.3`, and both
+  `glm-5.3-flash` rows).
   A rule's model is matched to the broker's model name exactly (case
   included), so a broker whose `service.model` is spelled differently from
   the rule's counts as having no rules.
@@ -54,7 +55,14 @@ says which kind it was.
   its requests carrying a value of a kind that needs a rule (`tools`,
   `response_format`, a reasoning level, ...) count as `servable="false"` with
   outcome `avoid:no_rule`. That shows the rules' coverage; it is not a fault
-  of the broker.
+  of the broker. A value of a kind that is dropped where a row ignores it
+  (sampling parameters and the like) is not counted when no rule covers it:
+  it is forwarded as sent. From library v0.5.0 that includes `service_tier`
+  `flex` / `priority`, `context_management` and `thinking.display`
+  `omitted`, which were counted `avoid:no_rule` (and the request
+  `servable="false"`) before; what is forwarded did not change. Such a
+  request can now also count `truncated="true"`, which is only said of a
+  row that serves the request.
 
 There is no switch. With monitoring off (`monitor.enable: false`) the counts
 would go nowhere, so nothing is planned. The dry run cannot fail a request: a
@@ -164,7 +172,8 @@ and the outcome of each.
 
 **The outcome still narrows the parameter, and in some cells names it.** A
 row's rules are few, so on one model and endpoint an outcome can have a
-single value behind it. With the built-in rules (library v0.4.1):
+single value behind it. With the built-in rules (library v0.5.0; a
+glm-5.3-flash line holds for both of its rows, each with the same cells):
 
 | Row, endpoint | Outcome | The only value(s) behind it |
 |---|---|---|
@@ -197,13 +206,13 @@ broker forwards it) sent beside `thinking.type:
 `rewrite:chat_template_kwargs`. So on those rows a `drop` next to that
 rewrite can be a level too, and `drop` +2 no longer means both values in the
 cell; it says less, not more.
-`avoid:no_rule` (more than fifty values in every cell) and
+`avoid:no_rule` (fifty values or more in every cell) and
 `avoid:unreadable` do not narrow it. `TestParamPlanOutcomeCellsMatchTheDesignNote`
 pins the cell sizes to the built-in rules as `Decide` answers them value by
 value, and fails on a built-in row it does not list. It does not see outcomes
 only a whole-request plan produces (the off-wins `drop` above;
 `avoid:limits` and `avoid:translate`, neither of which occurs with the
-v0.4.1 built-in rules): recheck those on a library upgrade.
+v0.5.0 built-in rules): recheck those on a library upgrade.
 A request counted in `broker_requests_total` and absent from
 `broker_param_plan_requests_total`
 was not planned: among the causes are a body over 1 MiB or not a JSON

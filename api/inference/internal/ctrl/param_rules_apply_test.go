@@ -268,42 +268,52 @@ func TestApplyParamRules_BuiltinRows(t *testing.T) {
 		`"tools":[{"name":"f","input_schema":{}}],"tool_choice":{"type":"auto","disable_parallel_tool_use":true}`,
 	}
 	want := map[string][]string{
-		"0GM-1.0-35B-A3B chat": {
+		"0GM-1.0-35B-A3B 0xf4fb…b250 chat": {
 			`"parallel_tool_calls":false => dropped parallel_tool_calls`,
 			`"thinking":{"type":"disabled"} => translated thinking.type disabled->chat_template_kwargs:off`,
 			`"verbosity":"low" => dropped verbosity`,
 		},
-		"0GM-1.0-35B-A3B-SIA chat": {
+		"0GM-1.0-35B-A3B-SIA 0x15ad…eabe chat": {
 			`"seed":7 => dropped seed`,
 			`"thinking":{"type":"disabled"} => translated thinking.type disabled->chat_template_kwargs:off`,
 			`"verbosity":"low" => dropped verbosity`,
 		},
-		"Unlimited-OCR chat": {
+		"Unlimited-OCR 0x54ac…bb4a chat": {
 			`"verbosity":"low" => dropped verbosity`,
 		},
-		"glm-5.3 chat": {
+		"glm-5.3 0xd179…e503 chat": {
 			`"parallel_tool_calls":false => dropped parallel_tool_calls`,
 			`"reasoning_effort":"medium" => translated reasoning_effort medium->low`,
 			`"reasoning_effort":"minimal" => translated reasoning_effort minimal->low`,
 			`"reasoning_effort":"xhigh" => translated reasoning_effort xhigh->high`,
 			`"verbosity":"low" => dropped verbosity`,
 		},
-		"glm-5.3-flash chat": {
+		"glm-5.3-flash 0x2161…348c chat": {
 			`"reasoning_effort":"medium" => translated reasoning_effort medium->low`,
 			`"reasoning_effort":"minimal" => translated reasoning_effort minimal->low`,
 			`"reasoning_effort":"xhigh" => translated reasoning_effort xhigh->high`,
 			`"verbosity":"low" => dropped verbosity`,
 		},
-		"0GM-1.0-35B-A3B messages": {
+		// The second glm-5.3-flash row (library v0.5.0) changes the same values
+		// as the first.
+		"glm-5.3-flash 0xd14b…150e chat": {
+			`"reasoning_effort":"medium" => translated reasoning_effort medium->low`,
+			`"reasoning_effort":"minimal" => translated reasoning_effort minimal->low`,
+			`"reasoning_effort":"xhigh" => translated reasoning_effort xhigh->high`,
+			`"verbosity":"low" => dropped verbosity`,
+		},
+		"0GM-1.0-35B-A3B 0xf4fb…b250 messages": {
 			`"parallel_tool_calls":false => dropped parallel_tool_calls`,
 			`"tools":[{"name":"f","input_schema":{}}],"tool_choice":{"type":"auto","disable_parallel_tool_use":true} => dropped parallel_tool_calls`,
 		},
-		"glm-5.3-flash messages": nil,
-		"glm-5.3 messages":       nil,
+		"glm-5.3-flash 0x2161…348c messages": nil,
+		"glm-5.3-flash 0xd14b…150e messages": nil,
+		"glm-5.3 0xd179…e503 messages":       nil,
 	}
 	seen := map[string]bool{}
 	for _, r := range raw.Rows {
-		name := r.Model + " " + r.Endpoint
+		// By address: a model with two rows (glm-5.3-flash) is two entries.
+		name := r.Model + " " + shortAddress(strings.ToLower(r.Address)) + " " + r.Endpoint
 		seen[name] = true
 		var got []string
 		for _, f := range fragments {
@@ -1479,6 +1489,13 @@ func TestRulesNameMismatches(t *testing.T) {
 		{"at another address", ctrl(other, config.Service{Type: "chatbot", ModelType: "glm-5.3"}), []string{`model "glm-5.3" is in the built-in rules at address 0xd179…e503, not this broker's 0x1111…1111`}},
 		{"another letter case", ctrl(glm, config.Service{Type: "chatbot", ModelType: "GLM-5.3"}), []string{`model "GLM-5.3" is "glm-5.3" in the built-in rules`}},
 		{"a model the rules do not know", ctrl(glm, config.Service{Type: "chatbot", ModelType: "some-model"}), nil},
+		// glm-5.3-flash has two rows from library v0.5.0: either address is
+		// named, and a third is told about both.
+		{"glm-5.3-flash at its second row", ctrl("0xd14B937aD1C5d944124717BDc8d1c6e8D675150E", config.Service{Type: "chatbot", ModelType: "glm-5.3-flash"}), nil},
+		{"glm-5.3-flash at its first row", ctrl(planTestAddress, config.Service{Type: "chatbot", ModelType: "glm-5.3-flash"}), nil},
+		{"glm-5.3-flash elsewhere", ctrl(other, config.Service{Type: "chatbot", ModelType: "glm-5.3-flash"}), []string{
+			`model "glm-5.3-flash" is in the built-in rules at address 0x2161…348c, not this broker's 0x1111…1111`,
+			`model "glm-5.3-flash" is in the built-in rules at address 0xd14b…150e, not this broker's 0x1111…1111`}},
 		{"no contract: the address is not compared", ctrl("", config.Service{Type: "chatbot", ModelType: "glm-5.3"}), nil},
 		{"pricing entries and the wildcard", ctrl(other, config.Service{Type: "chatbot", ModelType: "some-model", ModelPricing: []config.ModelPricingEntry{{Model: "0GM-1.0-35B-A3B"}, {Model: config.ModelWildcard}}}),
 			[]string{`model "0GM-1.0-35B-A3B" is in the built-in rules at address`}},
@@ -1646,5 +1663,228 @@ func TestShortAddress(t *testing.T) {
 		if got := shortAddress(in); got != want {
 			t.Errorf("shortAddress(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+// The second glm-5.3-flash broker, 0xd14B…150E, is in the built-in rules from
+// library v0.5.0. Each case goes through the forward path at that address and
+// at one the rules do not name, which is how the row was handled before (the
+// config's steps alone, nothing counted as a rule change).
+func TestPrepareHTTPRequest_SecondFlashRow(t *testing.T) {
+	const flash2 = "0xd14B937aD1C5d944124717BDc8d1c6e8D675150E"
+	const unnamed = "0x00000000000000000000000000000000000000Aa"
+	glmLevels := []string{"low", "high", "max"}
+	for _, tc := range []struct {
+		name, path      string
+		levels          []string
+		configCap       int // with enforceMaxCompletionTokens; 0: switch off
+		extra, field    string
+		named, unnamed  string // the field as forwarded at each address
+		applied         string // broker_param_rules_applied_total at the named address
+		plan, planNamed string // a dry-run series at the unnamed address, and at the named one
+	}{
+		{"a level the rules translate goes as the rules' level, not the config's", "/v1/chat/completions",
+			[]string{"low", "medium", "high", "max"}, 0, `"reasoning_effort":"medium"`, "chat_template_kwargs",
+			`{"enable_thinking":true,"reasoning_effort":"low"}`, `{"enable_thinking":true,"reasoning_effort":"medium"}`,
+			`rules_applied_total{action=rewrite,endpoint=chat,model=glm-5.3-flash,param=reasoning_effort,sealed=false} 1`,
+			`_total{class=medium,endpoint=chat,model=glm-5.3-flash,outcome=avoid:no_rule,param=reasoning_effort,sealed=false} 1`,
+			`_total{class=medium,endpoint=chat,model=glm-5.3-flash,outcome=rewrite:level:low,param=reasoning_effort,sealed=false} 1`},
+		{"xhigh with the glm config: high either way, now counted", "/v1/chat/completions",
+			glmLevels, 0, `"reasoning_effort":"xhigh"`, "chat_template_kwargs",
+			`{"enable_thinking":true,"reasoning_effort":"high"}`, `{"enable_thinking":true,"reasoning_effort":"high"}`,
+			`rules_applied_total{action=rewrite,endpoint=chat,model=glm-5.3-flash,param=reasoning_effort,sealed=false} 1`,
+			`_total{class=xhigh,endpoint=chat,model=glm-5.3-flash,outcome=avoid:no_rule,param=reasoning_effort,sealed=false} 1`,
+			`_total{class=xhigh,endpoint=chat,model=glm-5.3-flash,outcome=rewrite:level:high,param=reasoning_effort,sealed=false} 1`},
+		{"thinking off, which the row ignores, is not refused or changed by the rules", "/v1/chat/completions",
+			glmLevels, 0, `"chat_template_kwargs":{"enable_thinking":false}`, "chat_template_kwargs",
+			`{"enable_thinking":false}`, `{"enable_thinking":false}`,
+			``,
+			`_total{class=false,endpoint=chat,model=glm-5.3-flash,outcome=avoid:no_rule,param=chat_template_kwargs.enable_thinking,sealed=false} 1`,
+			`_total{class=false,endpoint=chat,model=glm-5.3-flash,outcome=avoid:ignored,param=chat_template_kwargs.enable_thinking,sealed=false} 1`},
+		{"reasoning_effort none, which the row ignores, goes to the config's step as before", "/v1/chat/completions",
+			glmLevels, 0, `"reasoning_effort":"none"`, "chat_template_kwargs",
+			`{"enable_thinking":false}`, `{"enable_thinking":false}`,
+			``,
+			`_total{class=none,endpoint=chat,model=glm-5.3-flash,outcome=avoid:no_rule,param=reasoning_effort,sealed=false} 1`,
+			`_total{class=none,endpoint=chat,model=glm-5.3-flash,outcome=avoid:ignored,param=reasoning_effort,sealed=false} 1`},
+		{"output cap: the rules' limit below the config's", "/v1/chat/completions",
+			glmLevels, 65536, `"max_tokens":100000`, "max_tokens",
+			`32768`, `65536`,
+			``,
+			`_requests_total{endpoint=chat,has_unknown_fields=false,model=glm-5.3-flash,sealed=false,servable=true,truncated=false} 1`,
+			`_requests_total{endpoint=chat,has_unknown_fields=false,model=glm-5.3-flash,sealed=false,servable=true,truncated=true} 1`},
+		{"output cap: none sent, the rules' limit is injected", "/v1/chat/completions",
+			glmLevels, 65536, `"stream":false`, "max_tokens",
+			`32768`, `65536`,
+			``,
+			`_requests_total{endpoint=chat,has_unknown_fields=false,model=glm-5.3-flash,sealed=false,servable=true,truncated=false} 1`,
+			`_requests_total{endpoint=chat,has_unknown_fields=false,model=glm-5.3-flash,sealed=false,servable=true,truncated=false} 1`},
+		{"messages: thinking disabled, which the row refuses, is forwarded, not refused", "/v1/messages",
+			nil, 0, `"max_tokens":100,"thinking":{"type":"disabled"}`, "thinking",
+			`{"type":"disabled"}`, `{"type":"disabled"}`,
+			``,
+			`_total{class=disabled,endpoint=messages,model=glm-5.3-flash,outcome=avoid:no_rule,param=thinking.type,sealed=false} 1`,
+			`_total{class=disabled,endpoint=messages,model=glm-5.3-flash,outcome=avoid:rejected,param=thinking.type,sealed=false} 1`},
+		{"messages: output cap, the rules' limit below the config's", "/v1/messages",
+			nil, 65536, `"max_tokens":100000`, "max_tokens",
+			`32768`, `65536`,
+			``,
+			`_requests_total{endpoint=messages,has_unknown_fields=false,model=glm-5.3-flash,sealed=false,servable=true,truncated=false} 1`,
+			`_requests_total{endpoint=messages,has_unknown_fields=false,model=glm-5.3-flash,sealed=false,servable=true,truncated=true} 1`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := []byte(`{"model":"glm-5.3-flash",` + applyMsg + `,` + tc.extra + `}`)
+			for _, at := range []struct{ address, want, applied, plan string }{
+				{flash2, tc.named, tc.applied, tc.planNamed},
+				{unnamed, tc.unnamed, ``, tc.plan},
+			} {
+				c, logs, ctx, reg := rowCtrl(t, "glm-5.3-flash", at.address, false, tc.path, body)
+				c.Service.ModelInfo = &config.ModelInfo{SupportedParameters: []string{"chat_template_kwargs", "reasoning_effort", "max_tokens"},
+					ReasoningEffortLevels: tc.levels, MaxCompletionTokens: tc.configCap}
+				c.Service.EnforceMaxCompletionTokens = tc.configCap > 0
+				got := forwardBody(t, c, ctx, tc.path, body)
+				if string(got[tc.field]) != at.want {
+					t.Errorf("%s: %s = %s, want %s", shortAddress(at.address), tc.field, got[tc.field], at.want)
+				}
+				if s := appliedSeries(t, reg); strings.Join(s, "\n") != at.applied {
+					t.Errorf("%s: rules series %q, want %q", shortAddress(at.address), s, at.applied)
+				}
+				if s := planSeries(t, reg); !hasSeries(s, at.plan) {
+					t.Errorf("%s: dry-run series %q lack %q", shortAddress(at.address), s, at.plan)
+				}
+				// Nothing per request. The config's cap above the rules' is
+				// said once per process, model and surface (noteCapMismatch),
+				// so whether it shows here depends on the tests run before.
+				for _, l := range appliedLines(logs) {
+					if !strings.Contains(l, "differs from the built-in rules' cap") {
+						t.Errorf("%s: logged %q", shortAddress(at.address), l)
+					}
+				}
+			}
+		})
+	}
+}
+
+// Library v0.5.0 moved context_management, service_tier (flex, priority) and
+// thinking.display (omitted included) to the drop class (K68, K69, K81). No
+// built-in row has a rule for any of them, so the rules drop or rewrite none
+// of them: what is forwarded is what was forwarded with v0.4.2, the body a row
+// the rules do not name gets (a self-hosted broker's allowlist still removes
+// service_tier and context_management before the rules run).
+// What the move changes on the broker is the dry run: with no rule, a
+// drop-class value is forwarded, where these were reject class and counted
+// avoid:no_rule (servable=false). v0.5.0 also made the output formats' plain
+// text drop class (K68); Classify leaves plain text out in both versions, so
+// on the broker it changes nothing, and its fragments are controls here.
+func TestParamRules_DropClassMovesLeaveBrokerRowsAlone(t *testing.T) {
+	const unnamed = "0x00000000000000000000000000000000000000Aa"
+	rs, err := paramnorm.BuiltinRuleset()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var raw struct {
+		Rows []struct{ Model, Address, Endpoint string }
+	}
+	if err := json.Unmarshal(paramnorm.BuiltinRules(), &raw); err != nil {
+		t.Fatal(err)
+	}
+	moved := map[string]bool{"service_tier": true, "context_management": true, "thinking.display": true,
+		"response_format": true, "output_config.format": true}
+	fragments := []string{
+		`"service_tier":"flex"`, `"service_tier":"priority"`,
+		`"context_management":{"edits":[{"type":"clear_tool_uses_20250919"}]}`,
+		`"thinking":{"display":"omitted"}`, `"thinking":{"display":"summarized"}`,
+		`"response_format":{"type":"text"}`, `"output_config":{"format":{"type":"text"}}`,
+	}
+	for _, r := range raw.Rows {
+		ep, path, format := paramnorm.EndpointChat, "/v1/chat/completions", config.APIFormatOpenAI
+		if r.Endpoint == "messages" {
+			ep, path, format = paramnorm.EndpointMessages, "/v1/messages", config.APIFormatAnthropic
+		}
+		key := paramnorm.RowKey{Model: r.Model, Address: r.Address}
+		for _, f := range fragments {
+			name := r.Model + " " + shortAddress(r.Address) + " " + string(ep) + " " + f
+			body := []byte(`{"model":"` + r.Model + `",` + applyMsg + `,"max_tokens":10,` + f + `}`)
+
+			res, err := paramnorm.NormalizeWithRules(paramnorm.Request{Body: body, Format: format}, rs, key, nil, paramnorm.Options{Rules: paramnorm.On})
+			if err != nil || len(res.RuleChanges) != 0 || len(res.RuleSkipped) != 0 || !bytes.Equal(res.Body, body) {
+				t.Errorf("%s: the rules acted: err=%v changes=%v skipped=%v", name, err, res.RuleChanges, res.RuleSkipped)
+			}
+
+			// With v0.4.2 a reject-class value no rule covers left no row to
+			// serve the request: Plan said so with an error.
+			plan, err := paramnorm.Plan(rs, body, ep, []paramnorm.RowKey{key}, paramnorm.PlanOptions{})
+			if err != nil {
+				t.Errorf("%s: plan: %v", name, err)
+				plan = paramnorm.PlanResult{Rows: []paramnorm.RowPlan{{}}}
+			}
+			for _, d := range plan.Rows[0].Decisions {
+				if moved[d.Param] {
+					if out := paramPlanOutcome(d); out != "" {
+						t.Errorf("%s: %s %s counted %s, want forwarded and not counted", name, d.Param, d.Class, out)
+					}
+				}
+			}
+
+			// A self-hosted broker strips service_tier and
+			// context_management (not on its allowlist) before the rules
+			// run; a forwarding one hands them to the rules.
+			for _, providerType := range []string{"", constant.ProviderTypeCentralized} {
+				forward := func(address string) map[string]json.RawMessage {
+					c, _, ctx, _ := rowCtrl(t, r.Model, address, false, path, body)
+					c.Service.ProviderType = providerType
+					return forwardBody(t, c, ctx, path, body)
+				}
+				named, other := forward(r.Address), forward(unnamed)
+				if a, b := fmt.Sprint(named), fmt.Sprint(other); a != b {
+					t.Errorf("%s %q: forwarded\n %s\nat an unnamed address\n %s", name, providerType, a, b)
+				}
+				top := strings.Trim(strings.SplitN(f, ":", 2)[0], `"`)
+				_, ok := named[top]
+				if providerType != "" && !ok {
+					t.Errorf("%s %q: %s not forwarded: the comparison says nothing", name, providerType, top)
+				}
+				if stripped := top == "service_tier" || top == "context_management"; providerType == "" && stripped && ok {
+					t.Errorf("%s self-hosted: %s forwarded, the allowlist no longer strips it", name, top)
+				}
+			}
+		}
+	}
+}
+
+// The drop-class move as the dry run counts it on the forward path: a request
+// whose only value of note is a moved one is servable, and the moved value is
+// not counted (with v0.4.2: avoid:no_rule, servable=false).
+func TestPrepareHTTPRequest_DropClassMovesDryRun(t *testing.T) {
+	for _, tc := range []struct {
+		model, address, path, extra, param string
+		truncated                          bool
+	}{
+		{"glm-5.3", "0xD179F4526064846dE9a9E9D93683AF75CB72E503", "/v1/messages", `"max_tokens":10,"context_management":{"edits":[{"type":"clear_tool_uses_20250919"}]}`, "context_management", false},
+		{"glm-5.3-flash", "0xd14B937aD1C5d944124717BDc8d1c6e8D675150E", "/v1/chat/completions", `"service_tier":"flex"`, "service_tier", false},
+		{"0GM-1.0-35B-A3B", "0xf4FB8d2bD856e672b5f9848b0eD235A20079B250", "/v1/messages", `"max_tokens":10,"thinking":{"display":"omitted"}`, "thinking.display", false},
+		// truncated is only said of a servable row: above the rules' cap,
+		// such a request now counts truncated=true (v0.4.2: false).
+		{"glm-5.3", "0xD179F4526064846dE9a9E9D93683AF75CB72E503", "/v1/chat/completions", `"max_tokens":100000,"service_tier":"flex"`, "service_tier", true},
+	} {
+		t.Run(fmt.Sprintf("%s %s %s truncated=%t", tc.model, tc.path, tc.param, tc.truncated), func(t *testing.T) {
+			body := []byte(`{"model":"` + tc.model + `",` + applyMsg + `,` + tc.extra + `}`)
+			c, _, ctx, reg := rowCtrl(t, tc.model, tc.address, false, tc.path, body)
+			forwardBody(t, c, ctx, tc.path, body)
+			series := planSeries(t, reg)
+			ep := "chat"
+			if tc.path == "/v1/messages" {
+				ep = "messages"
+			}
+			want := `_requests_total{endpoint=` + ep + `,has_unknown_fields=false,model=` + tc.model + `,sealed=false,servable=true,truncated=` + fmt.Sprint(tc.truncated) + `} 1`
+			if !hasSeries(series, want) {
+				t.Errorf("series %q lack %q", series, want)
+			}
+			for _, s := range series {
+				if strings.Contains(s, "param="+tc.param+",") {
+					t.Errorf("%s counted: %q", tc.param, s)
+				}
+			}
+		})
 	}
 }

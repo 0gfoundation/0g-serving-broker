@@ -126,7 +126,18 @@ the two kinds the same.
   switch when both are sent. A top-level key that is not valid UTF-8 is
   written with U+FFFD in place of the bad bytes.
 
-With the built-in rules (library v0.4.1) that is, in full:
+With the built-in rules (library v0.5.0) that is, in full. glm-5.3-flash
+has two rows, at `0x2161…348c` and, from library v0.5.0, `0xd14B…150E` (a
+second broker of the same model, measured on mainnet 2026-12-17); every line
+below that names glm-5.3-flash holds for both. Before v0.5.0 the second one
+was a row the rules do not name (config only, see below). Its startup log
+changes with it: it no longer warns that glm-5.3-flash is in the built-in
+rules at another address, while a glm-5.3-flash broker at a third address
+(staging, a move) now gets that warning once for each of the two; on the
+second row, the once-per-surface line on whether the built-in rules name it
+says they do, and with `enforceMaxCompletionTokens` on and a cap spelling
+declared, a configured cap other than 32768 (or none) is warned about once
+per model and surface.
 
 | Row, endpoint | Change |
 |---|---|
@@ -135,22 +146,36 @@ With the built-in rules (library v0.4.1) that is, in full:
 | 0GM-1.0-35B-A3B chat, glm-5.3 chat | `parallel_tool_calls: false` removed |
 | 0GM-1.0-35B-A3B messages | parallel tool calls turned off, in either spelling (`tool_choice.disable_parallel_tool_use: true`, or a top-level `parallel_tool_calls: false`) removed |
 | 0GM-1.0-35B-A3B-SIA chat | `seed` removed |
-| all five rows, chat | `verbosity` removed |
+| every row, chat (all six) | `verbosity` removed |
 
 Output cap (with `enforceMaxCompletionTokens`), the rules' limits (the cap
 where the config's is not lower): 32768 on
-0GM-1.0-35B-A3B (chat, messages), glm-5.3 and glm-5.3-flash (chat,
+0GM-1.0-35B-A3B (chat, messages), glm-5.3 and both glm-5.3-flash rows (chat,
 messages); 8192 on 0GM-1.0-35B-A3B-SIA and Unlimited-OCR (chat). These are
 the values `/v1/providers` declares today. Unlimited-OCR on `/messages` (no rule
 row) keeps the config's.
 
-(`TestPrepareHTTPRequest_ThinkingFromRules` pins the level beside the off.)
+(`TestPrepareHTTPRequest_ThinkingFromRules` pins the level beside the off;
+`TestPrepareHTTPRequest_SecondFlashRow` pins the second glm-5.3-flash row's
+level, cap and thinking-off against an address the rules do not name.)
 `TestApplyParamRules_BuiltinRows` pins the rest of this table to the built-in rules over
 a list of request shapes and fails when a library upgrade changes what
 happens to those bodies. A change of a rule's verdict on a parameter outside
 the list is caught by `TestParamPlanOutcomeCellsMatchTheDesignNote` (the dry
 run's; it pins verdicts, not what is done to a body), which walks
 every value the library knows.
+
+Library v0.5.0 also moved `service_tier`, `context_management` and
+`thinking.display` (`omitted` included) to the drop class (a value a row
+ignores is dropped rather than avoided). No built-in row has a rule for any
+of them, and a drop-class value with no rule is forwarded, so nothing here
+drops or rewrites them: what is forwarded is what was forwarded before (a
+self-hosted broker's allowlist still removes `service_tier` and
+`context_management` before the rules run;
+`TestParamRules_DropClassMovesLeaveBrokerRowsAlone`). The dry run's count of
+them changes; see [param-rules-dry-run.md](param-rules-dry-run.md). (v0.5.0
+made the output formats' plain text drop class too; the library leaves plain
+text out of planning in both versions, so that changes nothing here.)
 
 A self-hosted broker has already removed `verbosity` before the rules run (it
 is not on the engine-control allowlist), so on a self-hosted row that line
