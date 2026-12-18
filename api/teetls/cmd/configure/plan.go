@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -124,11 +125,15 @@ func buildPlan(cfg *teetls.Config, models map[string]modelPlan) (*plan, error) {
 }
 
 func loadPlan() (*plan, error) {
-	cfg, err := teetls.Load(os.Getenv(teetls.ConfigEnv))
+	return readPlan(os.Getenv(teetls.ConfigEnv), "/etc/teetls")
+}
+
+func readPlan(routes, dir string) (*plan, error) {
+	cfg, err := teetls.Load(routes)
 	if err != nil {
 		return nil, err
 	}
-	f, err := os.Open("/etc/teetls/pricing.json")
+	f, err := os.Open(filepath.Join(dir, "pricing.json"))
 	if err != nil {
 		return nil, err
 	}
@@ -147,7 +152,7 @@ func loadPlan() (*plan, error) {
 		return nil, err
 	}
 	for name := range p.Plugins {
-		if _, err := os.Stat("/etc/teetls/plugins/" + name + ".js"); err != nil {
+		if _, err := os.Stat(filepath.Join(dir, "plugins", name+".js")); err != nil {
 			return nil, err
 		}
 	}
