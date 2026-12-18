@@ -1774,7 +1774,7 @@ func TestPrepareHTTPRequest_SecondFlashRow(t *testing.T) {
 // What the move changes on the broker is the dry run: with no rule, a
 // drop-class value is forwarded, where these were reject class and counted
 // avoid:no_rule (servable=false). v0.5.0 also made the output formats' plain
-// text drop class (K79); Classify leaves plain text out in both versions, so
+// text drop class (K68); Classify leaves plain text out in both versions, so
 // on the broker it changes nothing, and its fragments are controls here.
 func TestParamRules_DropClassMovesLeaveBrokerRowsAlone(t *testing.T) {
 	const unnamed = "0x00000000000000000000000000000000000000Aa"
