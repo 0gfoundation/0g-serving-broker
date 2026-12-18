@@ -226,38 +226,13 @@ jobs:
             "${annotations[@]}" "$ref"
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
-      # The workflow runs on main, but the build may use a different branch or tag.
-      - name: Record workflow and resolved build inputs
-        run: |
-          jq -n '
-            (env.GITHUB_SERVER_URL + "/" + env.GITHUB_REPOSITORY) as $repo |
-            {
-              buildDefinition: {
-                buildType: ($repo + "/blob/main/.github/workflows/teetls-publish.yml#v1"),
-                externalParameters: {
-                  workflow: env.GITHUB_WORKFLOW_REF,
-                  source_ref: env.SOURCE_REF,
-                  profile: env.PROFILE
-                },
-                resolvedDependencies: [
-                  {name: "source", uri: ("git+" + $repo + "@" + env.SOURCE_REF), digest: {gitCommit: env.SOURCE_SHA}},
-                  {name: "workflow", uri: ("git+" + $repo + "@" + env.GITHUB_REF), digest: {gitCommit: env.GITHUB_WORKFLOW_SHA}},
-                  {name: "profile", uri: ($repo + "/tree/" + env.SOURCE_SHA + "/api/teetls/deploy/profiles/" + env.PROFILE),
-                   digest: {gitTree: env.PROFILE_TREE}}
-                ]
-              },
-              runDetails: {
-                builder: {id: "https://github.com/actions/runner/github-hosted"},
-                metadata: {invocationId: ($repo + "/actions/runs/" + env.GITHUB_RUN_ID + "/attempts/" + env.GITHUB_RUN_ATTEMPT)}
-              }
-            }' > "$RUNNER_TEMP/provenance.json"
+      # Native GitHub provenance identifies the workflow on main. The Cosign
+      # annotations above bind the selected source and profile to the same digest.
       - name: Attest SLSA v1 build provenance
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-name: ${{ env.IMAGE }}
           subject-digest: ${{ steps.push.outputs.digest }}
-          predicate-type: https://slsa.dev/provenance/v1
-          predicate-path: ${{ runner.temp }}/provenance.json
           push-to-registry: true
           create-storage-record: false
       - name: Summarize published image
