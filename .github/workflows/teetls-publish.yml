@@ -28,7 +28,6 @@ concurrency:
 
 env:
   PROFILE: ${{ inputs.profile }}
-  IMAGE: ghcr.io/0gfoundation/teetls
 
 jobs:
   # Resolve from main before any selected source code runs. Carry the immutable
@@ -39,6 +38,7 @@ jobs:
     permissions:
       contents: read
     outputs:
+      image: ${{ steps.source.outputs.image }}
       sha: ${{ steps.source.outputs.sha }}
       ref: ${{ steps.source.outputs.ref }}
       slug: ${{ steps.source.outputs.slug }}
@@ -64,7 +64,8 @@ jobs:
           set -euo pipefail
           fail() { echo "::error::$1"; exit 1; }
           case "$PROFILE" in
-            staging-preview|staging|production) ;;
+            staging-preview) image=ghcr.io/0gfoundation/teetls-preview ;;
+            staging|production) image=ghcr.io/0gfoundation/teetls ;;
             *) fail "Unknown profile." ;;
           esac
           if [[ "$REQUESTED" == main ]]; then
@@ -96,6 +97,7 @@ jobs:
               fail "Missing regular $src/$file in selected commit. No profile fallback."
           done
           tree="$(git rev-parse "$sha:$src")"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
           printf 'sha=%s\nref=%s\nslug=%s\nprofile_tree=%s\n' "$sha" "$ref" "$slug" "$tree" >> "$GITHUB_OUTPUT"
           printf 'Source: `%s` at `%s`\n\nProfile: `%s` (tree `%s`)\n' "$ref" "$sha" "$PROFILE" "$tree" >> "$GITHUB_STEP_SUMMARY"
 
@@ -174,6 +176,7 @@ jobs:
       id-token: write
       attestations: write
     env:
+      IMAGE: ${{ needs.resolve.outputs.image }}
       SOURCE_SHA: ${{ needs.resolve.outputs.sha }}
       SOURCE_REF: ${{ needs.resolve.outputs.ref }}
       SLUG: ${{ needs.resolve.outputs.slug }}
