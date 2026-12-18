@@ -1,66 +1,157 @@
 name: Publish TeeTLS staging image
+run-name: "TeeTLS · ${{ inputs.profile }} · ${{ inputs.source_ref }}"
 
 on:
   workflow_dispatch:
     inputs:
-      model_ratio:
-        description: "Reviewed New API ModelRatio for qwen-flash@0gpc"
+      source_ref:
+        description: Full commit SHA at the tip of main or feat/teetls-supply-line
         type: string
         required: true
-      completion_ratio:
-        description: "Reviewed New API CompletionRatio for qwen-flash@0gpc"
-        type: string
+      profile:
+        description: Reviewed deployment profile
+        type: choice
+        options: [staging]
+        default: staging
         required: true
 
-permissions:
-  contents: read
-  packages: write
-  id-token: write
+permissions: {}
+
+concurrency:
+  group: teetls-publish-${{ inputs.profile }}
+  cancel-in-progress: false
+
+env:
+  SOURCE_SHA: ${{ inputs.source_ref }}
+  PROFILE: ${{ inputs.profile }}
+  IMAGE: ghcr.io/0gfoundation/teetls
 
 jobs:
-  publish:
+  build:
+    if: github.repository == '0gfoundation/0g-serving-broker' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    env:
-      IMAGE: ghcr.io/0gfoundation/teetls
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    outputs:
+      checksum: ${{ steps.pack.outputs.checksum }}
+      profile_tree: ${{ steps.source.outputs.profile_tree }}
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
+          fetch-depth: 0
           persist-credentials: false
-      - name: Prepare reviewed 0G PC routes and explicit tariffs
-        working-directory: api/teetls/deploy
-        env:
-          MODEL_RATIO: ${{ inputs.model_ratio }}
-          COMPLETION_RATIO: ${{ inputs.completion_ratio }}
+      - name: Verify source and stage only the selected profile
+        id: source
+        shell: bash
         run: |
-          mkdir production
-          cp managed/line.staging.json production/line.json
-          python3 - <<'PY'
-          import json, os
-          with open("production/pricing.json", "x") as f:
-              json.dump({"qwen-flash@0gpc": {"Ratio": float(os.environ["MODEL_RATIO"]),
-                                            "Completion": float(os.environ["COMPLETION_RATIO"])}}, f, allow_nan=False)
-          PY
-      - name: Build and check managed configuration offline
+          set -euo pipefail
+          [[ "$PROFILE" == staging && "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          allowed=false
+          for branch in main feat/teetls-supply-line; do
+            if [[ "$(git rev-parse --verify --quiet "refs/remotes/origin/$branch" || true)" == "$SOURCE_SHA" ]]; then
+              allowed=true
+            fi
+          done
+          if [[ "$allowed" != true ]]; then
+            echo "::error::Select the current commit of an allowed source branch."
+            exit 1
+          fi
+          git checkout --detach "$SOURCE_SHA"
+          [[ "$(git rev-parse HEAD)" == "$SOURCE_SHA" ]]
+          src="api/teetls/deploy/profiles/$PROFILE"
+          dst=api/teetls/deploy/production
+          test -d "$src"
+          test -z "$(find "$src" -type l -print -quit)"
+          mkdir "$dst"
+          cp "$src/line.json" "$src/pricing.json" "$dst/"
+          if [[ -d "$src/plugins" ]]; then
+            mkdir "$dst/plugins"
+            cp "$src"/plugins/*.js "$dst/plugins/"
+          fi
+          tree="$(git rev-parse "HEAD:$src")"
+          echo "profile_tree=$tree" >> "$GITHUB_OUTPUT"
+          printf 'Source: `%s`\n\nProfile: `%s` (tree `%s`)\n' "$SOURCE_SHA" "$PROFILE" "$tree" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c
+        with:
+          go-version: '1.25.5'
+          cache: false
+      - name: Test TeeTLS
+        working-directory: api
+        run: |
+          go vet -mod=readonly ./teetls/...
+          go test -mod=readonly -race -count=1 ./teetls/...
+      - name: Build and check the managed configuration
         working-directory: api
         run: |
           docker build --build-arg MANAGED=true --platform linux/amd64 \
             --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
-            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
-            -f teetls/deploy/Dockerfile -t "$IMAGE:staging-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" .
-          docker run --network none --rm "$IMAGE:staging-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" /usr/local/bin/configure check
+            --label "org.opencontainers.image.revision=$SOURCE_SHA" \
+            --label "ai.0g.teetls.profile=$PROFILE" \
+            -f teetls/deploy/Dockerfile -t "teetls-build:$SOURCE_SHA" .
+          docker run --rm --network none --read-only "teetls-build:$SOURCE_SHA" /usr/local/bin/configure check
+      - name: Export tested image
+        id: pack
+        run: |
+          docker save -o "$RUNNER_TEMP/teetls.tar" "teetls-build:$SOURCE_SHA"
+          echo "checksum=$(sha256sum "$RUNNER_TEMP/teetls.tar" | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        id: upload
+        with:
+          name: teetls-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/teetls.tar
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: teetls-staging
+    permissions:
+      packages: write
+      id-token: write
+    steps:
+      # This job never checks out the selected source or runs the image.
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact_id }}
+          merge-multiple: true
+      - name: Verify archive, architecture and revision
+        env:
+          CHECKSUM: ${{ needs.build.outputs.checksum }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$CHECKSUM" =~ ^[0-9a-f]{64}$ ]]
+          printf '%s  teetls.tar\n' "$CHECKSUM" | sha256sum --check --strict
+          docker load --input teetls.tar
+          ref="teetls-build:$SOURCE_SHA"
+          [[ "$(docker image inspect "$ref" -f '{{.Os}}/{{.Architecture}}')" == linux/amd64 ]]
+          [[ "$(docker image inspect "$ref" -f '{{index .Config.Labels "org.opencontainers.image.revision"}}')" == "$SOURCE_SHA" ]]
+          [[ "$(docker image inspect "$ref" -f '{{index .Config.Labels "ai.0g.teetls.profile"}}')" == "$PROFILE" ]]
       - uses: docker/login-action@4907a6ddec9925e35a0a9e82d7399ccc52663121
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - uses: sigstore/cosign-installer@cad07c2e89fa2edd6e2d7bab4c1aa38e53f76003
-      - name: Push and sign the immutable image
+      - name: Push and sign by digest
+        shell: bash
+        env:
+          PROFILE_TREE: ${{ needs.build.outputs.profile_tree }}
         run: |
-          tag="$IMAGE:staging-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          docker push "$tag"
-          ref="$(docker image inspect "$tag" --format '{{index .RepoDigests 0}}')"
-          [[ "$ref" == "$IMAGE@sha256:"* ]]
-          cosign sign --yes "$ref"
+          set -euo pipefail
+          tag="$IMAGE:$PROFILE-${SOURCE_SHA:0:12}-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          docker tag "teetls-build:$SOURCE_SHA" "$tag"
+          docker push "$tag" | tee "$RUNNER_TEMP/push.log"
+          digest="$(awk '$2 == "digest:" {print $3}' "$RUNNER_TEMP/push.log")"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ && "$PROFILE_TREE" =~ ^[0-9a-f]{40}$ ]]
+          ref="$IMAGE@$digest"
+          cosign sign --yes -a "source=$SOURCE_SHA" -a "profile_tree=$PROFILE_TREE" "$ref"
           cosign verify --certificate-identity "https://github.com/$GITHUB_WORKFLOW_REF" \
-            --certificate-oidc-issuer https://token.actions.githubusercontent.com "$ref"
-          echo "Published \`$ref\`" >> "$GITHUB_STEP_SUMMARY"
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            -a "source=$SOURCE_SHA" -a "profile_tree=$PROFILE_TREE" "$ref"
+          printf 'Image: `%s`\n\nTag: `%s`\n\nSource: `%s`\n\nWorkflow: `%s`\n\nProfile tree: `%s`\n' \
+            "$ref" "$tag" "$SOURCE_SHA" "$GITHUB_SHA" "$PROFILE_TREE" >> "$GITHUB_STEP_SUMMARY"
