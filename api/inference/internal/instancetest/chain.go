@@ -148,6 +148,16 @@ func (c *Chain) SetService(svc contract.Service) {
 	c.services[svc.Provider] = svc
 }
 
+// SetServiceAcknowledged sets whether the owner has acknowledged provider's TEE
+// signer. While it is false, every settlement previews as NO_TEE_SIGNER.
+func (c *Chain) SetServiceAcknowledged(provider common.Address, acknowledged bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	svc := c.services[provider]
+	svc.TeeSignerAcknowledged = acknowledged
+	c.services[provider] = svc
+}
+
 // Service is the service provider registered, and whether there is one.
 func (c *Chain) Service(provider common.Address) (contract.Service, bool) {
 	c.mu.Lock()
@@ -392,8 +402,15 @@ func (c *Chain) call(params []json.RawMessage) (interface{}, error) {
 		page := append([]contract.Account{}, all[start:end]...)
 		out, err = m.Outputs.Pack(page, total)
 	case "previewSettlementResults":
-		// Every settlement settles in full.
-		out, err = m.Outputs.Pack([]common.Address{}, []uint8{}, []common.Address{}, []*big.Int{})
+		// Every settlement settles in full, or fails as NO_TEE_SIGNER while its
+		// provider's signer is not acknowledged.
+		failed, reasons := []common.Address{}, []uint8{}
+		for _, item := range *abi.ConvertType(args[0], new([]contract.TEESettlementData)).(*[]contract.TEESettlementData) {
+			if !c.services[item.Provider].TeeSignerAcknowledged {
+				failed, reasons = append(failed, item.User), append(reasons, 3)
+			}
+		}
+		out, err = m.Outputs.Pack(failed, reasons, []common.Address{}, []*big.Int{})
 	default:
 		c.t.Errorf("fake chain: unhandled contract call %s", m.Name)
 		return nil, fmt.Errorf("fake chain: call %s is not supported", m.Name)

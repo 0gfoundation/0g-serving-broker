@@ -308,6 +308,100 @@ func TestInstancesSettleTheirOwnRequests(t *testing.T) {
 	}
 }
 
+// The owner's acknowledgement can be reset while the event process runs. Rounds
+// then leave the unpaid requests alone, and the first round after it is renewed
+// settles them.
+func TestSettlementResumesAfterAcknowledgementReset(t *testing.T) {
+	chain := instancetest.NewChain(t)
+	_, user := newKey(t)
+	key, wallet := newKey(t)
+	path := filepath.Join(t.TempDir(), "ackreset.yaml")
+	// Nothing to transfer: the wallet's balance stays below the reserve.
+	writeFile(t, path, eventYAML(chain, key, "https://ackreset.provider.test", "chatbot", common.HexToAddress("0xff"), zg(100)))
+	t.Setenv("DATABASE_DSN", sharedDSN)
+	conf, err := config.LoadInstanceConfig(path, "ackreset")
+	if err != nil {
+		t.Fatal(err)
+	}
+	chain.SetService(contract.Service{Provider: wallet, ServiceType: "chatbot", InputPrice: big.NewInt(0), OutputPrice: zg(4), Model: "m"})
+	chain.SetAccount(user, wallet, zg(100))
+	if err := database.EnsureDatabase(conf.Database.DSN); err != nil {
+		t.Fatal(err)
+	}
+	d, err := database.NewDB(conf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Migrate(); err != nil {
+		t.Fatal(err)
+	}
+	balance := zg(100).String()
+	if err := d.CreateUserAccounts([]model.User{{User: user.Hex(), LockBalance: &balance, LastBalanceCheckTime: model.PtrOf(time.Now().UTC())}}); err != nil {
+		t.Fatal(err)
+	}
+	addRequest := func(hash string) {
+		t.Helper()
+		if err := d.CreateRequest(model.Request{
+			UserAddress: user.Hex(), Nonce: hash, RequestHash: hash,
+			InputFee: "0", OutputFee: zg(10).String(), Fee: zg(10).String(), InputCount: 10, OutputCount: 2,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	unsettled := func() string {
+		t.Helper()
+		fee, err := d.CalculateUnsettledFee(user.Hex())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return fee.String()
+	}
+	state := func() string {
+		return fmt.Sprintf("%d settlements, unsettled fee %s", len(chain.Settlements()), unsettled())
+	}
+
+	teeKey, teeAddr := newKey(t)
+	logger, err := brokerlog.GetLogger(&commonconfig.LoggerConfig{Format: "text", Level: "info"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := &captureManager{}
+	addInstance(mgr, "ackreset", conf, &tee.TeeService{ProviderSigner: teeKey, Address: teeAddr}, logger)
+	ctx, cancel := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+	for _, r := range mgr.runnables {
+		wg.Add(1)
+		go func(r manager.Runnable) {
+			defer wg.Done()
+			_ = r.Start(ctx)
+		}(r)
+	}
+	t.Cleanup(func() {
+		cancel()
+		wg.Wait()
+	})
+
+	// One settlement while acknowledged, so the process has seen the signer ready.
+	addRequest("before")
+	waitFor(t, "the first settlement", func() bool { return len(chain.Settlements()) == 1 && unsettled() == "0" }, state)
+
+	chain.SetServiceAcknowledged(wallet, false)
+	time.Sleep(time.Second) // let a round that read the old state finish
+	addRequest("during")
+	time.Sleep(3 * time.Second) // ten settlement checks
+	if len(chain.Settlements()) != 1 || unsettled() != zg(10).String() {
+		t.Fatalf("while not acknowledged: %s, want 1 settlement and the request kept", state())
+	}
+
+	chain.SetServiceAcknowledged(wallet, true)
+	renewed := time.Now()
+	waitFor(t, "the settlement after the acknowledgement", func() bool { return len(chain.Settlements()) == 2 && unsettled() == "0" }, state)
+	// By the settlement check, not the one-minute force settlement.
+	if took := time.Since(renewed); took > 40*time.Second {
+		t.Errorf("settled %s after the acknowledgement, want the next settlement check to do it", took)
+	}
+}
+
 // waitFor polls cond until it holds, failing with state() after 90 seconds.
 //
 // The test mines the blocks reconciliation needs only after every settlement

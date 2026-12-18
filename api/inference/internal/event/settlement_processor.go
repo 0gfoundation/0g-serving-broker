@@ -19,10 +19,8 @@ type SettlementProcessor struct {
 	checkSettleInterval time.Duration
 	forceSettleInterval time.Duration
 
-	metrics            *monitor.EventMetrics // nil when monitoring is off
-	settleMu           sync.Mutex
-	teeSignerReady     bool
-	teeSignerReadyOnce sync.Once
+	metrics  *monitor.EventMetrics // nil when monitoring is off
+	settleMu sync.Mutex
 }
 
 func NewSettlementProcessor(ctrl *ctrl.Ctrl, checkSettleInterval, forceSettleInterval time.Duration, metrics *monitor.EventMetrics, logger log.Logger) *SettlementProcessor {
@@ -62,29 +60,27 @@ func (s *SettlementProcessor) Start(ctx context.Context) error {
 	}
 }
 
-// ensureTeeSignerReady checks if the TEE signer is acknowledged on-chain.
-// Returns false if not ready, skipping settlement to prevent NO_TEE_SIGNER
-// permanent failures that would delete all pending requests.
-func (s *SettlementProcessor) ensureTeeSignerReady(ctx context.Context) bool {
-	if s.teeSignerReady {
-		return true
+// teeSignerReady reports whether the TEE signer is acknowledged on-chain. While it
+// is not, no settlement can succeed, so the round is skipped and the requests
+// wait. It is asked every round because any service update resets the
+// acknowledgement. A failed read skips the round too, and counts as an error.
+func (s *SettlementProcessor) teeSignerReady(ctx context.Context, errCounter func(*monitor.EventMetrics) prometheus.Counter) bool {
+	ready, err := s.ctrl.IsTeeSignerAcknowledged(ctx)
+	if err != nil {
+		s.incrementMonitorCounter(errCounter, "Settlement skipped: %s", err)
+		return false
 	}
-	if s.ctrl.IsTeeSignerAcknowledged(ctx) {
-		s.teeSignerReadyOnce.Do(func() {
-			s.logger.Info("TEE signer acknowledged, settlement enabled")
-		})
-		s.teeSignerReady = true
-		return true
+	if !ready {
+		s.logger.Warn("TEE signer not acknowledged, skipping settlement; requests are kept")
 	}
-	s.logger.Debug("TEE signer not yet acknowledged, skipping settlement")
-	return false
+	return ready
 }
 
 func (s *SettlementProcessor) handleCheckSettle(ctx context.Context) {
 	s.settleMu.Lock()
 	defer s.settleMu.Unlock()
 
-	if !s.ensureTeeSignerReady(ctx) {
+	if !s.teeSignerReady(ctx, func(m *monitor.EventMetrics) prometheus.Counter { return m.EventSettleErrorCount }) {
 		return
 	}
 	if err := s.ctrl.ProcessSettlement(ctx); err != nil {
@@ -98,7 +94,7 @@ func (s *SettlementProcessor) handleForceSettle(ctx context.Context) {
 	s.settleMu.Lock()
 	defer s.settleMu.Unlock()
 
-	if !s.ensureTeeSignerReady(ctx) {
+	if !s.teeSignerReady(ctx, func(m *monitor.EventMetrics) prometheus.Counter { return m.EventForceSettleErrorCount }) {
 		return
 	}
 	s.logger.Info("Force Settlement")

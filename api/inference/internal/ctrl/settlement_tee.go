@@ -148,17 +148,16 @@ func (c *Ctrl) ResetSettlementState() error {
 	return c.db.ResetSettlementState()
 }
 
-// IsTeeSignerAcknowledged checks whether the TEE signer is acknowledged
-// on-chain for this provider's service.
 func (c *Ctrl) SettlementBlocked() (bool, string) { return c.providerHooks().settlementBlocked() }
 
-func (c *Ctrl) IsTeeSignerAcknowledged(ctx context.Context) bool {
+// IsTeeSignerAcknowledged checks whether the TEE signer is acknowledged
+// on-chain for this provider's service.
+func (c *Ctrl) IsTeeSignerAcknowledged(ctx context.Context) (bool, error) {
 	svc, err := c.contract.GetService(ctx)
 	if err != nil {
-		c.logger.Warnf("Failed to check TEE signer status: %v", err)
-		return false
+		return false, errors.Wrap(err, "check TEE signer status")
 	}
-	return svc.TeeSignerAcknowledged
+	return svc.TeeSignerAcknowledged, nil
 }
 
 // SettleFeesWithTEE implements the optimized settlement logic.
@@ -285,7 +284,7 @@ func (c *Ctrl) createSettlementBatch(reqs []model.Request) (*SettlementBatch, er
 	for userAddr, userReqs := range userRequestsMap {
 		settlement, err := c.createUserSettlement(userAddr, userReqs)
 		if err != nil {
-			c.logger.Infof("Error creating settlement for user %s: %v", userAddr, err)
+			c.logger.Infof("Error creating settlement for user %s: %v", userAddr.Hex(), err)
 			continue
 		}
 		settlements = append(settlements, settlement)
@@ -459,7 +458,7 @@ func (c *Ctrl) adjustForPartialSettlement(settlement contract.TEESettlementData,
 		Requests: settledRequests,
 		TotalFee: actualTotalFee,
 	}
-	adjustedSettlement, err := c.createUserSettlement(settlement.User.Hex(), adjustedUserReqs)
+	adjustedSettlement, err := c.createUserSettlement(settlement.User, adjustedUserReqs)
 	if err != nil {
 		c.logger.Errorf("Error re-signing adjusted settlement for user %s: %v", settlement.User.Hex(), err)
 		return nil, nil
@@ -623,18 +622,15 @@ func (c *Ctrl) processOutcomes(outcomes []*SettlementOutcome) {
 			}
 
 		case SettlementNoSigner:
-			// Permanent failure - delete all requests for this user
-			userReqs, err := c.getUserRequestsForAddress(outcome.User.Hex())
-			if err != nil {
-				c.logger.Infof("Error getting requests for permanent failure user %s: %v", outcome.User.Hex(), err)
-			} else if userReqs != nil {
-				if err := c.deleteRequests(c.db, userReqs.Requests); err != nil {
-					c.logger.Errorf("User %s: failed to delete requests for permanent failure: %v",
-						outcome.User.Hex(), err)
-				} else {
-					c.logger.Infof("User %s: deleted %d requests due to permanent failure",
-						outcome.User.Hex(), len(userReqs.Requests))
-				}
+			// Temporary: any service update resets the owner's acknowledgement, and a
+			// user can withdraw and renew their own. Nothing was charged, so the
+			// requests stay and every later round offers them again. Only the
+			// user's balance check is paused, as for a partial settlement: the
+			// unpaid fees would otherwise trigger a round at every check.
+			c.logger.Infof("User %s: TEE signer not acknowledged, keeping requests for a later round", outcome.User.Hex())
+			skipUntil := time.Now().Add(constant.SkipUntilDuration)
+			if err := c.db.UpdateUserSkipUntil(outcome.User.Hex(), &skipUntil); err != nil {
+				c.logger.Warnf("Error setting skip_until for user %s: %v", outcome.User.Hex(), err)
 			}
 
 		default:
@@ -646,8 +642,12 @@ func (c *Ctrl) processOutcomes(outcomes []*SettlementOutcome) {
 
 // Helper functions (simplified and consolidated)
 
-func (c *Ctrl) groupRequestsByUser(reqs []model.Request) map[string]*UserRequests {
-	userRequestsMap := make(map[string]*UserRequests)
+// groupRequestsByUser groups by the parsed address, not the stored string. Hex
+// addresses are case-insensitive and stored rows may differ in case, while the
+// contract, the batch maps and the pending-settlement records all hold one entry
+// per wallet.
+func (c *Ctrl) groupRequestsByUser(reqs []model.Request) map[common.Address]*UserRequests {
+	userRequestsMap := make(map[common.Address]*UserRequests)
 
 	for _, req := range reqs {
 		fee, err := req.OutstandingFee()
@@ -657,11 +657,12 @@ func (c *Ctrl) groupRequestsByUser(reqs []model.Request) map[string]*UserRequest
 		}
 
 		reqCopy := req
-		if userReqs, exists := userRequestsMap[req.UserAddress]; exists {
+		user := common.HexToAddress(req.UserAddress)
+		if userReqs, exists := userRequestsMap[user]; exists {
 			userReqs.Requests = append(userReqs.Requests, &reqCopy)
 			userReqs.TotalFee = new(big.Int).Add(userReqs.TotalFee, fee)
 		} else {
-			userRequestsMap[req.UserAddress] = &UserRequests{
+			userRequestsMap[user] = &UserRequests{
 				Requests: []*model.Request{&reqCopy},
 				TotalFee: fee,
 			}
@@ -671,13 +672,13 @@ func (c *Ctrl) groupRequestsByUser(reqs []model.Request) map[string]*UserRequest
 	return userRequestsMap
 }
 
-func (c *Ctrl) createUserSettlement(userAddr string, userReqs *UserRequests) (contract.TEESettlementData, error) {
+func (c *Ctrl) createUserSettlement(userAddr common.Address, userReqs *UserRequests) (contract.TEESettlementData, error) {
 	requestsHash := c.hashUserRequests(userReqs.Requests)
 	nonce := big.NewInt(time.Now().Unix())
 	nonce.Mul(nonce, big.NewInt(10000000))
 
 	settlementData := contract.TEESettlementData{
-		User:         common.HexToAddress(userAddr),
+		User:         userAddr,
 		Provider:     common.HexToAddress(c.contract.ProviderAddress),
 		TotalFee:     userReqs.TotalFee,
 		RequestsHash: requestsHash,
@@ -831,46 +832,6 @@ func (c *Ctrl) executeBatches(ctx context.Context, settlements []contract.TEESet
 	return result, batchErr
 }
 
-// getUserRequestsForAddress gets all unprocessed requests for a specific user
-func (c *Ctrl) getUserRequestsForAddress(userAddress string) (*UserRequests, error) {
-	// Query database for all unprocessed requests for this user
-	reqs, _, err := c.db.ListRequest(model.RequestListOptions{
-		Processed:      false,
-		IncludeSkipped: true, // Include skipped requests for permanent failures
-		Sort:           model.PtrOf("created_at ASC"),
-	})
-	if err != nil {
-		return nil, errors.Wrap(err, "list requests for user")
-	}
-
-	// Filter for this specific user and calculate total fee
-	var userRequests []*model.Request
-	totalFee := big.NewInt(0)
-
-	for _, req := range reqs {
-		if req.UserAddress == userAddress {
-			reqCopy := req
-			userRequests = append(userRequests, &reqCopy)
-
-			fee, err := req.OutstandingFee()
-			if err != nil {
-				c.logger.Infof("Error parsing fee for request %s: %v", req.RequestHash, err)
-				continue
-			}
-			totalFee.Add(totalFee, fee)
-		}
-	}
-
-	if len(userRequests) == 0 {
-		return nil, nil
-	}
-
-	return &UserRequests{
-		Requests: userRequests,
-		TotalFee: totalFee,
-	}, nil
-}
-
 // Other required methods (from original file)
 
 func (c *Ctrl) hashUserRequests(requests []*model.Request) [32]byte {
@@ -883,10 +844,6 @@ func (c *Ctrl) hashUserRequests(requests []*model.Request) [32]byte {
 		requestData = append(requestData, []byte(req.OutputFee)...)
 	}
 	return crypto.Keccak256Hash(requestData)
-}
-
-func (c *Ctrl) isPermanentFailure(status SettlementStatus) bool {
-	return status == SettlementNoSigner
 }
 
 func (c *Ctrl) markRequestsWithSkipUntil(requestHashes []string, skipDuration time.Duration) error {

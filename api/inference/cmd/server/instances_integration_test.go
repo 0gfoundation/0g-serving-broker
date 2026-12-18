@@ -336,9 +336,15 @@ func databaseName(t *testing.T, dsn string) string {
 // builds it.
 func authHeader(t *testing.T, key *ecdsa.PrivateKey, provider common.Address) string {
 	t.Helper()
+	return authHeaderAs(t, key, crypto.PubkeyToAddress(key.PublicKey).Hex(), provider)
+}
+
+// authHeaderAs is authHeader with the user's address written as given.
+func authHeaderAs(t *testing.T, key *ecdsa.PrivateKey, address string, provider common.Address) string {
+	t.Helper()
 	now := time.Now()
 	tokenJSON, err := json.Marshal(ctrl.SessionToken{
-		Address:   crypto.PubkeyToAddress(key.PublicKey).Hex(),
+		Address:   address,
 		Provider:  provider.Hex(),
 		Timestamp: now.UnixMilli(),
 		ExpiresAt: now.Add(time.Hour).UnixMilli(),
