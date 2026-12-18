@@ -20,8 +20,10 @@ func TestProductionBuildContext(t *testing.T) {
 	for path, excluded := range map[string]bool{
 		"go.mod": false, "go.sum": false, "teetls/line.go": false, "common/tee/tee.go": false,
 		"teetls/cmd/shell/main.go": false, "teetls/internal/evidence/store.go": false,
-		"teetls/deploy/production/line.json": false,
-		"teetls/deploy/line.example.json":    true, "teetls/deploy/routes.example.json": true,
+		"teetls/deploy/production/line.json":    false,
+		"teetls/deploy/production/pricing.json": false, "teetls/deploy/production/plugins/video.js": false,
+		"teetls/deploy/managed/line.staging.json": true, "teetls/deploy/production/.env": true,
+		"teetls/deploy/line.example.json": true, "teetls/deploy/routes.example.json": true,
 		"teetls/tests/local/compose.yaml": true, "teetls/tests/local/routes.json": true,
 		"teetls/line_test.go": true, "teetls/cmd/shell/main_test.go": true, "teetls/deploy/.env": true,
 	} {

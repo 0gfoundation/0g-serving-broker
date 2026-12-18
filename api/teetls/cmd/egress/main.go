@@ -8,9 +8,15 @@ import (
 	"syscall"
 
 	"github.com/0glabs/0g-serving-broker/teetls"
+	"github.com/0glabs/0g-serving-broker/teetls/internal/credentials"
 )
 
 func main() {
+	if dir := os.Getenv("TEETLS_INTERNAL_DIR"); dir != "" {
+		if err := credentials.Load(dir, "TEETLS_TASK_KEY"); err != nil {
+			log.Fatal(err)
+		}
+	}
 	cfg, err := teetls.Load(os.Getenv(teetls.ConfigEnv))
 	if err != nil {
 		log.Fatal(err)

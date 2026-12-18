@@ -35,7 +35,7 @@
 
 [任务管理](line_jobs.go) 通过独立的 AES-GCM 加密目录保存任务。Shell 和 Egress 单副本运行，不能多进程共享同一写入目录。按 24 小时任务量设置 MaxJobs 和 MaxVideoTasks，另外按返回图片尺寸规划磁盘。普通请求无需这些文件。
 
-- 视频由 New API 查询厂商状态，Shell 后台读取 New API 的状态。Egress 只保留成功终态证据，Shell 将终态 JSON 和签名原子落盘后 ACK。创建和终态使用同一签名查询键。以完成状态返回的签名为准，证明覆盖终态 JSON，不覆盖 MP4。下载通过私有 socket，支持受限 CDN 或同源 Bearer 下载。后者需要 Egress 只读挂载 `/run/secrets/teetls-video-{vendor}`。服务可转发 Range，实际返回 200 或 206 取决于厂商。
+- 视频由 New API 查询厂商状态，Shell 后台读取 New API 的状态。Egress 只保留成功终态证据，Shell 将终态 JSON 和签名原子落盘后 ACK。创建和终态使用同一签名查询键。以完成状态返回的签名为准，证明覆盖终态 JSON，不覆盖 MP4。下载通过私有 socket，支持受限 CDN 或同源 Bearer 下载。启用 Auth 时同源下载复用该厂商的出口凭证。未配置 Auth 时后者需要 Egress 只读挂载 `/run/secrets/teetls-video-{vendor}`。服务可转发 Range，实际返回 200 或 206 取决于厂商。
 - 异步图片在 Shell 内受限并发，接收后先写入进行中状态。完成后保存结果和证明。进程中断时未完成的图片任务在启动后标记失败，不自动重发付费请求。普通异步图片的响应摘要取轮询结果中 data 的原始 JSON 字节。
 - 收到厂商成功回包之前、登记任务或落盘失败时，可能已经发生上游消费。通过 X-Oneapi-Request-Id 和专用只读接口核账。任务过期后回收文件，常规签名缓存不跨重启。变更签名者、线路凭据、渠道地址或任务密钥之前先排空任务，保留原密钥用于恢复。
 
@@ -55,6 +55,10 @@
 3. [compose.line.yaml](deploy/compose.line.yaml) 为独立栈。先启动 newapi-db 和 new-api，在内部网络完成 New API 初始化，配置令牌、单一分组、渠道、插件和价格，再启动 configure、egress、shell。首次启动前准备 PostgreSQL 密码、会话与加密密钥、配置管理员凭据、线路与只读凭据。配置接口与数据库均不发布宿主端口。将独立 HTTPS 入口接到 frontend 网络的 shell:3080，验证 New API 无法直接访问厂商，只有 Egress 可出站。
 4. Shell 读取 TEETLS_LINE_TOKEN 和 TEETLS_READ_TOKEN（不同的随机值，各至少 32 字节），内部使用独立的 NEWAPI_LINE_TOKEN 和最小权限的 NEWAPI_READ_TOKEN。configure 单独使用 NEWAPI_ADMIN_USER 和 NEWAPI_ADMIN_TOKEN。语音按字符计量可配置 NEWAPI_TTS_RATIOS，具体费率根据实际报价设定。Shell 和 Egress 分别使用不同的 TEETLS_JOBS_KEY 和 TEETLS_TASK_KEY，各自为稳定的 32 字节随机值，采用 64 位十六进制表示。
 5. 独立 Staging 先验证身份，再检查模型目录、价格、鉴权和错误厂商拒绝。随后用小额请求测试明文、密封、流式、媒体、重启和对账。核验实际打包配置和运行时差异后再决定是否接入 Router。不要用待验服务自己返回的度量值作为白名单。
+
+## provider-ops 非链服务部署
+
+新建 Staging CVM 使用[受管部署说明](deploy/managed/README.md)，包括 Owner 变量映射、自动初始化、镜像发布和密钥轮换。原有手动初始化流程不变。
 
 ## 本地验证
 

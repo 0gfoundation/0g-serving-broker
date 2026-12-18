@@ -225,6 +225,10 @@ func (e *Egress) fetchVideo(w http.ResponseWriter, r *http.Request, name string,
 	} else {
 		copySelected(req.Header, r.Header, "Authorization", "X-Api-Key")
 	}
+	if (!content || authenticated) && e.authorizeVendor(req, name) != nil {
+		http.Error(w, "vendor credential unavailable", 502)
+		return
+	}
 	resp, err := e.client.Do(req)
 	if err != nil {
 		http.Error(w, "task transport error", 502)

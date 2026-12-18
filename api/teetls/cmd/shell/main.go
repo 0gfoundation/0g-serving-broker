@@ -16,6 +16,7 @@ import (
 	applog "github.com/0glabs/0g-serving-broker/common/log"
 	"github.com/0glabs/0g-serving-broker/common/tee"
 	"github.com/0glabs/0g-serving-broker/teetls"
+	"github.com/0glabs/0g-serving-broker/teetls/internal/credentials"
 )
 
 func main() {
@@ -25,6 +26,14 @@ func main() {
 }
 
 func run() error {
+	if dir := os.Getenv("TEETLS_INTERNAL_DIR"); dir != "" {
+		if err := credentials.Load(dir, "TEETLS_JOBS_KEY"); err != nil {
+			return err
+		}
+		if err := credentials.Load("/tokens", "NEWAPI_LINE_TOKEN", "NEWAPI_READ_TOKEN"); err != nil {
+			return err
+		}
+	}
 	cfg, err := teetls.Load(os.Getenv(teetls.ConfigEnv))
 	if err != nil {
 		return err

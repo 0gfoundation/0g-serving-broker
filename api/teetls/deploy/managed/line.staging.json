@@ -1,0 +1,23 @@
+{
+  "NewAPI": "http://new-api:3000",
+  "Line": {
+    "ProofEnv": "TEETLS_PROOF_TOKEN",
+    "AccessEnv": "TEETLS_LINE_TOKEN",
+    "TokenEnv": "NEWAPI_LINE_TOKEN",
+    "ReadEnv": "TEETLS_READ_TOKEN",
+    "AdminEnv": "NEWAPI_READ_TOKEN",
+    "Group": "teetls",
+    "JobsDirectory": "/var/lib/teetls/jobs",
+    "MaxJobs": 4096
+  },
+  "TaskDirectory": "/var/lib/teetls/tasks",
+  "Vendors": {
+    "0gpc": {
+      "Origin": "https://router-api.0g.ai/v1",
+      "Auth": {"Type": "bearer", "KeyEnv": "TEETLS_UPSTREAM_0G_PC_KEY"},
+      "AllowConversion": true,
+      "Models": {"qwen-flash@0gpc": "qwen-flash"},
+      "Operations": {"/chat/completions": "/chat/completions"}
+    }
+  }
+}

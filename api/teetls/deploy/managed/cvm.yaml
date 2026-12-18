@@ -1,0 +1,13 @@
+kind: service
+service: teetls
+name: teetls-staging-v1
+node: usw8
+instance_type: tdx.large
+os_image: dstack-0.6.5
+disk_size: 20G
+compose: docker-compose.yml
+secrets:
+  - TEETLS_LINE_TOKEN
+  - TEETLS_READ_TOKEN
+  - TEETLS_PROOF_TOKEN
+  - TEETLS_UPSTREAM_0G_PC_KEY

@@ -57,6 +57,26 @@ func requestOptions(method string, update option) ([]option, error) {
 }
 
 func main() {
+	if len(os.Args) > 1 {
+		if len(os.Args) != 2 || (os.Args[1] != "provision" && os.Args[1] != "check") {
+			log.Fatal("expected check or provision")
+		}
+		p, err := loadPlan()
+		if err != nil {
+			log.Fatal(err)
+		}
+		if os.Args[1] == "check" {
+			return
+		}
+		if os.Getenv("NEWAPI_URL") != "http://new-api:3000" {
+			log.Fatal("invalid managed New API endpoint")
+		}
+		if err = newAdmin(os.Getenv("NEWAPI_URL")).provision(p); err != nil {
+			log.Fatal(err)
+		}
+		log.Print("New API provisioned and verified")
+		return
+	}
 	for attempt := 0; attempt < 30; attempt++ {
 		if _, err := options(http.MethodPut); err == nil {
 			values, err := options(http.MethodGet)

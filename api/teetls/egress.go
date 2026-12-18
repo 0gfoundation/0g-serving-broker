@@ -20,6 +20,7 @@ import (
 )
 
 type Egress struct {
+	upstreamKeys map[string]string
 	downloadKeys map[string]string
 	tasks        videoTasks
 	config       *Config
@@ -118,6 +119,10 @@ func (e *Egress) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Never forward client-selected routing parameters, including adaptor URL suffixes.
 	copySelected(request.Header, r.Header, "Content-Type", "Accept", "Authorization", "X-Api-Key", "Anthropic-Version", "Anthropic-Beta", "X-DashScope-SSE", "X-DashScope-Async", "OpenAI-Organization", "OpenAI-Project")
 	request.Header.Set("Accept-Encoding", "identity")
+	if e.authorizeVendor(request, vendor) != nil {
+		http.Error(w, "vendor credential unavailable", 502)
+		return
+	}
 	resp, err := e.client.Do(request)
 	if err != nil {
 		http.Error(w, "vendor transport failed", 502)
@@ -218,6 +223,9 @@ func (e *Egress) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (e *Egress) Run(ctx context.Context) error {
+	if err := e.loadAuth(); err != nil {
+		return err
+	}
 	if err := e.loadDownloadKeys("/run/secrets"); err != nil {
 		return err
 	}

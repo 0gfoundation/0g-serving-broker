@@ -35,6 +35,7 @@ type Config struct {
 }
 
 type Vendor struct {
+	Auth         *UpstreamAuth       `json:",omitempty"`
 	Capabilities map[string][]string `json:",omitempty"`
 	InlineImage  bool
 	VideoFormat  string
@@ -86,6 +87,9 @@ func Load(path string) (*Config, error) {
 	}
 	cfg.NewAPI = "http://" + u.Host
 	for name, v := range cfg.Vendors {
+		if v.Auth != nil && !v.Auth.valid() {
+			return nil, fmt.Errorf("invalid authentication policy for %s", name)
+		}
 		origin, err := url.Parse(v.Origin)
 		if len(name) > 64 || !identifier.MatchString(name) || err != nil || origin.User != nil || origin.Scheme != "https" ||
 			origin.Hostname() == "" || net.ParseIP(origin.Hostname()) != nil || origin.Fragment != "" || origin.RawQuery != "" ||

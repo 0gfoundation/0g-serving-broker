@@ -1,0 +1,141 @@
+services:
+  bootstrap:
+    image: @IMAGE@
+    command: ["/usr/local/bin/bootstrap"]
+    network_mode: none
+    read_only: true
+    security_opt: [no-new-privileges]
+    volumes:
+      - master:/state/master
+      - admin:/state/admin
+      - db-auth:/state/db
+      - api-auth:/state/api
+      - shell-auth:/state/shell
+      - egress-auth:/state/egress
+      - newapi-data:/state/pgdata:ro
+      - line-jobs:/state/jobs:ro
+      - video-tasks:/state/tasks:ro
+    restart: "no"
+  newapi-db:
+    image: postgres:16-alpine@sha256:38fc304aa5b136f221507ef048367b45c83eb46f171b72bb944de128966a79d6
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        export POSTGRES_PASSWORD="$$(cat /auth/password)"
+        test -n "$$POSTGRES_PASSWORD"
+        exec docker-entrypoint.sh postgres
+    environment:
+      POSTGRES_USER: newapi
+    volumes: ["db-auth:/auth:ro", "newapi-data:/var/lib/postgresql/data"]
+    depends_on:
+      bootstrap: {condition: service_completed_successfully}
+    networks: [storage]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "newapi"]
+      interval: 3s
+      retries: 30
+    restart: unless-stopped
+  new-api:
+    image: calciumion/new-api@sha256:6c63c7ee9cd5bf7880df3984e99dd3ef07992d7a97538cfb2719adf9d87bc3f9
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        password="$$(cat /auth/password)"
+        SESSION_SECRET="$$(cat /auth/session)"
+        CRYPTO_SECRET="$$(cat /auth/crypto)"
+        test -n "$$password" && test -n "$$SESSION_SECRET" && test -n "$$CRYPTO_SECRET" || exit 1
+        export SESSION_SECRET CRYPTO_SECRET
+        export SQL_DSN="postgresql://newapi:$$password@newapi-db:5432/newapi"
+        export GET_MEDIA_TOKEN=false
+        exec /new-api
+    environment:
+      SQL_MAX_OPEN_CONNS: "40"
+      SQL_MAX_IDLE_CONNS: "10"
+      ERROR_LOG_ENABLED: "false"
+    volumes: ["api-auth:/auth:ro"]
+    depends_on:
+      newapi-db: {condition: service_healthy}
+    networks: [storage, relay, vendor]
+    restart: unless-stopped
+  configure:
+    image: @IMAGE@
+    command: ["/usr/local/bin/configure", "provision"]
+    environment:
+      NEWAPI_URL: http://new-api:3000
+    volumes: ["admin:/admin:ro", "tokens:/tokens"]
+    networks: [relay]
+    read_only: true
+    security_opt: [no-new-privileges]
+    depends_on:
+      bootstrap: {condition: service_completed_successfully}
+      new-api: {condition: service_started}
+    restart: "no"
+  egress:
+    image: @IMAGE@
+    command: ["/usr/local/bin/egress"]
+    environment:
+      TEETLS_INTERNAL_DIR: /auth
+      TEETLS_UPSTREAM_0G_PC_KEY: ${TEETLS_UPSTREAM_0G_PC_KEY}
+    volumes: ["egress-auth:/auth:ro", "evidence:/run/teetls", "video-tasks:/var/lib/teetls/tasks"]
+    networks: [vendor, internet]
+    depends_on:
+      bootstrap: {condition: service_completed_successfully}
+    read_only: true
+    security_opt: [no-new-privileges]
+    restart: unless-stopped
+  shell:
+    image: @IMAGE@
+    command: ["/usr/local/bin/shell"]
+    environment:
+      TEETLS_INTERNAL_DIR: /auth
+      TEETLS_LINE_TOKEN: ${TEETLS_LINE_TOKEN}
+      TEETLS_READ_TOKEN: ${TEETLS_READ_TOKEN}
+      TEETLS_PROOF_TOKEN: ${TEETLS_PROOF_TOKEN}
+      PORT: "3080"
+    volumes:
+      - shell-auth:/auth:ro
+      - tokens:/tokens:ro
+      - evidence:/run/teetls
+      - line-jobs:/var/lib/teetls/jobs
+      - /var/run/dstack.sock:/var/run/dstack.sock
+    networks: [relay, frontend]
+    depends_on:
+      configure: {condition: service_completed_successfully}
+      egress: {condition: service_started}
+    read_only: true
+    security_opt: [no-new-privileges]
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/healthprobe"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+    restart: unless-stopped
+  ingress:
+    image: @IMAGE@
+    command: ["/usr/local/bin/ingress"]
+    ports: ["3080:3080"]
+    networks: [frontend, public]
+    depends_on:
+      shell: {condition: service_healthy}
+    read_only: true
+    security_opt: [no-new-privileges]
+    restart: unless-stopped
+networks:
+  storage: {internal: true}
+  relay: {internal: true}
+  vendor: {internal: true}
+  frontend: {internal: true}
+  public: {}
+  internet: {}
+volumes:
+  master: {}
+  admin: {}
+  tokens: {}
+  db-auth: {}
+  api-auth: {}
+  shell-auth: {}
+  egress-auth: {}
+  newapi-data: {}
+  line-jobs: {}
+  video-tasks: {}
+  evidence: {}

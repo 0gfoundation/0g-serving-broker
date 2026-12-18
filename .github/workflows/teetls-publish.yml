@@ -1,0 +1,66 @@
+name: Publish TeeTLS staging image
+
+on:
+  workflow_dispatch:
+    inputs:
+      model_ratio:
+        description: "Reviewed New API ModelRatio for qwen-flash@0gpc"
+        type: string
+        required: true
+      completion_ratio:
+        description: "Reviewed New API CompletionRatio for qwen-flash@0gpc"
+        type: string
+        required: true
+
+permissions:
+  contents: read
+  packages: write
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    env:
+      IMAGE: ghcr.io/0gfoundation/teetls
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Prepare reviewed 0G PC routes and explicit tariffs
+        working-directory: api/teetls/deploy
+        env:
+          MODEL_RATIO: ${{ inputs.model_ratio }}
+          COMPLETION_RATIO: ${{ inputs.completion_ratio }}
+        run: |
+          mkdir production
+          cp managed/line.staging.json production/line.json
+          python3 - <<'PY'
+          import json, os
+          with open("production/pricing.json", "x") as f:
+              json.dump({"qwen-flash@0gpc": {"Ratio": float(os.environ["MODEL_RATIO"]),
+                                            "Completion": float(os.environ["COMPLETION_RATIO"])}}, f, allow_nan=False)
+          PY
+      - name: Build and check managed configuration offline
+        working-directory: api
+        run: |
+          docker build --build-arg MANAGED=true --platform linux/amd64 \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            -f teetls/deploy/Dockerfile -t "$IMAGE:staging-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" .
+          docker run --network none --rm "$IMAGE:staging-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" /usr/local/bin/configure check
+      - uses: docker/login-action@4907a6ddec9925e35a0a9e82d7399ccc52663121
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: sigstore/cosign-installer@cad07c2e89fa2edd6e2d7bab4c1aa38e53f76003
+      - name: Push and sign the immutable image
+        run: |
+          tag="$IMAGE:staging-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          docker push "$tag"
+          ref="$(docker image inspect "$tag" --format '{{index .RepoDigests 0}}')"
+          [[ "$ref" == "$IMAGE@sha256:"* ]]
+          cosign sign --yes "$ref"
+          cosign verify --certificate-identity "https://github.com/$GITHUB_WORKFLOW_REF" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com "$ref"
+          echo "Published \`$ref\`" >> "$GITHUB_STEP_SUMMARY"

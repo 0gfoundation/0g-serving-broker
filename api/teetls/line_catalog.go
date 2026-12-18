@@ -219,3 +219,23 @@ func (l *Line) filter(path string, raw []byte, name string, q url.Values) (any, 
 	}
 	return map[string]any{"success": true, "group_ratio": map[string]float64{group: ratios[group]}, "data": out, "supported_endpoint": visible}, nil
 }
+
+// ModelEndpoints translates a validated route into New API model metadata.
+func ModelEndpoints(v Vendor, model string) (map[string]string, error) {
+	ops := v.Capabilities[model]
+	if len(ops) == 0 && len(v.Operations) == 1 {
+		for op := range v.Operations {
+			ops = []string{op}
+		}
+	}
+	out := map[string]string{}
+	for key, op := range endpointOps {
+		if slices.Contains(ops, op) {
+			out[key] = "/v1" + op
+		}
+	}
+	if len(out) == 0 || len(out) != len(ops) {
+		return nil, errors.New("invalid model endpoints")
+	}
+	return out, nil
+}

@@ -83,7 +83,16 @@ func setupLine(t *testing.T, real bool) (*Line, *lab) {
 		}
 		cfg.Vendors[name] = v
 	}
-	lab.e.downloadKeys = map[string]string{"alpha": "vendor-alpha"}
+	if real && os.Getenv("TEETLS_MANAGED_TEST") == "1" {
+		managed, err := Load("/etc/teetls/line.json")
+		must(t, err)
+		cfg.Vendors = managed.Vendors
+		cfg.Line.Group = managed.Line.Group
+		must(t, lab.e.loadAuth())
+		must(t, lab.e.loadDownloadKeys(t.TempDir()))
+	} else {
+		lab.e.downloadKeys = map[string]string{"alpha": "vendor-alpha"}
+	}
 	logger, err := applog.GetLogger(&config.LoggerConfig{Level: "error", Format: applog.TextLogFormat})
 	must(t, err)
 	identity, err := tee.NewTeeService(tee.Mock, logger)

@@ -15,6 +15,10 @@ func (e *Egress) loadDownloadKeys(dir string) error {
 		if v.VideoFormat != "openai" {
 			continue
 		}
+		if v.Auth != nil {
+			keys[name] = e.upstreamKeys[name]
+			continue
+		}
 		data, err := os.ReadFile(filepath.Join(dir, "teetls-video-"+name))
 		key := strings.TrimSpace(string(data))
 		if err != nil || key == "" || strings.IndexFunc(key, func(r rune) bool { return r < 33 || r > 126 }) >= 0 {

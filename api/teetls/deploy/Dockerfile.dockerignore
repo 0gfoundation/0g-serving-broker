@@ -8,3 +8,4 @@
 !teetls/internal/**/*.go
 **/*_test.go
 !teetls/deploy/production/*.json
+!teetls/deploy/production/plugins/*.js
