@@ -27,15 +27,15 @@
 
 main 指触发时的提交。临时分支名在解析作业运行时解析为 SHA。正式版本标签必须指向该 main 提交或其祖先。标签使用完整引用，如 `refs/tags/v1.2.3`。注意创建 v 开头的标签可能触发仓库原有 Broker 发布流程，TeeTLS 本身不要求创建标签。
 
-三个 profile 均由手动触发，构建检查通过后直接进入发布作业，无需配置 GitHub Environment 或等待环境审批。请确认 GHCR 包的写入权限和 CVM 按 digest 拉取镜像的权限。镜像中包含路由、价格和插件，调整可见性前检查这些信息是否允许公开。所有配置只能存凭证变量名。
+三个 profile 均由手动触发，构建检查通过后直接进入发布作业，无需配置 GitHub Environment 或等待环境审批。请确认两个 GHCR 包各自的写入权限和 CVM 按 digest 拉取镜像的权限。镜像中包含路由、价格和插件，调整可见性前检查这些信息是否允许公开。所有配置只能存凭证变量名。
 
 每个 profile 独立使用 `deploy/profiles/<profile>/` 下的 line.json、pricing.json 和可选的 plugins/*.js。首次仅提供联调配置，正式发布前将审核过的对应目录合入 main。缺少配置会失败，不会回退到联调配置。三个环境均使用不可变 digest 部署。生产验收时应核对签名中的 profile 为 production，不能仅凭镜像仓库或 Tag 判断。这里的 render.py 和 cvm.yaml 仍只生成当前 0G PC 联调部署清单，生产部署需另行审核服务、上游凭证映射和 CVM 资源。
 
 ## 镜像和部署清单
 
 1. 核对 [临时联调路由](../profiles/staging-preview/line.json) 和 [计费倍率](../profiles/staging-preview/pricing.json)。初版仅开放 qwen-flash@0gpc 的聊天请求，两个倍率均为 1，仅用于联调。确认 0G PC 不会将流量回送到本线路。
-2. 选择 staging-preview 并指定已推送的功能分支。只读构建作业运行 go vet、竞态测试、linux/amd64 构建和断网 configure check。部署前在工作流摘要中核对源提交和配置目录的 Git tree ID。发布作业校验镜像归档、架构和标签，推送至 ghcr.io/0gfoundation/teetls，按 digest 签名并验证。签名身份对应 main 上的工作流，注解 source、source_ref、profile、profile_tree 分别记录源 SHA、完整 Git 引用、环境和配置目录版本。
-3. 在 api/teetls 运行下列命令生成新目录。使用工作流输出的真实 digest。下例假定两仓库并列放置，生成器拒绝覆盖已有目录。
+2. 选择 staging-preview 并指定已推送的功能分支。只读构建作业运行 go vet、竞态测试、linux/amd64 构建和断网 configure check。部署前在工作流摘要中核对源提交和配置目录的 Git tree ID。发布作业校验镜像归档、架构和标签，将联调镜像推送至 `ghcr.io/0gfoundation/teetls-preview`，按 digest 签名、验证并生成 SLSA v1 构建来源证明。正式 staging 和 production 共用 `ghcr.io/0gfoundation/teetls`。签名身份对应 main 上的工作流，注解 source、source_ref、profile、profile_tree 分别记录源 SHA、完整 Git 引用、环境和配置目录版本。
+3. 在 api/teetls 运行下列命令生成新目录。生成器仅用于 staging-preview，请使用 teetls-preview 包的真实 digest。下例假定两仓库并列放置，生成器拒绝覆盖已有目录。
 
 ```sh
 python3 deploy/managed/render.py "$DIGEST" ../../../provider-deploy/candidates/teetls-staging-v1

@@ -28,7 +28,6 @@ concurrency:
 
 env:
   PROFILE: ${{ inputs.profile }}
-  IMAGE: ghcr.io/0gfoundation/teetls
 
 jobs:
   # Resolve from main before any selected source code runs. Carry the immutable
@@ -39,6 +38,7 @@ jobs:
     permissions:
       contents: read
     outputs:
+      image: ${{ steps.source.outputs.image }}
       sha: ${{ steps.source.outputs.sha }}
       ref: ${{ steps.source.outputs.ref }}
       slug: ${{ steps.source.outputs.slug }}
@@ -64,7 +64,8 @@ jobs:
           set -euo pipefail
           fail() { echo "::error::$1"; exit 1; }
           case "$PROFILE" in
-            staging-preview|staging|production) ;;
+            staging-preview) image=ghcr.io/0gfoundation/teetls-preview ;;
+            staging|production) image=ghcr.io/0gfoundation/teetls ;;
             *) fail "Unknown profile." ;;
           esac
           if [[ "$REQUESTED" == main ]]; then
@@ -96,6 +97,7 @@ jobs:
               fail "Missing regular $src/$file in selected commit. No profile fallback."
           done
           tree="$(git rev-parse "$sha:$src")"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
           printf 'sha=%s\nref=%s\nslug=%s\nprofile_tree=%s\n' "$sha" "$ref" "$slug" "$tree" >> "$GITHUB_OUTPUT"
           printf 'Source: `%s` at `%s`\n\nProfile: `%s` (tree `%s`)\n' "$ref" "$sha" "$PROFILE" "$tree" >> "$GITHUB_STEP_SUMMARY"
 
@@ -172,7 +174,9 @@ jobs:
     permissions:
       packages: write
       id-token: write
+      attestations: write
     env:
+      IMAGE: ${{ needs.resolve.outputs.image }}
       SOURCE_SHA: ${{ needs.resolve.outputs.sha }}
       SOURCE_REF: ${{ needs.resolve.outputs.ref }}
       SLUG: ${{ needs.resolve.outputs.slug }}
@@ -205,6 +209,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - uses: sigstore/cosign-installer@cad07c2e89fa2edd6e2d7bab4c1aa38e53f76003
       - name: Push and sign by digest
+        id: push
         shell: bash
         run: |
           set -euo pipefail
@@ -219,5 +224,46 @@ jobs:
           cosign verify --certificate-identity "https://github.com/$GITHUB_WORKFLOW_REF" \
             --certificate-oidc-issuer https://token.actions.githubusercontent.com \
             "${annotations[@]}" "$ref"
-          printf 'Image: `%s`\n\nTag: `%s`\n\nSource: `%s` at `%s`\n\nWorkflow: `%s`\n\nProfile: `%s` (tree `%s`)\n' \
-            "$ref" "$tag" "$SOURCE_REF" "$SOURCE_SHA" "$GITHUB_SHA" "$PROFILE" "$PROFILE_TREE" >> "$GITHUB_STEP_SUMMARY"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      # The workflow runs on main, but the build may use a different branch or tag.
+      - name: Record workflow and resolved build inputs
+        run: |
+          jq -n '
+            (env.GITHUB_SERVER_URL + "/" + env.GITHUB_REPOSITORY) as $repo |
+            {
+              buildDefinition: {
+                buildType: ($repo + "/blob/main/.github/workflows/teetls-publish.yml#v1"),
+                externalParameters: {
+                  workflow: env.GITHUB_WORKFLOW_REF,
+                  source_ref: env.SOURCE_REF,
+                  profile: env.PROFILE
+                },
+                resolvedDependencies: [
+                  {name: "source", uri: ("git+" + $repo + "@" + env.SOURCE_REF), digest: {gitCommit: env.SOURCE_SHA}},
+                  {name: "workflow", uri: ("git+" + $repo + "@" + env.GITHUB_REF), digest: {gitCommit: env.GITHUB_WORKFLOW_SHA}},
+                  {name: "profile", uri: ($repo + "/tree/" + env.SOURCE_SHA + "/api/teetls/deploy/profiles/" + env.PROFILE),
+                   digest: {gitTree: env.PROFILE_TREE}}
+                ]
+              },
+              runDetails: {
+                builder: {id: "https://github.com/actions/runner/github-hosted"},
+                metadata: {invocationId: ($repo + "/actions/runs/" + env.GITHUB_RUN_ID + "/attempts/" + env.GITHUB_RUN_ATTEMPT)}
+              }
+            }' > "$RUNNER_TEMP/provenance.json"
+      - name: Attest SLSA v1 build provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          predicate-type: https://slsa.dev/provenance/v1
+          predicate-path: ${{ runner.temp }}/provenance.json
+          push-to-registry: true
+          create-storage-record: false
+      - name: Summarize published image
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+          TAG: ${{ steps.push.outputs.tag }}
+        run: |
+          printf 'Image: `%s@%s`\n\nTag: `%s`\n\nSource: `%s` at `%s`\n\nWorkflow: `%s`\n\nProfile: `%s` (tree `%s`)\n' \
+            "$IMAGE" "$DIGEST" "$TAG" "$SOURCE_REF" "$SOURCE_SHA" "$GITHUB_WORKFLOW_SHA" "$PROFILE" "$PROFILE_TREE" >> "$GITHUB_STEP_SUMMARY"
