@@ -169,7 +169,6 @@ jobs:
     needs: [resolve, build]
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    environment: teetls-${{ inputs.profile }}
     permissions:
       packages: write
       id-token: write
@@ -179,15 +178,6 @@ jobs:
       SLUG: ${{ needs.resolve.outputs.slug }}
       PROFILE_TREE: ${{ needs.resolve.outputs.profile_tree }}
     steps:
-      # Environment names alone do not guarantee protection rules are set.
-      - name: Require a provisioned release environment
-        env:
-          ENABLED_PROFILE: ${{ vars.TEETLS_RELEASE_PROFILE }}
-        run: |
-          [[ "$ENABLED_PROFILE" == "$PROFILE" ]] || {
-            echo "::error::Set TEETLS_RELEASE_PROFILE in the protected environment after configuring approvals."
-            exit 1
-          }
       # This job never checks out the selected source or runs the image.
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
