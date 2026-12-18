@@ -135,7 +135,11 @@ func addInstance(mgr manager.Manager, name string, conf *config.Config, teeServi
 	// A zero interval disables chain-wide event scanning. Recovery of our own
 	// signed broadcast journal still runs without a log scan or cursor.
 	{
-		reconciliationProcessor := event.NewReconciliationProcessor(db, contract, conf.Interval.ReconciliationProcessor, database.AccumulateOptions{ServiceType: conf.Service.Type, RecordPerWallet: conf.UserUsageStats.Enabled, FallbackModel: conf.Service.ModelType}, ctrl.SettlementBlocked, logger)
+		usage := database.AccumulateOptions{ServiceType: conf.Service.Type, RecordPerWallet: conf.UserUsageStats.Enabled, FallbackModel: conf.Service.ModelType}
+		if conf.Service.IsSPML() && conf.Spml.Payout.Enabled {
+			usage.SpmlPayout = &database.SpmlPayoutOptions{CutBps: conf.Spml.Payout.VerifierCutBps, Logf: logger.Warnf}
+		}
+		reconciliationProcessor := event.NewReconciliationProcessor(db, contract, conf.Interval.ReconciliationProcessor, usage, ctrl.SettlementBlocked, logger)
 		if err := mgr.Add(reconciliationProcessor); err != nil {
 			panic(err)
 		}

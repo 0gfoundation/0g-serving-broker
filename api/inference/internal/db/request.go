@@ -194,9 +194,9 @@ func (d *DB) UpdateRequestWithAccurateTokens(requestHash, inputFee, outputFee, t
 		}).Error
 }
 
-// UpdateRequestVerdict records the Assay/LDD audit verdict (from the verifier's
-// ZG-Verdict response header) on a request. Used by settlement to exclude
-// REJECT'd requests from the TEE-signed batch.
+// UpdateRequestNode records which GPU node served a request (the verifier's
+// ZG-Node response header, or node_id from its settlement check). Payout
+// accrues the settled fee to this node.
 func (d *DB) UpdateRequestNode(requestHash, node string) error {
 	return d.db.
 		Model(&model.Request{}).
@@ -204,6 +204,12 @@ func (d *DB) UpdateRequestNode(requestHash, node string) error {
 		Update("node", node).Error
 }
 
+// UpdateRequestVerdict records the Spml/LDD audit verdict on a request: the
+// one from the verifier's ZG-Verdict response header, then the final one from
+// its settlement check, or a locally derived INVALID_SIG / UNVERIFIED_LOST.
+// The settlement gate (ctrl.gateSettlementWithSpml) decides on it: VOID and
+// INVALID_SIG rows are deleted unsettled, PENDING ones parked, and a REJECT
+// settles unless spml.rejectGatesSettlement is on.
 func (d *DB) UpdateRequestVerdict(requestHash, verdict string) error {
 	return d.db.
 		Model(&model.Request{}).
@@ -311,11 +317,14 @@ func (d *DB) CountUniqueUsersLast24h() (int64, error) {
 	return count, err
 }
 
-// DeleteRequestsByHashes deletes specific requests by their hashes
+// DeleteRequestsByHashes deletes specific requests by their hashes, except those
+// a settlement has reserved: the debit may already be on chain, and it is
+// allocated over the reserved rows. The caller's decision applies to such a row
+// once the reservation is released.
 func (d *DB) DeleteRequestsByHashes(requestHashes []string) error {
 	if len(requestHashes) == 0 {
 		return nil
 	}
 
-	return d.db.Where("request_hash IN ?", requestHashes).Delete(&model.Request{}).Error
+	return d.db.Where("request_hash IN ? AND settling = ?", requestHashes, false).Delete(&model.Request{}).Error
 }
