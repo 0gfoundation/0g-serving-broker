@@ -1,21 +1,36 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/0glabs/0g-serving-broker/teetls"
 	"github.com/stretchr/testify/require"
 )
 
-func TestStagingPlan(t *testing.T) {
-	const profile = "../../deploy/profiles/staging"
-	p, err := readPlan(profile+"/line.json", profile)
+func TestReleaseProfiles(t *testing.T) {
+	const root = "../../deploy/profiles"
+	entries, err := os.ReadDir(root)
 	require.NoError(t, err)
-	require.NotEmpty(t, p.Metadata)
-	for _, c := range p.Channels {
-		require.Empty(t, c.Key)
-		require.Contains(t, c.URL, "http://egress:8080/")
+	var count int
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		count++
+		t.Run(entry.Name(), func(t *testing.T) {
+			profile := filepath.Join(root, entry.Name())
+			p, err := readPlan(filepath.Join(profile, "line.json"), profile)
+			require.NoError(t, err)
+			require.NotEmpty(t, p.Metadata)
+			for _, c := range p.Channels {
+				require.Empty(t, c.Key)
+				require.Contains(t, c.URL, "http://egress:8080/")
+			}
+		})
 	}
+	require.Positive(t, count)
 }
 
 func TestManagedModelPlan(t *testing.T) {
