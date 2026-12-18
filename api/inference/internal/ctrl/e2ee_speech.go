@@ -14,14 +14,17 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	stderrors "errors"
 	"fmt"
 	"maps"
 	"mime/multipart"
+	"net/http"
 	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/0gfoundation/0g-pc-e2ee/protocol/wire"
+	"github.com/gin-gonic/gin"
 )
 
 const (
@@ -437,4 +440,89 @@ func marshalNoHTMLEscape(v any) ([]byte, error) {
 		return nil, err
 	}
 	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
+}
+
+// speechAudioTooShortCode is the error code for a transcription of empty audio,
+// OpenAI's name for the same refusal.
+const speechAudioTooShortCode = "audio_too_short"
+
+// errSpeechAudioTooShort is what the handler returns after answering 400
+// audio_too_short, so the caller logs one refusal rather than a success.
+var errSpeechAudioTooShort = stderrors.New("transcription refused: the upstream reports zero seconds of audio")
+
+// writeSpeechAudioTooShort answers a transcription of empty audio with 400 in
+// OpenAI's error shape. The object form, not this broker's usual
+// `{"error": "<string>"}`, so the code survives the router: it relays an error
+// object carrying `message` and `type` as is, and normalizes the string form
+// into an envelope with no code.
+func writeSpeechAudioTooShort(ctx *gin.Context) {
+	ctx.AbortWithStatusJSON(http.StatusBadRequest, gin.H{
+		"error": gin.H{
+			"message": "The audio file contains no audio (the transcription service reports 0 seconds).",
+			"type":    "invalid_request_error",
+			"param":   "file",
+			"code":    speechAudioTooShortCode,
+		},
+	})
+}
+
+// speechReportsNoAudio reports whether a transcription response states that the
+// upstream processed zero seconds of audio: every duration locator it carries —
+// `usage.seconds`, the top-level `duration`, or both — is exactly 0, written as
+// a JSON number or as a quoted one (vLLM's verbose_json quotes it), and no token
+// count is positive.
+//
+// Conservative on purpose: a locator that is present but is not a number (null,
+// "", "abc") or not zero, a non-object `usage`, or no locator at all is not a
+// report of zero. Those shapes keep the path they had: served and billed as
+// before, or refused by the sealer as unbillable.
+func speechReportsNoAudio(body []byte) bool {
+	var frame map[string]json.RawMessage
+	if err := json.Unmarshal(body, &frame); err != nil || frame == nil {
+		return false
+	}
+	var locators []json.RawMessage
+	if raw, ok := frame[fieldDurationLocator]; ok {
+		locators = append(locators, raw)
+	}
+	if raw, ok := frame[fieldUsageLocator]; ok {
+		// A JSON null decodes to a nil map: no usage block, no locator.
+		var usage map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &usage); err != nil {
+			return false
+		}
+		// A token-billed upstream (gpt-4o-transcribe) that counted anything
+		// processed audio, whatever else it says.
+		for _, k := range []string{"input_tokens", "output_tokens", "total_tokens"} {
+			if v, ok := speechNumberValue(usage[k]); ok && v != 0 {
+				return false
+			}
+		}
+		if raw, ok := usage[fieldSecondsLocator]; ok {
+			locators = append(locators, raw)
+		}
+	}
+	if len(locators) == 0 {
+		return false
+	}
+	for _, raw := range locators {
+		if v, ok := speechNumberValue(raw); !ok || v != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// speechNumberValue reads a JSON number, or a string holding exactly one JSON
+// number literal (the rule speechNumericQuantityEncoding rewrites by).
+func speechNumberValue(raw json.RawMessage) (float64, bool) {
+	raw = bytes.TrimSpace(raw)
+	if lit, ok := quotedJSONNumber(raw); ok {
+		raw = lit
+	}
+	var n *float64
+	if len(raw) == 0 || json.Unmarshal(raw, &n) != nil || n == nil {
+		return 0, false
+	}
+	return *n, true
 }

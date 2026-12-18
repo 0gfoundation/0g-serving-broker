@@ -358,6 +358,40 @@ func (c *Ctrl) handleNonStreamingSpeechToText(ctx *gin.Context, resp *http.Respo
 		}
 	}
 
+	// Empty audio. An upstream that reports zero seconds processed no audio, and
+	// what whisper returns for it is a hallucination (" you", " Thank you."), not
+	// a transcript. Refused as the caller's error, which is what OpenAI does for
+	// audio shorter than 0.1s, rather than served as text nobody said.
+	//
+	// Exactly zero, not "under 0.1s": the `json` format reports `usage.seconds`
+	// already rounded UP to a whole second (vLLM reports a 0.05s clip as 1), so
+	// zero is the one short-audio signal both formats carry alike.
+	//
+	// Both paths, sealed and not, and before the seal: the error carries no
+	// transcript, so there is nothing to seal and nothing a sealed client loses.
+	// It returns before billing, as the seal failures below do; the request row
+	// was created with a zero input fee, so nothing is charged. The transcription
+	// already ran, so this saves no GPU — it is about the answer, not the cost.
+	//
+	// Attributed to the CLIENT: an empty clip is not a provider fault, and an
+	// upstream or broker attribution would count against the provider's health
+	// at the router. ZG-Res-Key goes too, for the reason the seal arm gives.
+	//
+	// A whitelisted request is still counted into the reconciliation rollup, as
+	// the served path counts a zero-second one: it hit the upstream, and the
+	// rollup is what is compared against the upstream's own request count.
+	if speechReportsNoAudio(body) {
+		if reqModel.IsWhitelisted {
+			c.recordWhitelistedSTT(reqModel, &SpeechToTextUsage{Type: "duration"})
+		}
+		ctx.Writer.Header().Del("ZG-Res-Key")
+		ctx.Set("ignoreError", true)
+		ctx.Set(monitor.CtxKeyFailureSource, monitor.FailureSourceClient)
+		c.logger.Infof("upstream reports zero seconds of audio; refusing with %s request=%s", speechAudioTooShortCode, reqModel.RequestHash)
+		writeSpeechAudioTooShort(ctx)
+		return errSpeechAudioTooShort
+	}
+
 	// E2EE (SPEC §7.3): if the request arrived sealed, seal the transcript before
 	// forwarding. `body` stays PLAINTEXT below — billing reads the duration out of
 	// it, and §7.3 requires that quantity to be cleartext anyway, so the sealed

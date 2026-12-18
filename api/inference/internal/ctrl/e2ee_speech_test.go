@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"encoding/base64"
 	"encoding/json"
+	stderrors "errors"
 	"fmt"
 	"io"
 	"maps"
@@ -1430,9 +1431,9 @@ func TestSealedSpeechRefusesAnUnbillableUpstreamShape(t *testing.T) {
 		// would be a blanket refusal rather than a shape check.
 		{"numeric usage.seconds", `{"text":"hello","usage":{"type":"duration","seconds":3.2}}`, false},
 		{"numeric top-level duration", `{"text":"hello","duration":3.2}`, false},
-		// A genuine ZERO is a value §7.3 accepts, even though hasBillableUsage
-		// will not bill it — a billing question, not a sealing one.
-		{"a genuine zero duration", `{"text":"hello","duration":0}`, false},
+		// A genuine ZERO is a value §7.3 accepts, but it no longer reaches the
+		// sealer: the broker answers it with 400 audio_too_short first, in
+		// TestEmptyAudioIsRefusedAsAudioTooShort.
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			f := speechFixture(t)
@@ -1523,15 +1524,6 @@ func TestSealedSpeechSealsAQuotedDurationAsANumber(t *testing.T) {
 			transcript: " you",
 		},
 		{
-			// Empty audio. Zero is a value §7.3 accepts; what the router bills for
-			// it is the router's question.
-			name:       "vLLM verbose_json of empty audio",
-			body:       `{"duration":"0.0","language":"en","segments":[],"text":" you","words":null}`,
-			locator:    func(f map[string]json.RawMessage) json.RawMessage { return f["duration"] },
-			want:       "0.0",
-			transcript: " you",
-		},
-		{
 			name: "a quoted usage.seconds",
 			body: `{"text":"hello","usage":{"type":"duration","seconds":"12.5"}}`,
 			locator: func(f map[string]json.RawMessage) json.RawMessage {
@@ -1600,6 +1592,202 @@ func TestSealedSpeechSealsAQuotedDurationAsANumber(t *testing.T) {
 			}
 			if text != tt.transcript {
 				t.Errorf("opened transcript = %q, want %q", text, tt.transcript)
+			}
+		})
+	}
+}
+
+// Empty audio is refused with 400 audio_too_short, not served.
+//
+// vLLM transcribes a clip with no samples and reports zero seconds for it:
+// `usage.seconds: 0` on json, `"duration": "0.0"` on verbose_json. What it
+// returns as the transcript is a hallucination (" you"), and sealed, the zero
+// reached the router as a quantity it would not bill — 34 of the mainnet 502s.
+// OpenAI refuses audio under 0.1s with 400 audio_too_short; so does the broker
+// now, for a reported zero, on both paths.
+//
+// ZG-Res-Key is emitted on every row (TargetSeparated is off, so even the
+// unsealed path sets it), so its absence afterwards is the refusal dropping it.
+func TestEmptyAudioIsRefusedAsAudioTooShort(t *testing.T) {
+	const (
+		vllmJSON        = `{"text":" you","usage":{"type":"duration","seconds":0}}`
+		vllmVerboseJSON = `{"duration":"0.0","language":"en","segments":[],"text":" you","words":null}`
+		numericDuration = `{"text":" you","duration":0}`
+	)
+	for _, sealed := range []bool{false, true} {
+		for _, whitelisted := range []bool{true, false} {
+			for _, tt := range []struct{ name, body string }{
+				{"vLLM json", vllmJSON},
+				{"vLLM verbose_json", vllmVerboseJSON},
+				{"numeric zero duration", numericDuration},
+			} {
+				name := fmt.Sprintf("sealed=%v/whitelisted=%v/%s", sealed, whitelisted, tt.name)
+				t.Run(name, func(t *testing.T) {
+					f := speechFixture(t)
+					rdb := &mockReconciliationDB{}
+					f.c.reconciliationDB = rdb
+					f.c.serviceCache = cache.New(5*time.Minute, 10*time.Minute)
+					f.c.serviceCache.Set("current_service", model.Service{InputPrice: "1", OutputPrice: "1"}, cache.DefaultExpiration)
+
+					rec := httptest.NewRecorder()
+					gin.SetMode(gin.TestMode)
+					ctx, _ := gin.CreateTestContext(rec)
+					ctx.Request = httptest.NewRequest("POST", "/v1/audio/transcriptions", nil)
+					if sealed {
+						ctx.Set(CtxKeyE2EESealed, true)
+						ctx.Set(CtxKeyE2EEProfile, wire.ProfileSpeech)
+						ctx.Set(CtxKeyE2EEClientEphPub, f.clientEphPub)
+						ctx.Set(CtxKeyE2EEReqBindHash, f.reqBindHash(t))
+					}
+
+					resp := &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(tt.body)),
+					}
+					reqModel := model.Request{IsWhitelisted: whitelisted, RequestHash: "req-1", InputFee: "0"}
+
+					// A non-whitelisted request that reaches billing dereferences the
+					// unset *db.DB. Caught, so the row fails on the assertion that
+					// names it rather than taking the package down.
+					var err error
+					func() {
+						defer func() {
+							if r := recover(); r != nil {
+								t.Fatalf("an empty transcription reached billing: %v", r)
+							}
+						}()
+						err = f.c.handleNonStreamingSpeechToText(ctx, resp, nil, reqModel)
+					}()
+
+					if !stderrors.Is(err, errSpeechAudioTooShort) {
+						t.Fatalf("err = %v, want errSpeechAudioTooShort", err)
+					}
+					if rec.Code != http.StatusBadRequest {
+						t.Fatalf("status = %d, want 400: %s", rec.Code, rec.Body.Bytes())
+					}
+					var got struct {
+						Error struct {
+							Message string `json:"message"`
+							Type    string `json:"type"`
+							Param   string `json:"param"`
+							Code    string `json:"code"`
+						} `json:"error"`
+					}
+					if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+						t.Fatalf("the refusal is not a JSON error object: %v: %s", err, rec.Body.Bytes())
+					}
+					if got.Error.Code != speechAudioTooShortCode || got.Error.Type != "invalid_request_error" || got.Error.Param != "file" || got.Error.Message == "" {
+						t.Errorf("error = %+v, want code %q, type invalid_request_error, param file, a message", got.Error, speechAudioTooShortCode)
+					}
+					// No transcript, sealed or in the clear.
+					var top map[string]json.RawMessage
+					_ = json.Unmarshal(rec.Body.Bytes(), &top)
+					if len(top) != 1 || bytes.Contains(rec.Body.Bytes(), []byte(e2eeBodyMarker)) || bytes.Contains(rec.Body.Bytes(), []byte(`" you"`)) {
+						t.Errorf("the refusal carries more than the error: %s", rec.Body.Bytes())
+					}
+					if key := rec.Header().Get("ZG-Res-Key"); key != "" {
+						t.Errorf("ZG-Res-Key = %q on a refusal: a handle to a signature that will never exist", key)
+					}
+					// The caller's error, not the provider's: an upstream or broker
+					// attribution would count against the provider's health.
+					if src, _ := ctx.Get(monitor.CtxKeyFailureSource); src != monitor.FailureSourceClient {
+						t.Errorf("failure source = %v, want %q", src, monitor.FailureSourceClient)
+					}
+					if ignore, _ := ctx.Get("ignoreError"); ignore != true {
+						t.Errorf("ignoreError = %v, want true: a client error is not a broker error", ignore)
+					}
+					// It hit the upstream, so a whitelisted one is still counted for
+					// reconciliation, as the served path counts a zero-second request.
+					wantRows := 0
+					if whitelisted {
+						wantRows = 1
+					}
+					if len(rdb.calls) != wantRows {
+						t.Fatalf("reconciliation rows = %d, want %d", len(rdb.calls), wantRows)
+					}
+					if whitelisted {
+						row := rdb.calls[0]
+						if row.RequestCount != 1 || row.InputCount != 0 || row.Unit != constant.BillingUnitSeconds {
+							t.Errorf("reconciliation row = %+v, want one request of zero seconds", row)
+						}
+					}
+				})
+			}
+		}
+	}
+}
+
+// Short is not empty: 0.05s of audio is reported as such and served. vLLM's
+// json rounds it UP to one second, so only the exact zero is refused.
+func TestShortAudioIsStillServed(t *testing.T) {
+	for _, body := range []string{
+		`{"duration":"0.05","language":"en","segments":[],"text":" you","words":null}`,
+		`{"text":" you","usage":{"type":"duration","seconds":1}}`,
+	} {
+		t.Run(body, func(t *testing.T) {
+			f := speechFixture(t)
+			f.c.Service.TargetSeparated = true
+			f.c.reconciliationDB = &mockReconciliationDB{}
+
+			rec := httptest.NewRecorder()
+			gin.SetMode(gin.TestMode)
+			ctx, _ := gin.CreateTestContext(rec)
+			ctx.Request = httptest.NewRequest("POST", "/v1/audio/transcriptions", nil)
+			resp := &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(body)),
+			}
+			if err := f.c.handleNonStreamingSpeechToText(ctx, resp, nil, model.Request{IsWhitelisted: true, RequestHash: "req-1"}); err != nil {
+				t.Fatalf("short audio must be served: %v", err)
+			}
+			if rec.Code != http.StatusOK || rec.Body.String() != body {
+				t.Errorf("status %d, body %s: want 200 and the upstream body", rec.Code, rec.Body.Bytes())
+			}
+		})
+	}
+}
+
+// What counts as a report of zero seconds: exact zero at every locator present,
+// and nothing that could be read as audio having been processed.
+func TestSpeechReportsNoAudio(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		body string
+		want bool
+	}{
+		{"vLLM json", `{"text":" you","usage":{"type":"duration","seconds":0}}`, true},
+		{"vLLM verbose_json", `{"duration":"0.0","segments":[],"text":" you","words":null}`, true},
+		{"numeric duration", `{"duration":0}`, true},
+		{"quoted usage.seconds", `{"usage":{"seconds":" 0 "}}`, true},
+		{"both locators zero", `{"duration":0.0,"usage":{"seconds":"0"}}`, true},
+		{"zero token counts beside zero seconds", `{"usage":{"seconds":0,"input_tokens":0,"output_tokens":0,"total_tokens":0}}`, true},
+		{"null usage beside a zero duration", `{"duration":0,"usage":null}`, true},
+
+		{"short audio", `{"duration":"0.05"}`, false},
+		{"rounded-up seconds", `{"usage":{"seconds":1}}`, false},
+		{"a positive locator beside a zero one", `{"duration":0,"usage":{"seconds":3}}`, false},
+		{"a negative duration", `{"duration":-1}`, false},
+		{"tokens counted beside zero seconds", `{"usage":{"seconds":0,"input_tokens":14}}`, false},
+		{"tokens counted beside a zero duration", `{"duration":0,"usage":{"total_tokens":5}}`, false},
+		{"token usage alone", `{"usage":{"type":"tokens","input_tokens":0,"output_tokens":0}}`, false},
+		{"null duration", `{"duration":null}`, false},
+		{"empty-string duration", `{"duration":""}`, false},
+		{"non-numeric duration", `{"duration":"abc"}`, false},
+		{"quoted infinity", `{"duration":"Inf"}`, false},
+		{"a non-number beside a zero", `{"duration":"abc","usage":{"seconds":0}}`, false},
+		{"a null seconds beside a zero duration", `{"duration":0,"usage":{"seconds":null}}`, false},
+		{"a non-object usage", `{"duration":0,"usage":3.5}`, false},
+		{"no locator", `{"text":" you"}`, false},
+		{"not an object", `[0]`, false},
+		{"null", `null`, false},
+		{"not JSON", `0`, false},
+		{"plain text", ` you`, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := speechReportsNoAudio([]byte(tt.body)); got != tt.want {
+				t.Errorf("speechReportsNoAudio(%s) = %v, want %v", tt.body, got, tt.want)
 			}
 		})
 	}
