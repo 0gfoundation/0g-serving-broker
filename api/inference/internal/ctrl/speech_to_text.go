@@ -372,7 +372,17 @@ func (c *Ctrl) handleNonStreamingSpeechToText(ctx *gin.Context, resp *http.Respo
 	//
 	outBody := body
 	signedEarly := false
-	if sealed, isSealed, respBindHash, sealErr := c.maybeSealNonStreamResponse(ctx, body); isSealed {
+	// What is offered to the sealer: on a sealed turn, the body with a quoted
+	// billable duration written as the JSON number §7.3 requires (see
+	// speechNumericQuantityEncoding — vLLM's verbose_json quotes it on every
+	// response). Only the sealer sees the rewrite; `body` stays as the upstream
+	// sent it for billing, which reads either encoding, and for the unsealed
+	// path, whose wire output does not change.
+	sealInput := body
+	if _, e2eeSealed := e2eeSealedRequest(ctx); e2eeSealed {
+		sealInput = speechNumericQuantityEncoding(body)
+	}
+	if sealed, isSealed, respBindHash, sealErr := c.maybeSealNonStreamResponse(ctx, sealInput); isSealed {
 		if sealErr != nil {
 			// Fail-closed: never forward a plaintext transcript for a sealed request.
 			//
@@ -403,6 +413,12 @@ func (c *Ctrl) handleNonStreamingSpeechToText(ctx *gin.Context, resp *http.Respo
 			ctx.Writer.Header().Del("ZG-Res-Key")
 			if _, ok := e2eeProfile(ctx); ok {
 				ctx.Set(monitor.CtxKeyFailureSource, monitor.FailureSourceUpstream)
+				// And 502 rather than errors.Response's 400 default, so the STATUS
+				// says what the attribution says. A 400 reads as the caller's fault
+				// to everything that classifies by status code — the router's retry
+				// classes, the gateway, dashboards — when the caller's request was
+				// valid and it is the upstream's response that cannot be relayed.
+				sealErr = errors.BadGateway(sealErr)
 			}
 			c.handleBrokerError(ctx, sealErr, "seal transcription response")
 			return sealErr

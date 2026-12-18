@@ -335,3 +335,106 @@ func speechScalarToken(v any) (string, bool) {
 		return "", false
 	}
 }
+
+// speechNumericQuantityEncoding rewrites the billable duration of a speech
+// response from a quoted number to a JSON number, at the two cleartext locators
+// SPEC §7.3 reads it from (`usage.seconds` and the top-level `duration`), so the
+// frame can be sealed. Everything else in the body is left as the upstream sent
+// it, and a body with nothing to rewrite is returned unchanged, byte for byte.
+//
+// Why the broker does this rather than the protocol accepting the string: §7.3
+// requires the quantity to be a JSON number and puts the obligation on the
+// ENCLAVE ("the enclave MUST write it"), which is the broker — so writing the
+// upstream's value as a number is the broker meeting its own obligation, not
+// relaxing the protocol. The upstreams in production need it: vLLM's
+// verbose_json reports `"duration": "3.0"` (a string in its response model) on
+// every response, so before this every sealed verbose_json transcription was
+// refused after the GPU work had been done, on both mainnet whisper providers.
+// The unsealed path already reads the same string through flexFloat64.
+//
+// Only a string that IS a JSON number literal (RFC 8259 §6) is rewritten, and
+// it is rewritten to exactly that literal: the value the router bills is the
+// digits the upstream wrote, with no float round trip in between. That is
+// narrower than flexFloat64, on purpose — "Inf", "0x1p2", "+3" and ".5" parse as
+// floats but are not JSON numbers, and a value outside the grammar is not one
+// this function can vouch for; it stays a string and the sealer refuses it with
+// its own message, as it always did. Range is not checked here either: a quoted
+// "-1" becomes -1 and the sealer refuses it as negative, so the bounds live in
+// one place (the protocol package) rather than two that could drift.
+func speechNumericQuantityEncoding(body []byte) []byte {
+	var frame map[string]json.RawMessage
+	if err := json.Unmarshal(body, &frame); err != nil || frame == nil {
+		// Not a JSON object: the sealer reports that itself, more precisely.
+		return body
+	}
+	changed := false
+	if n, ok := quotedJSONNumber(frame[fieldDurationLocator]); ok {
+		frame[fieldDurationLocator] = n
+		changed = true
+	}
+	if raw, ok := frame[fieldUsageLocator]; ok {
+		var usage map[string]json.RawMessage
+		// A non-object or null `usage` is left alone: it is malformed in a way
+		// rewriting cannot fix, and the sealer's refusal names it.
+		if err := json.Unmarshal(raw, &usage); err == nil && usage != nil {
+			if n, ok := quotedJSONNumber(usage[fieldSecondsLocator]); ok {
+				usage[fieldSecondsLocator] = n
+				enc, err := marshalNoHTMLEscape(usage)
+				if err != nil {
+					return body
+				}
+				frame[fieldUsageLocator] = enc
+				changed = true
+			}
+		}
+	}
+	if !changed {
+		return body
+	}
+	out, err := marshalNoHTMLEscape(frame)
+	if err != nil {
+		return body
+	}
+	return out
+}
+
+// The §7.3 locators, as the response carries them. Named here rather than
+// imported because the protocol package keeps its field names unexported.
+const (
+	fieldDurationLocator = "duration"
+	fieldUsageLocator    = "usage"
+	fieldSecondsLocator  = "seconds"
+)
+
+// quotedJSONNumber returns the number literal inside a JSON string value, when
+// the string (surrounding whitespace aside) is exactly one JSON number.
+func quotedJSONNumber(raw json.RawMessage) (json.RawMessage, bool) {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || raw[0] != '"' {
+		return nil, false
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return nil, false
+	}
+	lit := []byte(strings.TrimSpace(s))
+	// json.Valid accepts any single JSON value; the first byte narrows that to a
+	// number (a number, and only a number, starts with '-' or a digit), so
+	// "true", "null", "[1]" and a nested quoted string are all excluded.
+	if len(lit) == 0 || !(lit[0] == '-' || (lit[0] >= '0' && lit[0] <= '9')) || !json.Valid(lit) {
+		return nil, false
+	}
+	return json.RawMessage(lit), true
+}
+
+// marshalNoHTMLEscape is json.Marshal without the <, > and & escaping, so the
+// fields this rewrite does not touch keep the bytes the upstream sent.
+func marshalNoHTMLEscape(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
+}
