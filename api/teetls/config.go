@@ -23,6 +23,7 @@ type Config struct {
 	projection          evidence.Catalog
 	UpstreamEnvironment string
 	ChatModels          map[string]map[string]string
+	UniqueIdentities    []string `json:",omitempty"`
 
 	Line              *LineConfig
 	TaskDirectory     string

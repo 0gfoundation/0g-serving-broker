@@ -79,7 +79,7 @@ func upstreamURL(raw string) (*url.URL, bool) {
 	return u, true
 }
 
-func chatGrants(raw, environment string) (map[string]chatGrant, error) {
+func chatGrants(raw, environment string, unique map[string]bool) (map[string]chatGrant, error) {
 	var p upstreamPolicy
 	dec := json.NewDecoder(strings.NewReader(raw))
 	dec.DisallowUnknownFields()
@@ -90,6 +90,7 @@ func chatGrants(raw, environment string) (map[string]chatGrant, error) {
 	}
 	grants := map[string]chatGrant{}
 	aliases := map[string]bool{}
+	channels := map[string]bool{}
 	for i, row := range p.Upstreams {
 		alias := "TEETLS_UPSTREAM_" + strings.ToUpper(strings.ReplaceAll(row.Channel, "-", "_")) + "_KEY"
 		auth := UpstreamAuth{Type: row.AuthType, KeyEnv: row.Credential}
@@ -103,13 +104,25 @@ func chatGrants(raw, environment string) (map[string]chatGrant, error) {
 			return nil, fmt.Errorf("invalid chat authorization at upstream index %d", i)
 		}
 		aliases[alias] = true
+		// Resolve a public identity only when unique across the entire policy,
+		// including disabled rows. Never choose a different live channel on failure.
+		channel := row.Channel
+		if unique[row.Identity] {
+			channel = row.Identity
+		} else if unique[channel] {
+			return nil, errors.New("channel collides with identity selector")
+		}
+		if channels[channel] {
+			return nil, errors.New("ambiguous channel identity")
+		}
+		channels[channel] = true
 		if !*row.Enabled {
 			continue
 		}
 		if p.Status != "active" {
 			return nil, errors.New("candidate policy cannot enable inference")
 		}
-		grants[row.Channel] = chatGrant{row.Identity, row.Origin, auth}
+		grants[channel] = chatGrant{row.Identity, row.Origin, auth}
 	}
 	return grants, nil
 }
@@ -126,7 +139,7 @@ const (
 // The socket projection contains no addresses, credential aliases or credentials.
 func (cfg *Config) resolveChatModels(role configRole) error {
 	_, injected := os.LookupEnv(UpstreamsEnv)
-	if cfg.ChatModels == nil && cfg.UpstreamEnvironment == "" {
+	if cfg.ChatModels == nil && cfg.UpstreamEnvironment == "" && len(cfg.UniqueIdentities) == 0 {
 		if role != offlineCheck && injected {
 			return errors.New("cannot combine upstream policy with static vendors")
 		}
@@ -136,13 +149,24 @@ func (cfg *Config) resolveChatModels(role configRole) error {
 		(cfg.UpstreamEnvironment != "staging" && cfg.UpstreamEnvironment != "production") {
 		return errors.New("expected ChatModels and UpstreamEnvironment without static Vendors")
 	}
+	unique := map[string]bool{}
+	for _, id := range cfg.UniqueIdentities {
+		if unique[id] || len(cfg.ChatModels[id]) == 0 {
+			return errors.New("invalid unique identity selector")
+		}
+		unique[id] = true
+	}
 	raw, _ := json.Marshal(cfg.ChatModels)
+	if len(unique) > 0 {
+		selectors, _ := json.Marshal(cfg.UniqueIdentities)
+		raw = append(raw, selectors...)
+	}
 	cfg.projection = evidence.Catalog{Profile: digest(append(raw, cfg.UpstreamEnvironment...)), Hosts: map[string]string{}}
 	var grants map[string]chatGrant
 	switch role {
 	case egressRole:
 		var err error
-		grants, err = chatGrants(os.Getenv(UpstreamsEnv), cfg.UpstreamEnvironment)
+		grants, err = chatGrants(os.Getenv(UpstreamsEnv), cfg.UpstreamEnvironment, unique)
 		if err != nil {
 			return err
 		}
@@ -165,7 +189,7 @@ func (cfg *Config) resolveChatModels(role configRole) error {
 		v := Vendor{Models: models, AllowConversion: true, Operations: map[string]string{chatOperation: chatOperation}}
 		for model, wire := range models {
 			base, id, ok := strings.Cut(model, "@")
-			if !ok || base == "" || !identifier.MatchString(id) || len(id) > 64 || (v.identity != "" && v.identity != id) ||
+			if !ok || base == "" || (unique[channel] && id != channel) || !identifier.MatchString(id) || len(id) > 64 || (v.identity != "" && v.identity != id) ||
 				seen[model] || len(model) > 256 || strings.ContainsAny(model, ",*") || strings.TrimSpace(model) != model || wire == "" || len(wire) > 255 {
 				return errors.New("invalid or ambiguous model@identity mapping")
 			}

@@ -47,7 +47,7 @@ func TestProductionBuildContext(t *testing.T) {
 
 func TestRenderChatPolicy(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "teetls-staging-v4")
-	args := []string{"deploy/managed/render.py", "sha256:" + strings.Repeat("a", 64), dir}
+	args := []string{"deploy/managed/render.py", "--isolate-egress", "sha256:" + strings.Repeat("a", 64), dir}
 	for _, bad := range []string{"TEETLS_READ_TOKEN", "NEWAPI_UPSTREAM_A_KEY", "TEETLS_UPSTREAM_0G_PC_KEY", "TEETLS_UPSTREAM_A_KEY\nB", "TEETLS_UPSTREAM_not_KEY"} {
 		require.Error(t, exec.Command("python3", append(args, "--upstream-key", bad)...).Run())
 	}
@@ -60,9 +60,16 @@ func TestRenderChatPolicy(t *testing.T) {
 	b, err := os.ReadFile(filepath.Join(dir, "docker-compose.yml"))
 	require.NoError(t, err)
 	var doc struct {
-		Services map[string]struct{ Environment map[string]string }
+		Services map[string]struct {
+			Environment map[string]string
+			Networks    []string
+		}
+		Networks map[string]struct{ Internal bool }
 	}
 	require.NoError(t, yaml.Unmarshal(b, &doc))
+	require.Equal(t, []string{"vendor"}, doc.Services["egress"].Networks)
+	require.True(t, doc.Networks["vendor"].Internal)
+	require.NotContains(t, doc.Networks, "internet")
 	b, err = os.ReadFile(filepath.Join(dir, "cvm.yaml"))
 	require.NoError(t, err)
 	var manifest struct{ Secrets []string }

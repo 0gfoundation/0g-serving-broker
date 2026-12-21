@@ -8,6 +8,7 @@ parser.add_argument("digest")
 parser.add_argument("destination", type=Path)
 parser.add_argument("--upstream-key", action="append", metavar="ENV_NAME",
                     help="repeat for each Egress credential alias, omit for disabled channels")
+parser.add_argument("--isolate-egress", action="store_true", help="remove public egress network for injection-only tests")
 drain = parser.add_mutually_exclusive_group()
 drain.add_argument("--preview-drain", action="store_true", help="use both read and proof credentials for staging-preview only")
 drain.add_argument("--enable-drain", action="store_true", help="include the operator token and persistent drain volume")
@@ -18,6 +19,10 @@ if not re.fullmatch(r"sha256:[a-f0-9]{64}", args.digest):
 base = Path(__file__).parent
 compose = (base / "compose.yaml.in").read_text().replace("@IMAGE@", "ghcr.io/0gfoundation/teetls-preview@" + args.digest)
 manifest = (base / "cvm.yaml").read_text()
+if args.isolate_egress:
+    compose = compose.replace("networks: [vendor, internet]", "networks: [vendor]").replace("  internet: {}\n", "")
+    if "internet" in compose or "networks: [vendor]" not in compose:
+        parser.error("could not isolate Egress")
 if args.upstream_key:
     keys = sorted(set(args.upstream_key))
     if len(keys) != len(args.upstream_key) or any(

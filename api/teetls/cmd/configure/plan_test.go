@@ -30,8 +30,13 @@ func TestReleaseProfiles(t *testing.T) {
 			profile := filepath.Join(root, entry.Name())
 			p, err := readPlan(filepath.Join(profile, "line.json"), profile, true)
 			require.NoError(t, err)
-			if entry.Name() != "staging-preview" {
-				require.NotEmpty(t, p.Metadata)
+			require.NotEmpty(t, p.Metadata)
+			if entry.Name() == "staging-preview" {
+				require.Len(t, p.Channels, 8)
+				require.Len(t, p.Metadata, 8)
+				for _, c := range p.Channels {
+					require.NotContains(t, c.Models, ",")
+				}
 			}
 			for _, c := range p.Channels {
 				require.Empty(t, c.Key)
@@ -111,6 +116,7 @@ func TestChatCatalogProjection(t *testing.T) {
 	var profile map[string]any
 	require.NoError(t, json.Unmarshal(raw, &profile))
 	profile["Socket"] = sock
+	delete(profile, "UniqueIdentities")
 	profile["ChatModels"] = map[string]map[string]string{"a": {"chat@vendor": "wire"}, "b": {"second@vendor": "other"}}
 	raw, err = json.Marshal(profile)
 	require.NoError(t, err)

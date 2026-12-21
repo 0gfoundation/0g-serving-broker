@@ -30,7 +30,7 @@
 
 ### 选择模型
 
-[联调配置](../profiles/staging-preview/line.json) 默认 ChatModels 与 [pricing.json](../profiles/staging-preview/pricing.json) 均为空，方便在无密钥时验证部署。模型、价格均返回空列表，推理被拒绝。启用时，按以下示例修改 line.json 的对应部分。
+[联调配置](../profiles/staging-preview/line.json) 为 8 路联调各选一个文本模型，[pricing.json](../profiles/staging-preview/pricing.json) 只提供基础倍率，不含缓存和阶梯价。全部禁用时模型、价格均返回空列表，推理被拒绝。启用时，按以下示例修改 line.json 的对应部分。
 
 ```json
 {
@@ -42,7 +42,7 @@
 }
 ```
 
-外层键为 channel。每个渠道对应一个 identity，同一 identity 可以对应多个渠道。公开名为 模型@identity，全局唯一。每个公开名只能绑定一个渠道，不跨渠道回退。文件按模型选择渠道，Egress 取本地选择与启用授权的交集。只为交集中的渠道创建 New API Type 1 路由。以下是对应的 pricing.json 示例，数值仅用于说明。
+外层键默认是 channel。列在 `UniqueIdentities` 的键按 identity 唯一匹配，避免在公开镜像中披露匿名渠道对应关系。整个授权目录中有多个同 identity 渠道（包括禁用条目）时拒绝这种匹配，改用明确的 channel。每个渠道对应一个 identity，同一 identity 可以对应多个渠道。公开名为 模型@identity，全局唯一。每个公开名只能绑定一个渠道，不跨渠道回退。文件按模型选择渠道，Egress 取本地选择与启用授权的交集。只为交集中的渠道创建 New API Type 1 路由。以下是对应的 pricing.json 示例，数值仅用于说明。
 
 ```json
 {
@@ -55,7 +55,7 @@
 
 ### 部署门槛
 
-生成器默认不申请渠道密钥。获批时逐个指定 `--upstream-key TEETLS_UPSTREAM_EXAMPLE_CHAT_KEY`，只传变量名。首次测试使用假密钥。按 provider-deploy PR #76 的要求，新建独立 candidate，并由 Ops 团队审核完整 manifest 与 Compose 摘要，加入 RECEIVERS 后才能投递。清单或镜像摘要变化都要重新审核。旧 preview 不能复用该清单。
+仅验证注入时使用 `--isolate-egress` 移除 Egress 的公网网络，只连接内部 vendor 网络。不提供上游服务时不能验证推理。生成器默认不申请渠道密钥。获批时逐个指定 `--upstream-key TEETLS_UPSTREAM_EXAMPLE_CHAT_KEY`，只传变量名。首次测试使用假密钥。按 provider-deploy PR #76 的要求，新建独立 candidate，并由 Ops 团队审核完整 manifest 与 Compose 摘要，加入 RECEIVERS 后才能投递。清单或镜像摘要变化都要重新审核。旧 preview 不能复用该清单。
 
 ## 发布前准备
 

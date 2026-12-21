@@ -135,3 +135,16 @@ func TestChatShellHostBinding(t *testing.T) {
 		})
 	}
 }
+
+func TestUniqueIdentitySelector(t *testing.T) {
+	file := chatProfile(t, strings.Replace(strings.Replace(chatFile, `"ChatModels"`, `"UniqueIdentities":["a"],"ChatModels"`, 1), `"one"`, `"a"`, 1))
+	t.Setenv(UpstreamsEnv, catalogHeader+grantA+"]}")
+	cfg, err := LoadEgress(file)
+	require.NoError(t, err)
+	require.Equal(t, "TEETLS_UPSTREAM_ONE_KEY", cfg.Vendors["a"].Auth.KeyEnv)
+	for _, other := range []string{grantB, strings.Replace(grantB, "true", "false", 1)} {
+		t.Setenv(UpstreamsEnv, catalogHeader+grantA+","+other+"]}")
+		_, err = LoadEgress(file)
+		require.ErrorContains(t, err, "ambiguous")
+	}
+}

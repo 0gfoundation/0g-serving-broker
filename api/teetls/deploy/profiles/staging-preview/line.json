@@ -10,5 +10,34 @@
     "Group": "teetls"
   },
   "UpstreamEnvironment": "staging",
-  "ChatModels": {}
+  "ChatModels": {
+    "anonymous2": {
+      "glm-5@anonymous2": "glm-5"
+    },
+    "aliyun-dashscope": {
+      "deepseek-v4.1-flash@aliyun": "deepseek-v4.1-flash"
+    },
+    "baidu-qianfan": {
+      "ernie-5.5-flash-preview@baidu": "ernie-5.5-flash-preview"
+    },
+    "tencent-tokenhub": {
+      "hy3@tencent": "hy3"
+    },
+    "tencent-tokenhub-native": {
+      "deepseek-v4-flash@tencent": "deepseek-v4-flash-0731"
+    },
+    "byteplus-ark-chat": {
+      "deepseek-v4-pro@bytedance": "deepseek-v4-pro-ga-260813"
+    },
+    "minimax-chat": {
+      "minimax-m2.5@minimax": "MiniMax-M2.5"
+    },
+    "anonymous1": {
+      "kimi-k2.6@anonymous1": "moonshotai/kimi-k2.6"
+    }
+  },
+  "UniqueIdentities": [
+    "anonymous1",
+    "anonymous2"
+  ]
 }
