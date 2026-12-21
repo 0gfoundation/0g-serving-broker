@@ -35,6 +35,7 @@ for name in ["bootstrap", "configure"]:
     service["command"][0] = "/bin-test/" + name
     service["volumes"].append(str(root / "bin") + ":/bin-test:ro")
 configure = doc["services"]["configure"]
+del configure["depends_on"]["egress"]
 configure["environment"]["ZG_TEETLS_CONFIG"] = "/etc/teetls/line.json"
 configure["volumes"].append(str(root / "config") + ":/etc/teetls:ro")
 doc["services"]["runner"] = {

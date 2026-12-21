@@ -13,11 +13,14 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/0glabs/0g-serving-broker/teetls/internal/evidence"
 )
 
 const ConfigEnv = "ZG_TEETLS_CONFIG"
 
 type Config struct {
+	projection          evidence.Catalog
 	UpstreamEnvironment string
 	ChatModels          map[string]map[string]string
 
@@ -38,6 +41,8 @@ type Config struct {
 }
 
 type Vendor struct {
+	identity, hostDigest string
+
 	Auth         *UpstreamAuth       `json:",omitempty"`
 	Capabilities map[string][]string `json:",omitempty"`
 	InlineImage  bool
@@ -64,16 +69,20 @@ var identifier = regexp.MustCompile("^[a-z0-9]+(-[a-z0-9]+)*$")
 var attemptPattern = regexp.MustCompile("^[0-9a-f]{32}$")
 
 func Load(path string) (*Config, error) {
-	return loadConfig(path, os.Getenv(UpstreamsEnv), false)
+	return loadConfig(path, consumer)
+}
+
+func LoadEgress(path string) (*Config, error) {
+	return loadConfig(path, egressRole)
 }
 
 // CheckProfile validates a release without deployment secrets. The resulting
 // chat routes have no destination or credentials and are only for offline checks.
 func CheckProfile(path string) (*Config, error) {
-	return loadConfig(path, "", true)
+	return loadConfig(path, offlineCheck)
 }
 
-func loadConfig(path, raw string, offline bool) (*Config, error) {
+func loadConfig(path string, role configRole) (*Config, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
@@ -88,7 +97,7 @@ func loadConfig(path, raw string, offline bool) (*Config, error) {
 	if err := dec.Decode(cfg); err != nil {
 		return nil, err
 	}
-	if err := cfg.resolveChatModels(raw, offline); err != nil {
+	if err := cfg.resolveChatModels(role); err != nil {
 		return nil, err
 	}
 	if cfg.Line != nil {
@@ -99,7 +108,7 @@ func loadConfig(path, raw string, offline bool) (*Config, error) {
 	if cfg.MaxVideoTasks < 0 || cfg.MaxVideoTasks > 100000 || cfg.MaxCachedProofs < 1 || cfg.MaxCachedProofs > 1000000 || cfg.MaxAttempts < 1 || cfg.MaxAttempts > 100000 || cfg.TimeoutSeconds < 1 || cfg.TimeoutSeconds > 86400 ||
 		cfg.ReadySeconds < 1 || cfg.ReadySeconds > 3600 || cfg.MaxBodyBytes < 1 || cfg.MaxBodyBytes > 1<<30 ||
 		cfg.VideoReadySeconds < 1 || cfg.VideoReadySeconds > 86400 ||
-		!strings.HasPrefix(cfg.Socket, "/") || len(cfg.Vendors) == 0 {
+		!strings.HasPrefix(cfg.Socket, "/") || (len(cfg.Vendors) == 0 && cfg.ChatModels == nil) {
 		return nil, errors.New("invalid TeeTLS bounds or socket")
 	}
 	u, err := url.Parse(cfg.NewAPI)
@@ -112,7 +121,7 @@ func loadConfig(path, raw string, offline bool) (*Config, error) {
 			return nil, fmt.Errorf("invalid authentication policy for %s", name)
 		}
 		origin, err := url.Parse(v.Origin)
-		if len(name) > 64 || !identifier.MatchString(name) || (!(offline && cfg.ChatModels != nil) && !validOrigin(v.Origin, origin, err)) || (cfg.Line == nil && v.TokenEnv == "") || len(v.Models) == 0 || len(v.Operations) == 0 {
+		if len(name) > 64 || !identifier.MatchString(name) || (!(role != egressRole && cfg.ChatModels != nil) && !validOrigin(v.Origin, origin, err)) || (cfg.Line == nil && v.TokenEnv == "") || len(v.Models) == 0 || len(v.Operations) == 0 {
 			return nil, fmt.Errorf("invalid TeeTLS vendor %q", name)
 		}
 		if cfg.PluginAccessEnv != "" && len(v.PluginModels) > 0 && (v.PluginTokenEnv == "" || v.PluginTokenEnv == v.TokenEnv) {

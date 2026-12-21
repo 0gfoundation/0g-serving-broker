@@ -1,12 +1,18 @@
 package main
 
 import (
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/0glabs/0g-serving-broker/teetls"
+	"github.com/0glabs/0g-serving-broker/teetls/internal/evidence"
 	"github.com/stretchr/testify/require"
 )
 
@@ -24,7 +30,9 @@ func TestReleaseProfiles(t *testing.T) {
 			profile := filepath.Join(root, entry.Name())
 			p, err := readPlan(filepath.Join(profile, "line.json"), profile, true)
 			require.NoError(t, err)
-			require.NotEmpty(t, p.Metadata)
+			if entry.Name() != "staging-preview" {
+				require.NotEmpty(t, p.Metadata)
+			}
 			for _, c := range p.Channels {
 				require.Empty(t, c.Key)
 				require.Contains(t, c.URL, "http://egress:8080/")
@@ -44,11 +52,11 @@ func TestManagedModelPlan(t *testing.T) {
 	}}
 	rate := 1.0
 	for _, bad := range []modelPlan{{}, {Ratio: &rate}, {Price: &rate, Ratio: &rate}, {Price: &rate, Plugin: "../key"}, {SpeechRatio: &rate}} {
-		_, err = buildPlan(cfg, map[string]modelPlan{alias: bad}, false)
+		_, err = buildPlan(cfg, map[string]modelPlan{alias: bad})
 		require.Error(t, err)
 	}
 	pricing := map[string]modelPlan{alias: {Ratio: &rate, Completion: &rate}}
-	p, err := buildPlan(cfg, pricing, false)
+	p, err := buildPlan(cfg, pricing)
 	require.NoError(t, err)
 	require.Equal(t, 1.0, p.Options["ModelRatio"][alias])
 	require.Equal(t, 1.0, p.Options["CompletionRatio"][alias])
@@ -61,7 +69,7 @@ func TestManagedModelPlan(t *testing.T) {
 	v := cfg.Vendors["vendor"]
 	v.Auth = nil
 	cfg.Vendors["vendor"] = v
-	_, err = buildPlan(cfg, pricing, false)
+	_, err = buildPlan(cfg, pricing)
 	require.Error(t, err)
 }
 
@@ -82,21 +90,58 @@ func TestManagedPlanRejectsAsync(t *testing.T) {
 	require.ErrorContains(t, err, "synchronous only")
 }
 
-func TestChatProvisionRequiresDeploymentPolicy(t *testing.T) {
+func TestChatProvisionNeedsEgress(t *testing.T) {
 	const profile = "../../deploy/profiles/staging-preview"
 	file := filepath.Join(profile, "line.json")
-	t.Setenv(teetls.UpstreamsEnv, "")
-	checked, err := readPlan(file, profile, true)
+	_, err := readPlan(file, profile, true)
 	require.NoError(t, err)
+	t.Setenv(teetls.UpstreamsEnv, "not allowed")
 	_, err = readPlan(file, profile, false)
+	require.ErrorContains(t, err, "restricted to Egress")
+}
+
+func TestChatCatalogProjection(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "catalog-")
+	require.NoError(t, err)
+	defer os.RemoveAll(dir)
+	sock := filepath.Join(dir, "c.sock")
+	file := filepath.Join(dir, "line.json")
+	raw, err := os.ReadFile("../../deploy/profiles/staging-preview/line.json")
+	require.NoError(t, err)
+	var profile map[string]any
+	require.NoError(t, json.Unmarshal(raw, &profile))
+	profile["Socket"] = sock
+	profile["ChatModels"] = map[string]map[string]string{"a": {"chat@vendor": "wire"}, "b": {"second@vendor": "other"}}
+	raw, err = json.Marshal(profile)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(file, raw, 0600))
+	pricing := filepath.Join(dir, "pricing.json")
+	require.NoError(t, os.WriteFile(pricing, []byte(`{"chat@vendor":{"Ratio":1,"Completion":2},"second@vendor":{"Ratio":2,"Completion":3}}`), 0600))
+	full, err := readPlan(file, dir, true)
+	require.NoError(t, err)
+	require.Len(t, full.Channels, 2)
+	_, err = readPlan(file, dir, false)
 	require.Error(t, err)
-	policy, err := os.ReadFile("../../deploy/managed/upstreams.example.json")
+	l, err := net.Listen("unix", sock)
 	require.NoError(t, err)
-	t.Setenv(teetls.UpstreamsEnv, string(policy))
-	provisioned, err := readPlan(file, profile, false)
+	data, _ := json.Marshal(profile["ChatModels"])
+	hash := fmt.Sprintf("%x", sha256.Sum256(append(data, profile["UpstreamEnvironment"].(string)...)))
+	catalog := evidence.Catalog{Profile: hash, Hosts: map[string]string{"a": strings.Repeat("a", 64)}}
+	srv := http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "GET" || r.URL.Path != "/catalog" {
+			w.WriteHeader(404)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(catalog)
+	})}
+	go srv.Serve(l)
+	defer srv.Close()
+	active, err := readPlan(file, dir, false)
 	require.NoError(t, err)
-	require.Equal(t, checked, provisioned)
-	require.Equal(t, 1, provisioned.Channels["line-0gpc"].Type)
-	require.NotContains(t, encode(provisioned), "provider.example")
-	require.NotContains(t, encode(provisioned), "UPSTREAM")
+	require.Len(t, active.Channels, 1)
+	require.Equal(t, full.Channels["line-a"], active.Channels["line-a"])
+	require.NotContains(t, encode(active), "second@vendor")
+	require.NoError(t, os.WriteFile(pricing, []byte(`{"chat@vendor":{"Ratio":1,"Completion":2}}`), 0600))
+	_, err = readPlan(file, dir, false)
+	require.ErrorContains(t, err, "missing tariff")
 }

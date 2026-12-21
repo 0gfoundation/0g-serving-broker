@@ -169,3 +169,25 @@ func (c Client) PendingVideo(ctx context.Context) ([]string, error) {
 	err = json.NewDecoder(io.LimitReader(resp.Body, 32<<10)).Decode(&jobs)
 	return jobs, err
 }
+
+// Catalog contains only active local channel IDs and the expected TLS host
+// digests. Profile binds it to the same model file and deployment environment.
+type Catalog struct {
+	Profile string
+	Hosts   map[string]string
+}
+
+func (c Client) Catalog() (Catalog, error) {
+	defer c.http.CloseIdleConnections()
+	var out Catalog
+	resp, err := c.http.Get("http://evidence/catalog")
+	if err != nil {
+		return out, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return out, errors.New("catalog unavailable")
+	}
+	err = json.NewDecoder(io.LimitReader(resp.Body, 32<<10)).Decode(&out)
+	return out, err
+}

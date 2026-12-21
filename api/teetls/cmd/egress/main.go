@@ -17,7 +17,7 @@ func main() {
 			log.Fatal(err)
 		}
 	}
-	cfg, err := teetls.Load(os.Getenv(teetls.ConfigEnv))
+	cfg, err := teetls.LoadEgress(os.Getenv(teetls.ConfigEnv))
 	if err != nil {
 		log.Fatal(err)
 	}

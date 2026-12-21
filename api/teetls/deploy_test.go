@@ -48,10 +48,10 @@ func TestProductionBuildContext(t *testing.T) {
 func TestRenderChatPolicy(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "teetls-staging-v4")
 	args := []string{"deploy/managed/render.py", "sha256:" + strings.Repeat("a", 64), dir}
-	for _, bad := range []string{"TEETLS_READ_TOKEN", "NEWAPI_UPSTREAM_A_KEY\nB", "TEETLS_UPSTREAM_not_KEY"} {
+	for _, bad := range []string{"TEETLS_READ_TOKEN", "NEWAPI_UPSTREAM_A_KEY", "TEETLS_UPSTREAM_0G_PC_KEY", "TEETLS_UPSTREAM_A_KEY\nB", "TEETLS_UPSTREAM_not_KEY"} {
 		require.Error(t, exec.Command("python3", append(args, "--upstream-key", bad)...).Run())
 	}
-	keys := []string{"NEWAPI_UPSTREAM_A_KEY", "TEETLS_UPSTREAM_B_KEY"}
+	keys := []string{"TEETLS_UPSTREAM_A_KEY", "TEETLS_UPSTREAM_B_KEY"}
 	for _, key := range keys {
 		args = append(args, "--upstream-key", key)
 	}
@@ -77,10 +77,6 @@ func TestRenderChatPolicy(t *testing.T) {
 				}
 			}
 		}
-		if key == UpstreamsEnv {
-			require.ElementsMatch(t, []string{"egress", "shell", "configure"}, consumers)
-		} else {
-			require.Equal(t, []string{"egress"}, consumers)
-		}
+		require.Equal(t, []string{"egress"}, consumers)
 	}
 }

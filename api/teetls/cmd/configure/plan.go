@@ -48,7 +48,7 @@ func encode(v any) string { b, _ := json.Marshal(v); return string(b) }
 
 var pluginName = regexp.MustCompile("^[a-z0-9][a-z0-9-]{0,63}$")
 
-func buildPlan(cfg *teetls.Config, models map[string]modelPlan, offline bool) (*plan, error) {
+func buildPlan(cfg *teetls.Config, models map[string]modelPlan) (*plan, error) {
 	l := cfg.Line
 	if l == nil || l.AccessEnv != "TEETLS_LINE_TOKEN" || l.ProofEnv != "TEETLS_PROOF_TOKEN" || l.ReadEnv != "TEETLS_READ_TOKEN" || l.TokenEnv != "NEWAPI_LINE_TOKEN" || l.AdminEnv != "NEWAPI_READ_TOKEN" || l.Group != "teetls" || cfg.NewAPI != "http://new-api:3000" || cfg.Listen != ":8080" {
 		return nil, errors.New("unexpected managed line layout")
@@ -57,7 +57,7 @@ func buildPlan(cfg *teetls.Config, models map[string]modelPlan, offline bool) (*
 		Options: map[string]object{"GroupRatio": {l.Group: 1}, "UserUsableGroups": {l.Group: l.Group}, "ModelRatio": {}, "ModelPrice": {}, "CompletionRatio": {}}}
 	seen := map[string]bool{}
 	for name, v := range cfg.Vendors {
-		if !offline || cfg.ChatModels == nil {
+		if cfg.ChatModels == nil {
 			if v.Auth == nil || seen[v.Auth.KeyEnv] {
 				return nil, fmt.Errorf("missing or repeated vendor credential for %s", name)
 			}
@@ -152,7 +152,24 @@ func readPlan(routes, dir string, offline bool) (*plan, error) {
 	if dec.Decode(new(any)) != io.EOF {
 		return nil, errors.New("trailing pricing data")
 	}
-	p, err := buildPlan(cfg, models, offline)
+	if !offline && cfg.ChatModels != nil {
+		// Validate the whole release first, including tariffs for disabled models.
+		full, err := teetls.CheckProfile(routes)
+		if err != nil {
+			return nil, err
+		}
+		if _, err = buildPlan(full, models); err != nil {
+			return nil, err
+		}
+		active := map[string]modelPlan{}
+		for _, v := range cfg.Vendors {
+			for m := range v.Models {
+				active[m] = models[m]
+			}
+		}
+		models = active
+	}
+	p, err := buildPlan(cfg, models)
 	if err != nil {
 		return nil, err
 	}

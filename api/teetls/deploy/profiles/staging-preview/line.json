@@ -10,7 +10,5 @@
     "Group": "teetls"
   },
   "UpstreamEnvironment": "staging",
-  "ChatModels": {
-    "0gpc": {"qwen-flash@0gpc": "qwen-flash"}
-  }
+  "ChatModels": {}
 }

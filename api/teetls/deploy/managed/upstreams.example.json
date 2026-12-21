@@ -1,20 +1,23 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "service": "teetls",
   "environment": "staging",
   "scope": "text-only-chat",
-  "status": "active",
+  "status": "candidate",
   "version": 1,
   "upstreams": [
     {
-      "channel": "example",
-      "identity": "0gpc",
-      "enabled": true,
+      "channel": "example-chat",
+      "identity": "example",
+      "enabled": false,
       "origin": "https://provider.example/v1",
-      "operations": {"/chat/completions": "/chat/completions"},
+      "operations": {
+        "/chat/completions": "/chat/completions"
+      },
       "protocol": "openai-chat",
       "auth_type": "bearer",
-      "credential_alias": "TEETLS_UPSTREAM_0G_PC_KEY"
+      "credential_alias": "TEETLS_UPSTREAM_EXAMPLE_CHAT_KEY",
+      "base_url": "https://provider.example"
     }
   ]
 }

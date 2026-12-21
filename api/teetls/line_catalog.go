@@ -24,6 +24,16 @@ func (l *Line) meta(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(400)
 		return
 	}
+	if cfg.ChatModels != nil && len(l.catalog) == 0 {
+		switch path {
+		case "/v1/models":
+			lineJSON(w, map[string]any{"object": "list", "data": []string{}})
+			return
+		case "/api/pricing":
+			lineJSON(w, map[string]any{"success": true, "group_ratio": map[string]int{cfg.Line.Group: 1}, "data": []string{}, "supported_endpoint": fields{}})
+			return
+		}
+	}
 	name := ""
 	switch path {
 	case "/api/usage/token/", "/api/log/":

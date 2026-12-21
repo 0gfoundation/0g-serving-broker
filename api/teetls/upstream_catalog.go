@@ -5,15 +5,17 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"os"
 	"path"
 	"strings"
+
+	"github.com/0glabs/0g-serving-broker/teetls/internal/evidence"
 )
 
-const UpstreamsEnv = "TEETLS_UPSTREAMS_JSON"
+const UpstreamsEnv = "TEETLS_UPSTREAMS"
 const chatOperation = "/chat/completions"
 
-// This is an Owner-issued deployment policy, not the candidate discovery response.
-// Reference models and New API adapter hints never determine routing.
+// Only Egress receives this schema 2 projection from provider-ops.
 type upstreamPolicy struct {
 	Schema      int    `json:"schema_version"`
 	Service     string `json:"service"`
@@ -22,23 +24,21 @@ type upstreamPolicy struct {
 	Status      string `json:"status"`
 	Version     int    `json:"version"`
 	Upstreams   []struct {
-		Identity    string            `json:"identity"`
-		Channel     string            `json:"channel"`
-		Enabled     bool              `json:"enabled"`
-		Origin      string            `json:"origin"`
-		Protocol    string            `json:"protocol"`
-		Operations  map[string]string `json:"operations"`
-		AuthType    string            `json:"auth_type"`
-		Credential  string            `json:"credential_alias"`
-		BaseURL     string            `json:"base_url"`
-		Models      json.RawMessage   `json:"models"`
-		ChannelType int               `json:"newapi_channel_type"`
+		Identity   string            `json:"identity"`
+		Channel    string            `json:"channel"`
+		Enabled    *bool             `json:"enabled"`
+		Origin     string            `json:"origin"`
+		Protocol   string            `json:"protocol"`
+		Operations map[string]string `json:"operations"`
+		AuthType   string            `json:"auth_type"`
+		Credential string            `json:"credential_alias"`
+		BaseURL    string            `json:"base_url"`
 	} `json:"upstreams"`
 }
 
 type chatGrant struct {
-	origin string
-	auth   UpstreamAuth
+	identity, origin string
+	auth             UpstreamAuth
 }
 
 // encoding/json accepts repeated fields, including case variants. Reject
@@ -69,85 +69,145 @@ func uniquePolicyFields(d *json.Decoder) bool {
 	return err == nil
 }
 
+func upstreamURL(raw string) (*url.URL, bool) {
+	u, err := url.Parse(raw)
+	if !validOrigin(raw, u, err) || u.ForceQuery || strings.ContainsAny(raw, "#%\\") ||
+		u.Host != u.Hostname() || strings.HasSuffix(u.Host, ".") ||
+		(u.Path != "" && path.Clean(u.Path) != u.Path) || u.String() != raw {
+		return nil, false
+	}
+	return u, true
+}
+
 func chatGrants(raw, environment string) (map[string]chatGrant, error) {
 	var p upstreamPolicy
 	dec := json.NewDecoder(strings.NewReader(raw))
 	dec.DisallowUnknownFields()
 	if !json.Valid([]byte(raw)) || !uniquePolicyFields(json.NewDecoder(strings.NewReader(raw))) ||
-		dec.Decode(&p) != nil || p.Schema != 1 || p.Service != "teetls" ||
-		p.Environment != environment || p.Status != "active" || p.Scope != "text-only-chat" || p.Version < 1 {
-		return nil, errors.New("missing or invalid active TEETLS_UPSTREAMS_JSON policy")
+		dec.Decode(&p) != nil || p.Schema != 2 || p.Service != "teetls" || p.Environment != environment ||
+		(p.Status != "candidate" && p.Status != "active") || p.Scope != "text-only-chat" || p.Version < 1 || len(p.Upstreams) == 0 {
+		return nil, errors.New("missing or invalid TEETLS_UPSTREAMS policy")
 	}
 	grants := map[string]chatGrant{}
-	channels := map[string]bool{}
-	credentials := map[string]string{}
+	aliases := map[string]bool{}
 	for i, row := range p.Upstreams {
-		if row.Channel == "" || channels[row.Channel] {
-			return nil, errors.New("missing or repeated upstream channel")
-		}
-		channels[row.Channel] = true
-		if !row.Enabled {
-			continue
-		}
-		u, err := url.Parse(row.Origin)
+		alias := "TEETLS_UPSTREAM_" + strings.ToUpper(strings.ReplaceAll(row.Channel, "-", "_")) + "_KEY"
 		auth := UpstreamAuth{Type: row.AuthType, KeyEnv: row.Credential}
-		if !validOrigin(row.Origin, u, err) || u.ForceQuery || strings.ContainsAny(row.Origin, "#%\\") ||
-			(u.Path != "" && path.Clean(u.Path) != u.Path) ||
-			!identifier.MatchString(row.Identity) || row.Protocol != "openai-chat" ||
-			len(row.Operations) != 1 || row.Operations[chatOperation] != chatOperation || len(row.Credential) > 64 || !auth.valid() {
+		base, bok := upstreamURL(row.BaseURL)
+		origin, ok := upstreamURL(row.Origin)
+		if !identifier.MatchString(row.Channel) || !identifier.MatchString(row.Identity) ||
+			alias != row.Credential || len(alias) > 64 || aliases[alias] || alias == "TEETLS_UPSTREAM_0G_PC_KEY" ||
+			row.Enabled == nil || !auth.valid() || row.Protocol != "openai-chat" ||
+			!bok || !ok || origin.Host != base.Host || (origin.Path != base.Path && !strings.HasPrefix(origin.Path, base.Path+"/")) ||
+			len(row.Operations) != 1 || row.Operations[chatOperation] != chatOperation {
 			return nil, fmt.Errorf("invalid chat authorization at upstream index %d", i)
 		}
-		// Multiple Standard channels may share one vendor. Collapse only identical
-		// grants, since the public model suffix uniquely identifies that vendor.
-		grant := chatGrant{row.Origin, auth}
-		if prior, ok := grants[row.Identity]; ok && prior != grant {
-			return nil, errors.New("conflicting upstream identity")
+		aliases[alias] = true
+		if !*row.Enabled {
+			continue
 		}
-		if prior := credentials[row.Credential]; prior != "" && prior != row.Identity {
-			return nil, errors.New("shared credential across upstream identities")
+		if p.Status != "active" {
+			return nil, errors.New("candidate policy cannot enable inference")
 		}
-		credentials[row.Credential] = row.Identity
-		grants[row.Identity] = grant
+		grants[row.Channel] = chatGrant{row.Identity, row.Origin, auth}
 	}
 	return grants, nil
 }
 
-func (cfg *Config) resolveChatModels(raw string, offline bool) error {
+type configRole int
+
+const (
+	consumer configRole = iota
+	egressRole
+	offlineCheck
+)
+
+// Local model aliases are keyed by channel, while proofs use the public identity.
+// The socket projection contains no addresses, credential aliases or credentials.
+func (cfg *Config) resolveChatModels(role configRole) error {
+	_, injected := os.LookupEnv(UpstreamsEnv)
 	if cfg.ChatModels == nil && cfg.UpstreamEnvironment == "" {
-		if raw != "" {
+		if role != offlineCheck && injected {
 			return errors.New("cannot combine upstream policy with static vendors")
 		}
 		return nil
 	}
-	if cfg.Line == nil || len(cfg.ChatModels) == 0 || cfg.Vendors != nil ||
+	if cfg.Line == nil || cfg.ChatModels == nil || cfg.Vendors != nil ||
 		(cfg.UpstreamEnvironment != "staging" && cfg.UpstreamEnvironment != "production") {
 		return errors.New("expected ChatModels and UpstreamEnvironment without static Vendors")
 	}
+	raw, _ := json.Marshal(cfg.ChatModels)
+	cfg.projection = evidence.Catalog{Profile: digest(append(raw, cfg.UpstreamEnvironment...)), Hosts: map[string]string{}}
 	var grants map[string]chatGrant
-	if !offline {
+	switch role {
+	case egressRole:
 		var err error
-		grants, err = chatGrants(raw, cfg.UpstreamEnvironment)
+		grants, err = chatGrants(os.Getenv(UpstreamsEnv), cfg.UpstreamEnvironment)
 		if err != nil {
 			return err
 		}
+	case consumer:
+		if injected {
+			return errors.New("upstream policy restricted to Egress")
+		}
+		snapshot, err := evidence.Connect(cfg.Socket).Catalog()
+		if err != nil || snapshot.Profile != cfg.projection.Profile || snapshot.Hosts == nil {
+			return errors.New("missing or mismatched Egress catalog")
+		}
+		cfg.projection = snapshot
 	}
-	cfg.Vendors = make(map[string]Vendor, len(cfg.ChatModels))
-	for id, models := range cfg.ChatModels {
-		for model := range models {
-			if !strings.HasSuffix(model, "@"+id) {
-				return fmt.Errorf("expected model@identity for %s", id)
-			}
+	cfg.Vendors = map[string]Vendor{}
+	seen := map[string]bool{}
+	for channel, models := range cfg.ChatModels {
+		if !identifier.MatchString(channel) || len(channel) > 64 || len(models) == 0 {
+			return errors.New("invalid chat channel")
 		}
 		v := Vendor{Models: models, AllowConversion: true, Operations: map[string]string{chatOperation: chatOperation}}
-		if !offline {
-			grant, ok := grants[id]
+		for model, wire := range models {
+			base, id, ok := strings.Cut(model, "@")
+			if !ok || base == "" || !identifier.MatchString(id) || len(id) > 64 || (v.identity != "" && v.identity != id) ||
+				seen[model] || len(model) > 256 || strings.ContainsAny(model, ",*") || strings.TrimSpace(model) != model || wire == "" || len(wire) > 255 {
+				return errors.New("invalid or ambiguous model@identity mapping")
+			}
+			seen[model] = true
+			v.identity = id
+		}
+		switch role {
+		case egressRole:
+			grant, ok := grants[channel]
 			if !ok {
-				return fmt.Errorf("missing enabled chat authorization for %s", id)
+				continue
+			}
+			if grant.identity != v.identity {
+				return errors.New("channel identity mismatch")
 			}
 			v.Origin = grant.origin
 			v.Auth = &grant.auth
+			u, _ := url.Parse(grant.origin)
+			cfg.projection.Hosts[channel] = hostDigest(u.Hostname())
+		case consumer:
+			hash, ok := cfg.projection.Hosts[channel]
+			if !ok {
+				continue
+			}
+			if len(hash) != 64 {
+				return errors.New("invalid upstream host digest")
+			}
+			v.hostDigest = hash
 		}
-		cfg.Vendors[id] = v
+		cfg.Vendors[channel] = v
+	}
+	if role == consumer && len(cfg.projection.Hosts) != len(cfg.Vendors) {
+		return errors.New("unknown Egress channel")
 	}
 	return nil
+}
+
+func hostDigest(host string) string { return digest([]byte(strings.ToLower(host))) }
+
+func (v Vendor) publicIdentity(channel string) string {
+	if v.identity != "" {
+		return v.identity
+	}
+	return channel
 }

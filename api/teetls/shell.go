@@ -40,6 +40,11 @@ func NewShell(cfg *Config) (*Shell, error) {
 		used[id] = true
 		return true
 	}
+	if cfg.ChatModels != nil && len(cfg.Vendors) == 0 {
+		// The empty staging catalog still supports authenticated usage queries.
+		tokens[""] = os.Getenv(cfg.Line.TokenEnv)
+		plugins[""] = tokens[""]
+	}
 	for name, v := range cfg.Vendors {
 		if cfg.Line != nil {
 			key := os.Getenv(cfg.Line.TokenEnv)
@@ -90,19 +95,33 @@ func (s *Shell) forward(req *http.Request, identity, billedModel string, publish
 		return nil, errors.New("missing route credential")
 	}
 	vendor, ok := s.config.Vendors[identity]
-	if !ok || req.URL.Scheme != "https" || req.URL.RawPath != "" || req.URL.User != nil {
+	if !ok {
 		return nil, errors.New("unconfigured TeeTLS route")
 	}
-	origin, _ := url.Parse(vendor.Origin)
-	operation, ok := strings.CutPrefix(req.URL.Path, origin.Path)
-	if ok && origin.Host == req.URL.Host && req.Method == http.MethodGet && vendor.Operations["/videos"] != "" {
-		return s.videoRead(req, identity, operation)
-	}
-	if operation == "/v1/messages" {
-		operation = "/messages"
-	}
-	if !ok || origin.Host != req.URL.Host || vendor.Operations[operation] == "" || req.Method != http.MethodPost {
-		return nil, errors.New("TeeTLS operation outside configured vendor")
+	var operation, expectedHost string
+	if s.config.ChatModels != nil {
+		// Consumers construct only a relative operation. Egress alone resolves it.
+		if req.Method != http.MethodPost || req.URL.String() != chatOperation || vendor.hostDigest == "" {
+			return nil, errors.New("invalid managed chat operation")
+		}
+		operation = chatOperation
+		expectedHost = vendor.hostDigest
+	} else {
+		if req.URL.Scheme != "https" || req.URL.RawPath != "" || req.URL.User != nil {
+			return nil, errors.New("unconfigured TeeTLS route")
+		}
+		origin, _ := url.Parse(vendor.Origin)
+		operation, ok = strings.CutPrefix(req.URL.Path, origin.Path)
+		if ok && origin.Host == req.URL.Host && req.Method == http.MethodGet && vendor.Operations["/videos"] != "" {
+			return s.videoRead(req, identity, operation)
+		}
+		if operation == "/v1/messages" {
+			operation = "/messages"
+		}
+		if !ok || origin.Host != req.URL.Host || vendor.Operations[operation] == "" || req.Method != http.MethodPost {
+			return nil, errors.New("TeeTLS operation outside configured vendor")
+		}
+		expectedHost = origin.Hostname()
 	}
 	if req.Body == nil {
 		return nil, errors.New("empty TeeTLS request")
@@ -232,7 +251,7 @@ func (s *Shell) forward(req *http.Request, identity, billedModel string, publish
 			return err
 		}
 		fp, valid := tee.NormalizeCertFingerprint(record.Fingerprint)
-		if !valid || record.Expectation != expected || !strings.EqualFold(record.Host, origin.Hostname()) || record.Status/100 != 2 || record.PublicTaskID != publicTaskID || (operation == "/audio/speech" && record.AssetHash != speechURLHash) {
+		if !valid || record.Expectation != expected || !strings.EqualFold(record.Host, expectedHost) || record.Status/100 != 2 || record.PublicTaskID != publicTaskID || (operation == "/audio/speech" && record.AssetHash != speechURLHash) {
 			return errors.New("TeeTLS evidence mismatch")
 		}
 		if chat != "" && (chatResponse == "" || record.ChatHashResponse != chatResponse) {

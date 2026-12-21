@@ -55,7 +55,7 @@ type Line struct {
 
 func lineCatalog(c *Config) (map[string]lineRoute, error) {
 	cfg := c.Line
-	if len(c.Vendors) == 0 || cfg == nil || cfg.TokenEnv == "" || cfg.AccessEnv == "" || cfg.Group == "" || c.PluginAccessEnv != "" || (cfg.AdminEnv == "") != (cfg.ReadEnv == "") || cfg.MaxJobs < 0 || cfg.MaxJobs > 100000 {
+	if (len(c.Vendors) == 0 && c.ChatModels == nil) || cfg == nil || cfg.TokenEnv == "" || cfg.AccessEnv == "" || cfg.Group == "" || c.PluginAccessEnv != "" || (cfg.AdminEnv == "") != (cfg.ReadEnv == "") || cfg.MaxJobs < 0 || cfg.MaxJobs > 100000 {
 		return nil, errors.New("invalid Line credentials, limits or group")
 	}
 	routes := map[string]lineRoute{}
@@ -74,7 +74,7 @@ func lineCatalog(c *Config) (map[string]lineRoute, error) {
 		}
 		for model, wireName := range v.Models {
 			base, alias, has := strings.Cut(model, "@")
-			if _, dup := routes[model]; dup || base == "" || strings.TrimSpace(model) != model || (has && alias != name) || (wireName != model && !v.AllowConversion) {
+			if _, dup := routes[model]; dup || base == "" || strings.TrimSpace(model) != model || (has && alias != v.publicIdentity(name)) || (wireName != model && !v.AllowConversion) {
 				return nil, fmt.Errorf("ambiguous or invalid alias %q", model)
 			}
 			ops := v.Capabilities[model]
@@ -351,11 +351,12 @@ func (l *Line) submit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	route, ok := l.catalog[model]
-	if !ok || !slices.Contains(route.ops, op) || !matchesUpstream(r.Header, route.vendor) {
+	v := cfg.Vendors[route.vendor]
+	identity := v.publicIdentity(route.vendor)
+	if !ok || !slices.Contains(route.ops, op) || !matchesUpstream(r.Header, identity) {
 		w.WriteHeader(403)
 		return
 	}
-	v := cfg.Vendors[route.vendor]
 	if pluginPath != "" && v.PluginPaths[op] != pluginPath {
 		w.WriteHeader(404)
 		return
@@ -426,7 +427,7 @@ func (l *Line) submit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	publish := func(sum, text string) error {
-		proof, err := makeProof(l.signer, digest(raw), sum, route.vendor, fp, text)
+		proof, err := makeProof(l.signer, digest(raw), sum, identity, fp, text)
 		if err != nil {
 			return err
 		}

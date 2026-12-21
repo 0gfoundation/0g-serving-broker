@@ -61,25 +61,29 @@ services:
     image: @IMAGE@
     command: ["/usr/local/bin/configure", "provision"]
     environment:
-      TEETLS_UPSTREAMS_JSON: ${TEETLS_UPSTREAMS_JSON}
       NEWAPI_URL: http://new-api:3000
-    volumes: ["admin:/admin:ro", "tokens:/tokens"]
+    volumes: ["admin:/admin:ro", "tokens:/tokens", "evidence:/run/teetls:ro"]
     networks: [relay]
     read_only: true
     security_opt: [no-new-privileges]
     depends_on:
       bootstrap: {condition: service_completed_successfully}
       new-api: {condition: service_started}
+      egress: {condition: service_healthy}
     restart: "no"
   egress:
     image: @IMAGE@
     command: ["/usr/local/bin/egress"]
     environment:
-      TEETLS_UPSTREAMS_JSON: ${TEETLS_UPSTREAMS_JSON}
       TEETLS_INTERNAL_DIR: /auth
-      TEETLS_UPSTREAM_0G_PC_KEY: ${TEETLS_UPSTREAM_0G_PC_KEY}
+      TEETLS_UPSTREAMS: ${TEETLS_UPSTREAMS}
     volumes: ["egress-auth:/auth:ro", "evidence:/run/teetls", "video-tasks:/var/lib/teetls/tasks"]
     networks: [vendor, internet]
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/healthprobe", "egress"]
+      interval: 5s
+      timeout: 4s
+      retries: 12
     depends_on:
       bootstrap: {condition: service_completed_successfully}
     read_only: true
@@ -89,7 +93,6 @@ services:
     image: @IMAGE@
     command: ["/usr/local/bin/shell"]
     environment:
-      TEETLS_UPSTREAMS_JSON: ${TEETLS_UPSTREAMS_JSON}
       TEETLS_INTERNAL_DIR: /auth
       TEETLS_LINE_TOKEN: ${TEETLS_LINE_TOKEN}
       TEETLS_READ_TOKEN: ${TEETLS_READ_TOKEN}
@@ -107,7 +110,7 @@ services:
     networks: [relay, frontend]
     depends_on:
       configure: {condition: service_completed_successfully}
-      egress: {condition: service_started}
+      egress: {condition: service_healthy}
     read_only: true
     security_opt: [no-new-privileges]
     healthcheck:

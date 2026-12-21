@@ -6,12 +6,12 @@
 
 ## Owner 映射
 
-在 teetls 服务的策略中分别映射以下变量，按 Staging 环境独立管理。Phala 管理 token 只由 provider-ops 使用。不要将这些值提供给镜像构建、Git、开发机或本地测试。
+由 provider-ops 生成 TEETLS_UPSTREAMS。其余变量在 teetls 服务的策略中单独映射，按 Staging 环境独立管理。Phala 管理 token 只由 provider-ops 使用。不要将这些值提供给镜像构建、Git、开发机或本地测试。
 
 | 变量名 | 注入目标 | 约束 |
 | --- | --- | --- |
-| TEETLS_UPSTREAMS_JSON | configure、shell、egress | Owner 授权的单行 JSON，只含凭证别名，禁止包含密钥值 |
-| TEETLS_UPSTREAM_0G_PC_KEY | egress | 0G PC 原始 API Key，不含 Bearer 前缀 |
+| TEETLS_UPSTREAMS | egress | Ops 生成的 schema 2 JSON。列入 cvm.yaml 的 secrets，无需单独映射 Secret |
+| TEETLS_UPSTREAM_*_KEY | egress | 每个获批渠道使用独立的原始密钥，变量名与 credential_alias 一致 |
 | TEETLS_LINE_TOKEN | shell | 与 Router 共享的推理凭证 |
 | TEETLS_READ_TOKEN | shell | 与 Router 共享的账单查询凭证 |
 | TEETLS_PROOF_TOKEN | shell | 与 Gateway 共享的证明查询凭证 |
@@ -21,11 +21,41 @@
 
 ## 文本模型与厂商授权
 
-- TeeTLS 维护 [line.json](../profiles/staging-preview/line.json) 的 `UpstreamEnvironment` 和 `ChatModels`。外层键是厂商 identity，内层将公开的 `模型@identity` 映射为上游模型名。相同模型可以在多个 identity 上分别配置。[pricing.json](../profiles/staging-preview/pricing.json) 按公开名设置 Ratio 和 Completion。模型、厂商标识和价格随镜像公开，变更需要重建镜像、蓝绿发布。不要在文件中填写私密地址或密钥。
-- Owner 将[授权示例](upstreams.example.json)中的占位地址换成真实地址，压缩为单行 JSON，作为独立 Secret 映射到 `TEETLS_UPSTREAMS_JSON`。每个 credential_alias 另行映射到对应的原始 API Key，仅传入 Egress。CVM 无需 GCP 凭证，也不请求查询接口。请先与 Owner 确认正式授权格式和映射，再部署新镜像。旧 v3 的四个 Secret 不足以启动此配置。
-- 当前约定 schema_version 为 1，version 为正整数，service 为 teetls，environment 必须匹配 staging 或 production，scope 为 text-only-chat，status 为 active。仅启用 enabled 为 true 的记录。候选接口的 candidate 响应不可用于部署。channel 唯一；同一 identity 的多条启用记录必须具有相同地址、鉴权及凭证引用。不同 identity 不共用凭证别名。
-- origin 是实际 HTTPS 前缀，包含厂商所需的版本路径，不带末尾斜线。仅允许 openai-chat 和精确的 /chat/completions 到 /chat/completions 映射。auth_type 为 bearer 或 x-api-key。可省略 base_url、models、newapi_channel_type，三者不决定路由。此模式使用 New API Type 1，只选择已经验证兼容的渠道。不要同时声明 Vendors。缺少任一所选厂商的授权会阻止启动，缺少对应密钥会阻止 Egress 就绪。未在 ChatModels 选择的厂商不会自动上架。
-- render.py 默认只引用 0G PC 的上游密钥。多厂商时重复传入 `--upstream-key NEWAPI_UPSTREAM_A_KEY --upstream-key TEETLS_UPSTREAM_B_KEY`，完整替换默认列表。变量名限 TEETLS_UPSTREAM_*_KEY 或 NEWAPI_UPSTREAM_*_KEY，最长 64 字符，须与 Owner 策略中的授权清单一致。脚本不读取值。地址和凭证由部署侧控制，镜像签名不覆盖注入内容，切流前独立核对 Gateway 的厂商证书策略。
+### Ops 投递与启动
+
+1. Ops 在新建或刷新时生成和 `GET /v1/services/teetls/upstreams?schema_version=2` 相同的[完整对象](upstreams.example.json)。CVM 不调用该接口。只向 Egress 注入一次 `TEETLS_UPSTREAMS`，每个渠道的 Key 单独注入。不要混入 v1 的 models、newapi_channel_type 或旧 0G PC Key。
+2. Egress 校验 schema_version=2、正整数 version、service=teetls、scope=text-only-chat 和与本地 UpstreamEnvironment 匹配的环境。当前 candidate 必须全禁用。代码预留 status=active 支持获批渠道，开启前须与 Ops 确认该状态值。仅接受 openai-chat、精确 /chat/completions 映射和 HTTPS origin。base_url 与 origin 同主机，origin 含实际版本路径。auth_type 支持 bearer 和 x-api-key。credential_alias 必须为渠道名转大写、连字符换下划线后加 TEETLS_UPSTREAM_ 前缀和 _KEY 后缀。禁用渠道不取 Key、不探测、不建路由。
+3. Egress 就绪后，Configure 和 Shell 通过内部 Unix socket 的 GET /catalog 获取模型配置摘要、有效渠道名和期望主机名摘要。仅 Egress 读取地址、认证方式和密钥。Shell 将签名绑定到公开 identity 和实际 TLS 叶证书指纹，并核对已验证连接的主机名摘要。摘要由同一 Egress 提供，Gateway 仍需独立维护证书策略。
+4. 渠道、模型或价格变化使用新 CVM 蓝绿部署。仅轮换原有凭证时使用 refresh-secrets，确保 Egress 重启并验证新密钥。旧实例不能靠刷新增加变量。已运行的 v3 继续使用原镜像和清单。
+
+### 选择模型
+
+[联调配置](../profiles/staging-preview/line.json) 默认 ChatModels 与 [pricing.json](../profiles/staging-preview/pricing.json) 均为空，方便在无密钥时验证部署。模型、价格均返回空列表，推理被拒绝。启用时，按以下示例修改 line.json 的对应部分。
+
+```json
+{
+  "UpstreamEnvironment": "staging",
+  "ChatModels": {
+    "example-chat": {"chat@vendor": "wire-name"},
+    "example-other": {"other@vendor": "other-wire-name"}
+  }
+}
+```
+
+外层键为 channel。每个渠道对应一个 identity，同一 identity 可以对应多个渠道。公开名为 模型@identity，全局唯一。每个公开名只能绑定一个渠道，不跨渠道回退。文件按模型选择渠道，Egress 取本地选择与启用授权的交集。只为交集中的渠道创建 New API Type 1 路由。以下是对应的 pricing.json 示例，数值仅用于说明。
+
+```json
+{
+  "chat@vendor": {"Ratio": 1, "Completion": 2},
+  "other@vendor": {"Ratio": 2, "Completion": 3}
+}
+```
+
+所有本地模型都要配置价格，包括暂未启用的模型。模型、渠道名和价格会随镜像公开，修改后重新构建发布。仅使用已验证兼容的文本渠道。不要同时声明 Vendors。
+
+### 部署门槛
+
+生成器默认不申请渠道密钥。获批时逐个指定 `--upstream-key TEETLS_UPSTREAM_EXAMPLE_CHAT_KEY`，只传变量名。首次测试使用假密钥。按 provider-deploy PR #76 的要求，新建独立 candidate，并由 Ops 团队审核完整 manifest 与 Compose 摘要，加入 RECEIVERS 后才能投递。清单或镜像摘要变化都要重新审核。旧 preview 不能复用该清单。
 
 ## 发布前准备
 
@@ -45,12 +75,12 @@ main 指触发时的提交。临时分支名在解析作业运行时解析为 SH
 
 ## 镜像和部署清单
 
-1. 核对 [临时联调路由](../profiles/staging-preview/line.json) 和 [计费倍率](../profiles/staging-preview/pricing.json)。初版仅开放 qwen-flash@0gpc 的聊天请求，两个倍率均为 1，仅用于联调。确认 0G PC 不会将流量回送到本线路。
+1. 核对 [临时联调路由](../profiles/staging-preview/line.json) 和 [计费倍率](../profiles/staging-preview/pricing.json)。首次仅验收禁用状态下的启动、隔离与刷新。
 2. 选择 staging-preview 并指定已推送的功能分支。只读构建作业运行 go vet、竞态测试、linux/amd64 构建和断网 configure check。部署前在工作流摘要中核对源提交和配置目录的 Git tree ID。发布作业校验镜像归档、架构和标签，将联调镜像推送至 `ghcr.io/0gfoundation/teetls-preview`，按 digest 签名、验证并生成 SLSA v1 构建来源证明。正式 staging 和 production 共用 `ghcr.io/0gfoundation/teetls`。签名身份对应 main 上的工作流，注解 source、source_ref、profile、profile_tree 分别记录源 SHA、完整 Git 引用、环境和配置目录版本。
 3. 在 api/teetls 运行下列命令生成新目录。生成器仅用于 staging-preview，请使用 teetls-preview 包的真实 digest。下例假定两仓库并列放置，生成器拒绝覆盖已有目录。
 
 ```sh
-python3 deploy/managed/render.py "$DIGEST" ../../../provider-deploy/candidates/teetls-staging-v1
+python3 deploy/managed/render.py "$DIGEST" ../../../provider-deploy/candidates/teetls-staging-v4
 cd ../../../provider-deploy
 python3 tools/check-services.py
 ```
@@ -65,7 +95,7 @@ python3 tools/check-services.py
 ### 临时联调
 
 ```sh
-python3 deploy/managed/render.py --preview-drain "$DIGEST" ../../../provider-deploy/candidates/teetls-staging-v3
+python3 deploy/managed/render.py --preview-drain "$DIGEST" ../../../provider-deploy/candidates/teetls-staging-v4
 ```
 
 仅 `staging-preview` 的镜像配置允许 `Line.AllowPreviewDrain=true`。同时要求 Shell 环境变量 `TEETLS_PREVIEW_DRAIN=true`，且不得设置独立的 DRAIN 令牌。生成器不会额外申请 Secret。运维人员需同时获得本环境的 READ 和 PROOF 凭证，使用以下 Python 表达式在内存中计算本节中 DRAIN 对应的 Bearer 值。不要打印、持久化、记录到日志或通过命令行参数传递该值。

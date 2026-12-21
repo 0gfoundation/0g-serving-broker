@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
@@ -76,7 +77,7 @@ func (e *Egress) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if exp.Operation == "/videos" && slices.Contains(route.VideoSubmitPaths, "/"+path) {
 		pathOK = true
 	}
-	if !pathOK || route.Models[exp.Model] == "" {
+	if !pathOK || route.Models[exp.Model] == "" || (e.config.ChatModels != nil && route.Models[exp.Model] != exp.WireModel) {
 		http.Error(w, "unexpected route", 403)
 		return
 	}
@@ -140,6 +141,9 @@ func (e *Egress) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	copySelected(w.Header(), resp.Header, "Content-Type", "Content-Encoding", "Retry-After", "Request-Id", "X-Request-Id")
 	record := evidence.Record{Expectation: exp, Host: info.ServerName, Fingerprint: info.PeerCertFingerprint, RequestHash: digest(data), Status: resp.StatusCode}
+	if e.config.ChatModels != nil {
+		record.Host = hostDigest(record.Host)
+	}
 	if exp.Operation == "/audio/speech" && route.PluginPaths[exp.Operation] != "" && resp.StatusCode/100 == 2 {
 		completed = e.speechCreated(w, resp, id, record)
 		return
@@ -260,6 +264,9 @@ func (e *Egress) Run(ctx context.Context) error {
 	mux.HandleFunc("POST /image/{id}", e.takeImage)
 	mux.HandleFunc("GET /video/pending", e.pendingVideo)
 	mux.HandleFunc("POST /video/{action}/{id}/{binding}", e.videoControl)
+	if e.config.ChatModels != nil {
+		mux.HandleFunc("GET /catalog", func(w http.ResponseWriter, r *http.Request) { _ = json.NewEncoder(w).Encode(e.config.projection) })
+	}
 	mux.Handle("/", e.store.Handler())
 	control := &http.Server{Handler: mux, ReadTimeout: 3 * time.Second, WriteTimeout: e.config.timeout(), IdleTimeout: time.Minute}
 	defer api.Close()

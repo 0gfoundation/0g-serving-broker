@@ -38,11 +38,16 @@ func probe(socket, port string) error {
 }
 
 func main() {
-	cfg, err := teetls.Load(os.Getenv(teetls.ConfigEnv))
+	loader := teetls.Load
+	port := os.Getenv("PORT")
+	if len(os.Args) == 2 && os.Args[1] == "egress" {
+		loader = teetls.CheckProfile
+		port = "8080"
+	}
+	cfg, err := loader(os.Getenv(teetls.ConfigEnv))
 	if err != nil {
 		log.Fatal(err)
 	}
-	port := os.Getenv("PORT")
 	if port == "" {
 		port = "3080"
 	}
