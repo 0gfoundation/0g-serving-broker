@@ -25,6 +25,7 @@ import (
 	"github.com/0glabs/0g-serving-broker/inference/config"
 	constant "github.com/0glabs/0g-serving-broker/inference/const"
 	"github.com/0glabs/0g-serving-broker/inference/contract"
+	"github.com/0glabs/0g-serving-broker/inference/monitor"
 )
 
 // syncBuffer is a log sink that request goroutines may share.
@@ -551,12 +552,20 @@ func TestTool_SeveralToolsOnOneBroker(t *testing.T) {
 func TestTool_NewToolErrorsAndRefusals(t *testing.T) {
 	te := setupToolsEnv(t, true, "web-search", "file-parse")
 	input := fmt.Sprintf(toolInputs["file-parse"], te.marker)
-	for _, code := range []string{"unsupported_file_type", "file_parse_failed"} {
+	for code, status := range map[string]int{"unsupported_file_type": 400, "file_parse_failed": 400, "tool_busy": 429} {
 		te.reply = func(w http.ResponseWriter) {
-			w.WriteHeader(http.StatusBadRequest)
+			w.WriteHeader(status)
 			_, _ = io.WriteString(w, `{"error":{"message":"`+te.marker+`","type":"x","code":"`+code+`"}}`)
 		}
-		te.wantError(t, postSealed(t, te.testEnv, "/v1/proxy/tools/run", te.sealTool(t, "file-parse", input)), http.StatusBadRequest, code)
+		w := postSealed(t, te.testEnv, "/v1/proxy/tools/run", te.sealTool(t, "file-parse", input))
+		te.wantError(t, w, status, code)
+		source := monitor.FailureSourceClient
+		if status == http.StatusTooManyRequests {
+			source = monitor.FailureSourceUpstream
+		}
+		if got := w.Header().Get(monitor.FailureSourceHeader); got != source {
+			t.Errorf("%s: %s = %q, want %q", code, monitor.FailureSourceHeader, got, source)
+		}
 	}
 
 	// Known, but not on this broker: the tool server must not see it.

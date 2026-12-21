@@ -352,6 +352,8 @@ func TestHandleToolServiceError(t *testing.T) {
 		{"unsupported file", 400, body("unsupported_file_type"), toolServerErrors["unsupported_file_type"], monitor.FailureSourceClient},
 		{"unreadable file", 400, body("file_parse_failed"), toolServerErrors["file_parse_failed"], monitor.FailureSourceClient},
 		{"unknown tool", 404, body("unknown_tool"), toolServerErrors["unknown_tool"], monitor.FailureSourceClient},
+		{"busy", 429, body("tool_busy"), toolError{429, "The tool is busy. Try again later.", "rate_limit_error", "tool_busy"}, monitor.FailureSourceUpstream},
+		{"429 without a known code", 429, body("rate_limited"), errToolBackendFailed, monitor.FailureSourceUpstream},
 		{"backend failed", 502, body("tool_backend_failed"), errToolBackendFailed, monitor.FailureSourceUpstream},
 		{"unknown code", 400, body(toolMarker), errToolBackendFailed, monitor.FailureSourceUpstream},
 		{"not JSON", 500, toolMarker, errToolBackendFailed, monitor.FailureSourceUpstream},
@@ -366,6 +368,9 @@ func TestHandleToolServiceError(t *testing.T) {
 			wantToolError(t, rec, tt.want)
 			if got := ctx.GetString(monitor.CtxKeyFailureSource); got != tt.source {
 				t.Errorf("failure source = %q, want %q", got, tt.source)
+			}
+			if got := ctx.GetBool("ignoreError"); got != (tt.want.status < 500) {
+				t.Errorf("ignoreError = %t for status %d", got, tt.want.status)
 			}
 		})
 	}
@@ -391,6 +396,9 @@ func TestFailToolTransportAttributesACallerHangUpToTheCaller(t *testing.T) {
 		_ = f.c.failToolTransport(ctx, &url.Error{Op: "Post", Err: cause})
 		if got := ctx.GetString(monitor.CtxKeyFailureSource); got != want {
 			t.Errorf("%v: failure source = %q, want %q", cause, got, want)
+		}
+		if got := ctx.GetBool("ignoreError"); got != (want == monitor.FailureSourceClient) {
+			t.Errorf("%v: ignoreError = %t", cause, got)
 		}
 	}
 }

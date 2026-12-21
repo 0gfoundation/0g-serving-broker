@@ -39,7 +39,7 @@ service:
   inputPrice: "0"
   outputPrice: "0"
 
-# Longer than the slowest tool (file-parse: 35s in the tool server), and shorter than
+# Longer than the slowest tool (file-parse: 37s in the tool server), and shorter than
 # nginx's default of 60s where nginx is in front. The router has to wait longer than this.
 providerHttp:
   totalTimeout: "50s"
