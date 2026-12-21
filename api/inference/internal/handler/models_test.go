@@ -2029,3 +2029,33 @@ func TestVideoPriceUnit(t *testing.T) {
 		t.Errorf("videoPriceUnit(nil) = %q, want empty", got)
 	}
 }
+
+// Several tools on one broker: RPM applies to them, TPM does not.
+func TestGetModels_ToolsAdvertiseNoTPM(t *testing.T) {
+	cfg := config.Service{Type: "tool", ModelType: "web-search", ModelPricing: []config.ModelPricingEntry{
+		{Model: "web-search", InputPrice: "0", OutputPrice: "0"}, {Model: "file-parse", InputPrice: "0", OutputPrice: "0"},
+	}}
+	if err := cfg.BuildModelPricingMap(); err != nil {
+		t.Fatal(err)
+	}
+	h := newModelsTestHandler(&mockModelsCtrl{
+		service:                model.Service{ModelType: "web-search", Type: "tool"},
+		serviceConfig:          cfg,
+		concurrencyLimitConfig: config.ConcurrencyLimitConfig{PerUserRPM: 60, PerUserTPM: 1000},
+	})
+	var resp ModelListResponse
+	if err := json.Unmarshal(performRequest(h.GetModels, "GET", "/v1/models", "", nil).Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Data) != 2 {
+		t.Fatalf("%d models, want 2", len(resp.Data))
+	}
+	for _, m := range resp.Data {
+		if m.Type != "tool" || m.Pricing.Prompt != "0" || m.Pricing.Completion != "0" {
+			t.Errorf("%s: type %s, pricing %+v", m.ID, m.Type, m.Pricing)
+		}
+		if m.RateLimits == nil || m.RateLimits.RequestsPerMinute != 60 || m.RateLimits.TokensPerMinute != 0 {
+			t.Errorf("%s: rate limits %+v, want 60 RPM and no TPM", m.ID, m.RateLimits)
+		}
+	}
+}

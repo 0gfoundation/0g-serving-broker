@@ -223,6 +223,10 @@ no free or auth-only route, and takes no async job. Every error
 of a tool call has a fixed message, and of a tool server's error body only a known
 `code` is used, because errors reach the router in the clear (`ctrl/tool.go`).
 
+One broker can offer several tools, listed in `service.modelPricing`. A tool it does not
+offer is refused with 404 `unknown_tool` by the broker itself (`Ctrl.AcceptTool`), so the
+tool server never sees the arguments.
+
 An **unrecognized** chatbot path is refused for the same reason, and it is the
 likelier way in: adding a chat route means adding to `constant.TargetRoute`,
 while teaching `apiFormatForPath` about it is a separate edit nothing forces — so

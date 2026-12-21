@@ -349,3 +349,21 @@ func TestProxyE2EE_NoEncKey_503(t *testing.T) {
 		})
 	}
 }
+
+// A tool this service does not offer is refused by the broker itself, before the
+// session check and so before anything is stored or forwarded.
+func TestProxyRefusesAToolItDoesNotOffer(t *testing.T) {
+	e := newE2EEProxyEnv(t)
+	e.p.serviceType = constant.ServiceTypeTool
+	e.p.ctrl.Service = config.Service{Type: constant.ServiceTypeTool, ModelType: "web-search"}
+	sealed, err := wire.SealRequestFor(wire.ProfileTool, e.encPub, wire.Request{
+		"model": json.RawMessage(`"file-parse"`), "input": json.RawMessage(`{"filename":"f"}`),
+	}, nil, e.signerHex, e.clientEphPub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := json.Marshal(sealed)
+	if w := e.doPath(t, constant.ServicePrefix+"/tools/run", body); w.Code != http.StatusNotFound || !strings.Contains(w.Body.String(), `"code":"unknown_tool"`) {
+		t.Errorf("answered %d %s, want 404 unknown_tool", w.Code, w.Body)
+	}
+}

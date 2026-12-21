@@ -45,6 +45,7 @@ type toolError struct {
 
 var (
 	errToolEncryptionRequired = toolError{http.StatusBadRequest, "The tool request must be encrypted.", "invalid_request_error", "encryption_required"}
+	errUnknownTool            = toolError{http.StatusNotFound, "Unknown tool.", "invalid_request_error", "unknown_tool"}
 	errToolBackendFailed      = toolError{http.StatusBadGateway, "The tool backend failed.", "api_error", "tool_backend_failed"}
 
 	// toolServerErrors are the errors a tool server may report. Only the code is taken
@@ -53,7 +54,9 @@ var (
 	toolServerErrors = map[string]toolError{
 		"invalid_tool_input":          {http.StatusBadRequest, "The tool input is invalid.", "invalid_request_error", "invalid_tool_input"},
 		"query_empty_after_redaction": {http.StatusBadRequest, "Nothing is left to search for after redaction.", "invalid_request_error", "query_empty_after_redaction"},
-		"unknown_tool":                {http.StatusNotFound, "Unknown tool.", "invalid_request_error", "unknown_tool"},
+		"unsupported_file_type":       {http.StatusBadRequest, "The file type is not supported.", "invalid_request_error", "unsupported_file_type"},
+		"file_parse_failed":           {http.StatusBadRequest, "The file could not be parsed.", "invalid_request_error", "file_parse_failed"},
+		errUnknownTool.Code:           errUnknownTool,
 		errToolBackendFailed.Code:     errToolBackendFailed,
 	}
 )
@@ -80,6 +83,24 @@ func IsSealedToolRequest(ctx *gin.Context) bool {
 // RefuseUnsealedTool answers a request that reached a tool service in the clear.
 func (c *Ctrl) RefuseUnsealedTool(ctx *gin.Context) {
 	writeToolError(ctx, errToolEncryptionRequired, monitor.FailureSourceClient)
+}
+
+// AcceptTool records which tool an opened request names, or answers 404 unknown_tool
+// and returns false when this service does not offer it.
+//
+// The name is read as the tool server gets it (toolServerRequest), and the reader
+// behind usage and metrics has to see the same one: it also matches a key such as
+// "MODEL", so a body carrying both could run one tool and be counted as another.
+func (c *Ctrl) AcceptTool(ctx *gin.Context, reqBody []byte) bool {
+	var req map[string]json.RawMessage
+	var tool string
+	if json.Unmarshal(reqBody, &req) != nil || json.Unmarshal(req["model"], &tool) != nil ||
+		!c.Service.ServesTool(tool) || ExtractModelName(reqBody, ctx.GetHeader("Content-Type")) != tool {
+		writeToolError(ctx, errUnknownTool, monitor.FailureSourceClient)
+		return false
+	}
+	ctx.Set(CtxKeyResolvedModel, tool)
+	return true
 }
 
 // toolServerRequest is the body a tool server gets: the two fields of the contract.

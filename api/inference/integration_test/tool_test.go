@@ -58,6 +58,12 @@ type toolEnv struct {
 
 func setupToolEnv(t *testing.T, whitelisted bool) *toolEnv {
 	t.Helper()
+	return setupToolsEnv(t, whitelisted)
+}
+
+// setupToolsEnv is setupToolEnv with several tools on the broker.
+func setupToolsEnv(t *testing.T, whitelisted bool, tools ...string) *toolEnv {
+	t.Helper()
 	te := &toolEnv{marker: fmt.Sprintf("marker%d", time.Now().UnixNano()), logs: &syncBuffer{}}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		te.calls = append(te.calls, r)
@@ -93,7 +99,14 @@ func setupToolEnv(t *testing.T, whitelisted bool) *toolEnv {
 			Type: constant.ServiceTypeTool, ModelType: "web-search", TargetURL: server.URL,
 			ProviderType: constant.ProviderTypeDecentralized, InputPrice: "0", OutputPrice: "0",
 		}
+		for _, tool := range tools {
+			cfg.Service.ModelPricing = append(cfg.Service.ModelPricing, config.ModelPricingEntry{Model: tool, InputPrice: "0", OutputPrice: "0"})
+		}
+		if err := cfg.Service.BuildModelPricingMap(); err != nil {
+			t.Fatal(err)
+		}
 		cfg.UserUsageStats.Enabled = true
+		cfg.Monitor.Enable = true
 	})
 	if whitelisted {
 		seedTestUser(t, te.testEnv, routerKey)
@@ -110,23 +123,33 @@ func (te *toolEnv) result(tool, units string) string {
 
 func (te *toolEnv) seal(t *testing.T) sealedClient {
 	t.Helper()
+	return te.sealTool(t, "web-search", `{"query":"`+te.marker+`"}`)
+}
+
+func (te *toolEnv) sealTool(t *testing.T, tool, input string) sealedClient {
+	t.Helper()
 	return sealFor(t, te.testEnv, wire.ProfileTool, wire.Request{
-		"model": json.RawMessage(`"web-search"`),
-		"input": json.RawMessage(`{"query":"` + te.marker + `"}`),
+		"model": json.RawMessage(`"` + tool + `"`),
+		"input": json.RawMessage(input),
 	}, nil)
 }
 
 func hourlyUnits(t *testing.T, env *testEnv) (requests, units int64) {
+	t.Helper()
+	return hourlyToolUnits(t, env, "web-search")
+}
+
+func hourlyToolUnits(t *testing.T, env *testEnv, tool string) (requests, units int64) {
 	t.Helper()
 	rows, err := env.db.SumHourlyUsageByModel("", time.Now().UTC().Add(-2*time.Hour), time.Now().UTC().Add(2*time.Hour))
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, r := range rows {
-		if r.ServiceType != constant.ServiceTypeTool {
+		if r.ServiceType != constant.ServiceTypeTool || r.Model != tool {
 			continue
 		}
-		if r.Unit != "units" || r.InputCount != 0 || r.Model != "web-search" {
+		if r.Unit != "units" || r.InputCount != 0 {
 			t.Errorf("tool usage row = %+v", r)
 		}
 		requests += r.RequestCount
@@ -135,7 +158,8 @@ func hourlyUnits(t *testing.T, env *testEnv) (requests, units int64) {
 	return requests, units
 }
 
-// wantNoTrace checks that the marker is in no log line and in no column of any table.
+// wantNoTrace checks that the marker is in no log line, no metric and no column of any
+// table.
 func (te *toolEnv) wantNoTrace(t *testing.T) {
 	t.Helper()
 	if logs := te.logs.String(); !strings.Contains(logs, "Proxy: ") || !strings.Contains(logs, "SELECT") {
@@ -145,6 +169,16 @@ func (te *toolEnv) wantNoTrace(t *testing.T) {
 		if strings.Contains(line, te.marker) {
 			t.Errorf("content in a log line: %s", line)
 		}
+	}
+
+	families, err := te.metrics.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if metrics := fmt.Sprint(families); !strings.Contains(metrics, "broker_requests_total") {
+		t.Error("no request was counted, so the check of the metrics proves nothing")
+	} else if strings.Contains(metrics, te.marker) {
+		t.Errorf("content in a metric: %s", metrics)
 	}
 
 	conn, err := sql.Open("mysql", sharedDSN)
@@ -447,4 +481,115 @@ func TestTool_NonWhitelistedAccount(t *testing.T) {
 		}
 		te.wantNoTrace(t)
 	})
+}
+
+var toolInputs = map[string]string{
+	"web-search": `{"query":"%s"}`,
+	"web-fetch":  `{"url":"https://%s.example","max_chars":20000}`,
+	"file-parse": `{"filename":"%s.pdf","file_data":"JVBERi0="}`,
+}
+
+// One broker offers three tools: each has its own unit limit, and its usage is counted
+// under its own name.
+func TestTool_SeveralToolsOnOneBroker(t *testing.T) {
+	for _, tt := range []struct {
+		tool, replyTool, units string
+		status                 int
+	}{
+		{"web-search", "web-search", "1", 200},
+		{"web-fetch", "web-fetch", "1", 200},
+		{"web-fetch", "web-fetch", "0", 200},
+		{"web-fetch", "web-fetch", "2", 502},
+		{"web-fetch", "web-search", "1", 502},
+		{"file-parse", "file-parse", "200", 200},
+		{"file-parse", "file-parse", "0", 200},
+		{"file-parse", "file-parse", "201", 502},
+		{"file-parse", "web-fetch", "1", 502},
+	} {
+		for _, whitelisted := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s answered by %s, %s units, whitelisted %t", tt.tool, tt.replyTool, tt.units, whitelisted), func(t *testing.T) {
+				te := setupToolsEnv(t, whitelisted, "web-search", "web-fetch", "file-parse")
+				te.reply = func(w http.ResponseWriter) { _, _ = io.WriteString(w, te.result(tt.replyTool, tt.units)) }
+				before := map[string][2]int64{}
+				for tool := range toolInputs {
+					r, u := hourlyToolUnits(t, te.testEnv, tool)
+					before[tool] = [2]int64{r, u}
+				}
+
+				sc := te.sealTool(t, tt.tool, fmt.Sprintf(toolInputs[tt.tool], te.marker))
+				w := postSealed(t, te.testEnv, "/v1/proxy/tools/run", sc)
+				if tt.status == 200 {
+					var frame wire.Response
+					if err := json.Unmarshal(w.Body.Bytes(), &frame); err != nil || w.Code != 200 {
+						t.Fatalf("answered %d %s (%v)", w.Code, w.Body, err)
+					}
+					opened, err := wire.OpenResponseFor(wire.ProfileTool, sc.ephPriv, frame)
+					if err != nil || string(opened["model"]) != `"`+tt.tool+`"` || string(opened["usage"]) != `{"units":`+tt.units+`}` {
+						t.Errorf("opened %v (%v)", opened, err)
+					}
+				} else {
+					te.wantError(t, w, tt.status, "tool_backend_failed")
+				}
+
+				for tool, b := range before {
+					r, u := hourlyToolUnits(t, te.testEnv, tool)
+					got := fmt.Sprintf("%d requests, %d units", r-b[0], u-b[1])
+					want := "0 requests, 0 units"
+					if tool == tt.tool && tt.status == 200 {
+						want = "1 requests, " + tt.units + " units"
+					}
+					if got != want {
+						t.Errorf("%s: recorded %s, want %s", tool, got, want)
+					}
+				}
+				te.wantNoTrace(t)
+			})
+		}
+	}
+}
+
+func TestTool_NewToolErrorsAndRefusals(t *testing.T) {
+	te := setupToolsEnv(t, true, "web-search", "file-parse")
+	input := fmt.Sprintf(toolInputs["file-parse"], te.marker)
+	for _, code := range []string{"unsupported_file_type", "file_parse_failed"} {
+		te.reply = func(w http.ResponseWriter) {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = io.WriteString(w, `{"error":{"message":"`+te.marker+`","type":"x","code":"`+code+`"}}`)
+		}
+		te.wantError(t, postSealed(t, te.testEnv, "/v1/proxy/tools/run", te.sealTool(t, "file-parse", input)), http.StatusBadRequest, code)
+	}
+
+	// Known, but not on this broker: the tool server must not see it.
+	calls := len(te.calls)
+	te.wantError(t, postSealed(t, te.testEnv, "/v1/proxy/tools/run", te.sealTool(t, "web-fetch", `{"url":"`+te.marker+`"}`)), http.StatusNotFound, "unknown_tool")
+	for _, tool := range []string{"web-fetch", "file-parse"} { // in the clear
+		body := `{"model":"` + tool + `","input":` + fmt.Sprintf(toolInputs[tool], te.marker) + `}`
+		w := httptest.NewRecorder()
+		te.engine.ServeHTTP(w, httptest.NewRequest("POST", "/v1/proxy/tools/run", strings.NewReader(body)))
+		te.wantError(t, w, http.StatusBadRequest, "encryption_required")
+	}
+	if len(te.calls) != calls {
+		t.Errorf("the tool server was called for a refused request")
+	}
+	te.wantNoTrace(t)
+}
+
+// The largest sealed request of the contract, 16 MiB, passes and arrives whole.
+func TestTool_LargestRequest(t *testing.T) {
+	const limit = 16 << 20
+	te := setupToolsEnv(t, true, "web-search", "file-parse")
+	te.reply = func(w http.ResponseWriter) { _, _ = io.WriteString(w, te.result("file-parse", "200")) }
+	// Sealing base64-encodes the input once more: 4 bytes for every 3.
+	data := strings.Repeat("A", (limit-4096)/4*3)
+	sc := te.sealTool(t, "file-parse", `{"filename":"`+te.marker+`","file_data":"`+data+`"}`)
+	if n := len(sc.envelope); n > limit || n < limit-8192 {
+		t.Fatalf("the sealed request is %d bytes, want just under %d", n, limit)
+	}
+	if w := postSealed(t, te.testEnv, "/v1/proxy/tools/run", sc); w.Code != http.StatusOK {
+		t.Fatalf("answered %d %s", w.Code, w.Body)
+	}
+	if n := te.calls[0].ContentLength; n < int64(len(data)) {
+		t.Errorf("the tool server got %d bytes, want at least %d", n, len(data))
+	}
+	te.wantNoTrace(t)
 }

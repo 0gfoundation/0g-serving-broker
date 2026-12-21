@@ -565,6 +565,9 @@ func (h *Handler) GetModels(ctx *gin.Context) {
 		// compute once and attach to each. RPM + TPM, which are what the token
 		// modalities (chatbot / speech-to-text / embedding) are limited by.
 		concurrencyLimits := h.modelsCtrl.GetConcurrencyLimitConfig()
+		if svc.Type == constant.ServiceTypeTool {
+			concurrencyLimits.PerUserTPM = 0 // not enforced: a tool has no tokens
+		}
 		var sharedLimits *ModelRateLimits
 		if concurrencyLimits.PerUserRPM > 0 || concurrencyLimits.PerUserTPM > 0 {
 			sharedLimits = &ModelRateLimits{
