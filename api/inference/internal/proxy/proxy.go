@@ -497,9 +497,15 @@ func (p *Proxy) proxyHTTPRequest(ctx *gin.Context) {
 	// E2EE (0g-pc SPEC §5–§6): if the request is sealed to this enclave, unseal it
 	// in-enclave and continue with the reconstructed plaintext body, so all
 	// downstream processing (model enforcement, billing, forwarding) operates on
-	// the real request. Fail-closed: a sealed request that cannot be opened is a
-	// client-caused rejection, never forwarded as cleartext.
+	// the real request. Fail-closed: a sealed request that cannot be opened is
+	// refused, never forwarded as cleartext. The client caused it, unless the
+	// broker holds no enc key.
 	unsealed, err := p.ctrl.MaybeUnsealRequest(ctx, targetPath, reqBody)
+	if errors.Is(err, ctrl.ErrE2EEKeyUnavailable) {
+		// The broker's own fault, so not marked ignoreError.
+		p.handleBrokerError(ctx, errors.ServiceUnavailable(err), "")
+		return
+	}
 	if err != nil {
 		ctx.Set("ignoreError", true)
 		if errors.Is(err, ctrl.ErrE2EEKeyMismatch) {

@@ -876,7 +876,7 @@ func TestSubmitAsync_SealedGenerationIsOpenedAndSubmitted(t *testing.T) {
 
 // A sealed generation that cannot be opened is never submitted. A stale enc key
 // is the proxy's retriable 409 with the "e2ee_key_mismatch" prefix the router
-// matches; anything else is a 400.
+// matches, a broker without an enc key its own 503; anything else is a 400.
 func TestSubmitAsync_SealedGenerationOpenFailure(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
@@ -886,6 +886,7 @@ func TestSubmitAsync_SealedGenerationOpenFailure(t *testing.T) {
 	}{
 		{"key mismatch", fmt.Errorf("%w: stale", ctrl.ErrE2EEKeyMismatch), http.StatusConflict, `{"error":"e2ee_key_mismatch`},
 		{"bad envelope", fmt.Errorf("unseal request: bad aad"), http.StatusBadRequest, `{"error":"e2ee: `},
+		{"broker has no enc key", ctrl.ErrE2EEKeyUnavailable, http.StatusServiceUnavailable, `{"error":"the enclave encryption key is not available"}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mock := &mockAsyncCtrl{asyncEnabled: true, sessionUser: "0xUser1", submitJobID: "job-1", unsealErr: tc.err}

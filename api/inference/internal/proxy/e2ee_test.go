@@ -307,3 +307,45 @@ func TestProxyToolServiceRefusesUnsealedRequests(t *testing.T) {
 		}
 	}
 }
+
+// A broker holding no enc key is at fault itself: 503 without the "e2ee:" prefix
+// the router reads as a caller error, and not marked as an expected client error.
+func TestProxyE2EE_NoEncKey_503(t *testing.T) {
+	for _, tt := range []struct {
+		svcType string
+		path    string
+		profile wire.Profile
+		payload string
+		req     func(t *testing.T) wire.Request
+	}{
+		{"chatbot", "/chat/completions", wire.ProfileChat, "messages", e2eeReq},
+		{constant.ServiceTypeTool, "/tools/run", wire.ProfileTool, "input", func(*testing.T) wire.Request {
+			return wire.Request{"model": json.RawMessage(`"web-search"`), "input": json.RawMessage(`{"query":"q"}`)}
+		}},
+	} {
+		t.Run(tt.svcType, func(t *testing.T) {
+			e := newE2EEProxyEnv(t)
+			e.p.serviceType = tt.svcType
+			e.p.ctrl.Service.Type = tt.svcType
+			e.p.ctrl.SetTeeServiceForTest(&teeutil.TeeService{})
+
+			sealed, err := wire.SealRequestFor(tt.profile, e.encPub, tt.req(t), []string{tt.payload}, e.signerHex, e.clientEphPub)
+			if err != nil {
+				t.Fatalf("SealRequestFor: %v", err)
+			}
+			body, _ := json.Marshal(sealed)
+
+			w := httptest.NewRecorder()
+			ctx, _ := gin.CreateTestContext(w)
+			ctx.Request = httptest.NewRequest("POST", constant.ServicePrefix+tt.path, bytes.NewReader(body))
+			e.p.proxyHTTPRequest(ctx)
+
+			if want := `{"error":"the enclave encryption key is not available"}`; w.Code != http.StatusServiceUnavailable || w.Body.String() != want {
+				t.Errorf("answered %d %s, want 503 %s", w.Code, w.Body, want)
+			}
+			if ctx.GetBool("ignoreError") {
+				t.Error("marked as an expected client error")
+			}
+		})
+	}
+}

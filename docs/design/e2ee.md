@@ -167,11 +167,15 @@ current `key_id` as a non-authoritative hint). This is a retriable, self-healing
 signal: the router/gateway should re-fetch and re-verify the enc key (via the
 quote once §4.2 lands — never trust a forwarded key blindly) and re-seal to this
 provider, rather than treating it as a generic client error. It is detected
-pre-inference in `MaybeUnsealRequest`, so nothing is billed. All *other* unseal
-failures (tampered AAD, malformed envelope, unusable ephemeral key, `signer_addr`
+pre-inference in `MaybeUnsealRequest`, so nothing is billed. All *other*
+caller-side unseal failures (tampered AAD, malformed envelope, unusable ephemeral key, `signer_addr`
 mismatch) stay **400** fail-closed — re-fetching a key would not help. Detection
 uses the `ctrl.ErrE2EEKeyMismatch` sentinel; the router must key off the
 `e2ee_key_mismatch` token (coordinate with `0g-router#618`).
+
+A broker holding no enc key at all answers **503** without the `e2ee:` prefix
+(`ctrl.ErrE2EEKeyUnavailable`): that is its own fault, not the caller's. Startup
+fails without a key, so a running broker is not expected to answer it.
 
 ## Profile resolution (SPEC §5.1)
 

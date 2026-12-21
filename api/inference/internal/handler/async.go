@@ -55,8 +55,13 @@ func (h *Handler) submitAsyncJob(ctx *gin.Context, svcType string) {
 	// a stale enc key or a bad envelope is answered on the submit. Same error
 	// mapping as the synchronous proxy: a key mismatch is a 409 whose message
 	// starts with "e2ee_key_mismatch" (the router re-syncs the provider's key on
-	// it); every other failure is a fail-closed 400.
+	// it), a missing enc key is the broker's own 503, and every other failure is a
+	// fail-closed 400.
 	sealed, err := h.asyncCtrl.UnsealAsyncRequest(svcType, reqBody)
+	if errors.Is(err, ctrl.ErrE2EEKeyUnavailable) {
+		handleBrokerError(ctx, errors.ServiceUnavailable(err), "")
+		return
+	}
 	if err != nil {
 		ctx.Set("ignoreError", true)
 		if errors.Is(err, ctrl.ErrE2EEKeyMismatch) {

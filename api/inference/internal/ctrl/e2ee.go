@@ -42,6 +42,12 @@ import (
 // all other unseal failures stay 400.
 var ErrE2EEKeyMismatch = errors.New("e2ee_key_mismatch")
 
+// ErrE2EEKeyUnavailable marks a sealed request this enclave cannot open because
+// it holds no enc key. That is the broker's fault, not the envelope's, so callers
+// answer 503 without the "e2ee:" prefix the router reads as a caller error. main
+// exits when the key cannot be derived, so a started broker should never return it.
+var ErrE2EEKeyUnavailable = errors.New("the enclave encryption key is not available")
+
 const (
 	// e2eeBodyMarker is the reserved top-level field carrying the sealing metadata
 	// (SPEC §5). A request is treated as sealed iff it has this as a top-level JSON
@@ -528,10 +534,11 @@ func (c *Ctrl) MaybeUnsealRequest(ctx *gin.Context, targetPath string, reqBody [
 // object parses, it selects this enclave's current key, and it is pinned to this
 // enclave. Shared by the synchronous proxy (MaybeUnsealRequest) and the async
 // submit (UnsealAsyncRequest), so the two cannot disagree about what an
-// openable envelope is. A key_id mismatch wraps ErrE2EEKeyMismatch (→ 409).
+// openable envelope is. A key_id mismatch wraps ErrE2EEKeyMismatch (→ 409); a
+// missing enc key is ErrE2EEKeyUnavailable (→ 503).
 func (c *Ctrl) checkSealedEnvelope(env wire.Request) (wire.E2EE, error) {
 	if len(c.teeService.EncPrivateKey) == 0 {
-		return wire.E2EE{}, fmt.Errorf("received a sealed request but the enclave enc key is not available")
+		return wire.E2EE{}, ErrE2EEKeyUnavailable
 	}
 	e2ee, err := env.E2EE()
 	if err != nil {
