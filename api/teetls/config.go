@@ -18,6 +18,9 @@ import (
 const ConfigEnv = "ZG_TEETLS_CONFIG"
 
 type Config struct {
+	UpstreamEnvironment string
+	ChatModels          map[string]map[string]string
+
 	Line              *LineConfig
 	TaskDirectory     string
 	PluginAccessEnv   string
@@ -61,6 +64,16 @@ var identifier = regexp.MustCompile("^[a-z0-9]+(-[a-z0-9]+)*$")
 var attemptPattern = regexp.MustCompile("^[0-9a-f]{32}$")
 
 func Load(path string) (*Config, error) {
+	return loadConfig(path, os.Getenv(UpstreamsEnv), false)
+}
+
+// CheckProfile validates a release without deployment secrets. The resulting
+// chat routes have no destination or credentials and are only for offline checks.
+func CheckProfile(path string) (*Config, error) {
+	return loadConfig(path, "", true)
+}
+
+func loadConfig(path, raw string, offline bool) (*Config, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
@@ -73,6 +86,9 @@ func Load(path string) (*Config, error) {
 		return nil, errors.New("invalid TeeTLS config JSON")
 	}
 	if err := dec.Decode(cfg); err != nil {
+		return nil, err
+	}
+	if err := cfg.resolveChatModels(raw, offline); err != nil {
 		return nil, err
 	}
 	if cfg.Line != nil {
@@ -96,9 +112,7 @@ func Load(path string) (*Config, error) {
 			return nil, fmt.Errorf("invalid authentication policy for %s", name)
 		}
 		origin, err := url.Parse(v.Origin)
-		if len(name) > 64 || !identifier.MatchString(name) || err != nil || origin.User != nil || origin.Scheme != "https" ||
-			origin.Hostname() == "" || net.ParseIP(origin.Hostname()) != nil || origin.Fragment != "" || origin.RawQuery != "" ||
-			strings.TrimSuffix(v.Origin, "/") != v.Origin || (cfg.Line == nil && v.TokenEnv == "") || len(v.Models) == 0 || len(v.Operations) == 0 {
+		if len(name) > 64 || !identifier.MatchString(name) || (!(offline && cfg.ChatModels != nil) && !validOrigin(v.Origin, origin, err)) || (cfg.Line == nil && v.TokenEnv == "") || len(v.Models) == 0 || len(v.Operations) == 0 {
 			return nil, fmt.Errorf("invalid TeeTLS vendor %q", name)
 		}
 		if cfg.PluginAccessEnv != "" && len(v.PluginModels) > 0 && (v.PluginTokenEnv == "" || v.PluginTokenEnv == v.TokenEnv) {
@@ -158,6 +172,11 @@ func Load(path string) (*Config, error) {
 		}
 	}
 	return cfg, nil
+}
+
+func validOrigin(raw string, origin *url.URL, err error) bool {
+	return err == nil && origin.User == nil && origin.Scheme == "https" && origin.Hostname() != "" &&
+		net.ParseIP(origin.Hostname()) == nil && origin.Fragment == "" && origin.RawQuery == "" && !strings.HasSuffix(raw, "/")
 }
 
 func validPath(p string) bool {

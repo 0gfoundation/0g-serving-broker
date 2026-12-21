@@ -11,6 +11,8 @@ import (
 	"net/http"
 	"os"
 	"time"
+
+	"github.com/0glabs/0g-serving-broker/teetls"
 )
 
 type option struct {
@@ -61,7 +63,7 @@ func main() {
 		if len(os.Args) != 2 || (os.Args[1] != "provision" && os.Args[1] != "check") {
 			log.Fatal("expected check or provision")
 		}
-		p, err := loadPlan()
+		p, err := readPlan(os.Getenv(teetls.ConfigEnv), "/etc/teetls", os.Args[1] == "check")
 		if err != nil {
 			log.Fatal(err)
 		}

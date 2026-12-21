@@ -9,13 +9,8 @@
     "AdminEnv": "NEWAPI_READ_TOKEN",
     "Group": "teetls"
   },
-  "Vendors": {
-    "0gpc": {
-      "Origin": "https://router-api.0g.ai/v1",
-      "Auth": {"Type": "bearer", "KeyEnv": "TEETLS_UPSTREAM_0G_PC_KEY"},
-      "AllowConversion": true,
-      "Models": {"qwen-flash@0gpc": "qwen-flash"},
-      "Operations": {"/chat/completions": "/chat/completions"}
-    }
+  "UpstreamEnvironment": "staging",
+  "ChatModels": {
+    "0gpc": {"qwen-flash@0gpc": "qwen-flash"}
   }
 }

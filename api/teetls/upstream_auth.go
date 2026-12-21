@@ -17,7 +17,7 @@ type UpstreamAuth struct {
 	KeyEnv string
 }
 
-var upstreamEnv = regexp.MustCompile("^TEETLS_UPSTREAM_[A-Z0-9_]+_KEY$")
+var upstreamEnv = regexp.MustCompile("^(TEETLS|NEWAPI)_UPSTREAM_[A-Z0-9_]+_KEY$")
 
 func (a *UpstreamAuth) valid() bool {
 	return a != nil && (a.Type == "bearer" || a.Type == "x-api-key") && upstreamEnv.MatchString(a.KeyEnv)

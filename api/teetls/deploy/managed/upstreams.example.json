@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "service": "teetls",
+  "environment": "staging",
+  "scope": "text-only-chat",
+  "status": "active",
+  "version": 1,
+  "upstreams": [
+    {
+      "channel": "example",
+      "identity": "0gpc",
+      "enabled": true,
+      "origin": "https://provider.example/v1",
+      "operations": {"/chat/completions": "/chat/completions"},
+      "protocol": "openai-chat",
+      "auth_type": "bearer",
+      "credential_alias": "TEETLS_UPSTREAM_0G_PC_KEY"
+    }
+  ]
+}

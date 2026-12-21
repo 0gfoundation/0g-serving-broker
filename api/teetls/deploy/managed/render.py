@@ -6,6 +6,8 @@ from pathlib import Path
 parser = argparse.ArgumentParser()
 parser.add_argument("digest")
 parser.add_argument("destination", type=Path)
+parser.add_argument("--upstream-key", action="append", metavar="ENV_NAME",
+                    help="repeat for each Egress credential alias, replacing the 0G PC default")
 drain = parser.add_mutually_exclusive_group()
 drain.add_argument("--preview-drain", action="store_true", help="use both read and proof credentials for staging-preview only")
 drain.add_argument("--enable-drain", action="store_true", help="include the operator token and persistent drain volume")
@@ -16,6 +18,15 @@ if not re.fullmatch(r"sha256:[a-f0-9]{64}", args.digest):
 base = Path(__file__).parent
 compose = (base / "compose.yaml.in").read_text().replace("@IMAGE@", "ghcr.io/0gfoundation/teetls-preview@" + args.digest)
 manifest = (base / "cvm.yaml").read_text()
+if args.upstream_key:
+    keys = sorted(set(args.upstream_key))
+    if len(keys) != len(args.upstream_key) or any(
+            len(k) > 64 or not re.fullmatch(r"(TEETLS|NEWAPI)_UPSTREAM_[A-Z0-9_]+_KEY", k) for k in keys):
+        parser.error("expected distinct upstream credential environment names")
+    default = "TEETLS_UPSTREAM_0G_PC_KEY"
+    compose = compose.replace("      " + default + ": ${" + default + "}",
+                              "\n".join("      " + k + ": ${" + k + "}" for k in keys))
+    manifest = manifest.replace("  - " + default, "\n".join("  - " + k for k in keys))
 if re.fullmatch(r"teetls-staging-v[1-9][0-9]*", args.destination.name):
     manifest = manifest.replace("name: teetls-staging-v1", f"name: {args.destination.name}")
 if args.enable_drain or args.preview_drain:

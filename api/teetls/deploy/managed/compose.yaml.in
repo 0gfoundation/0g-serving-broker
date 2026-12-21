@@ -61,6 +61,7 @@ services:
     image: @IMAGE@
     command: ["/usr/local/bin/configure", "provision"]
     environment:
+      TEETLS_UPSTREAMS_JSON: ${TEETLS_UPSTREAMS_JSON}
       NEWAPI_URL: http://new-api:3000
     volumes: ["admin:/admin:ro", "tokens:/tokens"]
     networks: [relay]
@@ -74,6 +75,7 @@ services:
     image: @IMAGE@
     command: ["/usr/local/bin/egress"]
     environment:
+      TEETLS_UPSTREAMS_JSON: ${TEETLS_UPSTREAMS_JSON}
       TEETLS_INTERNAL_DIR: /auth
       TEETLS_UPSTREAM_0G_PC_KEY: ${TEETLS_UPSTREAM_0G_PC_KEY}
     volumes: ["egress-auth:/auth:ro", "evidence:/run/teetls", "video-tasks:/var/lib/teetls/tasks"]
@@ -87,6 +89,7 @@ services:
     image: @IMAGE@
     command: ["/usr/local/bin/shell"]
     environment:
+      TEETLS_UPSTREAMS_JSON: ${TEETLS_UPSTREAMS_JSON}
       TEETLS_INTERNAL_DIR: /auth
       TEETLS_LINE_TOKEN: ${TEETLS_LINE_TOKEN}
       TEETLS_READ_TOKEN: ${TEETLS_READ_TOKEN}

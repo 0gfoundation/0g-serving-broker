@@ -2,7 +2,7 @@
 
 本目录是生成 provider-deploy candidate 的源文件。旧的 compose.line.yaml 仍供已有的手动初始化环境使用。两种模式使用独立卷。不要把已运行的手动环境切到空的 bootstrap 卷。
 
-当前版本只开放同步业务和流式响应。不要配置视频、异步图片、任务目录或任务容量。详见[发布范围](../../README.md#当前发布范围)。镜像构建时的 `configure check` 与启动时的 `configure provision` 共用配置校验。
+当前版本只开放同步业务和流式响应。不要配置视频、异步图片、任务目录或任务容量。详见[发布范围](../../README.md#当前发布范围)。镜像构建时的 `configure check` 校验模型和价格。启动时的 `configure provision` 还要求厂商授权有效。
 
 ## Owner 映射
 
@@ -10,6 +10,7 @@
 
 | 变量名 | 注入目标 | 约束 |
 | --- | --- | --- |
+| TEETLS_UPSTREAMS_JSON | configure、shell、egress | Owner 授权的单行 JSON，只含凭证别名，禁止包含密钥值 |
 | TEETLS_UPSTREAM_0G_PC_KEY | egress | 0G PC 原始 API Key，不含 Bearer 前缀 |
 | TEETLS_LINE_TOKEN | shell | 与 Router 共享的推理凭证 |
 | TEETLS_READ_TOKEN | shell | 与 Router 共享的账单查询凭证 |
@@ -17,6 +18,14 @@
 | TEETLS_DRAIN_TOKEN | shell | 可选，仅授权运维人员排空和恢复实例，不分发给 Router 或 Gateway |
 
 四个 Token 分别使用至少 32 字节的独立随机值。向调用方分发时沿用各自的密钥管理。未完成分发前不要接入 Router/Gateway。
+
+## 文本模型与厂商授权
+
+- TeeTLS 维护 [line.json](../profiles/staging-preview/line.json) 的 `UpstreamEnvironment` 和 `ChatModels`。外层键是厂商 identity，内层将公开的 `模型@identity` 映射为上游模型名。相同模型可以在多个 identity 上分别配置。[pricing.json](../profiles/staging-preview/pricing.json) 按公开名设置 Ratio 和 Completion。模型、厂商标识和价格随镜像公开，变更需要重建镜像、蓝绿发布。不要在文件中填写私密地址或密钥。
+- Owner 将[授权示例](upstreams.example.json)中的占位地址换成真实地址，压缩为单行 JSON，作为独立 Secret 映射到 `TEETLS_UPSTREAMS_JSON`。每个 credential_alias 另行映射到对应的原始 API Key，仅传入 Egress。CVM 无需 GCP 凭证，也不请求查询接口。请先与 Owner 确认正式授权格式和映射，再部署新镜像。旧 v3 的四个 Secret 不足以启动此配置。
+- 当前约定 schema_version 为 1，version 为正整数，service 为 teetls，environment 必须匹配 staging 或 production，scope 为 text-only-chat，status 为 active。仅启用 enabled 为 true 的记录。候选接口的 candidate 响应不可用于部署。channel 唯一；同一 identity 的多条启用记录必须具有相同地址、鉴权及凭证引用。不同 identity 不共用凭证别名。
+- origin 是实际 HTTPS 前缀，包含厂商所需的版本路径，不带末尾斜线。仅允许 openai-chat 和精确的 /chat/completions 到 /chat/completions 映射。auth_type 为 bearer 或 x-api-key。可省略 base_url、models、newapi_channel_type，三者不决定路由。此模式使用 New API Type 1，只选择已经验证兼容的渠道。不要同时声明 Vendors。缺少任一所选厂商的授权会阻止启动，缺少对应密钥会阻止 Egress 就绪。未在 ChatModels 选择的厂商不会自动上架。
+- render.py 默认只引用 0G PC 的上游密钥。多厂商时重复传入 `--upstream-key NEWAPI_UPSTREAM_A_KEY --upstream-key TEETLS_UPSTREAM_B_KEY`，完整替换默认列表。变量名限 TEETLS_UPSTREAM_*_KEY 或 NEWAPI_UPSTREAM_*_KEY，最长 64 字符，须与 Owner 策略中的授权清单一致。脚本不读取值。地址和凭证由部署侧控制，镜像签名不覆盖注入内容，切流前独立核对 Gateway 的厂商证书策略。
 
 ## 发布前准备
 
@@ -32,7 +41,7 @@ main 指触发时的提交。临时分支名在解析作业运行时解析为 SH
 
 三个 profile 均由手动触发，构建检查通过后直接进入发布作业，无需配置 GitHub Environment 或等待环境审批。请确认两个 GHCR 包各自的写入权限和 CVM 按 digest 拉取镜像的权限。镜像中包含路由、价格和插件，调整可见性前检查这些信息是否允许公开。所有配置只能存凭证变量名。
 
-每个 profile 独立使用 `deploy/profiles/<profile>/` 下的 line.json、pricing.json 和可选的 plugins/*.js。首次仅提供联调配置，正式发布前将审核过的对应目录合入 main。缺少配置会失败，不会回退到联调配置。三个环境均使用不可变 digest 部署。生产验收时应核对签名中的 profile 为 production，不能仅凭镜像仓库或 Tag 判断。这里的 render.py 和 cvm.yaml 仍只生成当前 0G PC 联调部署清单，生产部署需另行审核服务、上游凭证映射和 CVM 资源。
+每个 profile 独立使用 `deploy/profiles/<profile>/` 下的 line.json、pricing.json 和可选的 plugins/*.js。首次仅提供联调配置，正式发布前将审核过的对应目录合入 main。缺少配置会失败，不会回退到联调配置。三个环境均使用不可变 digest 部署。生产验收时应核对签名中的 profile 为 production，不能仅凭镜像仓库或 Tag 判断。这里的 render.py 和 cvm.yaml 仅生成 staging-preview 联调部署清单，生产部署需另行审核服务、上游凭证映射和 CVM 资源。
 
 ## 镜像和部署清单
 
@@ -95,5 +104,5 @@ bearer = hmac.new(key, message, hashlib.sha256).hexdigest()
 
 - bootstrap 禁用网络，首次在空卷上生成 32 字节随机种子，用带独立用途标签的 HMAC-SHA256 派生内部密码和密钥。种子只挂载给 bootstrap。丢失派生文件可从原种子恢复。检测到状态残留但种子缺失或文件内容不一致时拒绝启动，按同一时间点恢复整套卷。
 - PostgreSQL 和 New API 的启动命令只从各自卷读取凭证。configure provision 等待 New API，首次创建 root，以短期会话设置分组、价格、插件、渠道和 RetryTimes=0，检查读回值。只向 Shell 的令牌卷写入推理令牌和 log:read 令牌，退出时注销管理会话。额外渠道、路由漂移或缺少费率会阻止新栈就绪。New API 账户仍有独立配额，需监控余额。
-- New API 渠道只存占位串。Egress 按已确认的厂商和路径覆盖认证头。Auth.Type 支持 bearer 和 x-api-key，KeyEnv 使用 TEETLS_UPSTREAM_*_KEY。外部资产不注入任何厂商密钥。
-- 多厂商发布时，在审核过的 line.json 内按厂商声明 Auth、Models、Operations 和 Capabilities，使用各自独立的变量。同步更新 Compose 中 egress.environment、cvm.yaml 和 Owner 映射。每个公开模型在 pricing.json 中显式声明 Ratio 与 Completion、固定 Price 或单独的 SpeechRatio。仅使用经审核的同步插件，声明 Plugin 并将审核后的同名 JS 放在 profiles/<profile>/plugins/<key>.js。当前自动配置面向 OpenAI 兼容渠道和同步插件，每实例最多 100 个模型、100 条渠道。
+- New API 渠道只存占位串。Egress 按已确认的厂商和路径覆盖认证头。Auth.Type 支持 bearer 和 x-api-key。外部资产不注入任何厂商密钥。
+- 旧版静态 Vendors 模式仅用于未注入上述策略的独立配置。在审核过的 line.json 内按厂商声明 Auth、Models、Operations 和 Capabilities，使用各自独立的变量。同步更新 Compose 中 egress.environment、cvm.yaml 和 Owner 映射。每个公开模型在 pricing.json 中显式声明 Ratio 与 Completion、固定 Price 或单独的 SpeechRatio。仅使用经审核的同步插件，声明 Plugin 并将审核后的同名 JS 放在 profiles/<profile>/plugins/<key>.js。当前自动配置面向 OpenAI 兼容渠道和同步插件，每实例最多 100 个模型、100 条渠道。
