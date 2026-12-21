@@ -43,6 +43,7 @@ type lineRoute struct {
 	ops    []string
 }
 type Line struct {
+	drain drainState
 	*pluginHandler
 	ctx                      context.Context
 	catalog                  map[string]lineRoute
@@ -129,6 +130,9 @@ func buildLine(ctx context.Context, c *Config, t *tee.TeeService) (*Line, error)
 	}
 	p := &pluginHandler{shell: s, signer: t, secret: secret, proofs: make(map[string]cachedProof)}
 	l := &Line{pluginHandler: p, ctx: ctx, catalog: routes, readKey: read, admin: admin, proofKey: proofKey}
+	if err := l.initDrain(); err != nil {
+		return nil, err
+	}
 	for vendor := range c.Vendors {
 		l.tokenVendor = vendor
 		break
@@ -167,6 +171,10 @@ func (l *Line) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Path
 	if r.URL.RawPath != "" || !validPath(path) || len(r.Header.Values("Content-Type")) > 1 {
 		w.WriteHeader(400)
+		return
+	}
+	if path == "/internal/drain-status" || path == "/internal/drain" {
+		l.drainControl(w, r)
 		return
 	}
 	if r.Method == http.MethodGet {
@@ -208,6 +216,8 @@ func (l *Line) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				w.WriteHeader(401)
 				return
 			}
+			l.track(&l.drain.reads, 1)
+			defer l.track(&l.drain.reads, -1)
 			l.meta(w, r)
 			return
 		}
@@ -224,6 +234,8 @@ func (l *Line) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
 		switch path {
 		case "/api/usage/token/", "/v1/models":
+			l.track(&l.drain.reads, 1)
+			defer l.track(&l.drain.reads, -1)
 			l.meta(w, r)
 			return
 		}
@@ -231,15 +243,9 @@ func (l *Line) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if l.jobProof(w, id) {
 				return
 			}
-			l.mu.Lock()
-			proof, found := l.proofs[id]
-			l.mu.Unlock()
-			if found && time.Now().Before(proof.expires) {
-				lineJSON(w, json.RawMessage(proof.body))
-				return
-			}
-
-			w.WriteHeader(404)
+			l.track(&l.drain.reads, 1)
+			defer l.track(&l.drain.reads, -1)
+			l.serveProof(w, id, proofRead)
 			return
 		}
 		if l.readJob(w, r) {
@@ -250,6 +256,11 @@ func (l *Line) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(404)
 		return
 	}
+	if !l.admit() {
+		lineFailure(w, http.StatusServiceUnavailable, "teetls_draining", "", false)
+		return
+	}
+	defer l.track(&l.drain.requests, -1)
 	l.submit(w, r)
 }
 
@@ -418,7 +429,7 @@ func (l *Line) submit(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return err
 		}
-		l.publish(id, proof)
+		l.storeProof(id, proof, seal != nil)
 		published = true
 		return nil
 	}
@@ -433,6 +444,8 @@ func (l *Line) submit(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("ZG-Res-Key", id)
 	copySelected(w.Header(), resp.Header, "Content-Type")
 	if stream {
+		l.track(&l.drain.streams, 1)
+		defer l.track(&l.drain.streams, -1)
 		l.sendStream(w, resp, seal, publish)
 		return
 	}

@@ -278,6 +278,10 @@ func TestLineNewAPI(t *testing.T) {
 		t.Skip("isolated line Compose only")
 	}
 	managed := os.Getenv("TEETLS_MANAGED_TEST") == "1"
+	if managed {
+		t.Setenv("TEETLS_DRAIN_DIR", t.TempDir())
+		t.Setenv("TEETLS_DRAIN_TOKEN", drainToken)
+	}
 	h, lab := setupLineFixture(t, true, !managed)
 	for _, path := range []string{"/v1/models", "/api/pricing", "/api/usage/token/"} {
 		w := invoke(h, path, "", lineSecret, "")
@@ -304,6 +308,10 @@ func TestLineNewAPI(t *testing.T) {
 			w := invoke(h, "/v1/chat/completions", req, lineSecret, "")
 			require.Equal(t, 200, w.Code)
 			if !stream {
+				if managed {
+					require.Equal(t, 200, control(h, "PUT", drainToken).Code)
+					require.Equal(t, 503, invoke(h, "/v1/chat/completions", req, lineSecret, "").Code)
+				}
 				rid := w.Header().Get("X-Oneapi-Request-Id")
 				require.NotEmpty(t, rid)
 				path := "/api/log/?type=2&p=1&page_size=10&request_id=" + rid
@@ -314,6 +322,9 @@ func TestLineNewAPI(t *testing.T) {
 			}
 			text, _ := signedText(t, h, w.Header().Get("ZG-Res-Key"))
 			require.Contains(t, text, ":"+name+":"+lab.fp[name])
+			if managed && !stream {
+				require.Equal(t, 200, control(h, "DELETE", drainToken).Code)
+			}
 		}
 	}
 	testLineMedia(t, h)

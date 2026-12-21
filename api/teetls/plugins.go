@@ -15,19 +15,21 @@ import (
 
 // Proof and token-name caches are local to this supply line.
 type pluginHandler struct {
-	allowed   map[string]bool
-	shell     *Shell
-	signer    *tee.TeeService
-	secret    string
-	mu        sync.Mutex
-	proofs    map[string]cachedProof
-	reserved  int
-	nextSweep time.Time
-	namesMu   sync.Mutex
-	names     map[string]tokenName
+	allowed          map[string]bool
+	shell            *Shell
+	signer           *tee.TeeService
+	secret           string
+	mu               sync.Mutex
+	proofs           map[string]cachedProof
+	reserved         int
+	nextSweep        time.Time
+	expiredUnfetched uint64
+	namesMu          sync.Mutex
+	names            map[string]tokenName
 }
 
 type cachedProof struct {
+	pending bool
 	body    []byte
 	expires time.Time
 }
@@ -44,6 +46,9 @@ func (p *pluginHandler) reserveProof(now time.Time) bool {
 	if !now.Before(p.nextSweep) {
 		for id, proof := range p.proofs {
 			if !now.Before(proof.expires) {
+				if proof.pending {
+					p.expiredUnfetched++
+				}
 				delete(p.proofs, id)
 			}
 		}
@@ -57,12 +62,13 @@ func (p *pluginHandler) reserveProof(now time.Time) bool {
 }
 func (p *pluginHandler) releaseProof() { p.mu.Lock(); p.reserved--; p.mu.Unlock() }
 
-func (p *pluginHandler) publish(id string, data []byte) {
+func (p *pluginHandler) publish(id string, data []byte) { p.storeProof(id, data, false) }
+func (p *pluginHandler) storeProof(id string, data []byte, pending bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := time.Now()
 	p.reserved--
-	p.proofs[id] = cachedProof{body: data, expires: now.Add(20 * time.Minute)}
+	p.proofs[id] = cachedProof{pending: pending, body: data, expires: now.Add(20 * time.Minute)}
 }
 
 type tokenName struct {
