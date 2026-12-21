@@ -1,0 +1,450 @@
+//go:build integration
+
+package integration_test
+
+import (
+	"bytes"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/ethereum/go-ethereum/accounts"
+	"github.com/ethereum/go-ethereum/crypto"
+	gormlogger "gorm.io/gorm/logger"
+
+	"github.com/0gfoundation/0g-pc-e2ee/protocol/proof"
+	"github.com/0gfoundation/0g-pc-e2ee/protocol/wire"
+	"github.com/0glabs/0g-serving-broker/inference/config"
+	constant "github.com/0glabs/0g-serving-broker/inference/const"
+	"github.com/0glabs/0g-serving-broker/inference/contract"
+)
+
+// syncBuffer is a log sink that request goroutines may share.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// toolEnv is a broker serving a fake tool server. marker is unique to the test and
+// is part of the query and of everything the tool server sends.
+type toolEnv struct {
+	*testEnv
+	marker string
+	logs   *syncBuffer
+	calls  []*http.Request
+	// reply is the tool server's answer; nil means a valid result.
+	reply func(w http.ResponseWriter)
+}
+
+func setupToolEnv(t *testing.T, whitelisted bool) *toolEnv {
+	t.Helper()
+	te := &toolEnv{marker: fmt.Sprintf("marker%d", time.Now().UnixNano()), logs: &syncBuffer{}}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		te.calls = append(te.calls, r)
+		body, _ := io.ReadAll(r.Body)
+		if r.URL.Path != "/tools/run" || !strings.Contains(string(body), te.marker) || strings.Contains(string(body), "_e2ee") {
+			t.Errorf("tool server got %s %s, want the opened request on /tools/run", r.URL.Path, body)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Debug", te.marker)
+		w.Header().Set("ZG-Res-Key", te.marker)
+		if te.reply != nil {
+			te.reply(w)
+			return
+		}
+		_, _ = io.WriteString(w, te.result("web-search", "1"))
+	}))
+	t.Cleanup(server.Close)
+
+	// GORM prints failed SQL, values included, through a logger of its own.
+	gormDefault := gormlogger.Default
+	gormlogger.Default = gormlogger.New(log.New(te.logs, "", 0), gormlogger.Config{LogLevel: gormlogger.Info})
+	t.Cleanup(func() { gormlogger.Default = gormDefault })
+
+	// The whitelist is read at construction, before setup has made up its own user.
+	routerKey, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	routerAddr := crypto.PubkeyToAddress(routerKey.PublicKey).Hex()
+	te.testEnv = setupSealedTestEnv(t, func(cfg *config.Config) {
+		cfg.Whitelist = config.WhitelistConfig{Enabled: true, UserAddresses: []string{routerAddr}}
+		cfg.Service = config.Service{
+			Type: constant.ServiceTypeTool, ModelType: "web-search", TargetURL: server.URL,
+			ProviderType: constant.ProviderTypeDecentralized, InputPrice: "0", OutputPrice: "0",
+		}
+		cfg.UserUsageStats.Enabled = true
+	})
+	if whitelisted {
+		seedTestUser(t, te.testEnv, routerKey)
+		te.privateKey, te.userAddr = routerKey, routerAddr
+	}
+	te.logger.InnerLogger().SetOutput(te.logs)
+	return te
+}
+
+func (te *toolEnv) result(tool, units string) string {
+	return `{"model":"` + tool + `","output":{"sent_query":"` + te.marker + `","redactions":[],"results":[{"url":"https://` +
+		te.marker + `.example"}]},"usage":{"units":` + units + `},"debug":"` + te.marker + `"}`
+}
+
+func (te *toolEnv) seal(t *testing.T) sealedClient {
+	t.Helper()
+	return sealFor(t, te.testEnv, wire.ProfileTool, wire.Request{
+		"model": json.RawMessage(`"web-search"`),
+		"input": json.RawMessage(`{"query":"` + te.marker + `"}`),
+	}, nil)
+}
+
+func hourlyUnits(t *testing.T, env *testEnv) (requests, units int64) {
+	t.Helper()
+	rows, err := env.db.SumHourlyUsageByModel("", time.Now().UTC().Add(-2*time.Hour), time.Now().UTC().Add(2*time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range rows {
+		if r.ServiceType != constant.ServiceTypeTool {
+			continue
+		}
+		if r.Unit != "units" || r.InputCount != 0 || r.Model != "web-search" {
+			t.Errorf("tool usage row = %+v", r)
+		}
+		requests += r.RequestCount
+		units += r.OutputCount
+	}
+	return requests, units
+}
+
+// wantNoTrace checks that the marker is in no log line and in no column of any table.
+func (te *toolEnv) wantNoTrace(t *testing.T) {
+	t.Helper()
+	if logs := te.logs.String(); !strings.Contains(logs, "Proxy: ") || !strings.Contains(logs, "SELECT") {
+		t.Error("the broker's or GORM's log was not captured, so the check proves nothing")
+	}
+	for _, line := range strings.Split(te.logs.String(), "\n") {
+		if strings.Contains(line, te.marker) {
+			t.Errorf("content in a log line: %s", line)
+		}
+	}
+
+	conn, err := sql.Open("mysql", sharedDSN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	tables := queryStrings(t, conn, "SELECT table_name FROM information_schema.tables WHERE table_schema = DATABASE()")
+	if len(tables) == 0 {
+		t.Fatal("no tables to check")
+	}
+	for _, table := range tables {
+		for _, cell := range queryStrings(t, conn, "SELECT * FROM `"+table+"`") {
+			if strings.Contains(cell, te.marker) {
+				t.Errorf("content in table %s: %s", table, cell)
+			}
+		}
+	}
+}
+
+// queryStrings returns every cell of the result as text.
+func queryStrings(t *testing.T, conn *sql.DB, query string) []string {
+	t.Helper()
+	rows, err := conn.Query(query)
+	if err != nil {
+		t.Fatalf("%s: %v", query, err)
+	}
+	defer rows.Close()
+	cols, err := rows.Columns()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for rows.Next() {
+		cells := make([]sql.RawBytes, len(cols))
+		dest := make([]any, len(cols))
+		for i := range cells {
+			dest[i] = &cells[i]
+		}
+		if err := rows.Scan(dest...); err != nil {
+			t.Fatal(err)
+		}
+		for _, c := range cells {
+			out = append(out, string(c))
+		}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func recoverSigner(text string, sig []byte) (string, error) {
+	sig = bytes.Clone(sig)
+	if sig[64] >= 27 {
+		sig[64] -= 27
+	}
+	pub, err := crypto.SigToPub(accounts.TextHash([]byte(text)), sig)
+	if err != nil {
+		return "", err
+	}
+	return crypto.PubkeyToAddress(*pub).Hex(), nil
+}
+
+func TestTool_SealedRequestEndToEnd(t *testing.T) {
+	te := setupToolEnv(t, true)
+	beforeReq, beforeUnits := hourlyUnits(t, te.testEnv)
+
+	sc := te.seal(t)
+	w := postSealed(t, te.testEnv, "/v1/proxy/tools/run", sc)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", w.Code, w.Body)
+	}
+
+	// The tool server learns nothing about the caller.
+	if len(te.calls) != 1 {
+		t.Fatalf("tool server called %d times, want 1", len(te.calls))
+	}
+	for k, v := range te.calls[0].Header {
+		switch k {
+		case "Content-Type", "Accept":
+		case "Accept-Encoding", "Content-Length", "User-Agent": // the broker's HTTP client's own
+		default:
+			t.Errorf("tool server got header %s: %v", k, v)
+		}
+		if strings.Contains(strings.ToLower(strings.Join(v, " ")), strings.ToLower(te.userAddr)) {
+			t.Errorf("header %s carries the wallet address", k)
+		}
+	}
+
+	// Nothing the tool server sent leaves in the clear, headers included.
+	if strings.Contains(w.Body.String(), te.marker) || strings.Contains(fmt.Sprint(w.Header()), te.marker) {
+		t.Errorf("content left in the clear: %v %s", w.Header(), w.Body)
+	}
+
+	var frame wire.Response
+	if err := json.Unmarshal(w.Body.Bytes(), &frame); err != nil {
+		t.Fatal(err)
+	}
+	opened, err := wire.OpenResponseFor(wire.ProfileTool, sc.ephPriv, frame)
+	if err != nil {
+		t.Fatalf("client cannot open the response: %v", err)
+	}
+	if !strings.Contains(string(opened["output"]), te.marker) || string(opened["usage"]) != `{"units":1}` || string(opened["model"]) != `"web-search"` {
+		t.Errorf("opened response = %v", opened)
+	}
+
+	// The signature is served by the broker itself and verifies.
+	sigW := httptest.NewRecorder()
+	te.engine.ServeHTTP(sigW, httptest.NewRequest("GET", "/v1/proxy/signature/"+w.Header().Get("ZG-Res-Key"), nil))
+	var sig proof.ChatSignature
+	if err := json.Unmarshal(sigW.Body.Bytes(), &sig); err != nil || sigW.Code != http.StatusOK {
+		t.Fatalf("signature: %d %s (%v)", sigW.Code, sigW.Body, err)
+	}
+	var reqEnv map[string]json.RawMessage
+	if err := json.Unmarshal(sc.envelope, &reqEnv); err != nil {
+		t.Fatal(err)
+	}
+	if err := sig.VerifyE2EE(reqEnv, frame, te.teeSigner, recoverSigner); err != nil {
+		t.Fatalf("signature does not verify: %v", err)
+	}
+
+	// Changing either signed field breaks both the signature and the client's open;
+	// x_0g_trace is the router's to add.
+	for field, value := range map[string]string{"model": `"other"`, "usage": `{"units":0}`, "x_0g_trace": `{"id":"r"}`} {
+		changed := wire.Response{}
+		for k, v := range frame {
+			changed[k] = v
+		}
+		changed[field] = json.RawMessage(value)
+		sigErr := sig.VerifyE2EE(reqEnv, changed, te.teeSigner, recoverSigner)
+		_, openErr := wire.OpenResponseFor(wire.ProfileTool, sc.ephPriv, changed)
+		if mayChange := field == "x_0g_trace"; mayChange != (sigErr == nil) || mayChange != (openErr == nil) {
+			t.Errorf("%s changed: verify = %v, open = %v", field, sigErr, openErr)
+		}
+	}
+
+	afterReq, afterUnits := hourlyUnits(t, te.testEnv)
+	if afterReq-beforeReq != 1 || afterUnits-beforeUnits != 1 {
+		t.Errorf("recorded %d requests, %d units, want 1 and 1", afterReq-beforeReq, afterUnits-beforeUnits)
+	}
+	if rows := filterUserRequests(t, te.testEnv); len(rows) != 0 {
+		t.Errorf("a whitelisted call created request rows: %+v", rows)
+	}
+	te.wantNoTrace(t)
+}
+
+func TestTool_FailuresReturnNoResult(t *testing.T) {
+	respond := func(status int, body func(te *toolEnv) string) func(*toolEnv) func(http.ResponseWriter) {
+		return func(te *toolEnv) func(http.ResponseWriter) {
+			return func(w http.ResponseWriter) {
+				w.WriteHeader(status)
+				_, _ = io.WriteString(w, body(te))
+			}
+		}
+	}
+	toolErr := func(code string) func(te *toolEnv) string {
+		return func(te *toolEnv) string { return `{"error":{"message":"` + te.marker + `","code":"` + code + `"}}` }
+	}
+	for _, tt := range []struct {
+		name   string
+		reply  func(*toolEnv) func(http.ResponseWriter)
+		status int
+		code   string
+	}{
+		{"units missing", respond(200, func(te *toolEnv) string { return `{"model":"web-search","output":"` + te.marker + `"}` }), 502, "tool_backend_failed"},
+		{"units over the limit", respond(200, func(te *toolEnv) string { return te.result("web-search", "2") }), 502, "tool_backend_failed"},
+		{"another model", respond(200, func(te *toolEnv) string { return te.result("other", "1") }), 502, "tool_backend_failed"},
+		{"output missing", respond(200, func(*toolEnv) string { return `{"model":"web-search","usage":{"units":1}}` }), 502, "tool_backend_failed"},
+		{"invalid input", respond(400, toolErr("invalid_tool_input")), 400, "invalid_tool_input"},
+		{"empty after redaction", respond(400, toolErr("query_empty_after_redaction")), 400, "query_empty_after_redaction"},
+		{"unknown tool", respond(404, toolErr("unknown_tool")), 404, "unknown_tool"},
+		{"backend failed", respond(502, toolErr("tool_backend_failed")), 502, "tool_backend_failed"},
+		{"unexpected error", respond(500, func(te *toolEnv) string { return te.marker }), 502, "tool_backend_failed"},
+		{"malformed trailer", func(te *toolEnv) func(http.ResponseWriter) {
+			return func(w http.ResponseWriter) {
+				conn, _, err := w.(http.Hijacker).Hijack()
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n"+te.marker+"\r\n\r\n")
+				_ = conn.Close()
+			}
+		}, 502, "tool_backend_failed"},
+		{"malformed HTTP", func(te *toolEnv) func(http.ResponseWriter) {
+			return func(w http.ResponseWriter) {
+				conn, _, err := w.(http.Hijacker).Hijack()
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				_, _ = io.WriteString(conn, te.marker+"\r\n\r\n")
+				_ = conn.Close()
+			}
+		}, 502, "tool_backend_failed"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			te := setupToolEnv(t, true)
+			te.reply = tt.reply(te)
+			before, _ := hourlyUnits(t, te.testEnv)
+			w := postSealed(t, te.testEnv, "/v1/proxy/tools/run", te.seal(t))
+			te.wantError(t, w, tt.status, tt.code)
+			if after, _ := hourlyUnits(t, te.testEnv); after != before {
+				t.Error("a failed call was recorded as usage")
+			}
+			te.wantNoTrace(t)
+		})
+	}
+}
+
+func (te *toolEnv) wantError(t *testing.T, w *httptest.ResponseRecorder, status int, code string) {
+	t.Helper()
+	var body struct {
+		Error struct{ Message, Type, Code string } `json:"error"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+		t.Fatalf("%d %s: %v", w.Code, w.Body, err)
+	}
+	if w.Code != status || body.Error.Code != code || body.Error.Message == "" || body.Error.Type == "" {
+		t.Errorf("answered %d %s, want %d %s", w.Code, w.Body, status, code)
+	}
+	if strings.Contains(w.Body.String()+fmt.Sprint(w.Header()), te.marker) {
+		t.Errorf("the error carries content: %v %s", w.Header(), w.Body)
+	}
+	if h := w.Header().Get("ZG-Res-Key"); h != "" {
+		t.Errorf("a failed call left ZG-Res-Key %q", h)
+	}
+}
+
+// A request in the clear never reaches the tool server, on any route.
+func TestTool_UnsealedRequestIsRefused(t *testing.T) {
+	te := setupToolEnv(t, true)
+	for _, path := range []string{"/v1/proxy/tools/run", "/v1/proxy/v1/tools/run", "/v1/proxy/chat/completions", "/v1/proxy/images/generations"} {
+		req := httptest.NewRequest("POST", path, strings.NewReader(`{"model":"web-search","input":{"query":"`+te.marker+`"}}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", createAuthHeader(t, te.privateKey, te.providerAddr))
+		w := httptest.NewRecorder()
+		te.engine.ServeHTTP(w, req)
+		te.wantError(t, w, http.StatusBadRequest, "encryption_required")
+	}
+	if len(te.calls) != 0 {
+		t.Errorf("the tool server was called %d times", len(te.calls))
+	}
+
+	// Routes that are not billed: refused too, without a session.
+	for _, path := range []string{"/v1/proxy/attestation/report", "/v1/proxy/videos/x", "/v1/proxy/signature/x"} {
+		w := httptest.NewRecorder()
+		te.engine.ServeHTTP(w, httptest.NewRequest("POST", path, strings.NewReader(`{"input":"`+te.marker+`"}`)))
+		if w.Code < 400 || w.Code >= 500 {
+			t.Errorf("%s answered %d %s, want a refusal", path, w.Code, w.Body)
+		}
+	}
+	if len(te.calls) != 0 {
+		t.Errorf("the tool server was called %d times", len(te.calls))
+	}
+	te.wantNoTrace(t)
+}
+
+// An account outside the whitelist passes the ordinary account checks and is served
+// at price 0.
+func TestTool_NonWhitelistedAccount(t *testing.T) {
+	for _, units := range []string{"1", "0"} {
+		t.Run("funded and acknowledged, units "+units, func(t *testing.T) {
+			te := setupToolEnv(t, false)
+			te.reply = func(w http.ResponseWriter) { _, _ = io.WriteString(w, te.result("web-search", units)) }
+			beforeReq, beforeUnits := hourlyUnits(t, te.testEnv)
+			w := postSealed(t, te.testEnv, "/v1/proxy/tools/run", te.seal(t))
+			if w.Code != http.StatusOK {
+				t.Fatalf("status %d: %s", w.Code, w.Body)
+			}
+
+			// Counted at once, as units and not as tokens; no row waits for settlement.
+			afterReq, afterUnits := hourlyUnits(t, te.testEnv)
+			if afterReq-beforeReq != 1 || fmt.Sprint(afterUnits-beforeUnits) != units {
+				t.Errorf("recorded %d requests, %d units, want 1 and %s", afterReq-beforeReq, afterUnits-beforeUnits, units)
+			}
+			conn, err := sql.Open("mysql", sharedDSN)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			if left := queryStrings(t, conn, "SELECT request_hash FROM request WHERE user_address = '"+te.userAddr+"'"); len(left) != 0 {
+				t.Errorf("%d request rows left", len(left))
+			}
+			got := queryStrings(t, conn, "SELECT request_count, input_tokens, output_tokens FROM user_daily_stat WHERE user_address = '"+te.userAddr+"'")
+			if strings.Join(got, ",") != "1,0,0" {
+				t.Errorf("user_daily_stat = %v, want 1 request and no tokens", got)
+			}
+			te.wantNoTrace(t)
+		})
+	}
+
+	t.Run("not acknowledged", func(t *testing.T) {
+		te := setupToolEnv(t, false)
+		te.ctrl.SeedContractAccountCache(te.userAddr, &contract.Account{})
+		w := postSealed(t, te.testEnv, "/v1/proxy/tools/run", te.seal(t))
+		if w.Code < 400 || len(te.calls) != 0 {
+			t.Errorf("status %d, %d tool calls, want a refusal", w.Code, len(te.calls))
+		}
+		te.wantNoTrace(t)
+	})
+}

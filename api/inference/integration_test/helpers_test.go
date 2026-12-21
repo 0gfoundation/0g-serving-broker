@@ -145,6 +145,9 @@ type testEnv struct {
 	encPub    pccrypto.PublicKey
 	keyID     []byte
 	teeSigner string
+
+	// logger is the one the broker logs to, for a test that asserts on its output.
+	logger brokerlog.Logger
 }
 
 // setupTestEnv stands up the broker with no E2EE enclave key: the shape every
@@ -318,6 +321,7 @@ func setupTestEnvOpts(t *testing.T, e2eeEnabled bool, opts ...func(*config.Confi
 		privateKey:   privateKey,
 		userAddr:     userAddr.Hex(),
 		providerAddr: providerAddr,
+		logger:       logger,
 	}
 	if teeService != nil {
 		env.encPub = teeService.EncPublicKey

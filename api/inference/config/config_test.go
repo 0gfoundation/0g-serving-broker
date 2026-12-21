@@ -3986,6 +3986,77 @@ service:
 	}
 }
 
+// The shipped example must load as it is.
+func TestLoadConfig_ToolExampleLoads(t *testing.T) {
+	t.Setenv("CONFIG_FILE", "../integration/provider/config.tool.example.yaml")
+	cfg := &Config{}
+	if err := loadConfig(cfg); err != nil {
+		t.Fatalf("load the example: %v", err)
+	}
+	svc := cfg.Service
+	if svc.Type != constant.ServiceTypeTool || svc.ModelType != "web-search" || svc.TargetURL != "http://tool-server:8080" {
+		t.Errorf("type/model/targetUrl = %q/%q/%q", svc.Type, svc.ModelType, svc.TargetURL)
+	}
+	if svc.PriceDenomination != constant.PriceDenominationNative || svc.InputPrice != "0" || svc.OutputPrice != "0" {
+		t.Errorf("price = %s %q/%q, want NATIVE 0/0", svc.PriceDenomination, svc.InputPrice, svc.OutputPrice)
+	}
+	if !cfg.Whitelist.Enabled {
+		t.Error("the example must enable the whitelist")
+	}
+}
+
+func TestLoadConfig_ToolService(t *testing.T) {
+	const feed = "priceFeed:\n  sources: [\"coingecko\"]\n"
+	for _, tt := range []struct {
+		name, model, target, extra string
+		wantErr                    string // "" = loads
+	}{
+		{name: "zero price", extra: "  inputPrice: \"0\"\n  outputPrice: \"0\"\n"},
+		{name: "no price", extra: ""},
+		{name: "input price", extra: "  inputPrice: \"1\"\n", wantErr: "must be 0 for service type 'tool'"},
+		{name: "output price", extra: "  outputPrice: \"1\"\n", wantErr: "must be 0 for service type 'tool'"},
+		{name: "USD", extra: "  priceDenomination: USD\n  inputPriceUSDPerMillionTokens: \"0\"\n  outputPriceUSDPerMillionTokens: \"0\"\n" + feed, wantErr: "requires priceDenomination 'NATIVE'"},
+		{name: "unknown tool", model: "web-serch", wantErr: "is not a known tool"},
+		{name: "separated", extra: "  targetSeparated: true\n", wantErr: "without targetSeparated"},
+		{name: "centralized provider", target: "https://tools.example.com", extra: "  providerType: centralized\n  providerIdentity: exa\n", wantErr: "requires providerType 'decentralized'"},
+		{name: "server outside the CVM", target: "https://tools.example.com", wantErr: "targetUrl"},
+		{name: "upstreamModel", extra: "  upstreamModel: \"exa\"\n", wantErr: "upstreamModel"},
+		{name: "modelAliases", extra: "  modelAliases: [\"search\"]\n", wantErr: "modelAliases"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			model, target := "web-search", "http://tool-server:8080"
+			if tt.model != "" {
+				model = tt.model
+			}
+			if tt.target != "" {
+				target = tt.target
+			}
+			t.Setenv("CONFIG_FILE", writeTestConfig(t, `
+service:
+  servingUrl: "http://example.com"
+  targetUrl: "`+target+`"
+  type: "tool"
+  model: "`+model+`"
+  verifiability: "TeeML"
+`+tt.extra))
+			cfg := &Config{}
+			err := loadConfig(cfg)
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Fatalf("want the config to load, got: %v", err)
+				}
+				if cfg.Service.InputPrice != "0" || cfg.Service.OutputPrice != "0" {
+					t.Errorf("prices = %q/%q, want 0/0", cfg.Service.InputPrice, cfg.Service.OutputPrice)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("want an error containing %q, got: %v", tt.wantErr, err)
+			}
+		})
+	}
+}
+
 // TestLoadConfig_EmbeddingRejectsServiceLevelModelAliases mirrors
 // TestLoadConfig_EmbeddingRejectsServiceLevelUpstreamModel for
 // service.modelAliases — same rewrite-path gap, same fix.

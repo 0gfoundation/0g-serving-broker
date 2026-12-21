@@ -132,6 +132,34 @@ func validateDecentralizedModelTarget(targetURL string) error {
 	return nil
 }
 
+// validateToolService checks what a tool service needs beyond the rules shared by
+// every type. Call it after providerType and priceDenomination are normalized.
+//
+// The broker hands the tool server the opened request, so the server must be in this
+// CVM: a decentralized provider without targetSeparated, whose targetUrl
+// validateDecentralizedModelTarget then holds to a compose service name.
+//
+// The price must be 0 because the router charges the caller (search.price_usd), and
+// this broker bills nothing for a tool. NATIVE only: a zero price needs no exchange
+// rate, and under USD a rate outage would refuse requests over one.
+func validateToolService(svc *Service) error {
+	if svc.ProviderType != constant.ProviderTypeDecentralized || svc.TargetSeparated {
+		return fmt.Errorf("invalid config: service type '%s' requires providerType '%s' without targetSeparated (the tool server receives the decrypted request, so it must run in this CVM)", constant.ServiceTypeTool, constant.ProviderTypeDecentralized)
+	}
+	if _, ok := constant.ToolMaxUnits[svc.ModelType]; !ok {
+		return fmt.Errorf("invalid config: service.model %q is not a known tool", svc.ModelType)
+	}
+	if svc.PriceDenomination != constant.PriceDenominationNative {
+		return fmt.Errorf("invalid config: service type '%s' requires priceDenomination '%s', got '%s'", constant.ServiceTypeTool, constant.PriceDenominationNative, svc.PriceDenomination)
+	}
+	if !isZeroOrEmptyPrice(svc.InputPrice) || !isZeroOrEmptyPrice(svc.OutputPrice) {
+		return fmt.Errorf("invalid config: service.inputPrice / service.outputPrice must be 0 for service type '%s' (the router charges for tool calls, the broker does not)", constant.ServiceTypeTool)
+	}
+	// Spelled as the chain returns it, so a restart does not see a price change.
+	svc.InputPrice, svc.OutputPrice = "0", "0"
+	return nil
+}
+
 var (
 	// exporterName is a /metrics/<name> path segment.
 	exporterName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
@@ -3277,15 +3305,15 @@ func applyAndValidateWith(cfg *Config, raw map[string]interface{}, overrides fun
 	// service.upstreamModel / modelAliases / canonicalID are consumed only by
 	// PrepareHTTPRequest's single-model rewrite path (proxy.go), which runs
 	// exclusively on the chatbot JSON request path — setting any of them on an
-	// embedding or decisions service would silently no-op (no rewrite, no alias
+	// embedding, decisions or tool service would silently no-op (no rewrite, no alias
 	// acceptance, no canonical mapping) rather than producing the behavior an
 	// operator configuring them would expect. Reject at load rather than let
 	// a config that looks correct do nothing at request time. Scoped to
-	// embedding and decisions only: the other non-chatbot types (speech-to-text,
+	// those three only: the other non-chatbot types (speech-to-text,
 	// text-to-image, image-editing, video-generation) have this exact same
 	// gap pre-existing this change, and retroactively tightening it for them
 	// is out of scope here.
-	if cfg.Service.Type == constant.ServiceTypeEmbedding || cfg.Service.Type == constant.ServiceTypeDecisions {
+	if cfg.Service.Type == constant.ServiceTypeEmbedding || cfg.Service.Type == constant.ServiceTypeDecisions || cfg.Service.Type == constant.ServiceTypeTool {
 		if cfg.Service.UpstreamModel != "" {
 			return fmt.Errorf("invalid config: service.upstreamModel is only supported for service type '%s' (the body rewrite runs only on the JSON chatbot path), got '%s'", constant.ServiceTypeChatbot, cfg.Service.Type)
 		}
@@ -3638,6 +3666,11 @@ func applyAndValidateWith(cfg *Config, raw map[string]interface{}, overrides fun
 	if cfg.Service.Type == constant.ServiceTypeDecisions {
 		if !isZeroOrEmptyPrice(cfg.Service.OutputPrice) || !isZeroOrEmptyPrice(cfg.Service.OutputPriceUSDPerMillionTokens) {
 			return fmt.Errorf("invalid config: service.outputPrice / service.outputPriceUSDPerMillionTokens must be 0 for service type '%s' (the router bills decisions on input only; a non-zero output price would settle what the user was never charged)", constant.ServiceTypeDecisions)
+		}
+	}
+	if cfg.Service.Type == constant.ServiceTypeTool {
+		if err := validateToolService(&cfg.Service); err != nil {
+			return err
 		}
 	}
 	multiModelUSD := len(cfg.Service.ModelPricing) > 0

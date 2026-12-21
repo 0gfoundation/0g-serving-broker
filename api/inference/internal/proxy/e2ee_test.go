@@ -286,3 +286,24 @@ func TestSignatureRouteServesBrokerSignedChatKeyOnSeparatedProvider(t *testing.T
 		})
 	}
 }
+
+// A tool service forwards nothing that did not come sealed, whatever the route. The
+// env has no HTTP client, so a request that got past the guard would panic.
+func TestProxyToolServiceRefusesUnsealedRequests(t *testing.T) {
+	e := newE2EEProxyEnv(t)
+	e.p.serviceType = constant.ServiceTypeTool
+	e.p.ctrl.Service.Type = constant.ServiceTypeTool
+	for path, status := range map[string]int{
+		"/tools/run":          http.StatusBadRequest,
+		"/v1/tools/run":       http.StatusBadRequest,
+		"/chat/completions":   http.StatusBadRequest,
+		"/images/generations": http.StatusBadRequest,
+		"/attestation/report": http.StatusNotFound,
+		"/videos/x":           http.StatusNotFound,
+	} {
+		w := e.doPath(t, constant.ServicePrefix+path, []byte(`{"model":"web-search","input":{"query":"q"}}`))
+		if w.Code != status || (status == http.StatusBadRequest) != strings.Contains(w.Body.String(), `"code":"encryption_required"`) {
+			t.Errorf("%s answered %d %s, want %d", path, w.Code, w.Body, status)
+		}
+	}
+}

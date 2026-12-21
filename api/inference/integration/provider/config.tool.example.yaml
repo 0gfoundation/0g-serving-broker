@@ -1,0 +1,39 @@
+# Example: a server-side tool (Web Search). The broker accepts sealed requests on
+# POST /v1/proxy/tools/run, opens them, calls the tool server in the same CVM, and
+# seals and signs the answer.
+
+interval:
+  autoSettleBufferTime: "60s"
+  forceSettlementProcessor: "10m"
+  settlementProcessor: "5m"
+
+network:
+  url: "https://evmrpc-testnet.0g.ai"
+  chainID: 16602
+  privateKeys:
+    - <Private_Key>
+  transactionLimit: 5000000
+  gasEstimationBuffer: 100000
+
+service:
+  type: "tool"
+  # The tool server receives the decrypted request, so it has to run in this CVM:
+  # providerType "decentralized", and targetUrl names it by its compose service name.
+  providerType: "decentralized"
+  targetUrl: "http://tool-server:8080"
+  servingUrl: <Serving URL>
+  # The tool name, on chain and in the request. Aliases and renames are refused.
+  model: "web-search"
+  verifiability: "TeeML"
+  # The router charges for tool calls (its search.price_usd), so the price here must
+  # be 0. NATIVE, because a zero price needs no exchange rate.
+  priceDenomination: "NATIVE"
+  inputPrice: "0"
+  outputPrice: "0"
+
+# The router's wallet. An account that is not listed is served too, at price 0, once it
+# has acknowledged this provider and holds the minimum locked balance.
+whitelist:
+  enabled: true
+  userAddresses:
+    - <Router Wallet Address>

@@ -426,7 +426,7 @@ func (p *Proxy) Close() {
 
 func (p *Proxy) Start() error {
 	switch p.ctrl.Service.Type {
-	case "zgStorage", "chatbot", "text-to-image", "speech-to-text", "image-editing", "video-generation", "embedding", "decisions":
+	case "zgStorage", "chatbot", "text-to-image", "speech-to-text", "image-editing", "video-generation", "embedding", "decisions", constant.ServiceTypeTool:
 		p.AddHTTPRoute(p.ctrl.Service.TargetURL, p.ctrl.Service.Type)
 	default:
 		return errors.New("invalid service type")
@@ -530,6 +530,14 @@ func (p *Proxy) proxyHTTPRequest(ctx *gin.Context) {
 		}
 
 		if p.handleImageServeRoute(ctx, targetPath) {
+			return
+		}
+
+		// A tool server serves /tools/run and nothing else, and what reaches it must
+		// have come sealed. So a tool service proxies none of the routes below.
+		if svcType == constant.ServiceTypeTool {
+			ctx.Set("ignoreError", true)
+			ctx.JSON(http.StatusNotFound, gin.H{"error": "not found"})
 			return
 		}
 
@@ -721,6 +729,13 @@ func (p *Proxy) proxyHTTPRequest(ctx *gin.Context) {
 			targetPath, ctx.Request.Method, ctx.Request.RemoteAddr, ctx.Request.UserAgent())
 		ctx.Set("ignoreError", true)
 		p.handleBrokerError(ctx, errors.New("endpoint not supported"), "unsupported endpoint")
+		return
+	}
+
+	// A tool's arguments are only ever accepted sealed. Past this point a request on a
+	// tool service was opened by MaybeUnsealRequest, on /tools/run.
+	if svcType == constant.ServiceTypeTool && !ctrl.IsSealedToolRequest(ctx) {
+		p.ctrl.RefuseUnsealedTool(ctx)
 		return
 	}
 
@@ -986,6 +1001,12 @@ func (p *Proxy) proxyHTTPRequest(ctx *gin.Context) {
 	switch svcType {
 	case "zgStorage", "chatbot", "speech-to-text", "embedding", "decisions":
 		expectedInputFee = "0"
+	case constant.ServiceTypeTool:
+		expectedInputFee = "0"
+		// A tool row is counted when the call ends (ctrl.closeToolRequest), from this
+		// copy and not from the database, so the copy has to carry the receive time.
+		receivedAt := time.Now()
+		req.CreatedAt = &receivedAt
 	case "text-to-image":
 		_, imageNum, err := p.ctrl.GetTextToImageInputFeeAndImageNum(reqBody)
 		if err != nil {
