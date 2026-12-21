@@ -51,11 +51,31 @@ python3 tools/check-services.py
 
 ## 蓝绿发布和排空
 
-带排空控制的 Staging 候选在 `api/teetls` 下生成。先请 Owner 将 `TEETLS_DRAIN_TOKEN` 映射到独立的 `service-teetls-drain-token`，并确认 provider-ops 策略已经生效。镜像构建不需要这个 Token。模板只把它注入 Shell，给 Shell 单独挂载可写的 drain-state 卷。省略开关时不要求新凭证，旧版本镜像无法使用排空接口。
+从 `api/teetls` 生成候选。下面两种模式互斥。省略开关时不开启排空控制。两种模式都只在 Shell 中启用，并单独挂载可写的 drain-state 卷。
+
+### 临时联调
 
 ```sh
-python3 deploy/managed/render.py --enable-drain "$DIGEST" ../../../provider-deploy/candidates/teetls-staging-v3
+python3 deploy/managed/render.py --preview-drain "$DIGEST" ../../../provider-deploy/candidates/teetls-staging-v3
 ```
+
+仅 `staging-preview` 的镜像配置允许 `Line.AllowPreviewDrain=true`。同时要求 Shell 环境变量 `TEETLS_PREVIEW_DRAIN=true`，且不得设置独立的 DRAIN 令牌。生成器不会额外申请 Secret。运维人员需同时获得本环境的 READ 和 PROOF 凭证，使用以下 Python 表达式在内存中计算本节中 DRAIN 对应的 Bearer 值。不要打印、持久化、记录到日志或通过命令行参数传递该值。
+
+```python
+import hashlib, hmac, os
+
+key = os.environ["TEETLS_PROOF_TOKEN"].encode()
+message = b"teetls-preview-drain-v1\x00" + os.environ["TEETLS_READ_TOKEN"].encode()
+bearer = hmac.new(key, message, hashlib.sha256).hexdigest()
+```
+
+同一组凭证产生相同控制令牌。临时读取权限到期不会使它失效。结束联调后轮换两份凭证并刷新实例。禁止在正式配置中复制预览许可或开关。
+
+### 独立运维凭证
+
+正式 Staging 和生产需省略 `AllowPreviewDrain` 及 `TEETLS_PREVIEW_DRAIN`，请 Owner 将 `TEETLS_DRAIN_TOKEN` 映射到独立的 `service-teetls-drain-token`，确认 provider-ops 策略已经生效。镜像构建不需要该 Token。预览生成器的 `--enable-drain` 可用于演练这种模式，正式部署应使用正式镜像和审核后的清单。
+
+### 操作流程
 
 使用目标 CVM 独有的 HTTPS 地址，确认 App ID，禁用重定向。令牌通过 Authorization Bearer 传入，控制请求不带查询参数和请求体。不要向共享域名或负载均衡地址发控制命令。
 
@@ -69,7 +89,7 @@ python3 deploy/managed/render.py --enable-drain "$DIGEST" ../../../provider-depl
 2. 对旧实例 PUT，确认 `enabled` 和 `draining` 为 true。继续查询状态。若 `rejected_requests` 增加或 `last_rejected_at` 更新，说明仍有调用方请求旧地址，排查后再停机。需要回滚时先 DELETE 并验证旧机恢复，再切流。
 3. 等待 `drained=true`。这表示本地处于排空模式，已接收的推理、受保护的读取及待领取的密封证明均已清空。`active_requests` 包含读请求体及等待上游的时间，`active_streams` 是其中正在输出流的子集。`last_inference_at` 是最近一次准入时间，包括随后验证失败的请求。Quote、定价等公开探测不会阻塞排空。
 4. `pending_proofs` 仅跟踪密封响应。配置了 PROOF 凭证时，仅该凭证成功写出签名响应并 flush 后才记为已领取。证明仍可在原缓存期内重复读取。未领取而过期的证明计入 `expired_unfetched_proofs`，核对新增异常。该指标不能证明 Gateway 已收到并验签。另行核实 Gateway 无待验签请求、Router 对账完成、旧地址不再被引用，再停机。不要只根据 drained 自动删除 CVM。
-5. 排空标记在同一卷上跨 Shell 重启保留。计数、签名缓存和时间戳仅保存在进程内。如果 `started_at` 发生变化，需重新核实上游消费和调用方状态。未配置控制令牌及目录时，READ 仍可观察状态，控制不可用。仅配置一项或复用其他凭证时 Shell 启动失败。
+5. 排空标记在同一卷上跨 Shell 重启保留。计数、签名缓存和时间戳仅保存在进程内。如果 `started_at` 发生变化，需重新核实上游消费和调用方状态。未开启预览且未配置控制令牌及目录时，READ 仍可观察状态，控制不可用。仅配置一项或复用其他凭证时 Shell 启动失败。
 
 ## 启动与故障处理
 

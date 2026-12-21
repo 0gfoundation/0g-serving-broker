@@ -1,6 +1,7 @@
 {
   "NewAPI": "http://new-api:3000",
   "Line": {
+    "AllowPreviewDrain": true,
     "ProofEnv": "TEETLS_PROOF_TOKEN",
     "AccessEnv": "TEETLS_LINE_TOKEN",
     "TokenEnv": "NEWAPI_LINE_TOKEN",
