@@ -2,6 +2,8 @@
 
 本目录是生成 provider-deploy candidate 的源文件。旧的 compose.line.yaml 仍供已有的手动初始化环境使用。两种模式使用独立卷。不要把已运行的手动环境切到空的 bootstrap 卷。
 
+当前版本只开放同步业务和流式响应。不要配置视频、异步图片、任务目录或任务容量。详见[发布范围](../../README.md#当前发布范围)。镜像构建时的 `configure check` 与启动时的 `configure provision` 共用配置校验。
+
 ## Owner 映射
 
 在 teetls 服务的策略中分别映射以下变量，按 Staging 环境独立管理。Phala 管理 token 只由 provider-ops 使用。不要将这些值提供给镜像构建、Git、开发机或本地测试。
@@ -44,11 +46,11 @@ python3 tools/check-services.py
 ```
 
 4. 核对候选配置中的节点、磁盘、OS、Secret 名和所有镜像，按 provider-deploy 的非链服务流程提 PR、审核、合入 main。仅在 Owner 确认 workspace、正式映射、可用额度后 apply。只公开 3080 的 dstack HTTPS 入口，TCP 转发器只连 shell:3080。New API、数据库、Egress 不发布端口。独立核验 CVM 度量、签名和厂商 TLS 证据后再接流量。
-5. 上游密钥轮换沿用 refresh-secrets，确认 Egress 重建或重启且实际请求使用新值。启动时读取凭证，无进程内热更新。部署版本或路由变更按新 CVM 处理，先排空旧实例上的异步任务。内部数据库和任务状态不会自动迁移。
+5. 上游密钥轮换沿用 refresh-secrets，确认 Egress 重建或重启且实际请求使用新值。启动时读取凭证，无进程内热更新。部署版本或路由变更按新 CVM 处理，切流后等待旧实例的同步请求、流式连接、证明读取和对账完成。内部数据库不会自动迁移。旧版如有异步任务，必须在旧实例处理完毕。
 
 ## 启动与故障处理
 
 - bootstrap 禁用网络，首次在空卷上生成 32 字节随机种子，用带独立用途标签的 HMAC-SHA256 派生内部密码和密钥。种子只挂载给 bootstrap。丢失派生文件可从原种子恢复。检测到状态残留但种子缺失或文件内容不一致时拒绝启动，按同一时间点恢复整套卷。
 - PostgreSQL 和 New API 的启动命令只从各自卷读取凭证。configure provision 等待 New API，首次创建 root，以短期会话设置分组、价格、插件、渠道和 RetryTimes=0，检查读回值。只向 Shell 的令牌卷写入推理令牌和 log:read 令牌，退出时注销管理会话。额外渠道、路由漂移或缺少费率会阻止新栈就绪。New API 账户仍有独立配额，需监控余额。
-- New API 渠道只存占位串。Egress 按已确认的厂商和路径覆盖认证头。Auth.Type 支持 bearer 和 x-api-key，KeyEnv 使用 TEETLS_UPSTREAM_*_KEY。异步轮询和同源视频内容使用该凭证。外部资产不注入任何厂商密钥。旧配置没有 Auth 时保留既有透传及视频文件模式。
-- 多厂商发布时，在审核过的 line.json 内按厂商声明 Auth、Models、Operations 和 Capabilities，使用各自独立的变量。同步更新 Compose 中 egress.environment、cvm.yaml 和 Owner 映射。每个公开模型在 pricing.json 中显式声明 Ratio 与 Completion、固定 Price 或单独的 SpeechRatio。任务插件同时声明 Plugin 并将审核后的同名 JS 放在 profiles/<profile>/plugins/<key>.js。当前自动配置面向 OpenAI 兼容渠道和任务插件，每实例最多 100 个模型、100 条渠道。
+- New API 渠道只存占位串。Egress 按已确认的厂商和路径覆盖认证头。Auth.Type 支持 bearer 和 x-api-key，KeyEnv 使用 TEETLS_UPSTREAM_*_KEY。外部资产不注入任何厂商密钥。
+- 多厂商发布时，在审核过的 line.json 内按厂商声明 Auth、Models、Operations 和 Capabilities，使用各自独立的变量。同步更新 Compose 中 egress.environment、cvm.yaml 和 Owner 映射。每个公开模型在 pricing.json 中显式声明 Ratio 与 Completion、固定 Price 或单独的 SpeechRatio。仅使用经审核的同步插件，声明 Plugin 并将审核后的同名 JS 放在 profiles/<profile>/plugins/<key>.js。当前自动配置面向 OpenAI 兼容渠道和同步插件，每实例最多 100 个模型、100 条渠道。

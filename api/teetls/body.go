@@ -10,6 +10,7 @@ import (
 	"mime"
 	"mime/multipart"
 	"net/http"
+	"strings"
 )
 
 func digest(data []byte) string {
@@ -32,6 +33,12 @@ var errMissingModel = errors.New("missing model")
 
 // Read only the routing field. File parts are left byte-for-byte unchanged.
 func modelFromBody(contentType string, body []byte) (string, error) {
+	return requestModel(contentType, body, "")
+}
+
+// The public line checks execution flags after opening sealed requests.
+// Internal vendor payloads can have different field semantics.
+func requestModel(contentType string, body []byte, op string) (string, error) {
 	kind, params, err := mime.ParseMediaType(contentType)
 	if err != nil {
 		return "", err
@@ -40,8 +47,13 @@ func modelFromBody(contentType string, body []byte) (string, error) {
 	switch kind {
 	case "application/json":
 		var obj struct {
-			Model json.RawMessage `json:"model"`
+			Model      json.RawMessage `json:"model"`
+			Async      syncFlag        `json:"async"`
+			Background syncFlag        `json:"background"`
 		}
+		obj.Async.enforce = op != ""
+		// On image requests "background" controls rendering.
+		obj.Background.enforce = op == "/responses"
 		if err := json.Unmarshal(body, &obj); err != nil {
 			return "", err
 		}
@@ -61,6 +73,13 @@ func modelFromBody(contentType string, body []byte) (string, error) {
 			}
 			if err != nil {
 				return "", err
+			}
+			if op != "" && strings.EqualFold(part.FormName(), "async") {
+				value, err := readBounded(part, 5)
+				if err != nil || string(value) != "false" {
+					return "", errAsyncRequest
+				}
+				continue
 			}
 			if part.FormName() != "model" {
 				continue

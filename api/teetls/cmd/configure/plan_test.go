@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -62,4 +63,18 @@ func TestManagedModelPlan(t *testing.T) {
 	cfg.Vendors["vendor"] = v
 	_, err = buildPlan(cfg, pricing)
 	require.Error(t, err)
+}
+
+// Both configure check and provision must stop before touching New API.
+func TestManagedPlanRejectsAsync(t *testing.T) {
+	const profile = "../../deploy/profiles/staging-preview"
+	cfg, err := teetls.Load(filepath.Join(profile, "line.json"))
+	require.NoError(t, err)
+	cfg.Line.JobsDirectory = "/var/lib/teetls/jobs"
+	raw, err := json.Marshal(cfg)
+	require.NoError(t, err)
+	path := filepath.Join(t.TempDir(), "line.json")
+	require.NoError(t, os.WriteFile(path, raw, 0600))
+	_, err = readPlan(path, profile)
+	require.ErrorContains(t, err, "synchronous only")
 }

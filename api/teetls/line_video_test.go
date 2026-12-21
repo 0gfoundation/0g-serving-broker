@@ -15,7 +15,7 @@ import (
 )
 
 func TestLineVideoPoll(t *testing.T) {
-	h, lab := setupLine(t, false)
+	h, lab := setupLineFixture(t, false, true)
 	relay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != "GET" || !strings.HasPrefix(r.URL.Path, "/v1/videos/task_") {
 			t.Errorf("unexpected video request %s", r.URL.Path)
@@ -87,7 +87,7 @@ func TestLineVideoPoll(t *testing.T) {
 		}
 	}
 
-	restored, err := NewLine(t.Context(), lab.cfg, h.signer)
+	restored, err := newJobFixture(t.Context(), lab.cfg, h.signer)
 	must(t, err)
 	require.Equal(t, 404, invoke(restored, "/v1/signature/"+ids[0], "", lineSecret, "").Code)
 	require.Equal(t, 409, invoke(restored, "/v1/videos/"+ids[0]+"/content", "", lineSecret, "").Code)
@@ -95,7 +95,7 @@ func TestLineVideoPoll(t *testing.T) {
 }
 
 func TestVideoFailureRedaction(t *testing.T) {
-	h, lab := setupLine(t, false)
+	h, lab := setupLineFixture(t, false, true)
 	id := taskPrefix + strings.Repeat("c", 32)
 	relay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(w, `{"id":"%s","status":"failed","error":"vendor detail","asset":"vendor detail"}`, id)

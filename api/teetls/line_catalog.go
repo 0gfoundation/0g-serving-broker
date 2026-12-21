@@ -185,6 +185,11 @@ func (l *Line) filter(path string, raw []byte, name string, q url.Values) (any, 
 			// Router dispatches speech to the advertised path. A named
 			// endpoint alone cannot authorize a different plugin prefix.
 			path, method := str(endpoint["path"]), str(endpoint["method"])
+			// Ignore stale New API metadata that maps a synchronous name
+			// to an asynchronous endpoint, including custom speech aliases.
+			if l.jobs == nil && (jobPath(op) || jobPath(path)) {
+				continue
+			}
 			if op == "/audio/speech" || strings.HasSuffix(path, "/v1/audio/speech") {
 				if method != "" && !strings.EqualFold(method, http.MethodPost) {
 					continue

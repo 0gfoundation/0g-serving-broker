@@ -2,7 +2,6 @@
 import json
 from pathlib import Path
 import sys
-import shutil
 import yaml
 
 base = Path(__file__).resolve().parents[2] / "deploy"
@@ -14,7 +13,7 @@ for name in ("alpha", "beta"):
     caps = {"gpt-4o@" + name: ["/chat/completions"]}
     if name == "alpha":
         caps.update({"tts-1": ["/audio/speech"], "whisper-1": ["/audio/transcriptions"],
-                     "text-embedding-3-small": ["/embeddings"], "studio-video": ["/videos"],
+                     "text-embedding-3-small": ["/embeddings"],
                      "gpt-image-1": ["/images/generations", "/images/edits"]})
     routes["Vendors"][name] = {
         "Auth": {"Type": "bearer", "KeyEnv": "TEETLS_UPSTREAM_" + name.upper() + "_KEY"},
@@ -24,10 +23,7 @@ for name in ("alpha", "beta"):
     }
     for alias in caps:
         pricing[alias] = {"Ratio": 1, "Completion": 1}
-routes["Vendors"]["alpha"].update(VideoFormat="openai", VideoPollPrefix="/videos/")
-(root / "config/plugins").mkdir(parents=True, exist_ok=True)
-shutil.copy(root / "bin/plugins/openai-video.js", root / "config/plugins/teetls-openai-video.js")
-pricing["studio-video"] = {"Price": 0.001, "Plugin": "teetls-openai-video"}
+(root / "config").mkdir(exist_ok=True)
 pricing["tts-1"] = {"SpeechRatio": 0.1}
 (root / "config/line.json").write_text(json.dumps(routes))
 (root / "config/pricing.json").write_text(json.dumps(pricing))

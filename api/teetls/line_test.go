@@ -2,6 +2,7 @@ package teetls
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"mime/multipart"
@@ -27,12 +28,33 @@ import (
 const lineSecret = "dedicated-router-fixture-0123456789abcdef"
 
 func setupLine(t *testing.T, real bool) (*Line, *lab) {
+	return setupLineFixture(t, real, false)
+}
+
+// The persistent job engine is retained solely for isolated regression tests.
+func newJobFixture(ctx context.Context, cfg *Config, signer *tee.TeeService) (*Line, error) {
+	line, err := buildLine(ctx, cfg, signer)
+	if err != nil {
+		return nil, err
+	}
+	if err := line.openJobs(); err != nil {
+		return nil, err
+	}
+	return line, nil
+}
+
+func setupLineFixture(t *testing.T, real, jobs bool) (*Line, *lab) {
 	t.Helper()
 	lab := newLab(t, real)
 	cfg := lab.cfg
-	cfg.Line = &LineConfig{TokenEnv: "TEST_LINE", AccessEnv: "TEST_ACCESS", Group: "line", JobsDirectory: t.TempDir()}
+	cfg.Line = &LineConfig{TokenEnv: "TEST_LINE", AccessEnv: "TEST_ACCESS", Group: "line"}
+	if !jobs {
+		cfg.TaskDirectory = ""
+	} else {
+		cfg.Line.JobsDirectory = t.TempDir()
+		t.Setenv("TEETLS_JOBS_KEY", strings.Repeat("ab", 32))
+	}
 	t.Setenv("TEST_ACCESS", lineSecret)
-	t.Setenv("TEETLS_JOBS_KEY", strings.Repeat("ab", 32))
 	t.Setenv("TEST_LINE", "line-alpha")
 	if real {
 		b, err := os.ReadFile("/tmp/line-token")
@@ -75,11 +97,13 @@ func setupLine(t *testing.T, real bool) (*Line, *lab) {
 			v.Models["gpt-image-1"] = "gpt-image-1"
 			v.Operations["/images/generations"] = "/images/generations"
 			v.Capabilities["gpt-image-1"] = []string{"/images/generations", "/images/edits"}
-			v.Models["studio-video"] = "studio-video"
-			v.VideoFormat = "openai"
-			v.VideoPollPrefix = "/videos/"
-			v.Operations["/videos"] = "/videos"
-			v.Capabilities["studio-video"] = []string{"/videos"}
+			if jobs {
+				v.Models["studio-video"] = "studio-video"
+				v.VideoFormat = "openai"
+				v.VideoPollPrefix = "/videos/"
+				v.Operations["/videos"] = "/videos"
+				v.Capabilities["studio-video"] = []string{"/videos"}
+			}
 		}
 		cfg.Vendors[name] = v
 	}
@@ -99,7 +123,11 @@ func setupLine(t *testing.T, real bool) (*Line, *lab) {
 	must(t, err)
 	identity.E2EEFeatures = []string{wire.FeatureResponseBind}
 	must(t, identity.SyncQuote(t.Context(), false))
-	h, err := NewLine(t.Context(), cfg, identity)
+	construct := NewLine
+	if jobs {
+		construct = newJobFixture
+	}
+	h, err := construct(t.Context(), cfg, identity)
 	must(t, err)
 	return h, lab
 }
@@ -220,7 +248,7 @@ func testSealRoundtrip(t *testing.T, h *Line, lab *lab, model, vendor string) {
 	}
 }
 func TestStandaloneAsyncImage(t *testing.T) {
-	h, lab := setupLine(t, false)
+	h, lab := setupLineFixture(t, false, true)
 	raw := `{"model":"gpt-image-1","prompt":"square"}`
 	w := invoke(h, "/v1/async/images/generations", raw, lineSecret, "")
 	require.Equal(t, 202, w.Code)
@@ -232,7 +260,7 @@ func TestStandaloneAsyncImage(t *testing.T) {
 	must(t, json.Unmarshal(w.Body.Bytes(), &obj))
 	text, _ := signedText(t, h, w.Header().Get("ZG-Res-Key"))
 	require.Contains(t, text, digest(obj["data"]))
-	restored, err := NewLine(t.Context(), lab.cfg, h.signer)
+	restored, err := newJobFixture(t.Context(), lab.cfg, h.signer)
 	must(t, err)
 	require.Equal(t, w.Body.String(), invoke(restored, path, "", lineSecret, "").Body.String())
 	require.Equal(t, int32(1), lab.hits["alpha"].Load())
@@ -249,14 +277,21 @@ func TestLineNewAPI(t *testing.T) {
 	if os.Getenv("TEETLS_LINE_TEST") != "1" {
 		t.Skip("isolated line Compose only")
 	}
-	h, lab := setupLine(t, true)
+	managed := os.Getenv("TEETLS_MANAGED_TEST") == "1"
+	h, lab := setupLineFixture(t, true, !managed)
 	for _, path := range []string{"/v1/models", "/api/pricing", "/api/usage/token/"} {
 		w := invoke(h, path, "", lineSecret, "")
 		require.Equal(t, 200, w.Code, path)
 		if path == "/api/pricing" {
-			for _, kind := range []string{"audio-speech", "audio-transcription", "embedding", "image-generation", "image-edit", "openai-video"} {
+			for _, kind := range []string{"audio-speech", "audio-transcription", "embedding", "image-generation", "image-edit"} {
 				require.Contains(t, w.Body.String(), kind)
 			}
+		}
+		if managed {
+			require.NotContains(t, w.Body.String(), "openai-video")
+			require.NotContains(t, w.Body.String(), "async_images")
+		} else if path == "/api/pricing" {
+			require.Contains(t, w.Body.String(), "openai-video")
 		}
 		if path != "/api/usage/token/" {
 			require.Contains(t, w.Body.String(), "gpt-4o@alpha")
@@ -283,6 +318,11 @@ func TestLineNewAPI(t *testing.T) {
 	}
 	testLineMedia(t, h)
 	testSealRoundtrip(t, h, lab, "gpt-4o@beta", "beta")
+	if managed {
+		require.Equal(t, 404, invoke(h, "/v1/videos", "{}", lineSecret, "").Code)
+		require.Equal(t, 404, invoke(h, "/v1/async/images/generations", "{}", lineSecret, "").Code)
+		return
+	}
 	req := `{"model":"studio-video","prompt":"square","seconds":"4"}`
 	w := invoke(h, "/v1/videos", req, lineSecret, "")
 	require.Equal(t, 200, w.Code)
@@ -298,7 +338,7 @@ func TestLineNewAPI(t *testing.T) {
 	require.Equal(t, 200, task.Code)
 	require.Contains(t, task.Body.String(), id)
 	require.NotContains(t, task.Body.String(), "job_42")
-	restored, err := NewLine(t.Context(), lab.cfg, h.signer)
+	restored, err := newJobFixture(t.Context(), lab.cfg, h.signer)
 	must(t, err)
 	w = invoke(restored, "/v1/videos/"+id+"/content", "", lineSecret, "")
 	require.Equal(t, 206, w.Code)
@@ -306,7 +346,7 @@ func TestLineNewAPI(t *testing.T) {
 }
 
 func TestSealedAsyncLine(t *testing.T) {
-	h, lab := setupLine(t, false)
+	h, lab := setupLineFixture(t, false, true)
 	priv, pub, err := pc.GenerateRecipientKey()
 	must(t, err)
 	msg := wire.Request{"model": json.RawMessage(`"gpt-image-1"`), "prompt": json.RawMessage(`"blue square"`), "n": json.RawMessage("1"), "response_format": json.RawMessage(`"b64_json"`)}
@@ -373,16 +413,16 @@ func TestStandaloneLineRejectsWrongEvidence(t *testing.T) {
 }
 
 func TestLineRecoveredImageNeverResubmits(t *testing.T) {
-	h, lab := setupLine(t, false)
+	h, lab := setupLineFixture(t, false, true)
 	job := h.newJob("image", "alpha", "gpt-image-1", "key", "hash")
 	must(t, h.jobs.save(job))
-	restored, err := NewLine(t.Context(), lab.cfg, h.signer)
+	restored, err := newJobFixture(t.Context(), lab.cfg, h.signer)
 	must(t, err)
 	w := invoke(restored, "/v1/async/jobs/image", "", lineSecret, "")
 	require.Equal(t, "failed", strFrom(t, w, "status"))
 	require.Zero(t, lab.hits["alpha"].Load())
 	t.Setenv("TEETLS_JOBS_KEY", strings.Repeat("af", 32))
-	_, err = NewLine(t.Context(), lab.cfg, h.signer)
+	_, err = newJobFixture(t.Context(), lab.cfg, h.signer)
 	require.Error(t, err)
 }
 
@@ -496,7 +536,7 @@ func TestLineImageCheckpointRetry(t *testing.T) {
 	}
 }
 func testCheckpointRetry(t *testing.T, mode int32) {
-	h, lab := setupLine(t, false)
+	h, lab := setupLineFixture(t, false, true)
 	lab.mode.Store(mode)
 	j := h.jobs
 	x := h.newJob("image", "alpha", "gpt-image-1", "proof", "hash")
@@ -570,17 +610,17 @@ func TestLineLogScope(t *testing.T) {
 }
 
 func TestLineOrphanCleanup(t *testing.T) {
-	h, lab := setupLine(t, false)
+	h, lab := setupLineFixture(t, false, true)
 	file := h.jobs.disk.dir + "/.pending-12345"
 	must(t, os.WriteFile(file, []byte("interrupted"), 0600))
-	_, err := NewLine(t.Context(), lab.cfg, h.signer)
+	_, err := newJobFixture(t.Context(), lab.cfg, h.signer)
 	must(t, err)
 	_, err = os.Stat(file)
 	require.ErrorIs(t, err, os.ErrNotExist)
 }
 
 func TestAsyncFormatBeforeDispatch(t *testing.T) {
-	h, lab := setupLine(t, false)
+	h, lab := setupLineFixture(t, false, true)
 	raw := `{"model":"gpt-image-1","response_format":"url","prompt":"drawing"}`
 	require.True(t, validAsyncImageFormat("application/json", []byte(raw), true))
 	require.Equal(t, 400, invoke(h, "/v1/async/images/generations", raw, lineSecret, "").Code)
@@ -670,7 +710,7 @@ func TestLineStreamMismatch(t *testing.T) {
 }
 
 func TestLineDuplicateUpstream(t *testing.T) {
-	h, _ := setupLine(t, false)
+	h, _ := setupLineFixture(t, false, true)
 	x := h.newJob("id", "alpha", "studio-video", "key", "hash")
 	x.Video = true
 	must(t, h.jobs.save(x))
@@ -686,7 +726,7 @@ func TestLineDuplicateUpstream(t *testing.T) {
 }
 
 func TestAsyncImageUnverifiedReconciliation(t *testing.T) {
-	h, lab := setupLine(t, false)
+	h, lab := setupLineFixture(t, false, true)
 	lab.mode.Store(14)
 	w := invoke(h, "/v1/async/images/generations", `{"model":"gpt-image-1","prompt":"square"}`, lineSecret, "")
 	require.Equal(t, 202, w.Code)
@@ -695,7 +735,7 @@ func TestAsyncImageUnverifiedReconciliation(t *testing.T) {
 	require.Eventually(t, func() bool { x, _ := h.jobs.get(id); return x.Done }, 3*time.Second, 10*time.Millisecond)
 	x, _ := h.jobs.get(id)
 	require.True(t, x.ResponseReceived)
-	restored, err := NewLine(t.Context(), lab.cfg, h.signer)
+	restored, err := newJobFixture(t.Context(), lab.cfg, h.signer)
 	must(t, err)
 	for _, line := range []*Line{h, restored} {
 		w = invoke(line, path, "", lineSecret, "")
@@ -853,7 +893,7 @@ func TestLineSealedDecisions(t *testing.T) {
 }
 
 func TestAsyncTeeRoutePolicy(t *testing.T) {
-	h, lab := setupLine(t, false)
+	h, lab := setupLineFixture(t, false, true)
 	for _, tc := range []struct{ vendor, pin, status string }{
 		{"beta", lab.fp["alpha"], "forbidden"},
 		{"alpha", strings.Repeat("0", 64), "failed"},

@@ -75,6 +75,11 @@ func Load(path string) (*Config, error) {
 	if err := dec.Decode(cfg); err != nil {
 		return nil, err
 	}
+	if cfg.Line != nil {
+		if err := validateSyncLine(cfg); err != nil {
+			return nil, err
+		}
+	}
 	if cfg.MaxVideoTasks < 0 || cfg.MaxVideoTasks > 100000 || cfg.MaxCachedProofs < 1 || cfg.MaxCachedProofs > 1000000 || cfg.MaxAttempts < 1 || cfg.MaxAttempts > 100000 || cfg.TimeoutSeconds < 1 || cfg.TimeoutSeconds > 86400 ||
 		cfg.ReadySeconds < 1 || cfg.ReadySeconds > 3600 || cfg.MaxBodyBytes < 1 || cfg.MaxBodyBytes > 1<<30 ||
 		cfg.VideoReadySeconds < 1 || cfg.VideoReadySeconds > 86400 ||

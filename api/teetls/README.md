@@ -9,29 +9,38 @@
                 └── 证据 socket ──────────────┘
 ```
 
+## 当前发布范围
+
+只开放同步请求和流式响应。切换 CVM 前停止向旧实例分配新请求，等现有连接结束、证明获取和计费对账完成，再下线旧实例。新版本不接管旧实例上的历史任务。
+
+- 配置检查与 Shell 启动均拒绝视频路由、异步图片端点、视频适配参数和任务目录。不要配置 `Line.JobsDirectory`、`Line.MaxJobs`、`TaskDirectory` 或 `MaxVideoTasks`。没有运行时开关。
+- 目录不发布视频端点或 `async_images`。直接访问 `/v1/videos`、`/v1/async/*` 及其查询下载接口返回 404。同步请求不允许开启 `async` 或 Responses 的 `background`。图片渲染参数 `background` 保持可用。
+- 受管部署的 bootstrap 仍保留原有卷和密钥布局。正式 Shell 不启动任务引擎。测试二进制单独覆盖保留的异步实现。
+
 ## 单一入口与信任边界
 
 - [line.go](line.go) 只接受配置的模型和操作组合。与 Standard 一样使用 `Authorization: Bearer <线路令牌>` 和 JSON 或 multipart 中的 `model`。两个上游同名时示例为 `glm-5.2@aliyun` 和 `glm-5.2@zhipu`。允许唯一的裸模型名。存在 `X-0G-Upstream` 时必须匹配，不能用它覆盖路由。服务类型由 URL 路径决定。
 - New API 按原始别名选渠道并映射真实模型，Egress 核对实际渠道、路径、模型、证书和尝试 ID。每个别名只配置一个渠道。配置程序将 RetryTimes 置零并回读；该选项本身不验证渠道映射。
-- 线路密钥只给可信调用系统。**同一令牌代表一个租户**，可以读取这一线路的任务。用户级鉴权、任务归属、余额、扣费与重试由接入方负责。不要将线路密钥分发给终端用户。独立测试使用合成数据。
+- 线路密钥只给可信调用系统。**同一令牌代表一个租户**，可使用这一线路的模型。用户级鉴权、任务归属、余额、扣费与重试由接入方负责。不要将线路密钥分发给终端用户。独立测试使用合成数据。
 - Router 的 `tee_enabled` 默认关闭，Gateway 默认不加载 TeeTLS 信任策略。两端都显式配置后，Gateway 才会选择匹配的密封线路，验证 Quote、响应签名和路由证明。多厂商密封线路使用 `模型@厂商` 别名，避免缺失厂商标识。
 
 | 接口 | 凭据与处理 |
 | --- | --- |
 | GET `/v1/models`、`/api/usage/token/` | 线路令牌，返回允许的模型和线路计量名称 |
 | GET `/api/pricing` | 兼容 Standard 的匿名读取，过滤厂商、分组和端点。不要在价格描述或标签里放秘密 |
-| GET `/api/log/`、`/api/task` | 独立只读入口令牌，分别限定消费日志查询和本线路已登记的视频任务 |
+| GET `/api/log/` | 独立只读入口令牌，限定本线路的消费日志查询 |
 | POST `/v1/chat/completions`、`/v1/messages`、`/v1/responses` | 支持普通和 SSE。密封协议覆盖 Chat 与 Messages |
 | POST `/v1/embeddings`、`/v1/audio/transcriptions`、`/v1/audio/speech` | 向量、转写、语音合成。支持密封向量和协议定义的 JSON 转写请求。非标准语音端点需要在 New API 的 supported_endpoint 中声明 POST 方法，路径与本地 PluginPaths 精确一致才会发布 |
-| POST `/v1/images/generations`、`/v1/images/edits` | 同步图像请求。异步用 `/v1/async/images/generations` 或 `/v1/async/images/edits`，轮询 `/v1/async/jobs/{id}`。异步结果需要 b64_json。仅当模型默认返回该格式时才省略 response_format。显式指定 url 仅适用于启用 InlineImage 的生成接口，转换为 b64_json 后交付。密封图片仅支持生成 |
+| POST `/v1/images/generations`、`/v1/images/edits` | 同步图像请求。密封图片仅支持生成 |
 | POST `/v1/decisions` | 支持密封 state 和 questions。需有实际提供该操作的 New API 渠道或插件和上游 |
-| POST `/v1/videos`，GET `/v1/videos/{id}` 和 `/v1/videos/{id}/content` | 原样保留 New API 的 task_ 公开 ID。只提供主视频下载。视频不接受密封输入 |
 | GET `/v1/quote?legacy=false`、`/v1/e2ee/pubkey` | 只读身份信息。独立验证 Quote 签名、DCAP、部署身份、度量值和公钥绑定。历史兼容参数 legacy 缺省为 true |
 | GET `/v1/signature/{key}` | 用线路令牌或只读证明令牌查询 ZG-Res-Key。普通响应为五段路由证明，密封响应校验主签名和 routing_proof，两者必须绑定相同的密文摘要 |
 
 普通证据在内存中一次性领取，默认 4096 个槽，完成后保留 30 秒。已发布的普通签名默认缓存 20 分钟。证书指纹只能证明受信程序连接的直接 HTTPS 服务。配置中转站时不能推断其后端真实模型。
 
-## 任务与恢复
+## 保留的异步实现（仅供回归测试）
+
+以下任务生命周期仅适用于原异步实现，当前发布版本不会创建或恢复这些任务。
 
 [任务管理](line_jobs.go) 通过独立的 AES-GCM 加密目录保存任务。Shell 和 Egress 单副本运行，不能多进程共享同一写入目录。按 24 小时任务量设置 MaxJobs 和 MaxVideoTasks，另外按返回图片尺寸规划磁盘。普通请求无需这些文件。
 
@@ -45,15 +54,17 @@
 
 图片落盘失败时，原工作槽保留结果并以退避方式重试写入，直到写入成功、任务过期或进程退出。查询返回 503 和 checkpoint_pending。仅重试查询，不重新提交图片。若进程在此期间退出，未持久化的结果和请求 ID 可能丢失。
 
-同步请求的上游错误以脱敏 JSON 和状态码返回。若 New API 提供有效的 X-Oneapi-Request-Id，验证失败时也保留它。upstream_response_received 表示是否已收到 New API 的响应，无法据此判断厂商是否扣款。视频失败时只返回必要的任务字段，对账接口将非空的厂商失败原因替换为 video_task_failed。对账后再决定是否重试。
+## 同步请求错误处理
+
+同步请求的上游错误以脱敏 JSON 和状态码返回。若 New API 提供有效的 X-Oneapi-Request-Id，验证失败时也保留它。upstream_response_received 表示是否已收到 New API 的响应，无法据此判断厂商是否扣款。对账后再决定是否重试。
 
 ## 独立部署顺序
 
 1. 参考 [line.example.json](deploy/line.example.json) 和 [line.channels.toml](deploy/line.channels.toml) 对齐 New API 分组、别名、模型映射、厂商路径及证据头。一个厂商有多种操作时，逐模型列出 Capabilities。旧版 routes.example.json、plugins.example.json、channels.media.toml 等保留用于旧协议适配器回归，不能直接作为独立入口配置。
-   New API 可能将媒体模型默认发布为 `openai`。必须给模型配置与真实服务一致的 endpoints，例如 `{"openai-video":"/v1/videos"}`、`{"audio-speech":"/v1/audio/speech"}`、`{"image-generation":"/v1/images/generations"}`。接入 Router 时，图片生成和编辑要分成两个模型名，例如 `studio-image@alpha` 和 `studio-image-edit@alpha`，各自配置价格、Capabilities、模型映射和端点。编辑模型只声明 `{"image-edit":"/v1/images/edits"}`。同一个别名同时声明两项时 Router 只导入编辑行。价格接口只发布 New API 与本地 Capabilities 的交集。同步后逐项核对 `/v1/models` 和 `/api/pricing`，勿以调用成功推断模型能被 Router 导入。Router 对视频还要求对应的插件计费模式和价格标签，示例联测的固定单价只适用于隔离测试。
+   New API 可能将媒体模型默认发布为 `openai`。必须给模型配置与真实服务一致的 endpoints，例如 `{"audio-speech":"/v1/audio/speech"}`、`{"image-generation":"/v1/images/generations"}`。接入 Router 时，图片生成和编辑要分成两个模型名，例如 `studio-image@alpha` 和 `studio-image-edit@alpha`，各自配置价格、Capabilities、模型映射和端点。编辑模型只声明 `{"image-edit":"/v1/images/edits"}`。同一个别名同时声明两项时 Router 只导入编辑行。价格接口只发布 New API 与本地 Capabilities 的交集。同步后逐项核对 `/v1/models` 和 `/api/pricing`，勿以调用成功推断模型能被 Router 导入。
 2. 发布流水线将该环境审核后的路由文件单独放到 `api/teetls/deploy/production/line.json`，从 api 目录执行 `docker build -f teetls/deploy/Dockerfile -t teetls-line .`。该目录由 Git 忽略。可用 `--build-arg ROUTES=teetls/deploy/production/<文件名>.json` 指定同目录文件。缺文件则构建失败。示例、联测目录和测试源码排除在构建上下文之外。只填写密钥变量名，秘密通过各环境的密钥管理系统注入。固定镜像摘要并记录最终部署清单和插件清单。
 3. [compose.line.yaml](deploy/compose.line.yaml) 为独立栈。先启动 newapi-db 和 new-api，在内部网络完成 New API 初始化，配置令牌、单一分组、渠道、插件和价格，再启动 configure、egress、shell。首次启动前准备 PostgreSQL 密码、会话与加密密钥、配置管理员凭据、线路与只读凭据。配置接口与数据库均不发布宿主端口。将独立 HTTPS 入口接到 frontend 网络的 shell:3080，验证 New API 无法直接访问厂商，只有 Egress 可出站。
-4. Shell 读取 TEETLS_LINE_TOKEN 和 TEETLS_READ_TOKEN（不同的随机值，各至少 32 字节），内部使用独立的 NEWAPI_LINE_TOKEN 和最小权限的 NEWAPI_READ_TOKEN。configure 单独使用 NEWAPI_ADMIN_USER 和 NEWAPI_ADMIN_TOKEN。语音按字符计量可配置 NEWAPI_TTS_RATIOS，具体费率根据实际报价设定。Shell 和 Egress 分别使用不同的 TEETLS_JOBS_KEY 和 TEETLS_TASK_KEY，各自为稳定的 32 字节随机值，采用 64 位十六进制表示。
+4. Shell 读取 TEETLS_LINE_TOKEN 和 TEETLS_READ_TOKEN（不同的随机值，各至少 32 字节），内部使用独立的 NEWAPI_LINE_TOKEN 和最小权限的 NEWAPI_READ_TOKEN。configure 单独使用 NEWAPI_ADMIN_USER 和 NEWAPI_ADMIN_TOKEN。语音按字符计量可配置 NEWAPI_TTS_RATIOS，具体费率根据实际报价设定。
 5. 独立 Staging 先验证身份，再检查模型目录、价格、鉴权和错误厂商拒绝。随后用小额请求测试明文、密封、流式、媒体、重启和对账。核验实际打包配置和运行时差异后再决定是否接入 Router。不要用待验服务自己返回的度量值作为白名单。
 
 ## provider-ops 非链服务部署
@@ -74,4 +85,3 @@ Router 的 server 和 worker 对同一线路设置 `tee_enabled: true`，聊天�
 
 - 每个专用模型别名只发布一种端点。Embedding 用 `embedding`，Decisions 用 `decisions`，均按输入 token 收费。Decisions 的输出倍率必须为零。渠道需要匹配实际协议和使用量字段。
 - 语音转写用 `audio-transcription`。目前导入 New API 按次收费的模型，Router 发布 `input_unit=request`，一笔成功调用按一次结算。不要将每秒单价填为按次价格。
-- 启用 `Line.JobsDirectory` 并提供 `TEETLS_JOBS_KEY` 后，Shell 通过价格接口声明 `async_images`。Router 对按张定价的生成模型开放密封异步任务，按 token 或分档计价的图片仍使用同步入口。Gateway 提交时将厂商和指纹白名单密封，Shell 在生成终态前检查该策略，结果由任务专用密钥绑定。升级顺序为 Shell、Router worker 和 server、Gateway，切换前更新 Gateway 中批准的部署度量。

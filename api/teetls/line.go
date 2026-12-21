@@ -106,6 +106,13 @@ func lineCatalog(c *Config) (map[string]lineRoute, error) {
 }
 
 func NewLine(ctx context.Context, c *Config, t *tee.TeeService) (*Line, error) {
+	if err := validateSyncLine(c); err != nil {
+		return nil, err
+	}
+	return buildLine(ctx, c, t)
+}
+
+func buildLine(ctx context.Context, c *Config, t *tee.TeeService) (*Line, error) {
 	routes, err := lineCatalog(c)
 	if err != nil {
 		return nil, err
@@ -125,11 +132,6 @@ func NewLine(ctx context.Context, c *Config, t *tee.TeeService) (*Line, error) {
 	for vendor := range c.Vendors {
 		l.tokenVendor = vendor
 		break
-	}
-	if a.JobsDirectory != "" {
-		if err := l.openJobs(); err != nil {
-			return nil, err
-		}
 	}
 	return l, nil
 }
@@ -213,6 +215,10 @@ func (l *Line) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	proofRead := r.Method == http.MethodGet && strings.HasPrefix(path, "/v1/signature/") && authorized(r, l.proofKey)
 	if !proofRead && !authorized(r, l.secret) {
 		w.WriteHeader(401)
+		return
+	}
+	if l.jobs == nil && jobPath(path) {
+		w.WriteHeader(http.StatusNotFound)
 		return
 	}
 	if r.Method == http.MethodGet {
@@ -323,7 +329,11 @@ func (l *Line) submit(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(415)
 		return
 	}
-	model, err := modelFromBody(ct, data)
+	model, err := requestModel(ct, data, op)
+	if errors.Is(err, errAsyncRequest) {
+		lineFailure(w, http.StatusBadRequest, "async_not_supported", "", false)
+		return
+	}
 	if err != nil {
 		w.WriteHeader(400)
 		return

@@ -10,10 +10,8 @@ services:
       NEWAPI_LINE_TOKEN: ${NEWAPI_LINE_TOKEN:?}
       TEETLS_READ_TOKEN: ${TEETLS_READ_TOKEN:?}
       NEWAPI_READ_TOKEN: ${NEWAPI_READ_TOKEN:?}
-      TEETLS_JOBS_KEY: ${TEETLS_JOBS_KEY:?}
     volumes:
       - evidence:/run/teetls
-      - line-jobs:/var/lib/teetls/jobs
       - /var/run/dstack.sock:/var/run/dstack.sock
     expose: ["3080"]
     networks: [frontend, relay]
@@ -33,11 +31,8 @@ services:
   egress:
     image: ${TEETLS_IMAGE:?}
     command: ["/usr/local/bin/egress"]
-    environment:
-      TEETLS_TASK_KEY: ${TEETLS_TASK_KEY:?}
     volumes:
       - evidence:/run/teetls
-      - video-tasks:/var/lib/teetls/tasks
     networks: [vendor, internet]
     restart: unless-stopped
     read_only: true
@@ -96,7 +91,5 @@ networks:
     internal: true
   internet: {}
 volumes:
-  line-jobs: {}
   evidence: {}
-  video-tasks: {}
   newapi-data: {}

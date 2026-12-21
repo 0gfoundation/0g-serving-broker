@@ -6,11 +6,8 @@
     "TokenEnv": "NEWAPI_LINE_TOKEN",
     "ReadEnv": "TEETLS_READ_TOKEN",
     "AdminEnv": "NEWAPI_READ_TOKEN",
-    "Group": "teetls",
-    "JobsDirectory": "/var/lib/teetls/jobs",
-    "MaxJobs": 4096
+    "Group": "teetls"
   },
-  "TaskDirectory": "/var/lib/teetls/tasks",
   "Vendors": {
     "0gpc": {
       "Origin": "https://router-api.0g.ai/v1",
