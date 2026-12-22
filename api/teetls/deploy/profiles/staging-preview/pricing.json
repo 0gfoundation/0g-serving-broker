@@ -5,30 +5,58 @@
   },
   "deepseek-v4.1-flash@aliyun": {
     "Ratio": 0.2083335,
-    "Completion": 3.99999760000192
+    "Completion": 3.99999760000192,
+    "Capabilities": [
+      "tools",
+      "response_format"
+    ]
   },
   "ernie-5.5-flash-preview@baidu": {
     "Ratio": 0.16505,
-    "Completion": 4
+    "Completion": 4,
+    "Capabilities": [
+      "tools",
+      "response_format",
+      "tool_choice"
+    ]
   },
   "hy3@tencent": {
     "Ratio": 0.099,
-    "Completion": 4
+    "Completion": 4,
+    "Capabilities": [
+      "tools",
+      "response_format"
+    ]
   },
   "deepseek-v4-flash@tencent": {
     "Ratio": 0.132,
-    "Completion": 3
+    "Completion": 3,
+    "Capabilities": [
+      "tools",
+      "response_format"
+    ]
   },
   "deepseek-v4-pro@bytedance": {
     "Ratio": 0.594,
-    "Completion": 3
+    "Completion": 3,
+    "Capabilities": [
+      "tools",
+      "response_format"
+    ]
   },
   "minimax-m2.5@minimax": {
     "Ratio": 0.225,
-    "Completion": 4
+    "Completion": 4,
+    "Capabilities": [
+      "tools"
+    ]
   },
   "kimi-k2.6@anonymous1": {
     "Ratio": 0.534375,
-    "Completion": 4.21052631579
+    "Completion": 4.21052631579,
+    "Capabilities": [
+      "tools",
+      "response_format"
+    ]
   }
 }

@@ -193,6 +193,7 @@ func (a *adminClient) catalog(p *plan, create bool) error {
 		Items []struct {
 			Name      string `json:"model_name"`
 			Endpoints string
+			Tags      string
 			Status    int
 		}
 	}
@@ -205,19 +206,23 @@ func (a *adminClient) catalog(p *plan, create bool) error {
 	known := map[string]bool{}
 	for _, m := range models.Items {
 		target, ok := p.Metadata[m.Name]
-		if !ok || known[m.Name] || m.Status != 1 || !sameJSON(m.Endpoints, target) {
+		if !ok || known[m.Name] || m.Status != 1 || m.Tags != target.Tags || !sameJSON(m.Endpoints, target.Endpoints) {
 			return errors.New("unexpected model metadata")
 		}
 		known[m.Name] = true
 	}
-	for model, endpoints := range p.Metadata {
+	for model, meta := range p.Metadata {
 		if known[model] {
 			continue
 		}
 		if !create {
 			return errors.New("missing model metadata")
 		}
-		if err := a.call("POST", "models/", object{"model_name": model, "status": 1, "sync_official": 0, "endpoints": endpoints}, nil); err != nil {
+		body := object{"model_name": model, "status": 1, "sync_official": 0, "endpoints": meta.Endpoints}
+		if meta.Tags != "" {
+			body["tags"] = meta.Tags
+		}
+		if err := a.call("POST", "models/", body, nil); err != nil {
 			return err
 		}
 	}
