@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"os"
 	"strings"
 	"testing"
 	"text/template"
@@ -223,6 +224,9 @@ func TestEveryCombinationRendersParseableYAML(t *testing.T) {
 							if err := yaml.Unmarshal([]byte(rendered), &parsed); err != nil {
 								t.Fatalf("the generated compose is not parseable YAML: %v", err)
 							}
+							if nginx && !strings.Contains(rendered, "client_max_body_size 32m;") {
+								t.Error("nginx keeps its 1m body limit, below what the broker accepts")
+							}
 							if len(parsed.Services) == 0 {
 								t.Fatal("the generated compose defines no services")
 							}
@@ -377,6 +381,21 @@ func TestEveryHealthDependencyHasAHealthcheck(t *testing.T) {
 					}
 				}
 			}
+		}
+	}
+}
+
+// The static configs have to let a sealed file through, like the generated one.
+func TestStaticNginxConfigsTakeWhatTheBrokerTakes(t *testing.T) {
+	for _, path := range []string{"../provider/nginx.conf", "../all-in-one/nginx.conf"} {
+		conf, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, proxy, _ := strings.Cut(string(conf), "location /v1/proxy {")
+		proxy, _, _ = strings.Cut(proxy, "}")
+		if !strings.Contains(proxy, "client_max_body_size 32m;") {
+			t.Errorf("%s: /v1/proxy keeps nginx's 1m body limit", path)
 		}
 	}
 }

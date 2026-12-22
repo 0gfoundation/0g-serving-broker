@@ -1,4 +1,4 @@
-# Example: a server-side tool (Web Search). The broker accepts sealed requests on
+# Example: server-side tools (Web Search, Web Fetch, file parsing). The broker accepts sealed requests on
 # POST /v1/proxy/tools/run, opens them, calls the tool server in the same CVM, and
 # seals and signs the answer.
 
@@ -24,12 +24,33 @@ service:
   servingUrl: <Serving URL>
   # The tool name, on chain and in the request. Aliases and renames are refused.
   model: "web-search"
+  # Every tool this broker offers, service.model included; the tool server has to serve
+  # them all. A request for any other tool gets 404 unknown_tool. Leave the list out to
+  # offer service.model alone. Adding or removing the whole list changes the on-chain
+  # additionalInfo, so the owner has to acknowledge the TEE signer again.
+  modelPricing:
+    - model: "web-search"
+    - model: "web-fetch"
+    - model: "file-parse"
   verifiability: "TeeML"
-  # The router charges for tool calls (its search.price_usd), so the price here must
-  # be 0. NATIVE, because a zero price needs no exchange rate.
+  # The router charges for tool calls, at its own price per tool (it has to have one for
+  # each tool listed here), so the price here must be 0. NATIVE, because a zero price needs no exchange rate.
   priceDenomination: "NATIVE"
   inputPrice: "0"
   outputPrice: "0"
+
+# Longer than the slowest tool (file-parse: 37s in the tool server), and shorter than
+# nginx's default of 60s where nginx is in front. The router has to wait longer than this.
+providerHttp:
+  totalTimeout: "50s"
+  responseHeaderTimeout: "50s"
+
+# All tools share this cap, and a call over it gets 503. File parsing is slow (the tool
+# server runs 4 at a time and queues the rest for up to 5s), so a burst of files can hold
+# back searches. Raising it costs memory: a 7 MB file takes about 130 MB while in flight,
+# 20 of them about 2.5 GB.
+concurrencyLimit:
+  maxGlobalConcurrent: 20
 
 # The router's wallet. An account that is not listed is served too, at price 0, once it
 # has acknowledged this provider and holds the minimum locked balance.

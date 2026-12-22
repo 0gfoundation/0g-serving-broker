@@ -139,8 +139,8 @@ func validateDecentralizedModelTarget(targetURL string) error {
 // CVM: a decentralized provider without targetSeparated, whose targetUrl
 // validateDecentralizedModelTarget then holds to a compose service name.
 //
-// The price must be 0 because the router charges the caller (search.price_usd), and
-// this broker bills nothing for a tool. NATIVE only: a zero price needs no exchange
+// The price must be 0 because the router charges the caller, at its own price per tool,
+// and this broker bills nothing for a tool. NATIVE only: a zero price needs no exchange
 // rate, and under USD a rate outage would refuse requests over one.
 func validateToolService(svc *Service) error {
 	if svc.ProviderType != constant.ProviderTypeDecentralized || svc.TargetSeparated {
@@ -157,7 +157,32 @@ func validateToolService(svc *Service) error {
 	}
 	// Spelled as the chain returns it, so a restart does not see a price change.
 	svc.InputPrice, svc.OutputPrice = "0", "0"
+
+	for i := range svc.ModelPricing {
+		e := &svc.ModelPricing[i]
+		if _, ok := constant.ToolMaxUnits[e.Model]; !ok {
+			return fmt.Errorf("invalid config: service.modelPricing[%d].model %q is not a known tool", i, e.Model)
+		}
+		if !isZeroOrEmptyPrice(e.InputPrice) || !isZeroOrEmptyPrice(e.OutputPrice) {
+			return fmt.Errorf("invalid config: service.modelPricing[%d].inputPrice / outputPrice must be 0 for service type '%s' (the router charges for tool calls, the broker does not) (tool '%s')", i, constant.ServiceTypeTool, e.Model)
+		}
+		e.InputPrice, e.OutputPrice = "0", "0"
+		// Every tool runs on service.targetUrl at price 0, so any other field would be
+		// ignored or advertise a price nobody is charged.
+		if !reflect.DeepEqual(*e, ModelPricingEntry{Model: e.Model, Type: e.Type, InputPrice: "0", OutputPrice: "0", ModelInfo: e.ModelInfo}) {
+			return fmt.Errorf("invalid config: service.modelPricing[%d] may set only model, type, inputPrice, outputPrice and modelInfo for service type '%s' (tool '%s')", i, constant.ServiceTypeTool, e.Model)
+		}
+	}
 	return nil
+}
+
+// ServesTool reports whether a tool service offers the named tool: one of its
+// modelPricing entries, or service.model when there are none.
+func (s *Service) ServesTool(name string) bool {
+	if s.HasMultiModelPricing() {
+		return s.HasExactModelPricing(name)
+	}
+	return name == s.ModelType
 }
 
 var (

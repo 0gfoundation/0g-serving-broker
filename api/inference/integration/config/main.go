@@ -473,6 +473,7 @@ const dockerComposeTemplate = `services:
               set $$broker_backend ${BROKER_BACKEND};
       
               location /v1/proxy {
+                  client_max_body_size 32m;
                   proxy_pass http://$$broker_backend;
                   proxy_set_header Host $$host;
                   proxy_set_header X-Real-IP $$remote_addr;

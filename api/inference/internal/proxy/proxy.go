@@ -745,6 +745,9 @@ func (p *Proxy) proxyHTTPRequest(ctx *gin.Context) {
 		p.ctrl.RefuseUnsealedTool(ctx)
 		return
 	}
+	if svcType == constant.ServiceTypeTool && !p.ctrl.AcceptTool(ctx, reqBody) {
+		return
+	}
 
 	userAddress, err := p.ctrl.ValidateSession(ctx)
 	if err != nil {

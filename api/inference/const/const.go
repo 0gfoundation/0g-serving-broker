@@ -42,7 +42,9 @@ const (
 // ToolMaxUnits is each known tool's limit on the `usage.units` one call may report.
 // A count above it, or from a tool missing here, is an invalid response.
 var ToolMaxUnits = map[string]int64{
-	"web-search": 1, // 1 when the search found something, 0 when it did not
+	"web-search": 1,   // 1 when the search found something, 0 when it did not
+	"web-fetch":  1,   // 1 when the page had text, 0 when it could not be opened
+	"file-parse": 200, // pages whose text is returned
 }
 
 // Provider type constants for distinguishing between decentralized GPU providers

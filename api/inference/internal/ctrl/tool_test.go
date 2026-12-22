@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -204,8 +205,64 @@ func TestCheckToolResponse(t *testing.T) {
 	if _, _, _, err := checkToolResponse([]byte(`{"model":"file-parse"}`), []byte(toolPlainResult)); err == nil {
 		t.Error("a result of another tool was accepted")
 	}
-	if _, _, _, err := checkToolResponse([]byte(`{"model":"file-parse"}`), []byte(`{"model":"file-parse","output":{},"usage":{"units":1}}`)); err == nil {
+	if _, _, _, err := checkToolResponse([]byte(`{"model":"other"}`), []byte(`{"model":"other","output":{},"usage":{"units":1}}`)); err == nil {
 		t.Error("a tool with no known unit limit was accepted")
+	}
+}
+
+func TestCheckToolResponseUnitLimits(t *testing.T) {
+	for tool, limit := range map[string]int64{"web-search": 1, "web-fetch": 1, "file-parse": 200} {
+		for units, ok := range map[int64]bool{0: true, limit: true, limit + 1: false} {
+			resp := fmt.Sprintf(`{"model":%q,"output":{},"usage":{"units":%d}}`, tool, units)
+			if _, got, _, err := checkToolResponse([]byte(fmt.Sprintf(`{"model":%q}`, tool)), []byte(resp)); ok != (err == nil) || ok && got != units {
+				t.Errorf("%s, %d units: got %d, %v; want accepted = %t", tool, units, got, err, ok)
+			}
+		}
+	}
+}
+
+func TestAcceptTool(t *testing.T) {
+	multi := config.Service{Type: constant.ServiceTypeTool, ModelType: "web-search", ModelPricing: []config.ModelPricingEntry{{Model: "web-search"}, {Model: "file-parse"}}}
+	if err := multi.BuildModelPricingMap(); err != nil {
+		t.Fatal(err)
+	}
+	single := config.Service{Type: constant.ServiceTypeTool, ModelType: "web-search"}
+	for _, tt := range []struct {
+		name string
+		svc  config.Service
+		body string
+		tool string // "" = refused
+	}{
+		{"default tool", multi, `{"model":"web-search"}`, "web-search"},
+		{"second tool", multi, `{"model":"file-parse"}`, "file-parse"},
+		{"known but not offered", multi, `{"model":"web-fetch"}`, ""},
+		{"unknown", multi, `{"model":"` + toolMarker + `"}`, ""},
+		{"no tool named", multi, `{"input":{}}`, ""},
+		{"not a string", multi, `{"model":1}`, ""},
+		{"two spellings of the key", multi, `{"model":"file-parse","MODEL":"web-search"}`, ""},
+		{"single tool", single, `{"model":"web-search"}`, "web-search"},
+		{"single tool, another asked", single, `{"model":"file-parse"}`, ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f, _ := newToolFixture(t)
+			f.c.Service = tt.svc
+			gin.SetMode(gin.TestMode)
+			rec := httptest.NewRecorder()
+			ctx, _ := gin.CreateTestContext(rec)
+			ctx.Request = httptest.NewRequest("POST", constant.ServicePrefix+toolRoute, nil)
+			if got := f.c.AcceptTool(ctx, []byte(tt.body)); got != (tt.tool != "") {
+				t.Fatalf("accepted = %t", got)
+			}
+			if got := ctx.GetString(CtxKeyResolvedModel); got != tt.tool {
+				t.Errorf("resolved %q, want %q", got, tt.tool)
+			}
+			if tt.tool == "" {
+				wantToolError(t, rec, errUnknownTool)
+				if got := ctx.GetString(monitor.CtxKeyFailureSource); got != monitor.FailureSourceClient {
+					t.Errorf("failure source = %q, want the client", got)
+				}
+			}
+		})
 	}
 }
 
@@ -292,7 +349,11 @@ func TestHandleToolServiceError(t *testing.T) {
 	}{
 		{"invalid input", 400, body("invalid_tool_input"), toolServerErrors["invalid_tool_input"], monitor.FailureSourceClient},
 		{"empty query", 400, body("query_empty_after_redaction"), toolServerErrors["query_empty_after_redaction"], monitor.FailureSourceClient},
+		{"unsupported file", 400, body("unsupported_file_type"), toolServerErrors["unsupported_file_type"], monitor.FailureSourceClient},
+		{"unreadable file", 400, body("file_parse_failed"), toolServerErrors["file_parse_failed"], monitor.FailureSourceClient},
 		{"unknown tool", 404, body("unknown_tool"), toolServerErrors["unknown_tool"], monitor.FailureSourceClient},
+		{"busy", 429, body("tool_busy"), toolError{429, "The tool is busy. Try again later.", "rate_limit_error", "tool_busy"}, monitor.FailureSourceUpstream},
+		{"429 without a known code", 429, body("rate_limited"), errToolBackendFailed, monitor.FailureSourceUpstream},
 		{"backend failed", 502, body("tool_backend_failed"), errToolBackendFailed, monitor.FailureSourceUpstream},
 		{"unknown code", 400, body(toolMarker), errToolBackendFailed, monitor.FailureSourceUpstream},
 		{"not JSON", 500, toolMarker, errToolBackendFailed, monitor.FailureSourceUpstream},
@@ -307,6 +368,9 @@ func TestHandleToolServiceError(t *testing.T) {
 			wantToolError(t, rec, tt.want)
 			if got := ctx.GetString(monitor.CtxKeyFailureSource); got != tt.source {
 				t.Errorf("failure source = %q, want %q", got, tt.source)
+			}
+			if got := ctx.GetBool("ignoreError"); got != (tt.want.status < 500) {
+				t.Errorf("ignoreError = %t for status %d", got, tt.want.status)
 			}
 		})
 	}
@@ -332,6 +396,9 @@ func TestFailToolTransportAttributesACallerHangUpToTheCaller(t *testing.T) {
 		_ = f.c.failToolTransport(ctx, &url.Error{Op: "Post", Err: cause})
 		if got := ctx.GetString(monitor.CtxKeyFailureSource); got != want {
 			t.Errorf("%v: failure source = %q, want %q", cause, got, want)
+		}
+		if got := ctx.GetBool("ignoreError"); got != (want == monitor.FailureSourceClient) {
+			t.Errorf("%v: ignoreError = %t", cause, got)
 		}
 	}
 }
