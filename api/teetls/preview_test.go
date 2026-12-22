@@ -153,7 +153,7 @@ func TestPrivatePreviewProof(t *testing.T) {
 	require.EqualValues(t, 2, lab.hits["alpha"].Load())
 }
 
-// Change only New API response metadata after a successful vendor round trip.
+// Change only the response metadata at one hop, keeping the vendor body intact.
 func TestPrivatePreviewNewAPIResponse(t *testing.T) {
 	for _, tc := range []struct {
 		name               string
@@ -168,61 +168,80 @@ func TestPrivatePreviewNewAPIResponse(t *testing.T) {
 		{"missing", 200, nil, "", false, false},
 		{"encoded", 200, []string{"application/json"}, "gzip", false, false},
 		{"invalid charset", 200, []string{"application/json; charset=latin1"}, "", false, false},
+		{"conflict", 200, []string{"application/json; charset=latin1; charset*=UTF-8''utf-8"}, "", false, false},
+		{"repeated charset", 200, []string{"application/json; charset=utf-8; CHARSET=utf-8"}, "", false, false},
+		{"extended", 200, []string{"application/json; charset*=latin1''foo"}, "", false, false},
+		{"continuation", 200, []string{"application/json; charset*0=utf-; charset*1=8"}, "", false, false},
+		{"unknown", 200, []string{"application/json; format=plain"}, "", false, false},
+		{"non ASCII", 200, []string{"application/json; charſet=utf-8"}, "", false, false},
+		{"trailing delimiter", 200, []string{"application/json;"}, "", false, false},
+		{"unbalanced quote", 200, []string{`application/json; charset="utf-8`}, "", false, false},
+		{"mixed case", 200, []string{"Application/JSON \t;\tChArSeT=UtF-8"}, "", false, true},
 		{"json", 200, []string{"application/json"}, "", false, true},
 		{"charset", 200, []string{`application/json; charset="UTF-8"`}, "", false, true},
 		{"ordinary", 202, []string{"text/html"}, "", true, true},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			line, lab := setupLine(t, false)
-			lab.cfg.Line.PrivatePreview = !tc.ordinary
-			v := lab.cfg.Vendors["alpha"]
-			v.AllowConversion = true
-			v.Auth = &UpstreamAuth{Type: "bearer", KeyEnv: "TEETLS_UPSTREAM_ALPHA_KEY"}
-			lab.cfg.Vendors["alpha"] = v
-			lab.e.upstreamKeys = map[string]string{"alpha": "vendor-alpha"}
-			h, err := NewLine(t.Context(), lab.cfg, line.signer)
-			require.NoError(t, err)
-			base := h.shell.client.Transport
-			body := new(previewBody)
-			h.shell.client.Transport = previewTransport(func(r *http.Request) (*http.Response, error) {
-				resp, err := base.RoundTrip(r)
+		for _, hop := range []string{"vendor", "adapter"} {
+			t.Run(hop+"/"+tc.name, func(t *testing.T) {
+				line, lab := setupLine(t, false)
+				lab.cfg.Line.PrivatePreview = !tc.ordinary
+				v := lab.cfg.Vendors["alpha"]
+				v.AllowConversion = true
+				v.Auth = &UpstreamAuth{Type: "bearer", KeyEnv: "TEETLS_UPSTREAM_ALPHA_KEY"}
+				lab.cfg.Vendors["alpha"] = v
+				lab.e.upstreamKeys = map[string]string{"alpha": "vendor-alpha"}
+				h, err := NewLine(t.Context(), lab.cfg, line.signer)
 				require.NoError(t, err)
-				require.Equal(t, 200, resp.StatusCode)
-				require.Equal(t, "application/json", resp.Header.Get("Content-Type"))
-				b, err := io.ReadAll(resp.Body)
-				resp.Body.Close()
-				require.NoError(t, err)
-				body.Reader = bytes.NewReader(b)
-				resp.Body = body
-				resp.StatusCode = tc.status
-				resp.Header["Content-Type"] = tc.types
-				if tc.encoding != "" {
-					resp.Header.Set("Content-Encoding", tc.encoding)
+				client := h.shell.client
+				if hop == "vendor" {
+					client = lab.e.client
 				}
-				return resp, nil
+				base := client.Transport
+				body := new(previewBody)
+				client.Transport = previewTransport(func(r *http.Request) (*http.Response, error) {
+					resp, err := base.RoundTrip(r)
+					require.NoError(t, err)
+					require.Equal(t, 200, resp.StatusCode)
+					require.Equal(t, "application/json", resp.Header.Get("Content-Type"))
+					b, err := io.ReadAll(resp.Body)
+					resp.Body.Close()
+					require.NoError(t, err)
+					body.Reader = bytes.NewReader(b)
+					resp.Body = body
+					resp.StatusCode = tc.status
+					resp.Header["Content-Type"] = tc.types
+					if tc.encoding != "" {
+						resp.Header.Set("Content-Encoding", tc.encoding)
+					}
+					return resp, nil
+				})
+				const req = `{"model":"gpt-4o","messages":[{"role":"user","content":"hello"}],"stream":false}`
+				w := invoke(h, "/v1/chat/completions", req, lineSecret, "alpha")
+				require.EqualValues(t, 1, lab.hits["alpha"].Load())
+				require.True(t, body.closed)
+				stats := lab.e.store.Stats()
+				require.Zero(t, stats.Active)
+				require.Zero(t, h.reserved)
+				if tc.accepted {
+					require.Equal(t, tc.status, w.Code)
+					require.Equal(t, tc.types, w.Header().Values("Content-Type"))
+					require.EqualValues(t, 1, stats.Consumed)
+					text, _ := signedText(t, h, w.Header().Get("ZG-Res-Key"))
+					require.Contains(t, text, digest(w.Body.Bytes()))
+					return
+				}
+				require.Equal(t, 502, w.Code)
+				if hop == "adapter" {
+					require.Contains(t, w.Body.String(), "upstream_response_unverified")
+				} else {
+					require.Contains(t, w.Body.String(), "upstream_rejected")
+				}
+				require.NotContains(t, w.Body.String(), "choices")
+				require.Empty(t, w.Header().Get("ZG-Res-Key"))
+				require.Empty(t, h.proofs)
+				require.Zero(t, stats.Consumed)
+				require.EqualValues(t, 1, stats.Cancelled)
 			})
-			const req = `{"model":"gpt-4o","messages":[{"role":"user","content":"hello"}],"stream":false}`
-			w := invoke(h, "/v1/chat/completions", req, lineSecret, "alpha")
-			require.EqualValues(t, 1, lab.hits["alpha"].Load())
-			require.True(t, body.closed)
-			stats := lab.e.store.Stats()
-			require.Zero(t, stats.Active)
-			require.Zero(t, h.reserved)
-			if tc.accepted {
-				require.Equal(t, tc.status, w.Code)
-				require.Equal(t, tc.types, w.Header().Values("Content-Type"))
-				require.EqualValues(t, 1, stats.Consumed)
-				text, _ := signedText(t, h, w.Header().Get("ZG-Res-Key"))
-				require.Contains(t, text, digest(w.Body.Bytes()))
-				return
-			}
-			require.Equal(t, 502, w.Code)
-			require.Contains(t, w.Body.String(), "upstream_response_unverified")
-			require.NotContains(t, w.Body.String(), "choices")
-			require.Empty(t, w.Header().Get("ZG-Res-Key"))
-			require.Empty(t, h.proofs)
-			require.Zero(t, stats.Consumed)
-			require.EqualValues(t, 1, stats.Cancelled)
-		})
+		}
 	}
 }

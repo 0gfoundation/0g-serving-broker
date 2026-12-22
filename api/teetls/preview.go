@@ -4,8 +4,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
-	"mime"
 	"net/http"
+	"regexp"
 	"strings"
 )
 
@@ -27,17 +27,23 @@ func nonStreaming(body []byte) bool {
 	return json.Unmarshal(body, &req) == nil
 }
 
+// Match the original field value. MIME parsing can merge duplicate parameters
+// or let an extended charset* override the ordinary charset.
+var previewContentType = regexp.MustCompile(`(?i)^[ \t]*application/json[ \t]*(;[ \t]*charset[ \t]*=[ \t]*(utf-8|"utf-8")[ \t]*)?$`)
+
 func validPreviewMetadata(resp *http.Response) bool {
 	if resp.StatusCode != http.StatusOK || len(resp.Header.Values("Content-Type")) != 1 ||
 		len(resp.Header.Values("Content-Encoding")) != 0 {
 		return false
 	}
 	ct := resp.Header.Get("Content-Type")
-	media, params, err := mime.ParseMediaType(ct)
-	if err != nil || media != "application/json" || len(params) > 0 && (len(params) != 1 || !strings.EqualFold(params["charset"], "utf-8")) {
-		return false
+	// Limit case folding to ASCII (e.g. reject a Unicode long s in charset).
+	for i := range len(ct) {
+		if ct[i] > 127 {
+			return false
+		}
 	}
-	return true
+	return previewContentType.MatchString(ct)
 }
 
 // Inspect the complete bounded reply before exposing any bytes to New API,
