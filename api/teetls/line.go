@@ -23,11 +23,13 @@ import (
 	"github.com/0glabs/0g-serving-broker/common/tee"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/google/uuid"
+	"golang.org/x/time/rate"
 )
 
 // One configured line represents one trusted Router tenant. Router owns end
 // user authorization. The upstream New API token never crosses this boundary.
 type LineConfig struct {
+	PrivatePreview    bool
 	AllowPreviewDrain bool
 	AccessEnv         string
 	ProofEnv          string // optional read-only Gateway credential for /v1/signature/
@@ -44,7 +46,8 @@ type lineRoute struct {
 	ops    []string
 }
 type Line struct {
-	drain drainState
+	drain       drainState
+	previewRate *rate.Limiter
 	*pluginHandler
 	ctx                      context.Context
 	catalog                  map[string]lineRoute
@@ -131,6 +134,9 @@ func buildLine(ctx context.Context, c *Config, t *tee.TeeService) (*Line, error)
 	}
 	p := &pluginHandler{shell: s, signer: t, secret: secret, proofs: make(map[string]cachedProof)}
 	l := &Line{pluginHandler: p, ctx: ctx, catalog: routes, readKey: read, admin: admin, proofKey: proofKey}
+	if a.PrivatePreview {
+		l.previewRate = rate.NewLimiter(1, 2)
+	}
 	if err := l.initDrain(); err != nil {
 		return nil, err
 	}
@@ -257,7 +263,11 @@ func (l *Line) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(404)
 		return
 	}
-	if !l.admit() {
+	switch l.admissionStatus() {
+	case http.StatusTooManyRequests:
+		lineFailure(w, 429, "preview_rate_limit", "", false)
+		return
+	case http.StatusServiceUnavailable:
 		lineFailure(w, http.StatusServiceUnavailable, "teetls_draining", "", false)
 		return
 	}
@@ -339,6 +349,10 @@ func (l *Line) submit(w http.ResponseWriter, r *http.Request) {
 		}
 	} else if media != "multipart/form-data" || !(op == "/videos" || op == "/audio/transcriptions" || op == "/images/edits") {
 		w.WriteHeader(415)
+		return
+	}
+	if cfg.Line.PrivatePreview && (op != "/chat/completions" || !nonStreaming(data)) {
+		lineFailure(w, 400, "preview_requires_non_streaming_chat", "", false)
 		return
 	}
 	model, err := requestModel(ct, data, op)

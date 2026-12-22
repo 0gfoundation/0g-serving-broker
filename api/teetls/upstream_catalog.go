@@ -161,6 +161,10 @@ func (cfg *Config) resolveChatModels(role configRole) error {
 		selectors, _ := json.Marshal(cfg.UniqueIdentities)
 		raw = append(raw, selectors...)
 	}
+	if cfg.Line.PrivatePreview {
+		// Refuse a mixed rollout with an Egress lacking the preview guard.
+		raw = append(raw, "private-preview-v1"...)
+	}
 	cfg.projection = evidence.Catalog{Profile: digest(append(raw, cfg.UpstreamEnvironment...)), Hosts: map[string]string{}}
 	var grants map[string]chatGrant
 	switch role {

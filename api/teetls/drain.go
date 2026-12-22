@@ -139,18 +139,21 @@ func (l *Line) drainSnapshot(method string) (drainStatus, error) {
 	return s, nil
 }
 
-func (l *Line) admit() bool {
+func (l *Line) admissionStatus() int {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := time.Now().UTC()
 	if l.drain.draining {
 		l.drain.rejected++
 		l.drain.rejectedAt = &now
-		return false
+		return http.StatusServiceUnavailable
+	}
+	if l.previewRate != nil && (l.drain.requests >= 2 || !l.previewRate.Allow()) {
+		return http.StatusTooManyRequests
 	}
 	l.drain.last = &now
 	l.drain.requests++
-	return true
+	return http.StatusOK
 }
 
 func (l *Line) track(n *int, delta int) {

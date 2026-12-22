@@ -131,6 +131,7 @@ func TestChatCatalogProjection(t *testing.T) {
 	l, err := net.Listen("unix", sock)
 	require.NoError(t, err)
 	data, _ := json.Marshal(profile["ChatModels"])
+	data = append(data, "private-preview-v1"...)
 	hash := fmt.Sprintf("%x", sha256.Sum256(append(data, profile["UpstreamEnvironment"].(string)...)))
 	catalog := evidence.Catalog{Profile: hash, Hosts: map[string]string{"a": strings.Repeat("a", 64)}}
 	srv := http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

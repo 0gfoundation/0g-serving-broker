@@ -103,7 +103,18 @@ func (e *Egress) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	request, err := http.NewRequestWithContext(r.Context(), r.Method, route.Origin+"/"+path, bytes.NewReader(data))
+	ctx := r.Context()
+	preview := e.config.Line != nil && e.config.Line.PrivatePreview
+	if preview {
+		if route.Auth == nil || exp.Operation != "/chat/completions" || !nonStreaming(data) {
+			http.Error(w, "invalid preview request", 400)
+			return
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 60*time.Second)
+		defer cancel()
+	}
+	request, err := http.NewRequestWithContext(ctx, r.Method, route.Origin+"/"+path, bytes.NewReader(data))
 	if err != nil {
 		http.Error(w, "invalid destination", 500)
 		return
@@ -117,6 +128,8 @@ func (e *Egress) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		defer e.tasks.end(key)
 	}
+	// Do not leave a preview HTTP/1 connection idle for unsolicited vendor data.
+	request.Close = preview
 	// Never forward client-selected routing parameters, including adaptor URL suffixes.
 	copySelected(request.Header, r.Header, "Content-Type", "Accept", "Authorization", "X-Api-Key", "Anthropic-Version", "Anthropic-Beta", "X-DashScope-SSE", "X-DashScope-Async", "OpenAI-Organization", "OpenAI-Project")
 	request.Header.Set("Accept-Encoding", "identity")
@@ -137,6 +150,10 @@ func (e *Egress) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
 		http.Error(w, "vendor redirect rejected", 502)
+		return
+	}
+	if preview && !e.safePreviewReply(resp) {
+		http.Error(w, "vendor response rejected", 502)
 		return
 	}
 	copySelected(w.Header(), resp.Header, "Content-Type", "Content-Encoding", "Retry-After", "Request-Id", "X-Request-Id")
