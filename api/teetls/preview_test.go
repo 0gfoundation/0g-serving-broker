@@ -152,3 +152,77 @@ func TestPrivatePreviewProof(t *testing.T) {
 	require.Empty(t, w.Header().Get("ZG-Res-Key"))
 	require.EqualValues(t, 2, lab.hits["alpha"].Load())
 }
+
+// Change only New API response metadata after a successful vendor round trip.
+func TestPrivatePreviewNewAPIResponse(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		status             int
+		types              []string
+		encoding           string
+		ordinary, accepted bool
+	}{
+		{"accepted status", 202, []string{"application/json"}, "", false, false},
+		{"html", 200, []string{"text/html"}, "", false, false},
+		{"duplicate", 200, []string{"application/json", "application/json"}, "", false, false},
+		{"missing", 200, nil, "", false, false},
+		{"encoded", 200, []string{"application/json"}, "gzip", false, false},
+		{"invalid charset", 200, []string{"application/json; charset=latin1"}, "", false, false},
+		{"json", 200, []string{"application/json"}, "", false, true},
+		{"charset", 200, []string{`application/json; charset="UTF-8"`}, "", false, true},
+		{"ordinary", 202, []string{"text/html"}, "", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			line, lab := setupLine(t, false)
+			lab.cfg.Line.PrivatePreview = !tc.ordinary
+			v := lab.cfg.Vendors["alpha"]
+			v.AllowConversion = true
+			v.Auth = &UpstreamAuth{Type: "bearer", KeyEnv: "TEETLS_UPSTREAM_ALPHA_KEY"}
+			lab.cfg.Vendors["alpha"] = v
+			lab.e.upstreamKeys = map[string]string{"alpha": "vendor-alpha"}
+			h, err := NewLine(t.Context(), lab.cfg, line.signer)
+			require.NoError(t, err)
+			base := h.shell.client.Transport
+			body := new(previewBody)
+			h.shell.client.Transport = previewTransport(func(r *http.Request) (*http.Response, error) {
+				resp, err := base.RoundTrip(r)
+				require.NoError(t, err)
+				require.Equal(t, 200, resp.StatusCode)
+				require.Equal(t, "application/json", resp.Header.Get("Content-Type"))
+				b, err := io.ReadAll(resp.Body)
+				resp.Body.Close()
+				require.NoError(t, err)
+				body.Reader = bytes.NewReader(b)
+				resp.Body = body
+				resp.StatusCode = tc.status
+				resp.Header["Content-Type"] = tc.types
+				if tc.encoding != "" {
+					resp.Header.Set("Content-Encoding", tc.encoding)
+				}
+				return resp, nil
+			})
+			const req = `{"model":"gpt-4o","messages":[{"role":"user","content":"hello"}],"stream":false}`
+			w := invoke(h, "/v1/chat/completions", req, lineSecret, "alpha")
+			require.EqualValues(t, 1, lab.hits["alpha"].Load())
+			require.True(t, body.closed)
+			stats := lab.e.store.Stats()
+			require.Zero(t, stats.Active)
+			require.Zero(t, h.reserved)
+			if tc.accepted {
+				require.Equal(t, tc.status, w.Code)
+				require.Equal(t, tc.types, w.Header().Values("Content-Type"))
+				require.EqualValues(t, 1, stats.Consumed)
+				text, _ := signedText(t, h, w.Header().Get("ZG-Res-Key"))
+				require.Contains(t, text, digest(w.Body.Bytes()))
+				return
+			}
+			require.Equal(t, 502, w.Code)
+			require.Contains(t, w.Body.String(), "upstream_response_unverified")
+			require.NotContains(t, w.Body.String(), "choices")
+			require.Empty(t, w.Header().Get("ZG-Res-Key"))
+			require.Empty(t, h.proofs)
+			require.Zero(t, stats.Consumed)
+			require.EqualValues(t, 1, stats.Cancelled)
+		})
+	}
+}

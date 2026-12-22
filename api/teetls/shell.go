@@ -199,7 +199,8 @@ func (s *Shell) forward(req *http.Request, identity, billedModel string, publish
 		return nil, err
 	}
 
-	if s.config.Line != nil && s.config.Line.PrivatePreview {
+	preview := s.config.Line != nil && s.config.Line.PrivatePreview
+	if preview {
 		previewHeaders(outbound.Header)
 	} else {
 		copySelected(outbound.Header, req.Header, "Content-Type", "Accept", "Anthropic-Version", "Anthropic-Beta")
@@ -241,6 +242,12 @@ func (s *Shell) forward(req *http.Request, identity, billedModel string, publish
 			resultErr = upstreamResponseError{resultErr, lineRequestID(resp.Header)}
 		}
 	}()
+	// The adapter can change status and headers without changing the
+	// choices hash. Reject before consuming evidence or handing off a stream.
+	if preview && !validPreviewMetadata(resp) {
+		resp.Body.Close()
+		return nil, errors.New("unexpected preview response metadata")
+	}
 	var publicTaskID, speechURLHash string
 	var imageRecord *evidence.Record
 	finish := func(responseHash, chatResponse string) error {

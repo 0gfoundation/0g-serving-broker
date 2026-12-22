@@ -27,9 +27,7 @@ func nonStreaming(body []byte) bool {
 	return json.Unmarshal(body, &req) == nil
 }
 
-// Inspect the complete bounded reply before exposing any bytes to New API,
-// its logs or evidence. Never redact or reserialize a successful body.
-func (e *Egress) safePreviewReply(resp *http.Response) bool {
+func validPreviewMetadata(resp *http.Response) bool {
 	if resp.StatusCode != http.StatusOK || len(resp.Header.Values("Content-Type")) != 1 ||
 		len(resp.Header.Values("Content-Encoding")) != 0 {
 		return false
@@ -37,6 +35,15 @@ func (e *Egress) safePreviewReply(resp *http.Response) bool {
 	ct := resp.Header.Get("Content-Type")
 	media, params, err := mime.ParseMediaType(ct)
 	if err != nil || media != "application/json" || len(params) > 0 && (len(params) != 1 || !strings.EqualFold(params["charset"], "utf-8")) {
+		return false
+	}
+	return true
+}
+
+// Inspect the complete bounded reply before exposing any bytes to New API,
+// its logs or evidence. Never redact or reserialize a successful body.
+func (e *Egress) safePreviewReply(resp *http.Response) bool {
+	if !validPreviewMetadata(resp) {
 		return false
 	}
 	for _, values := range resp.Header {
