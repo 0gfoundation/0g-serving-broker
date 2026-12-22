@@ -4010,6 +4010,10 @@ func TestLoadConfig_ToolExampleLoads(t *testing.T) {
 	if !cfg.Whitelist.Enabled {
 		t.Error("the example must enable the whitelist")
 	}
+	// Without it no error carries ZG-Failure-Source, which the router reads.
+	if !cfg.Monitor.Enable {
+		t.Error("the example must enable monitor")
+	}
 	if got := cfg.ConcurrencyLimit.MaxFileParseConcurrent; got != 8 {
 		t.Errorf("maxFileParseConcurrent = %d, want 8", got)
 	}

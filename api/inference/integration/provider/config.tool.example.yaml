@@ -54,6 +54,16 @@ concurrencyLimit:
   maxGlobalConcurrent: 20
   maxFileParseConcurrent: 8
 
+# Needed for the ZG-Failure-Source header on every error, which the router reads to tell
+# whose fault a failure is: the caller's, the broker's or the tool server's. It also turns
+# on the broker's /metrics, which only metricsReader may read (unset: nobody can), and, if
+# an event process runs with this config, that process's /metrics on eventAddress (default
+# 0g-serving-provider-event:3081), which is unauthenticated and carries settlement metrics,
+# nothing from tool calls.
+monitor:
+  enable: true
+  # metricsReader: <Metrics Reader Address>
+
 # The router's wallet. An account that is not listed is served too, at price 0, once it
 # has acknowledged this provider and holds the minimum locked balance.
 whitelist:
