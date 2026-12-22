@@ -139,6 +139,26 @@ func (e *Egress) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "vendor redirect rejected", 502)
 		return
 	}
+	var guard *streamGuard
+	guardChat := route.Auth != nil && route.Operations[exp.Operation] == "/chat/completions"
+	if guardChat {
+		if e.guardChat(resp) != nil {
+			http.Error(w, errUnsafeReply.Error(), http.StatusBadGateway)
+			return
+		}
+		if isStream(resp.Header.Get("Content-Type")) {
+			guard = &streamGuard{e: e, partial: make(map[deltaField]string)}
+		}
+	}
+	var inspected []byte
+	if guardChat && resp.StatusCode/100 == 2 && !isStream(resp.Header.Get("Content-Type")) {
+		inspected, err = readBounded(resp.Body, e.config.MaxBodyBytes)
+		if err != nil || !e.safeJSON(inspected) {
+			http.Error(w, errUnsafeReply.Error(), 502)
+			return
+		}
+		resp.Body = io.NopCloser(bytes.NewReader(inspected))
+	}
 	copySelected(w.Header(), resp.Header, "Content-Type", "Content-Encoding", "Retry-After", "Request-Id", "X-Request-Id")
 	record := evidence.Record{Expectation: exp, Host: info.ServerName, Fingerprint: info.PeerCertFingerprint, RequestHash: digest(data), Status: resp.StatusCode}
 	if e.config.ChatModels != nil {
@@ -157,7 +177,10 @@ func (e *Egress) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if exp.ChatHash != "" && resp.StatusCode/100 == 2 && !isStream(resp.Header.Get("Content-Type")) {
-		body, err := readBounded(resp.Body, e.config.MaxBodyBytes)
+		body := inspected
+		if body == nil {
+			body, err = readBounded(resp.Body, e.config.MaxBodyBytes)
+		}
 		if err != nil {
 			http.Error(w, "invalid chat reply", 502)
 			return
@@ -186,7 +209,7 @@ func (e *Egress) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// for HTTP EOF. Publish the receipt before that marker is visible.
 	var source io.Reader = resp.Body
 	if streaming && resp.StatusCode/100 == 2 {
-		source = &verifiedBody{ReadCloser: resp.Body, stream: stream, normalizeChatEnd: route.AllowConversion, cancel: func() { e.store.Cancel(id) }, finish: func(sum, choices string) error {
+		source = &verifiedBody{ReadCloser: resp.Body, guard: guard, stream: stream, normalizeChatEnd: route.AllowConversion, cancel: func() { e.store.Cancel(id) }, finish: func(sum, choices string) error {
 			record.ResponseHash = sum
 			record.ChatHashResponse = choices
 			if err := e.store.Complete(id, record); err != nil {

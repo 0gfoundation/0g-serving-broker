@@ -49,6 +49,8 @@ services:
         export GET_MEDIA_TOKEN=false
         exec /new-api
     environment:
+      # Shell shares one source IP for pricing and billing log reads.
+      GLOBAL_API_RATE_LIMIT_ENABLE: "false"
       SQL_MAX_OPEN_CONNS: "40"
       SQL_MAX_IDLE_CONNS: "10"
       ERROR_LOG_ENABLED: "false"

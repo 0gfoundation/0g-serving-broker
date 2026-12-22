@@ -168,6 +168,7 @@ func isStream(contentType string) bool {
 // through EOF and validate the evidence BEFORE exposing any success marker.
 // Bound both partial lines and the held tail, including post-terminal data.
 type verifiedBody struct {
+	guard *streamGuard
 	io.ReadCloser
 	reader           *bufio.Reader
 	stream           streamDigest
@@ -189,7 +190,7 @@ func (b *verifiedBody) Read(p []byte) (int, error) {
 	if b.failure != nil {
 		return 0, b.failure
 	}
-	if len(b.ready) == 0 {
+	for len(b.ready) == 0 {
 		if b.done {
 			return 0, io.EOF
 		}
@@ -224,6 +225,11 @@ func (b *verifiedBody) next() error {
 	if err != nil && err != io.EOF {
 		return err
 	}
+	if b.guard != nil {
+		if err := b.guard.check(line); err != nil {
+			return err
+		}
+	}
 	b.stream.add(line)
 	if b.stream.invalid {
 		return errors.New("invalid upstream event stream")
@@ -232,12 +238,36 @@ func (b *verifiedBody) next() error {
 		return io.ErrUnexpectedEOF
 	}
 	if !b.stream.terminal && !b.stream.finishSeen && !terminalHint(line) && err != io.EOF {
+		if g := b.guard; g != nil {
+			if len(g.partial) > 0 {
+				if len(g.held)+len(line) > maxSSELine {
+					return errUnsafeReply
+				}
+				g.held = append(g.held, line...)
+				return nil
+			}
+			if len(g.held) > 0 {
+				line = append(g.held, line...)
+				g.held = nil
+			}
+		}
 		b.ready = line
 		return nil
 	}
 	rest, err := readBounded(b.reader, maxSSELine)
 	if err != nil {
 		return err
+	}
+	if g := b.guard; g != nil {
+		for part := range bytes.Lines(rest) {
+			if err := g.check(part); err != nil {
+				return err
+			}
+		}
+		if len(g.held) > 0 {
+			line = append(g.held, line...)
+			g.held = nil
+		}
 	}
 	b.stream.add(rest)
 	// Some OpenAI-compatible relays close after a newline-terminated [DONE]
