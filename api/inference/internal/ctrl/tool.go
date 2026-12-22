@@ -47,6 +47,7 @@ var (
 	errToolEncryptionRequired = toolError{http.StatusBadRequest, "The tool request must be encrypted.", "invalid_request_error", "encryption_required"}
 	errUnknownTool            = toolError{http.StatusNotFound, "Unknown tool.", "invalid_request_error", "unknown_tool"}
 	errToolBackendFailed      = toolError{http.StatusBadGateway, "The tool backend failed.", "api_error", "tool_backend_failed"}
+	errToolRequestTimeout     = toolError{http.StatusRequestTimeout, "The request body did not arrive in time.", "invalid_request_error", "request_timeout"}
 
 	// toolServerErrors are the errors a tool server may report. Only the code is taken
 	// from its body, and only if it is one of these: an unknown code is text the
@@ -84,6 +85,33 @@ func IsSealedToolRequest(ctx *gin.Context) bool {
 // RefuseUnsealedTool answers a request that reached a tool service in the clear.
 func (c *Ctrl) RefuseUnsealedTool(ctx *gin.Context) {
 	writeToolError(ctx, errToolEncryptionRequired, monitor.FailureSourceClient)
+}
+
+// RefuseBusyTool answers 429 tool_busy, as a tool server short of capacity does, and
+// sets the failure's model label to the tool.
+func (c *Ctrl) RefuseBusyTool(ctx *gin.Context) {
+	ctx.Set(monitor.CtxKeyMetricModel, c.metricModel(ctx))
+	writeToolError(ctx, toolServerErrors["tool_busy"], monitor.FailureSourceUpstream)
+}
+
+// RefuseSlowToolBody answers 408 request_timeout, the caller's fault, to a tool
+// call whose body did not arrive before the connection's read deadline. It is in
+// the tool error format: the router takes any other body from a broker as the
+// broker refusing it, and counts it against the provider.
+//
+// The body is unread, so no tool is known: the failure's model label is left to
+// the caller (file-parse for a large body), never derived here.
+func (c *Ctrl) RefuseSlowToolBody(ctx *gin.Context) {
+	writeToolError(ctx, errToolRequestTimeout, monitor.FailureSourceClient)
+}
+
+// RefuseBusyToolUnread answers 429 tool_busy, attributed to the upstream, to a
+// tool call refused before its body was read. No tool is known yet, so the
+// failure has no model label, and none is derived: RefuseBusyTool's derivation
+// would fall back to the service's default tool, and log a broken invariant, on
+// every refusal of a burst.
+func (c *Ctrl) RefuseBusyToolUnread(ctx *gin.Context) {
+	writeToolError(ctx, toolServerErrors["tool_busy"], monitor.FailureSourceUpstream)
 }
 
 // AcceptTool records which tool an opened request names, or answers 404 unknown_tool

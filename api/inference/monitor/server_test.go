@@ -3,6 +3,7 @@ package monitor
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -1145,6 +1146,7 @@ func TestRejectionReasonLiteralsAreStable(t *testing.T) {
 		{RejectionIPMLimit, "ipm_limit"},
 		{RejectionConcurrency, "concurrency"},
 		{RejectionGlobalConcurrency, "global_concurrency"},
+		{RejectionToolConcurrency, "tool_concurrency"},
 		{RejectionModelMismatch, "model_mismatch"},
 		{RejectionModelExpired, "model_expired"},
 		{RejectionInsufficientBal, "insufficient_balance"},
@@ -1236,5 +1238,32 @@ func TestNewMetricsTwoInstancesShareARegistry(t *testing.T) {
 		if got[k] != v {
 			t.Errorf("%s = %v, want %v (all: %v)", k, got[k], v, got)
 		}
+	}
+}
+
+// The failure-source wrapper TrackMetrics installs must not hide the connection:
+// a read deadline set through it (the large tool body limit) has to reach it.
+func TestTrackMetricsWriterSetsReadDeadline(t *testing.T) {
+	setupTestMetrics(t)
+	gin.SetMode(gin.TestMode)
+	engine := gin.New()
+	engine.Use(Default.TrackMetrics())
+	engine.GET("/x", func(c *gin.Context) {
+		if err := http.NewResponseController(c.Writer).SetReadDeadline(time.Now().Add(time.Minute)); err != nil {
+			c.String(http.StatusInternalServerError, err.Error())
+			return
+		}
+		c.Status(http.StatusOK)
+	})
+	srv := httptest.NewServer(engine)
+	t.Cleanup(srv.Close)
+	resp, err := http.Get(srv.URL + "/x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("setting a read deadline through TrackMetrics' writer: %d %s", resp.StatusCode, body)
 	}
 }

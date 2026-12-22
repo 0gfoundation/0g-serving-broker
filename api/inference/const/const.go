@@ -39,6 +39,10 @@ const (
 	ServiceTypeTool = "tool"
 )
 
+// ToolFileParse is the file parsing tool. It is the slowest and largest tool, so it has
+// its own concurrency cap (ConcurrencyLimitConfig.MaxFileParseConcurrent).
+const ToolFileParse = "file-parse"
+
 // ToolMaxUnits is each known tool's limit on the `usage.units` one call may report.
 // A count above it, or from a tool missing here, is an invalid response.
 var ToolMaxUnits = map[string]int64{

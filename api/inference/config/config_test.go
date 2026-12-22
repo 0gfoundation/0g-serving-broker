@@ -3986,6 +3986,13 @@ service:
 	}
 }
 
+// A config that leaves maxFileParseConcurrent out gets 8.
+func TestDefaultConfig_FileParseCap(t *testing.T) {
+	if got := defaultConfig().ConcurrencyLimit.MaxFileParseConcurrent; got != 8 {
+		t.Errorf("default maxFileParseConcurrent = %d, want 8", got)
+	}
+}
+
 // The shipped example must load as it is.
 func TestLoadConfig_ToolExampleLoads(t *testing.T) {
 	t.Setenv("CONFIG_FILE", "../integration/provider/config.tool.example.yaml")
@@ -4002,6 +4009,13 @@ func TestLoadConfig_ToolExampleLoads(t *testing.T) {
 	}
 	if !cfg.Whitelist.Enabled {
 		t.Error("the example must enable the whitelist")
+	}
+	// Without it no error carries ZG-Failure-Source, which the router reads.
+	if !cfg.Monitor.Enable {
+		t.Error("the example must enable monitor")
+	}
+	if got := cfg.ConcurrencyLimit.MaxFileParseConcurrent; got != 8 {
+		t.Errorf("maxFileParseConcurrent = %d, want 8", got)
 	}
 	for tool := range constant.ToolMaxUnits {
 		if !svc.ServesTool(tool) {

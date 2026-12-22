@@ -394,8 +394,24 @@ func TestStaticNginxConfigsTakeWhatTheBrokerTakes(t *testing.T) {
 		}
 		_, proxy, _ := strings.Cut(string(conf), "location /v1/proxy {")
 		proxy, _, _ = strings.Cut(proxy, "}")
-		if !strings.Contains(proxy, "client_max_body_size 32m;") {
-			t.Errorf("%s: /v1/proxy keeps nginx's 1m body limit", path)
+		checkNginxProxyLocation(t, path, proxy)
+	}
+	main, err := os.ReadFile("main.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, proxy, _ := strings.Cut(string(main), "location /v1/proxy {")
+	proxy, _, _ = strings.Cut(proxy, "}")
+	checkNginxProxyLocation(t, "the generated config", proxy)
+}
+
+// checkNginxProxyLocation checks that an nginx /v1/proxy block takes a sealed
+// file and outlasts a tool call.
+func checkNginxProxyLocation(t *testing.T, name, block string) {
+	t.Helper()
+	for _, want := range []string{"client_max_body_size 32m;", "proxy_read_timeout 90s;", "client_body_timeout 60s;"} {
+		if !strings.Contains(block, want) {
+			t.Errorf("%s: /v1/proxy lacks %q", name, want)
 		}
 	}
 }
