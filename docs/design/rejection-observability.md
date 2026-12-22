@@ -15,7 +15,9 @@ POST /chat/completions
   │
   ├─ global concurrency cap        → reject (global_concurrency)
   │     runs FIRST, as middleware, before the session is even validated,
-  │     so it resolves no user address and attributes to none
+  │     so it resolves no user address and attributes to none. On a tool
+  │     service a body over 1 MiB takes a file-parse slot here instead
+  │     → reject (tool_concurrency), 429 tool_busy, body unread
   ├─ engine saturation (overloadGuard) → reject (backend_overloaded)
   │     POST only, same pre-session position; reads the engine's own
   │     queue / KV gauges instead of counting requests
@@ -115,7 +117,10 @@ should page on. Sustained `backend_overloaded` means the engine itself is full
 look at the engine's running/queue/KV panels, not at the broker's concurrency caps.
 
 `tool_concurrency` (a tool service with `maxFileParseConcurrent` file-parse calls
-already in flight) is likewise a 429 under `source="upstream"`: it answers exactly
+already in flight; a body over 1 MiB counts as one before it is read, and is
+refused unread with no user attribution, labelled `file-parse` even on a tool
+service that does not offer file parsing; such a body must arrive within 5s plus
+its length at 1 MiB/s, else 408, charged to the caller) is likewise a 429 under `source="upstream"`: it answers exactly
 as a full tool server does, so the router cannot tell the two apart. The metrics
 can: the broker's own refusal has `code="tool_concurrency"`, a `tool_busy` relayed
 from the tool server has none. It is deliberate shedding (searches and fetches

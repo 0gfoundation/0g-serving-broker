@@ -1687,9 +1687,11 @@ type ConcurrencyLimitConfig struct {
 
 	// MaxFileParseConcurrent caps the file-parse calls of a tool service in flight
 	// at once (default: 8; 0 or unset means 8, the cap cannot be turned off). A
-	// call over it gets 429 tool_busy at once, like a full tool server, and
-	// searches and fetches keep the rest of MaxGlobalConcurrent. File calls also
-	// count against MaxGlobalConcurrent.
+	// call over it gets 429 tool_busy at once, like a full tool server. A tool
+	// request with a body over 1 MiB (or of unknown length) is taken for a file
+	// before its body is read: it takes one of these slots instead of a
+	// MaxGlobalConcurrent one, so files never crowd out searches and fetches, and
+	// is refused unread when they are full. A smaller file call holds both.
 	MaxFileParseConcurrent int `yaml:"maxFileParseConcurrent"`
 
 	// PerUserOverrides grants specific addresses different per-user limits than

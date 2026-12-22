@@ -48,8 +48,10 @@ providerHttp:
 # All tools share maxGlobalConcurrent, and a call over it gets 503. File parsing is slow
 # (the tool server runs 4 at a time and queues the rest for up to 5s), so it also has a
 # cap of its own, maxFileParseConcurrent (default 8): a file call over it gets 429
-# tool_busy, and searches and fetches keep the other slots. Raising either costs memory:
-# a 7 MB file takes about 130 MB while in flight.
+# tool_busy. A request over 1 MiB counts as a file before its body is read and takes
+# only a file slot, so searches and fetches keep all of maxGlobalConcurrent; it must
+# arrive at 1 MiB/s or faster (plus 5s). Memory: each file slot can hold a 7 MB file,
+# about 130 MB in flight; a global slot holds at most a 1 MiB tool body.
 concurrencyLimit:
   maxGlobalConcurrent: 20
   maxFileParseConcurrent: 8

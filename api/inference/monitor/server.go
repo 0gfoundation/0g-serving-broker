@@ -797,6 +797,12 @@ func (w *failureSourceWriter) stamp() {
 	w.ResponseWriter.Header().Del(FailureSourceHeader)
 }
 
+// Unwrap lets http.ResponseController reach the connection, e.g. to set a read
+// deadline, through this wrapper.
+func (w *failureSourceWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
 func (w *failureSourceWriter) WriteHeader(code int) {
 	w.ResponseWriter.WriteHeader(code)
 	w.stamp()
