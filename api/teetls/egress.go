@@ -33,6 +33,14 @@ func NewEgress(cfg *Config) *Egress {
 	transport := &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12},
 		MaxIdleConns: 200, MaxIdleConnsPerHost: 64, IdleConnTimeout: 90 * time.Second,
 		TLSHandshakeTimeout: 10 * time.Second, ForceAttemptHTTP2: true, DisableCompression: true}
+	if cfg.Line != nil && cfg.Line.PrivatePreview {
+		// HTTP/2 can retry a refused stream inside a single Do. Use a
+		// fresh HTTP/1.1 connection for each paid preview request.
+		transport.ForceAttemptHTTP2 = false
+		transport.Protocols = new(http.Protocols)
+		transport.Protocols.SetHTTP1(true)
+		transport.DisableKeepAlives = true
+	}
 	return &Egress{config: cfg, tasks: videoTasks{entries: make(map[string]*videoBinding)}, store: evidence.New(cfg.MaxAttempts, cfg.timeout(), time.Duration(cfg.ReadySeconds)*time.Second),
 		client: &http.Client{Transport: transport, Timeout: cfg.timeout(), CheckRedirect: noRedirect}}
 }
@@ -128,10 +136,13 @@ func (e *Egress) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		defer e.tasks.end(key)
 	}
-	// Do not leave a preview HTTP/1 connection idle for unsolicited vendor data.
-	request.Close = preview
-	// Never forward client-selected routing parameters, including adaptor URL suffixes.
-	copySelected(request.Header, r.Header, "Content-Type", "Accept", "Authorization", "X-Api-Key", "Anthropic-Version", "Anthropic-Beta", "X-DashScope-SSE", "X-DashScope-Async", "OpenAI-Organization", "OpenAI-Project")
+	if preview {
+		request.GetBody = nil
+		request.Close = true
+		previewHeaders(request.Header)
+	} else {
+		copySelected(request.Header, r.Header, "Content-Type", "Accept", "Authorization", "X-Api-Key", "Anthropic-Version", "Anthropic-Beta", "X-DashScope-SSE", "X-DashScope-Async", "OpenAI-Organization", "OpenAI-Project")
+	}
 	request.Header.Set("Accept-Encoding", "identity")
 	if e.authorizeVendor(request, vendor) != nil {
 		http.Error(w, "vendor credential unavailable", 502)

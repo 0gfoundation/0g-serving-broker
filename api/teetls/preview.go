@@ -9,12 +9,21 @@ import (
 	"strings"
 )
 
+// Both hops build fresh headers. Do not forward caller or adapter
+// preferences that can select streaming or asynchronous vendor execution.
+func previewHeaders(h http.Header) {
+	h.Set("Content-Type", "application/json")
+	h.Set("Accept", "application/json")
+}
+
 // Reject every occurrence other than false, including duplicate fields.
 func nonStreaming(body []byte) bool {
 	var req struct {
-		Stream syncFlag
+		Stream, Async, Background syncFlag
 	}
 	req.Stream.enforce = true
+	req.Async.enforce = true
+	req.Background.enforce = true
 	return json.Unmarshal(body, &req) == nil
 }
 

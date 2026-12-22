@@ -199,7 +199,11 @@ func (s *Shell) forward(req *http.Request, identity, billedModel string, publish
 		return nil, err
 	}
 
-	copySelected(outbound.Header, req.Header, "Content-Type", "Accept", "Anthropic-Version", "Anthropic-Beta")
+	if s.config.Line != nil && s.config.Line.PrivatePreview {
+		previewHeaders(outbound.Header)
+	} else {
+		copySelected(outbound.Header, req.Header, "Content-Type", "Accept", "Anthropic-Version", "Anthropic-Beta")
+	}
 	if operation == "/videos" {
 		outbound.Header.Set("Content-Type", "application/json")
 	}
