@@ -70,10 +70,7 @@ func Main() {
 	if port == "" {
 		port = "3080"
 	}
-	srv := &http.Server{
-		Addr:    ":" + port,
-		Handler: router,
-	}
+	srv := newHTTPServer(":"+port, router, brokerServerTimeouts())
 
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
@@ -134,4 +131,40 @@ func startInstances(ctx context.Context, config *cfg.Config, extras []cfg.Instan
 		router.byHost[host] = primary.engine
 	}
 	return instances, router
+}
+
+// Read timeouts of the broker's HTTP server: a backstop, so a caller that
+// sends its headers or body slowly cannot hold a connection, and the
+// concurrency slot taken before the body is read, for as long as it likes.
+//
+//   - readHeader: headers are a few KB; the router uses 10s too.
+//   - read: headers and body. Users also call the broker directly (SDK, CLI),
+//     possibly over a slow uplink, so this is generous: the largest body a
+//     proxied service route takes, 32 MiB, still arrives at about 110 KiB/s
+//     (under 1 Mbit/s). net/http clears the deadline once the handler has read
+//     the body to EOF (the proxy reads it whole), so it never cuts off a
+//     response, however long it streams.
+//   - idle: without it an idle keep-alive connection would get the read
+//     timeout; before, the broker never closed one. 16 minutes is above how
+//     long the proxies a provider may put in front keep an idle upstream
+//     connection (a GCP load balancer 600s, Cloudflare up to 900s), so the
+//     broker does not close one a proxy is about to reuse.
+type serverTimeouts struct {
+	readHeader, read, idle time.Duration
+}
+
+// brokerServerTimeouts are the read timeouts the broker serves with.
+func brokerServerTimeouts() serverTimeouts {
+	return serverTimeouts{readHeader: 10 * time.Second, read: 5 * time.Minute, idle: 16 * time.Minute}
+}
+
+// newHTTPServer is the broker's HTTP server on addr.
+func newHTTPServer(addr string, handler http.Handler, t serverTimeouts) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: t.readHeader,
+		ReadTimeout:       t.read,
+		IdleTimeout:       t.idle,
+	}
 }

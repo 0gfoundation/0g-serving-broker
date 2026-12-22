@@ -2,6 +2,8 @@ package handler
 
 import (
 	"encoding/json"
+	stderrors "errors"
+	"net"
 	"net/http"
 	"strings"
 
@@ -32,6 +34,12 @@ func (h *Handler) submitAsyncJob(ctx *gin.Context, svcType string) {
 
 	// Read request body
 	reqBody, err := ctx.GetRawData()
+	if err != nil && isReadTimeout(err) {
+		// The caller sent its body too slowly: its fault, as on the proxy.
+		ctx.Set("ignoreError", true)
+		ctx.AbortWithStatusJSON(http.StatusRequestTimeout, gin.H{"error": "The request body did not arrive in time."})
+		return
+	}
 	if err != nil {
 		handleBrokerError(ctx, err, "read request body")
 		return
@@ -215,4 +223,11 @@ func (h *Handler) GetAsyncJob(ctx *gin.Context) {
 	}
 
 	ctx.JSON(http.StatusOK, resp)
+}
+
+// isReadTimeout reports whether err is the connection's read deadline passing
+// while the request body was read.
+func isReadTimeout(err error) bool {
+	var netErr net.Error
+	return stderrors.As(err, &netErr) && netErr.Timeout()
 }

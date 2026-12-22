@@ -21,6 +21,7 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/gin-gonic/gin"
 	"github.com/patrickmn/go-cache"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/wait"
 
@@ -35,6 +36,7 @@ import (
 	"github.com/0glabs/0g-serving-broker/inference/internal/db"
 	"github.com/0glabs/0g-serving-broker/inference/internal/proxy"
 	"github.com/0glabs/0g-serving-broker/inference/model"
+	"github.com/0glabs/0g-serving-broker/inference/monitor"
 )
 
 // Shared MySQL container DSN, initialized in TestMain.
@@ -283,6 +285,9 @@ func setupTestEnvOpts(t *testing.T, e2eeEnabled bool, opts ...func(*config.Confi
 	}
 
 	c := ctrl.New(database, provContract, cfg, svcCache, teeService, nil, logger)
+	if cfg.Monitor.Enable {
+		c.SetMetrics(monitor.NewMetrics("test", providerAddr, prometheus.NewRegistry()))
+	}
 
 	// Pre-seed caches to avoid contract calls
 	c.SeedContractAccountCache(userAddr.Hex(), &contract.Account{

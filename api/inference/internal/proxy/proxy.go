@@ -453,6 +453,13 @@ func (p *Proxy) AddHTTPRoute(targetURL, svcType string) {
 	p.serviceGroup.Any("*any", h)
 }
 
+// isReadTimeout reports whether err is the connection's read deadline passing
+// while the request body was read.
+func isReadTimeout(err error) bool {
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
 func (p *Proxy) proxyHTTPRequest(ctx *gin.Context) {
 	p.serviceRoutesLock.RLock()
 	targetURL := p.serviceTarget
@@ -477,6 +484,15 @@ func (p *Proxy) proxyHTTPRequest(ctx *gin.Context) {
 
 	p.logger.Debugf("Proxy: method=%s, url=%s, Content-Type=%s, Content-Length=%s", ctx.Request.Method, ctx.Request.URL.String(), ctx.Request.Header.Get("Content-Type"), ctx.Request.Header.Get("Content-Length"))
 	reqBody, err := io.ReadAll(ctx.Request.Body)
+	if err != nil && isReadTimeout(err) {
+		// The caller sent its body too slowly: its fault, not the broker's.
+		p.logger.Warnf("Proxy: request body did not arrive in time, method=%s, path=%s, Content-Length=%s", ctx.Request.Method, ctx.Request.URL.Path, ctx.Request.Header.Get("Content-Length"))
+		ctx.Set("ignoreError", true)
+		ctx.AbortWithStatusJSON(http.StatusRequestTimeout, gin.H{
+			"error": "The request body did not arrive in time.",
+		})
+		return
+	}
 	if err != nil {
 		p.logger.Errorf("Proxy: ReadAll error: %v, method=%s, url=%s, Content-Length=%s", err, ctx.Request.Method, ctx.Request.URL.String(), ctx.Request.Header.Get("Content-Length"))
 		// Check if the error is due to request body size limit
