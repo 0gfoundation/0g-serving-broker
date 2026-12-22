@@ -62,3 +62,51 @@ func TestConvertedChatEnd(t *testing.T) {
 		})
 	}
 }
+
+func TestMiniMaxStreamEnd(t *testing.T) {
+	const delta = "data: {\"choices\":[{\"delta\":{\"content\":\"OK\"}}]}\n\n"
+	const finish = `data: {"choices":[{"index":0,"finish_reason":"stop"}]}` + "\n\n"
+	const counts = `"usage":{"prompt_tokens":4,"completion_tokens":7,"total_tokens":11}`
+	const usage = `data: {"choices":[],` + counts + "}\n\n"
+	const combined = `data: {"choices":[{"index":0,"finish_reason":"length"}],` + counts + "}\n\n"
+	for _, tc := range []struct {
+		name, tail string
+		pass       bool
+	}{
+		{"combined", combined, true},
+		{"separate", finish + usage, true},
+		{"crlf", strings.ReplaceAll(combined, "\n", "\r\n"), true},
+		{"missing usage", finish, false},
+		{"missing finish", usage, false},
+		{"missing delimiter", strings.TrimSuffix(combined, "\n"), false},
+		{"partial done", combined + "data: [DONE]", false},
+		{"post finish data", finish + delta + usage, false},
+		{"bad counts", strings.Replace(combined, "11", "12", 1), false},
+		{"error", strings.Replace(combined, "length", "error", 1), false},
+		{"unexpected finish", strings.Replace(combined, "length", "unknown", 1), false},
+		{"extra usage", combined + usage, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := delta + tc.tail
+			for _, enabled := range []bool{true, false} {
+				published, cancelled := false, false
+				b := verifiedBody{ReadCloser: io.NopCloser(strings.NewReader(raw)), stream: streamDigest{operation: "/chat/completions", chat: true}, normalizeChatEnd: true, miniMaxEnd: enabled, cancel: func() { cancelled = true }, finish: func(sum, choices string) error {
+					require.Equal(t, digest([]byte(raw)), sum)
+					require.NotEmpty(t, choices)
+					published = true
+					return nil
+				}}
+				got, err := io.ReadAll(&b)
+				require.Equal(t, enabled && tc.pass, published)
+				require.Equal(t, !published, cancelled)
+				if published {
+					require.NoError(t, err)
+					require.Equal(t, raw+"data: [DONE]\n\n", string(got))
+				} else {
+					require.Error(t, err)
+					require.NotContains(t, string(got), "[DONE]")
+				}
+			}
+		})
+	}
+}

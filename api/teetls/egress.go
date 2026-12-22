@@ -209,15 +209,17 @@ func (e *Egress) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// for HTTP EOF. Publish the receipt before that marker is visible.
 	var source io.Reader = resp.Body
 	if streaming && resp.StatusCode/100 == 2 {
-		source = &verifiedBody{ReadCloser: resp.Body, guard: guard, stream: stream, normalizeChatEnd: route.AllowConversion, cancel: func() { e.store.Cancel(id) }, finish: func(sum, choices string) error {
-			record.ResponseHash = sum
-			record.ChatHashResponse = choices
-			if err := e.store.Complete(id, record); err != nil {
-				return err
-			}
-			completed = true
-			return nil
-		}}
+		source = &verifiedBody{ReadCloser: resp.Body, guard: guard, stream: stream, normalizeChatEnd: route.AllowConversion,
+			miniMaxEnd: route.publicIdentity(vendor) == "minimax" && exp.Operation == "/chat/completions",
+			cancel:     func() { e.store.Cancel(id) }, finish: func(sum, choices string) error {
+				record.ResponseHash = sum
+				record.ChatHashResponse = choices
+				if err := e.store.Complete(id, record); err != nil {
+					return err
+				}
+				completed = true
+				return nil
+			}}
 	}
 	buf := make([]byte, 32<<10)
 	for {

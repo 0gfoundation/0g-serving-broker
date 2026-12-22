@@ -176,6 +176,7 @@ type verifiedBody struct {
 	cancel           func()
 	beforeRelease    func(string) error
 	normalizeChatEnd bool
+	miniMaxEnd       bool
 	ready            []byte
 	done             bool
 	failure          error
@@ -230,6 +231,7 @@ func (b *verifiedBody) next() error {
 			return err
 		}
 	}
+	newEvent := !b.stream.eventOpen
 	b.stream.add(line)
 	if b.stream.invalid {
 		return errors.New("invalid upstream event stream")
@@ -279,6 +281,15 @@ func (b *verifiedBody) next() error {
 		b.stream.endLine()
 		rest = append(rest, '\n')
 	}
+	// MiniMax can end with a complete finish + usage and clean HTTP EOF.
+	// Synthesize the delimiter only for New API. The receipt covers the
+	// original bytes, and the shell still requires an explicit [DONE].
+	if b.miniMaxEnd && b.normalizeChatEnd && b.stream.chat && b.stream.operation == "/chat/completions" &&
+		newEvent && !b.stream.terminal && b.stream.finishSeen && !b.stream.invalid && !b.stream.eventOpen &&
+		miniMaxComplete(line, rest) {
+		b.stream.terminal = true
+		rest = append(rest, "data: [DONE]\n\n"...)
+	}
 	sum, ok := b.stream.finish()
 	if !ok {
 		return io.ErrUnexpectedEOF
@@ -318,4 +329,48 @@ func (d *streamDigest) payloadHash() string {
 		return ""
 	}
 	return hex.EncodeToString(d.payload.Sum(nil))
+}
+
+// Accept exactly one finished choice with usage on that event or in
+// a separate usage-only event. Never repair a partial SSE event.
+func miniMaxComplete(line, rest []byte) bool {
+	type usage struct {
+		Prompt     int64 `json:"prompt_tokens"`
+		Completion int64 `json:"completion_tokens"`
+		Total      int64 `json:"total_tokens"`
+	}
+	type chunk struct {
+		Choices []struct {
+			Index  int    `json:"index"`
+			Finish string `json:"finish_reason"`
+		} `json:"choices"`
+		Usage *usage `json:"usage"`
+	}
+	parse := func(data []byte, c *chunk) bool {
+		body, ok := bytes.CutPrefix(data, []byte("data:"))
+		return ok && json.Unmarshal(body, c) == nil
+	}
+	var end chunk
+	if !parse(line, &end) || len(end.Choices) != 1 || end.Choices[0].Index != 0 {
+		return false
+	}
+	switch end.Choices[0].Finish {
+	case "stop", "length", "tool_calls":
+	default:
+		return false
+	}
+	delim, tail, ok := bytes.Cut(rest, []byte("\n"))
+	if !ok || len(bytes.TrimSuffix(delim, []byte("\r"))) != 0 {
+		return false
+	}
+	u := end.Usage
+	if len(tail) > 0 {
+		data, blank, ok := bytes.Cut(tail, []byte("\n"))
+		var last chunk
+		if !ok || u != nil || !(bytes.Equal(blank, []byte("\n")) || bytes.Equal(blank, []byte("\r\n"))) || !parse(data, &last) || len(last.Choices) != 0 {
+			return false
+		}
+		u = last.Usage
+	}
+	return u != nil && u.Prompt > 0 && u.Completion >= 0 && u.Total >= u.Prompt && u.Total-u.Prompt == u.Completion
 }
