@@ -312,6 +312,16 @@ func (c *Ctrl) PrepareHTTPRequest(ctx *gin.Context, targetURL string, reqBody []
 		reqBody = ensureMultipartWaitField(reqBody)
 	}
 
+	// A tool request takes no query parameters, and a URL ends up in transport errors.
+	if svcType == constant.ServiceTypeTool {
+		targetURL, _, _ = strings.Cut(targetURL, "?")
+		toolBody, err := toolServerRequest(reqBody)
+		if err != nil {
+			return nil, err
+		}
+		reqBody = toolBody
+	}
+
 	var body io.Reader
 	if len(reqBody) > 0 {
 		body = bytes.NewBuffer(reqBody)
@@ -332,6 +342,11 @@ func (c *Ctrl) PrepareHTTPRequest(ctx *gin.Context, targetURL string, reqBody []
 	}
 
 	for k, v := range ctx.Request.Header {
+		if svcType == constant.ServiceTypeTool {
+			if _, ok := constant.ToolRequestHeaders[k]; !ok {
+				continue
+			}
+		}
 		if _, ok := constant.RequestMetaDataDuplicate[k]; !ok {
 			req.Header.Set(k, v[0])
 		}
@@ -421,7 +436,13 @@ func (c *Ctrl) ProcessHTTPRequest(ctx *gin.Context, svcType string, req *http.Re
 		return err
 	}
 
+	// A tool call's errors and headers are the broker's own, see tool.go.
+	toolCall := svcType == constant.ServiceTypeTool
+
 	resp, err := c.httpClient.Do(req)
+	if err != nil && toolCall {
+		return c.failToolTransport(ctx, err)
+	}
 	if err != nil {
 		if strings.Contains(ctx.Request.RequestURI, "/api/event_logging/batch") {
 			// Telemetry-sink forwarding failures are fire-and-forget noise, not a
@@ -482,10 +503,18 @@ func (c *Ctrl) ProcessHTTPRequest(ctx *gin.Context, svcType string, req *http.Re
 		if isUpstreamLeakHeader(k) {
 			continue
 		}
+		// Headers travel in the clear and outside the signature, so a tool server
+		// gets to set none; the handler writes the ones a sealed reply needs.
+		if toolCall {
+			continue
+		}
 		ctx.Writer.Header()[k] = v
 	}
 	c.addNoCacheHeaders(ctx)
 
+	if resp.StatusCode != http.StatusOK && toolCall {
+		return c.handleToolServiceError(ctx, resp)
+	}
 	if resp.StatusCode != http.StatusOK {
 		c.handleServiceError(ctx, resp)
 		return err
@@ -545,6 +574,8 @@ func (c *Ctrl) ProcessHTTPRequest(ctx *gin.Context, svcType string, req *http.Re
 		return c.handleEmbeddingResponse(ctx, resp, account, outputPrice, body, reqModel)
 	case "decisions":
 		return c.handleDecisionsResponse(ctx, resp, account, outputPrice, body, reqModel)
+	case constant.ServiceTypeTool:
+		return c.handleToolResponse(ctx, resp, body, reqModel)
 	case "video-generation":
 		return c.handleVideoGenerationResponse(ctx, resp, account, outputPrice, body, reqModel)
 	default:

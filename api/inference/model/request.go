@@ -26,7 +26,8 @@ type Request struct {
 	// label, e.g. "minimax"; "self" for decentralized providers with no external vendor).
 	Upstream string `gorm:"type:varchar(64);not null;default:''" json:"upstream"`
 	// Unit is the authoritative billing unit for InputCount/OutputCount: "tokens",
-	// "seconds" (whisper STT / video), or "images" (text-to-image). service_type alone
+	// "seconds" (whisper STT / video), "images" (text-to-image), or "units" (tool).
+	// service_type alone
 	// is insufficient because STT splits between seconds (whisper) and tokens
 	// (gpt-4o-transcribe).
 	Unit string `gorm:"type:varchar(16);not null;default:''" json:"unit"`

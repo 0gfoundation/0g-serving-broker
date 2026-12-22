@@ -426,7 +426,7 @@ func (p *Proxy) Close() {
 
 func (p *Proxy) Start() error {
 	switch p.ctrl.Service.Type {
-	case "zgStorage", "chatbot", "text-to-image", "speech-to-text", "image-editing", "video-generation", "embedding", "decisions":
+	case "zgStorage", "chatbot", "text-to-image", "speech-to-text", "image-editing", "video-generation", "embedding", "decisions", constant.ServiceTypeTool:
 		p.AddHTTPRoute(p.ctrl.Service.TargetURL, p.ctrl.Service.Type)
 	default:
 		return errors.New("invalid service type")
@@ -497,9 +497,16 @@ func (p *Proxy) proxyHTTPRequest(ctx *gin.Context) {
 	// E2EE (0g-pc SPEC §5–§6): if the request is sealed to this enclave, unseal it
 	// in-enclave and continue with the reconstructed plaintext body, so all
 	// downstream processing (model enforcement, billing, forwarding) operates on
-	// the real request. Fail-closed: a sealed request that cannot be opened is a
-	// client-caused rejection, never forwarded as cleartext.
+	// the real request. Fail-closed: a sealed request that cannot be opened is
+	// refused, never forwarded as cleartext. The client caused it, unless the
+	// broker holds no enc key: a tool service then answers 503, its own fault;
+	// other service types keep the 400.
 	unsealed, err := p.ctrl.MaybeUnsealRequest(ctx, targetPath, reqBody)
+	if svcType == constant.ServiceTypeTool && errors.Is(err, ctrl.ErrE2EEKeyUnavailable) {
+		// The broker's own fault, so not marked ignoreError.
+		p.handleBrokerError(ctx, errors.ServiceUnavailable(err), "")
+		return
+	}
 	if err != nil {
 		ctx.Set("ignoreError", true)
 		if errors.Is(err, ctrl.ErrE2EEKeyMismatch) {
@@ -530,6 +537,14 @@ func (p *Proxy) proxyHTTPRequest(ctx *gin.Context) {
 		}
 
 		if p.handleImageServeRoute(ctx, targetPath) {
+			return
+		}
+
+		// A tool server serves /tools/run and nothing else, and what reaches it must
+		// have come sealed. So a tool service proxies none of the routes below.
+		if svcType == constant.ServiceTypeTool {
+			ctx.Set("ignoreError", true)
+			ctx.JSON(http.StatusNotFound, gin.H{"error": "not found"})
 			return
 		}
 
@@ -721,6 +736,13 @@ func (p *Proxy) proxyHTTPRequest(ctx *gin.Context) {
 			targetPath, ctx.Request.Method, ctx.Request.RemoteAddr, ctx.Request.UserAgent())
 		ctx.Set("ignoreError", true)
 		p.handleBrokerError(ctx, errors.New("endpoint not supported"), "unsupported endpoint")
+		return
+	}
+
+	// A tool's arguments are only ever accepted sealed. Past this point a request on a
+	// tool service was opened by MaybeUnsealRequest, on /tools/run.
+	if svcType == constant.ServiceTypeTool && !ctrl.IsSealedToolRequest(ctx) {
+		p.ctrl.RefuseUnsealedTool(ctx)
 		return
 	}
 
@@ -986,6 +1008,12 @@ func (p *Proxy) proxyHTTPRequest(ctx *gin.Context) {
 	switch svcType {
 	case "zgStorage", "chatbot", "speech-to-text", "embedding", "decisions":
 		expectedInputFee = "0"
+	case constant.ServiceTypeTool:
+		expectedInputFee = "0"
+		// A tool row is counted when the call ends (ctrl.closeToolRequest), from this
+		// copy and not from the database, so the copy has to carry the receive time.
+		receivedAt := time.Now()
+		req.CreatedAt = &receivedAt
 	case "text-to-image":
 		_, imageNum, err := p.ctrl.GetTextToImageInputFeeAndImageNum(reqBody)
 		if err != nil {

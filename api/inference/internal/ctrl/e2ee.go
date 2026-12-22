@@ -42,6 +42,13 @@ import (
 // all other unseal failures stay 400.
 var ErrE2EEKeyMismatch = errors.New("e2ee_key_mismatch")
 
+// ErrE2EEKeyUnavailable marks a sealed request this enclave cannot open because
+// it holds no enc key. That is the broker's fault, not the envelope's: a tool
+// service answers 503 without the "e2ee:" prefix the router reads as a caller
+// error; other service types keep the fail-closed 400. main exits when the key
+// cannot be derived, so a started broker should never return it.
+var ErrE2EEKeyUnavailable = errors.New("received a sealed request but the enclave enc key is not available")
+
 const (
 	// e2eeBodyMarker is the reserved top-level field carrying the sealing metadata
 	// (SPEC §5). A request is treated as sealed iff it has this as a top-level JSON
@@ -126,7 +133,21 @@ const (
 //   - "model": the router substitutes the served model back to the alias the
 //     client requested, so it must be rewritable without invalidating the seal.
 //   - "x_0g_trace": observability metadata the router injects downstream.
+//
+// Every profile but tool, which has a set of its own: see responseUnboundFields.
 var e2eeResponseUnboundFields = []string{"model", "x_0g_trace"}
+
+// e2eeToolResponseUnboundFields leaves `model` out: on a tool response it says which
+// tool ran, and the router and client check it, so it must be signed (SPEC §7.8).
+var e2eeToolResponseUnboundFields = []string{"x_0g_trace"}
+
+// responseUnboundFields is the unbound set a response of this profile declares.
+func responseUnboundFields(profile wire.Profile) []string {
+	if profile == wire.ProfileTool {
+		return e2eeToolResponseUnboundFields
+	}
+	return e2eeResponseUnboundFields
+}
 
 // hasE2EEMarker is a cheap substring pre-check to skip the JSON parse on the vast
 // majority of (non-sealed) requests. A match is not proof of a sealed request —
@@ -312,6 +333,11 @@ func isSealedJSON(reqBody []byte) bool {
 // this broker is not a text-to-image provider. Edits stay refused: their
 // endpoint is multipart and has no JSON-ified profile.
 func (c *Ctrl) RefuseAsync(svcType, contentType string, reqBody []byte) string {
+	// A job stores its body and forwards it later. Either would expose a tool's
+	// arguments, and a tool server has no image route anyway.
+	if c.Service.Type == constant.ServiceTypeTool {
+		return "async requests are not served by a tool service"
+	}
 	switch {
 	case multipartNamesE2EEPart(contentType, reqBody):
 		return fmt.Sprintf("e2ee: this multipart request declares a part named %q. A sealed request is sent as JSON, and no multipart endpoint can serve one", e2eeBodyMarker)
@@ -449,6 +475,10 @@ func (c *Ctrl) MaybeUnsealRequest(ctx *gin.Context, targetPath string, reqBody [
 	if profile == wire.ProfileDecisions && targetPath != decisionsRoute {
 		return nil, fmt.Errorf("a sealed %s request is only accepted on %s, not %q (SPEC §7.7)", profile, decisionsRoute, ctx.Request.URL.Path)
 	}
+	// And tool (SPEC §7.8).
+	if profile == wire.ProfileTool && targetPath != toolRoute {
+		return nil, fmt.Errorf("a sealed %s request is only accepted on %s, not %q (SPEC §7.8)", profile, toolRoute, ctx.Request.URL.Path)
+	}
 
 	reconstructed, clientEphPub, reqBindHash, err := c.openSealedEnvelope(profile, env, e2ee)
 	if err != nil {
@@ -505,10 +535,11 @@ func (c *Ctrl) MaybeUnsealRequest(ctx *gin.Context, targetPath string, reqBody [
 // object parses, it selects this enclave's current key, and it is pinned to this
 // enclave. Shared by the synchronous proxy (MaybeUnsealRequest) and the async
 // submit (UnsealAsyncRequest), so the two cannot disagree about what an
-// openable envelope is. A key_id mismatch wraps ErrE2EEKeyMismatch (→ 409).
+// openable envelope is. A key_id mismatch wraps ErrE2EEKeyMismatch (→ 409); a
+// missing enc key is ErrE2EEKeyUnavailable (→ 503 on a tool service).
 func (c *Ctrl) checkSealedEnvelope(env wire.Request) (wire.E2EE, error) {
 	if len(c.teeService.EncPrivateKey) == 0 {
-		return wire.E2EE{}, fmt.Errorf("received a sealed request but the enclave enc key is not available")
+		return wire.E2EE{}, ErrE2EEKeyUnavailable
 	}
 	e2ee, err := env.E2EE()
 	if err != nil {
@@ -642,6 +673,9 @@ func profileForRequest(svcType, surface string) (p wire.Profile, sealable bool) 
 	case constant.ServiceTypeDecisions:
 		// SPEC §7.7. Scoped to /decisions in MaybeUnsealRequest, as embedding is.
 		return wire.ProfileDecisions, true
+	case constant.ServiceTypeTool:
+		// SPEC §7.8. Scoped to /tools/run in MaybeUnsealRequest, as embedding is.
+		return wire.ProfileTool, true
 	default:
 		return "", false
 	}
@@ -708,9 +742,9 @@ func e2eeRespBind(ctx *gin.Context) []byte {
 // but only after the upstream call was paid for.
 func newE2EEResponseSealer(ctx *gin.Context, profile wire.Profile, ephPub pccrypto.PublicKey) (*wire.ResponseSealer, error) {
 	if bind := e2eeRespBind(ctx); bind != nil {
-		return wire.NewBoundResponseSealerFor(profile, ephPub, bind, e2eeResponseUnboundFields...)
+		return wire.NewBoundResponseSealerFor(profile, ephPub, bind, responseUnboundFields(profile)...)
 	}
-	return wire.NewResponseSealerFor(profile, ephPub, e2eeResponseUnboundFields...)
+	return wire.NewResponseSealerFor(profile, ephPub, responseUnboundFields(profile)...)
 }
 
 // e2eeProfile returns the wire profile the request was opened under, stashed at
@@ -769,8 +803,8 @@ func (c *Ctrl) maybeSealNonStreamResponse(ctx *gin.Context, body []byte) (out []
 	if err != nil {
 		return nil, true, respBindHash, fmt.Errorf("seal response: %w", err)
 	}
-	// Declare model + x_0g_trace unbound so the router may rewrite/inject them
-	// downstream (SPEC §5.2).
+	// Declare the profile's unbound fields (model + x_0g_trace, or x_0g_trace alone
+	// for tool) so the router may rewrite/inject them downstream (SPEC §5.2).
 	rs, err := newE2EEResponseSealer(ctx, profile, ephPub)
 	if err != nil {
 		return nil, true, respBindHash, fmt.Errorf("seal response: %w", err)
@@ -897,7 +931,7 @@ func (c *Ctrl) newResponseFrameSealer(ctx *gin.Context) (*responseFrameSealer, e
 // sequence numbers and its §8 binding must cover exactly the frames the client
 // receives, and this frame is never sent.
 func dryRunSealFinalFrame(profile wire.Profile, clientEphPub pccrypto.PublicKey, frame wire.Response) error {
-	probe, err := wire.NewResponseSealerFor(profile, clientEphPub, e2eeResponseUnboundFields...)
+	probe, err := wire.NewResponseSealerFor(profile, clientEphPub, responseUnboundFields(profile)...)
 	if err != nil {
 		return err
 	}
