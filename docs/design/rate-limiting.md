@@ -150,6 +150,9 @@ concurrencyLimit:
   perUserIPM: 10             # Images per minute (0 = disabled)
   perUserIPMBurst: 5         # IPM burst (0 = auto: IPM/6, minimum 1)
   maxSignatureForwardConcurrent: 32  # Signature fetches forwarded to a remote TEE (0 = default 32; keep well below 500, the upstream pool)
+  maxSignatureForwardPerIP: 0        # Of those, per direct peer IP or IPv6 /64 (0 = off; behind a proxy all
+                                     # callers share one IP; size it above the router's lookups per egress IP)
+  signatureForwardTimeout: 8s        # One forwarded signature fetch (the router waits 10s)
 ```
 
 ### Default Burst Calculation

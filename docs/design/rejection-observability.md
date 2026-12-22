@@ -55,6 +55,7 @@ broker_requests_rejected_total{reason="concurrency"}        # per-user concurren
 broker_requests_rejected_total{reason="global_concurrency"} # broker-wide maxGlobalConcurrent cap
 broker_requests_rejected_total{reason="backend_overloaded"} # overloadGuard: engine queue / KV saturated
 broker_requests_rejected_total{reason="signature_concurrency"} # signature fetches forwarded to a remote TEE
+broker_requests_rejected_total{reason="signature_peer_concurrency"} # the same, per direct peer IP (429, off by default)
 broker_requests_rejected_total{reason="model_expired"}      # model past its retirement date
 broker_requests_rejected_total{reason="model_mismatch"}
 broker_requests_rejected_total{reason="insufficient_balance"}
@@ -113,9 +114,14 @@ or, on a decentralized TargetSeparated provider whose remote TEE signs, forwards
 it upstream; only that forward takes a slot, of a separate cap
 (`concurrencyLimit.maxSignatureForwardConcurrent`, default 32), so a cached
 fetch never hits it. Sustained, it means lookups are waiting on a slow remote TEE
-(a slot is held until the upstream answers or the provider client's total
-timeout passes), or someone unauthenticated is requesting signatures for ids the
-broker does not hold, which can crowd out genuine forwarded lookups.
+(a slot is held until the upstream answers or `signatureForwardTimeout`,
+default 8s, passes), or someone unauthenticated is requesting signatures for ids
+the broker does not hold, which can crowd out genuine forwarded lookups.
+`maxSignatureForwardPerIP` (off by default) bounds one direct peer's share; past
+it the fetch gets 429 under `signature_peer_concurrency`, charged to the caller.
+It keys on the TCP peer (an IPv6 peer by its /64), so behind a proxy all callers
+share one key, and the router, which calls from a few egress IPs, needs a value
+above its own concurrent lookups per IP.
 
 `backend_overloaded` is a 429 recorded under `source="upstream"`, not `broker`: the
 engine is full and the caller did nothing wrong. It therefore does count toward

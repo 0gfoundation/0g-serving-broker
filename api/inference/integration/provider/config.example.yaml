@@ -106,6 +106,10 @@ service:
 #   maxSignatureForwardConcurrent: 32  # Signature fetches forwarded to a remote TEE at once (default: 32);
 #                                      # signature fetches never take a maxGlobalConcurrent slot;
 #                                      # unauthenticated, so keep it well below 500 (the upstream pool)
+#   maxSignatureForwardPerIP: 0        # Of those, per direct peer IP or IPv6 /64 (default: 0 = off). Not
+#                                      # X-Forwarded-For, which callers can set: behind a proxy everyone shares
+#                                      # its IP. The router calls from a few egress IPs: size it above them
+#   signatureForwardTimeout: 8s        # One forwarded signature fetch, with a unit (default: 8s; the router waits 10s)
 # Optional: shed new inference requests with 429 + Retry-After while a self-hosted
 # sglang engine reports itself saturated. The count-based caps above cannot see a
 # KV cache filled by a few long contexts; this reads the engine's own gauges.

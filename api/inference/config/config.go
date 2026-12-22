@@ -1409,6 +1409,21 @@ func (a SpmlAttestation) MaxAge() time.Duration {
 	return time.Duration(a.MaxAgeSeconds) * time.Second
 }
 
+// SignatureForwardTimeoutOrDefault returns SignatureForwardTimeout, 8s when it
+// is unset. A bare integer in YAML (signatureForwardTimeout: 8) decodes as
+// nanoseconds, and every forwarded fetch would then time out at once; nobody
+// means a sub-millisecond timeout, so it is read as seconds.
+func (c ConcurrencyLimitConfig) SignatureForwardTimeoutOrDefault() time.Duration {
+	d := c.SignatureForwardTimeout
+	if d <= 0 {
+		return 8 * time.Second
+	}
+	if d < time.Millisecond {
+		return d * time.Second
+	}
+	return d
+}
+
 func (a SpmlAttestation) IntervalOrDefault() time.Duration {
 	if a.Interval <= 0 {
 		return 10 * time.Minute
@@ -1679,6 +1694,22 @@ type ConcurrencyLimitConfig struct {
 	// fetches are unauthenticated and share the provider client's pool of 500
 	// connections with inference, so keep it well below that.
 	MaxSignatureForwardConcurrent int `yaml:"maxSignatureForwardConcurrent"`
+
+	// MaxSignatureForwardPerIP caps how many of those forwarded fetches one
+	// client IP may have in flight (default: 0 = off). The IP is the direct TCP
+	// peer, never a forwarding header, which anyone can set; an IPv6 peer counts
+	// by its /64. Behind a proxy every caller shares the proxy's IP, and this
+	// becomes a second overall cap. The 0G router fetches signatures from a few
+	// shared egress IPs, so set it above the router's concurrent lookups per IP,
+	// or leave it off on a broker the router calls. A fetch over it gets 429.
+	MaxSignatureForwardPerIP int `yaml:"maxSignatureForwardPerIP"`
+
+	// SignatureForwardTimeout bounds one forwarded signature fetch (default: 8s;
+	// 0 or negative means 8s), instead of the provider client's timeout for
+	// inference. The router gives up on a signature fetch after 10s; ending a
+	// little sooner frees the slot, and answers 504, before it retries. Write it
+	// with a unit (8s); read it through SignatureForwardTimeoutOrDefault.
+	SignatureForwardTimeout time.Duration `yaml:"signatureForwardTimeout"`
 
 	// PerUserOverrides grants specific addresses different per-user limits than
 	// the shared defaults above, without changing the limit for everyone else.
@@ -4074,6 +4105,8 @@ func defaultConfigBase() *Config {
 			PerUserOverrides:     nil,
 
 			MaxSignatureForwardConcurrent: 32,
+			MaxSignatureForwardPerIP:      0,
+			SignatureForwardTimeout:       8 * time.Second,
 		},
 		Async: AsyncConfig{
 			Enabled:           true,

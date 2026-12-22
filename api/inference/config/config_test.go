@@ -4800,8 +4800,15 @@ spml:
 }
 
 func TestDefaultConfig_SignatureForwardCap(t *testing.T) {
-	if got := defaultConfig().ConcurrencyLimit.MaxSignatureForwardConcurrent; got != 32 {
-		t.Errorf("default maxSignatureForwardConcurrent = %d, want 32", got)
+	cl := defaultConfig().ConcurrencyLimit
+	if cl.MaxSignatureForwardConcurrent != 32 {
+		t.Errorf("default maxSignatureForwardConcurrent = %d, want 32", cl.MaxSignatureForwardConcurrent)
+	}
+	if cl.MaxSignatureForwardPerIP != 0 {
+		t.Errorf("default maxSignatureForwardPerIP = %d, want 0 (off)", cl.MaxSignatureForwardPerIP)
+	}
+	if cl.SignatureForwardTimeout != 8*time.Second {
+		t.Errorf("default signatureForwardTimeout = %s, want 8s", cl.SignatureForwardTimeout)
 	}
 }
 
@@ -4819,9 +4826,12 @@ service:
 	for _, tc := range []struct {
 		name, yaml string
 		want       int
+		wantPerIP  int
+		wantTO     time.Duration
 	}{
-		{"unset keeps the default", base, 32},
-		{"configured", base + "concurrencyLimit:\n  maxSignatureForwardConcurrent: 7\n", 7},
+		{"unset keeps the default", base, 32, 0, 8 * time.Second},
+		{"configured", base + "concurrencyLimit:\n  maxSignatureForwardConcurrent: 7\n  maxSignatureForwardPerIP: 3\n  signatureForwardTimeout: 4s\n", 7, 3, 4 * time.Second},
+		{"bare timeout read as seconds", base + "concurrencyLimit:\n  signatureForwardTimeout: 5\n", 32, 0, 5 * time.Second},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("CONFIG_FILE", writeTestConfig(t, tc.yaml))
@@ -4831,6 +4841,11 @@ service:
 			}
 			if got := cfg.ConcurrencyLimit.MaxSignatureForwardConcurrent; got != tc.want {
 				t.Errorf("maxSignatureForwardConcurrent = %d, want %d", got, tc.want)
+			}
+			cl := cfg.ConcurrencyLimit
+			if cl.MaxSignatureForwardPerIP != tc.wantPerIP || cl.SignatureForwardTimeoutOrDefault() != tc.wantTO {
+				t.Errorf("maxSignatureForwardPerIP, signature timeout = %d, %s; want %d, %s",
+					cl.MaxSignatureForwardPerIP, cl.SignatureForwardTimeoutOrDefault(), tc.wantPerIP, tc.wantTO)
 			}
 		})
 	}

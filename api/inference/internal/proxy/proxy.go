@@ -1,10 +1,12 @@
 package proxy
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -53,6 +55,11 @@ type Proxy struct {
 	// bound keeps an unauthenticated caller from opening upstream connections
 	// without limit, and the default is well below the upstream connection pool.
 	signatureLimiter *middleware.ConcurrencyLimiter
+	// signaturePeerLimiter caps the forwarded signature fetches of one direct
+	// peer IP (maxSignatureForwardPerIP); nil when off.
+	signaturePeerLimiter *middleware.PerUserConcurrencyLimiter
+	// signatureTimeout bounds one forwarded signature fetch.
+	signatureTimeout time.Duration
 
 	// imageServeLimiter throttles the unauthenticated /v1/proxy/images/{key}/{i}
 	// endpoint per-client-IP. The endpoint bypasses session auth (UUID-as-token
@@ -110,6 +117,7 @@ func New(ctrl *ctrl.Ctrl, engine *gin.Engine, allowOrigins []string, concurrency
 		concurrencyLimiter:        middleware.NewConcurrencyLimiter(concurrencyConfig.MaxGlobalConcurrent),
 		perUserConcurrencyLimiter: middleware.NewPerUserConcurrencyLimiter(concurrencyConfig.MaxPerUserConcurrent, concOverrides),
 		signatureLimiter:          middleware.NewConcurrencyLimiter(concurrencyConfig.MaxSignatureForwardConcurrent),
+		signatureTimeout:          concurrencyConfig.SignatureForwardTimeoutOrDefault(),
 	}
 
 	// Initialize per-user rate limiter if configured
@@ -182,6 +190,11 @@ func New(ctrl *ctrl.Ctrl, engine *gin.Engine, allowOrigins []string, concurrency
 	logger.Infof("Concurrency limits: global=%d, per-user=%d, signature-forward=%d",
 		concurrencyConfig.MaxGlobalConcurrent, concurrencyConfig.MaxPerUserConcurrent,
 		concurrencyConfig.MaxSignatureForwardConcurrent)
+	if concurrencyConfig.MaxSignatureForwardPerIP > 0 {
+		p.signaturePeerLimiter = middleware.NewPerUserConcurrencyLimiter(concurrencyConfig.MaxSignatureForwardPerIP, nil)
+	}
+	logger.Infof("Signature forwards: per-ip=%d (0 = off), timeout=%s",
+		concurrencyConfig.MaxSignatureForwardPerIP, p.signatureTimeout)
 	if concurrencyConfig.MaxSignatureForwardConcurrent >= 256 {
 		logger.Warnf("concurrencyLimit.maxSignatureForwardConcurrent (%d) is near the upstream pool of 500 connections: unauthenticated signature lookups can crowd out inference",
 			concurrencyConfig.MaxSignatureForwardConcurrent)
@@ -292,6 +305,33 @@ func (p *Proxy) globalConcurrencyMiddleware() gin.HandlerFunc {
 	}
 }
 
+// releaseSignatureForward returns the slots acquireSignatureForward took.
+func (p *Proxy) releaseSignatureForward(r *http.Request) {
+	if p.signaturePeerLimiter != nil {
+		p.signaturePeerLimiter.Release(directPeer(r))
+	}
+	p.signatureLimiter.Release()
+}
+
+// directPeer keys r's TCP peer: its IP, or for IPv6 its /64, which one client
+// usually holds whole. Not ClientIP: a forwarding header is set by whoever sends
+// the request.
+func directPeer(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return host
+	}
+	addr = addr.Unmap()
+	if addr.Is6() {
+		return netip.PrefixFrom(addr, 64).Masked().String()
+	}
+	return addr.String()
+}
+
 // isSignatureFetch reports whether r is a bodyless GET of /signature/<id>, with
 // one non-empty id segment, on a canonical path. Without a body it cannot make
 // the handler buffer much. proxyHTTPRequest answers every such request from the
@@ -307,12 +347,27 @@ func isSignatureFetch(r *http.Request) bool {
 	return strings.HasPrefix(strings.ToLower(targetPath), "/signature/") && constant.IsAllowedFreePath(targetPath)
 }
 
-// acquireSignatureForward takes a signatureLimiter slot for a signature fetch
-// about to be forwarded upstream, or answers 503 and returns false. The caller
-// releases the slot when the forward is done.
+// acquireSignatureForward takes a slot of the caller's peer IP, when that cap
+// is on, and a signatureLimiter slot for a signature fetch about to be
+// forwarded upstream, or answers (429 or 503) and returns false. The caller
+// releases both with releaseSignatureForward when the forward is done.
 func (p *Proxy) acquireSignatureForward(ctx *gin.Context) bool {
+	peer := directPeer(ctx.Request)
+	if p.signaturePeerLimiter != nil && !p.signaturePeerLimiter.Acquire(peer) {
+		// This caller's own excess, not capacity: other peers still get slots.
+		ctx.Set("ignoreError", true)
+		ctx.Set(monitor.CtxKeyFailureSource, monitor.FailureSourceClient)
+		p.reject(ctx, monitor.RejectionSignaturePeerConcurrency, "")
+		ctx.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{
+			"error": "Too many signature requests from this address. Please try again later.",
+		})
+		return false
+	}
 	if p.signatureLimiter.Acquire() {
 		return true
+	}
+	if p.signaturePeerLimiter != nil {
+		p.signaturePeerLimiter.Release(peer)
 	}
 	// Expected capacity shedding, like the global cap.
 	ctx.Set("ignoreError", true)
@@ -640,7 +695,7 @@ func (p *Proxy) proxyHTTPRequest(ctx *gin.Context) {
 				if !p.acquireSignatureForward(ctx) {
 					return
 				}
-				defer p.signatureLimiter.Release()
+				defer p.releaseSignatureForward(ctx.Request)
 			}
 
 			// Log free endpoint access for audit purposes
@@ -651,6 +706,13 @@ func (p *Proxy) proxyHTTPRequest(ctx *gin.Context) {
 			if err != nil {
 				p.handleBrokerError(ctx, err, "prepare HTTP request")
 				return
+			}
+			if isSignatureFetch(ctx.Request) {
+				// A signature is a small lookup: its slot is not held for the
+				// provider client's inference timeout.
+				fetchCtx, cancel := context.WithTimeout(httpReq.Context(), p.signatureTimeout)
+				defer cancel()
+				httpReq = httpReq.WithContext(fetchCtx)
 			}
 			if err := p.ctrl.ProcessHTTPRequest(ctx, svcType, httpReq, model.Request{}, "0", false); err != nil {
 				p.logger.Errorf("process free endpoint http request failed: %v", err)

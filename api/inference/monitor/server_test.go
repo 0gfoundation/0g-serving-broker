@@ -1146,6 +1146,7 @@ func TestRejectionReasonLiteralsAreStable(t *testing.T) {
 		{RejectionConcurrency, "concurrency"},
 		{RejectionGlobalConcurrency, "global_concurrency"},
 		{RejectionSignatureConcurrency, "signature_concurrency"},
+		{RejectionSignaturePeerConcurrency, "signature_peer_concurrency"},
 		{RejectionModelMismatch, "model_mismatch"},
 		{RejectionModelExpired, "model_expired"},
 		{RejectionInsufficientBal, "insufficient_balance"},

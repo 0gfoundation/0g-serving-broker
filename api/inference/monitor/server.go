@@ -226,7 +226,7 @@ const CtxKeyFailureSource = "failureSource"
 
 // Rejection reason label values for RequestRejectedTotal. These are the only
 // strings ever passed to RecordRejection, keeping the metric's cardinality
-// bounded. Group: admission gates (rate/tpm/ipm/concurrency/global_concurrency/backend_overloaded/signature_concurrency/model_mismatch/model_expired),
+// bounded. Group: admission gates (rate/tpm/ipm/concurrency/global_concurrency/backend_overloaded/signature_concurrency/signature_peer_concurrency/model_mismatch/model_expired),
 // billing gates (insufficient_balance/not_acknowledged/account_not_exist), and
 // the upstream_error catch-all for validation failures whose specific cause
 // isn't classified. Every constant here has a live emit site — a reason is not
@@ -259,6 +259,9 @@ const (
 	// a provider's remote TEE. Signature fetches do not take a
 	// global_concurrency slot.
 	RejectionSignatureConcurrency = "signature_concurrency"
+	// RejectionSignaturePeerConcurrency is the per-IP cap on those forwarded
+	// signature fetches (maxSignatureForwardPerIP, off by default).
+	RejectionSignaturePeerConcurrency = "signature_peer_concurrency"
 )
 
 // CtxKeyRejectionReason is the gin context key under which a request handler
@@ -494,7 +497,7 @@ func NewMetrics(serverName, providerAddress string, reg prometheus.Registerer) *
 	m.RequestRejectedTotal = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Name:        "broker_requests_rejected_total",
-			Help:        "Total number of requests rejected before reaching the upstream, labeled by reason (rate_limit, tpm_limit, ipm_limit, concurrency, global_concurrency, backend_overloaded, signature_concurrency, model_mismatch, model_expired, insufficient_balance, not_acknowledged, account_not_exist, upstream_error). global_concurrency (the broker-wide capacity cap), backend_overloaded (the engine reports itself saturated) and signature_concurrency (signature fetches forwarded to a remote TEE) are the reasons an UNAUTHENTICATED caller can drive: none has a validated session, so they carry no user attribution.",
+			Help:        "Total number of requests rejected before reaching the upstream, labeled by reason (rate_limit, tpm_limit, ipm_limit, concurrency, global_concurrency, backend_overloaded, signature_concurrency, signature_peer_concurrency, model_mismatch, model_expired, insufficient_balance, not_acknowledged, account_not_exist, upstream_error). global_concurrency (the broker-wide capacity cap), backend_overloaded (the engine reports itself saturated) and signature_concurrency and signature_peer_concurrency (signature fetches forwarded to a remote TEE, overall and per peer IP) are the reasons an UNAUTHENTICATED caller can drive: none has a validated session, so they carry no user attribution.",
 			ConstLabels: constLabels,
 		},
 		[]string{"reason"},

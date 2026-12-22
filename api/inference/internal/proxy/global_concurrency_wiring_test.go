@@ -199,6 +199,7 @@ func TestAcquireSignatureForward(t *testing.T) {
 	}
 
 	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ctx.Request = httptest.NewRequest(http.MethodGet, "/v1/proxy/signature/x", nil)
 	if !p.acquireSignatureForward(ctx) {
 		t.Fatal("refused with the cap empty")
 	}
@@ -208,6 +209,7 @@ func TestAcquireSignatureForward(t *testing.T) {
 
 	w := httptest.NewRecorder()
 	ctx, _ = gin.CreateTestContext(w)
+	ctx.Request = httptest.NewRequest(http.MethodGet, "/v1/proxy/signature/x", nil)
 	if p.acquireSignatureForward(ctx) {
 		t.Fatal("granted with the cap full")
 	}
@@ -222,5 +224,90 @@ func TestAcquireSignatureForward(t *testing.T) {
 	}
 	if got := p.signatureLimiter.GetActive(); got != 1 {
 		t.Errorf("active = %d after a refusal, want 1", got)
+	}
+}
+
+// With maxSignatureForwardPerIP on, one direct peer gets at most that many
+// forwards: past it a 429 recorded as signature_peer_concurrency, charged to
+// the caller, while another peer still gets a slot. A forward refused by the
+// overall cap gives back the peer slot it took.
+func TestAcquireSignatureForwardPerPeer(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	p := &Proxy{
+		signatureLimiter:     middleware.NewConcurrencyLimiter(3),
+		signaturePeerLimiter: middleware.NewPerUserConcurrencyLimiter(2, nil),
+		rejections:           newTestAggregator(&captureLogger{}),
+	}
+	from := func(peer string) (*gin.Context, *httptest.ResponseRecorder) {
+		w := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(w)
+		ctx.Request = httptest.NewRequest(http.MethodGet, "/v1/proxy/signature/x", nil)
+		ctx.Request.RemoteAddr = peer + ":4000"
+		// A forwarding header is not the peer.
+		ctx.Request.Header.Set("X-Forwarded-For", "203.0.113.9")
+		return ctx, w
+	}
+
+	for i := 0; i < 2; i++ {
+		if ctx, _ := from("198.51.100.1"); !p.acquireSignatureForward(ctx) {
+			t.Fatalf("forward %d of a peer under its cap was refused", i+1)
+		}
+	}
+	ctx, w := from("198.51.100.1")
+	if p.acquireSignatureForward(ctx) {
+		t.Fatal("a peer over its cap was granted")
+	}
+	if w.Code != http.StatusTooManyRequests || !ctx.IsAborted() {
+		t.Errorf("status = %d, aborted = %v; want 429, aborted", w.Code, ctx.IsAborted())
+	}
+	if reason, _ := ctx.Get(monitor.CtxKeyRejectionReason); reason != monitor.RejectionSignaturePeerConcurrency {
+		t.Errorf("reason = %v, want %q", reason, monitor.RejectionSignaturePeerConcurrency)
+	}
+	if src, _ := ctx.Get(monitor.CtxKeyFailureSource); src != monitor.FailureSourceClient {
+		t.Errorf("failure source = %v, want %q", src, monitor.FailureSourceClient)
+	}
+	if got := p.signatureLimiter.GetActive(); got != 2 {
+		t.Errorf("overall active = %d after a per-peer refusal, want 2", got)
+	}
+
+	if ctx, _ := from("198.51.100.2"); !p.acquireSignatureForward(ctx) {
+		t.Fatal("another peer was refused")
+	}
+	// The overall cap (3) is now full: a third peer is refused with 503 and
+	// keeps no peer slot.
+	ctx, w = from("198.51.100.3")
+	if p.acquireSignatureForward(ctx) || w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("a forward over the overall cap: status %d, want 503", w.Code)
+	}
+	if got := p.signaturePeerLimiter.GetActiveForUser("198.51.100.3"); got != 0 {
+		t.Errorf("peer slots after an overall refusal = %d, want 0", got)
+	}
+
+	ctx, _ = from("198.51.100.1")
+	p.releaseSignatureForward(ctx.Request)
+	if got := p.signaturePeerLimiter.GetActiveForUser("198.51.100.1"); got != 1 {
+		t.Errorf("peer slots after a release = %d, want 1", got)
+	}
+	if got := p.signatureLimiter.GetActive(); got != 2 {
+		t.Errorf("overall active after a release = %d, want 2", got)
+	}
+}
+
+// The per-peer key: an IPv4 peer by its address (an IPv4-mapped IPv6 address
+// is the same peer), an IPv6 peer by its /64, never a forwarding header.
+func TestDirectPeer(t *testing.T) {
+	for _, tc := range []struct{ remote, want string }{
+		{"198.51.100.1:4000", "198.51.100.1"},
+		{"[::ffff:198.51.100.1]:4000", "198.51.100.1"},
+		{"[2001:db8:1:2:aaaa::1]:4000", "2001:db8:1:2::/64"},
+		{"[2001:db8:1:2:bbbb::9]:4000", "2001:db8:1:2::/64"},
+		{"[2001:db8:1:3::1]:4000", "2001:db8:1:3::/64"},
+	} {
+		r := httptest.NewRequest(http.MethodGet, "/", nil)
+		r.RemoteAddr = tc.remote
+		r.Header.Set("X-Forwarded-For", "203.0.113.9")
+		if got := directPeer(r); got != tc.want {
+			t.Errorf("directPeer(%s) = %q, want %q", tc.remote, got, tc.want)
+		}
 	}
 }
