@@ -86,6 +86,13 @@ func (c *Ctrl) RefuseUnsealedTool(ctx *gin.Context) {
 	writeToolError(ctx, errToolEncryptionRequired, monitor.FailureSourceClient)
 }
 
+// RefuseBusyTool answers 429 tool_busy, as a tool server short of capacity does, and
+// sets the failure's model label to the tool.
+func (c *Ctrl) RefuseBusyTool(ctx *gin.Context) {
+	ctx.Set(monitor.CtxKeyMetricModel, c.metricModel(ctx))
+	writeToolError(ctx, toolServerErrors["tool_busy"], monitor.FailureSourceUpstream)
+}
+
 // AcceptTool records which tool an opened request names, or answers 404 unknown_tool
 // and returns false when this service does not offer it.
 //

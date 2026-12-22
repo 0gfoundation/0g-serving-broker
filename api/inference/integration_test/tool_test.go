@@ -52,9 +52,12 @@ type toolEnv struct {
 	*testEnv
 	marker string
 	logs   *syncBuffer
+	mu     sync.Mutex // guards calls when the tool server runs calls side by side
 	calls  []*http.Request
 	// reply is the tool server's answer; nil means a valid result.
 	reply func(w http.ResponseWriter)
+	// replyTo, when set, answers instead of reply and is given the request body.
+	replyTo func(w http.ResponseWriter, body []byte)
 }
 
 func setupToolEnv(t *testing.T, whitelisted bool) *toolEnv {
@@ -65,9 +68,17 @@ func setupToolEnv(t *testing.T, whitelisted bool) *toolEnv {
 // setupToolsEnv is setupToolEnv with several tools on the broker.
 func setupToolsEnv(t *testing.T, whitelisted bool, tools ...string) *toolEnv {
 	t.Helper()
+	return setupToolsEnvWith(t, whitelisted, nil, tools...)
+}
+
+// setupToolsEnvWith is setupToolsEnv with opt applied to the broker's config last.
+func setupToolsEnvWith(t *testing.T, whitelisted bool, opt func(*config.Config), tools ...string) *toolEnv {
+	t.Helper()
 	te := &toolEnv{marker: fmt.Sprintf("marker%d", time.Now().UnixNano()), logs: &syncBuffer{}}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		te.mu.Lock()
 		te.calls = append(te.calls, r)
+		te.mu.Unlock()
 		body, _ := io.ReadAll(r.Body)
 		if r.URL.Path != "/tools/run" || !strings.Contains(string(body), te.marker) || strings.Contains(string(body), "_e2ee") {
 			t.Errorf("tool server got %s %s, want the opened request on /tools/run", r.URL.Path, body)
@@ -75,6 +86,10 @@ func setupToolsEnv(t *testing.T, whitelisted bool, tools ...string) *toolEnv {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("X-Debug", te.marker)
 		w.Header().Set("ZG-Res-Key", te.marker)
+		if te.replyTo != nil {
+			te.replyTo(w, body)
+			return
+		}
 		if te.reply != nil {
 			te.reply(w)
 			return
@@ -108,6 +123,9 @@ func setupToolsEnv(t *testing.T, whitelisted bool, tools ...string) *toolEnv {
 		}
 		cfg.UserUsageStats.Enabled = true
 		cfg.Monitor.Enable = true
+		if opt != nil {
+			opt(cfg)
+		}
 	})
 	if whitelisted {
 		seedTestUser(t, te.testEnv, routerKey)
@@ -601,4 +619,209 @@ func TestTool_LargestRequest(t *testing.T) {
 		t.Errorf("the tool server got %d bytes, want at least %d", n, len(data))
 	}
 	te.wantNoTrace(t)
+}
+
+// File parsing has its own cap: past it a file call gets 429 tool_busy without
+// reaching the tool server, and searches and fetches still run. A finished call
+// frees its slot.
+func TestTool_FileParseCap(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		cap  int
+	}{
+		{"default", 8},
+		{"configured", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			te := setupToolsEnvWith(t, true, func(cfg *config.Config) {
+				if tc.name == "configured" {
+					cfg.ConcurrencyLimit.MaxFileParseConcurrent = tc.cap
+				}
+			}, "web-search", "web-fetch", "file-parse")
+			input := fmt.Sprintf(toolInputs["file-parse"], te.marker)
+
+			// The first tc.cap file calls are held; any later one is answered at
+			// once, so a broken cap fails the checks below instead of hanging.
+			arrived := make(chan struct{}, tc.cap)
+			release := make(chan struct{})
+			var holding sync.Mutex
+			held := 0
+			te.replyTo = func(w http.ResponseWriter, body []byte) {
+				var req struct {
+					Model string `json:"model"`
+				}
+				_ = json.Unmarshal(body, &req)
+				if req.Model == "file-parse" {
+					holding.Lock()
+					hold := held < tc.cap
+					if hold {
+						held++
+					}
+					holding.Unlock()
+					if hold {
+						arrived <- struct{}{}
+						<-release
+					}
+				}
+				_, _ = io.WriteString(w, te.result(req.Model, "1"))
+			}
+
+			holders := make([]*httptest.ResponseRecorder, tc.cap)
+			var wg sync.WaitGroup
+			for i := range holders {
+				req := sealedRequestTo(t, te.testEnv, "/v1/proxy/tools/run", te.sealTool(t, "file-parse", input))
+				holders[i] = httptest.NewRecorder()
+				wg.Add(1)
+				go func(w *httptest.ResponseRecorder) {
+					defer wg.Done()
+					te.engine.ServeHTTP(w, req)
+				}(holders[i])
+			}
+			released := false
+			defer func() {
+				if !released {
+					close(release)
+				}
+				waitFor(t, &wg, "the held file calls")
+			}()
+			for range holders {
+				select {
+				case <-arrived:
+				case <-time.After(10 * time.Second):
+					t.Fatal("the file calls under the cap did not all reach the tool server")
+				}
+			}
+
+			// serve runs one call against the full cap with a deadline: a call that
+			// waited for a slot, rather than being refused or served at once, would
+			// otherwise hang until the holders are released.
+			serve := func(sc sealedClient) *httptest.ResponseRecorder {
+				t.Helper()
+				req := sealedRequestTo(t, te.testEnv, "/v1/proxy/tools/run", sc)
+				w := httptest.NewRecorder()
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					te.engine.ServeHTTP(w, req)
+				}()
+				select {
+				case <-done:
+				case <-time.After(10 * time.Second):
+					close(release)
+					released = true
+					<-done
+					t.Fatal("a call waited while files filled the cap")
+				}
+				return w
+			}
+
+			te.mu.Lock()
+			calls := len(te.calls)
+			te.mu.Unlock()
+			w := serve(te.sealTool(t, "file-parse", input))
+			te.wantError(t, w, http.StatusTooManyRequests, "tool_busy")
+			if !strings.Contains(w.Body.String(), `"type":"rate_limit_error"`) {
+				t.Errorf("error type is not rate_limit_error: %s", w.Body)
+			}
+			if got := w.Header().Get(monitor.FailureSourceHeader); got != monitor.FailureSourceUpstream {
+				t.Errorf("%s = %q, want %q", monitor.FailureSourceHeader, got, monitor.FailureSourceUpstream)
+			}
+			te.mu.Lock()
+			if len(te.calls) != calls {
+				t.Error("a file call over the cap reached the tool server")
+			}
+			te.mu.Unlock()
+			if got := rejectedTotal(t, te.testEnv, monitor.RejectionToolConcurrency); got != 1 {
+				t.Errorf("rejections under reason %q = %v, want 1", monitor.RejectionToolConcurrency, got)
+			}
+			// Labelled with the tool, like a tool_busy relayed from the tool server.
+			if got := failureModel(t, te.testEnv, monitor.RejectionToolConcurrency); got != "file-parse" {
+				t.Errorf("model label of the refusal = %q, want file-parse", got)
+			}
+
+			if w := serve(te.seal(t)); w.Code != http.StatusOK {
+				t.Errorf("a search while files fill the cap: %d %s", w.Code, w.Body)
+			}
+			fetch := te.sealTool(t, "web-fetch", fmt.Sprintf(toolInputs["web-fetch"], te.marker))
+			if w := serve(fetch); w.Code != http.StatusOK {
+				t.Errorf("a fetch while files fill the cap: %d %s", w.Code, w.Body)
+			}
+
+			close(release)
+			released = true
+			waitFor(t, &wg, "the held file calls")
+			for _, w := range holders {
+				if w.Code != http.StatusOK {
+					t.Errorf("a held file call: %d %s", w.Code, w.Body)
+				}
+			}
+			if w := postSealed(t, te.testEnv, "/v1/proxy/tools/run", te.sealTool(t, "file-parse", input)); w.Code != http.StatusOK {
+				t.Errorf("a file call after the others finished: %d %s", w.Code, w.Body)
+			}
+			te.wantNoTrace(t)
+		})
+	}
+}
+
+// rejectedTotal is broker_requests_rejected_total for one reason.
+func rejectedTotal(t *testing.T, env *testEnv, reason string) float64 {
+	t.Helper()
+	families, err := env.metrics.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range families {
+		if f.GetName() != "broker_requests_rejected_total" {
+			continue
+		}
+		for _, m := range f.GetMetric() {
+			for _, l := range m.GetLabel() {
+				if l.GetName() == "reason" && l.GetValue() == reason {
+					return m.GetCounter().GetValue()
+				}
+			}
+		}
+	}
+	return 0
+}
+
+// failureModel is the model label of the broker_request_failures_total series
+// with the given code.
+func failureModel(t *testing.T, env *testEnv, code string) string {
+	t.Helper()
+	families, err := env.metrics.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range families {
+		if f.GetName() != "broker_request_failures_total" {
+			continue
+		}
+		for _, m := range f.GetMetric() {
+			labels := map[string]string{}
+			for _, l := range m.GetLabel() {
+				labels[l.GetName()] = l.GetValue()
+			}
+			if labels["code"] == code {
+				return labels["model"]
+			}
+		}
+	}
+	t.Fatalf("no broker_request_failures_total series with code %q", code)
+	return ""
+}
+
+// waitFor waits for wg, and fails the test after 10s instead of hanging it.
+func waitFor(t *testing.T, wg *sync.WaitGroup, what string) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("%s did not finish", what)
+	}
 }

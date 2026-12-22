@@ -45,12 +45,14 @@ providerHttp:
   totalTimeout: "50s"
   responseHeaderTimeout: "50s"
 
-# All tools share this cap, and a call over it gets 503. File parsing is slow (the tool
-# server runs 4 at a time and queues the rest for up to 5s), so a burst of files can hold
-# back searches. Raising it costs memory: a 7 MB file takes about 130 MB while in flight,
-# 20 of them about 2.5 GB.
+# All tools share maxGlobalConcurrent, and a call over it gets 503. File parsing is slow
+# (the tool server runs 4 at a time and queues the rest for up to 5s), so it also has a
+# cap of its own, maxFileParseConcurrent (default 8): a file call over it gets 429
+# tool_busy, and searches and fetches keep the other slots. Raising either costs memory:
+# a 7 MB file takes about 130 MB while in flight.
 concurrencyLimit:
   maxGlobalConcurrent: 20
+  maxFileParseConcurrent: 8
 
 # The router's wallet. An account that is not listed is served too, at price 0, once it
 # has acknowledged this provider and holds the minimum locked balance.

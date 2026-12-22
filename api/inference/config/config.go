@@ -1685,6 +1685,13 @@ type ConcurrencyLimitConfig struct {
 	PerUserIPM           int `yaml:"perUserIPM"`           // Max images per minute per user (default: 0 = disabled, text-to-image/image-editing)
 	PerUserIPMBurst      int `yaml:"perUserIPMBurst"`      // Max burst size for per-user IPM limit (default: 0)
 
+	// MaxFileParseConcurrent caps the file-parse calls of a tool service in flight
+	// at once (default: 8; 0 or unset means 8, the cap cannot be turned off). A
+	// call over it gets 429 tool_busy at once, like a full tool server, and
+	// searches and fetches keep the rest of MaxGlobalConcurrent. File calls also
+	// count against MaxGlobalConcurrent.
+	MaxFileParseConcurrent int `yaml:"maxFileParseConcurrent"`
+
 	// PerUserOverrides grants specific addresses different per-user limits than
 	// the shared defaults above, without changing the limit for everyone else.
 	// Intended for heavy partners who legitimately need more headroom. Overrides
@@ -4021,15 +4028,16 @@ func defaultConfig() *Config {
 			UserAddresses: []string{},
 		},
 		ConcurrencyLimit: ConcurrencyLimitConfig{
-			MaxGlobalConcurrent:  20,
-			MaxPerUserConcurrent: 5,
-			PerUserRPM:           30,
-			PerUserBurst:         5,
-			PerUserTPM:           0, // disabled by default
-			PerUserTPMBurst:      0,
-			PerUserIPM:           0, // disabled by default
-			PerUserIPMBurst:      0,
-			PerUserOverrides:     nil,
+			MaxGlobalConcurrent:    20,
+			MaxPerUserConcurrent:   5,
+			PerUserRPM:             30,
+			PerUserBurst:           5,
+			PerUserTPM:             0, // disabled by default
+			PerUserTPMBurst:        0,
+			PerUserIPM:             0, // disabled by default
+			PerUserIPMBurst:        0,
+			PerUserOverrides:       nil,
+			MaxFileParseConcurrent: 8,
 		},
 		Async: AsyncConfig{
 			Enabled:           true,

@@ -23,6 +23,7 @@ POST /chat/completions
   ├─ per-user TPM limit            → reject (tpm_limit)
   ├─ per-user IPM limit            → reject (ipm_limit)
   ├─ per-user concurrency limit    → reject (concurrency)
+  ├─ tool service, file-parse cap  → reject (tool_concurrency), 429 tool_busy
   ├─ model-mismatch block          → reject (model_mismatch)
   ├─ model past its retirement date → reject (model_expired)
   ├─ billing / balance gate ───────┐
@@ -54,6 +55,7 @@ broker_requests_rejected_total{reason="ipm_limit"}
 broker_requests_rejected_total{reason="concurrency"}        # per-user concurrency cap
 broker_requests_rejected_total{reason="global_concurrency"} # broker-wide maxGlobalConcurrent cap
 broker_requests_rejected_total{reason="backend_overloaded"} # overloadGuard: engine queue / KV saturated
+broker_requests_rejected_total{reason="tool_concurrency"}   # tool service: maxFileParseConcurrent cap (429 tool_busy)
 broker_requests_rejected_total{reason="model_expired"}      # model past its retirement date
 broker_requests_rejected_total{reason="model_mismatch"}
 broker_requests_rejected_total{reason="insufficient_balance"}
@@ -102,7 +104,7 @@ first time the exclusion is expressible:
 rate(broker_request_failures_total{source="broker", code!="global_concurrency"}[5m])
 
 # capacity pressure, tracked on its own
-rate(broker_requests_rejected_total{reason=~"global_concurrency|backend_overloaded"}[5m])
+rate(broker_requests_rejected_total{reason=~"global_concurrency|backend_overloaded|tool_concurrency"}[5m])
 ```
 
 `backend_overloaded` is a 429 recorded under `source="upstream"`, not `broker`: the
@@ -112,7 +114,20 @@ should page on. Sustained `backend_overloaded` means the engine itself is full
 (queue or KV cache), typically from a few very long requests rather than many —
 look at the engine's running/queue/KV panels, not at the broker's concurrency caps.
 
-The guard also exports two gauges, registered only when it is enabled and
+`tool_concurrency` (a tool service with `maxFileParseConcurrent` file-parse calls
+already in flight) is likewise a 429 under `source="upstream"`: it answers exactly
+as a full tool server does, so the router cannot tell the two apart. The metrics
+can: the broker's own refusal has `code="tool_concurrency"`, a `tool_busy` relayed
+from the tool server has none. It is deliberate shedding (searches and fetches
+keep running), so keep it out of upstream-failure alerts and watch it with the
+capacity query above:
+
+```promql
+# upstream faults, excluding the broker's own file-parse shed
+rate(broker_request_failures_total{source="upstream", code!="tool_concurrency"}[5m])
+```
+
+The overload guard also exports two gauges, registered only when it is enabled and
 monitoring is on (a box without the guard exports neither, so a sustained
 `up == 0` never means "not configured"; right after start it reads 0 until the
 first scrape lands, which is immediate):

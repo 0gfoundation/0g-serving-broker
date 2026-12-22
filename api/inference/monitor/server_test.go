@@ -1145,6 +1145,7 @@ func TestRejectionReasonLiteralsAreStable(t *testing.T) {
 		{RejectionIPMLimit, "ipm_limit"},
 		{RejectionConcurrency, "concurrency"},
 		{RejectionGlobalConcurrency, "global_concurrency"},
+		{RejectionToolConcurrency, "tool_concurrency"},
 		{RejectionModelMismatch, "model_mismatch"},
 		{RejectionModelExpired, "model_expired"},
 		{RejectionInsufficientBal, "insufficient_balance"},

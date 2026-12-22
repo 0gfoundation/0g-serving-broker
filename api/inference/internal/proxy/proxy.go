@@ -45,6 +45,10 @@ type Proxy struct {
 	perUserRateLimiter        *middleware.PerUserRateLimiter
 	perUserTPMLimiter         *middleware.PerUserTPMLimiter
 	perUserIPMLimiter         *middleware.PerUserTPMLimiter
+
+	// fileParseLimiter caps the file-parse calls in flight on a tool service.
+	fileParseLimiter *middleware.ConcurrencyLimiter
+
 	// imageServeLimiter throttles the unauthenticated /v1/proxy/images/{key}/{i}
 	// endpoint per-client-IP. The endpoint bypasses session auth (UUID-as-token
 	// model), so a bandwidth-amplification bound is the only defence against a
@@ -75,6 +79,9 @@ func New(ctrl *ctrl.Ctrl, engine *gin.Engine, allowOrigins []string, concurrency
 	if concurrencyConfig.MaxPerUserConcurrent <= 0 {
 		concurrencyConfig.MaxPerUserConcurrent = 5
 	}
+	if concurrencyConfig.MaxFileParseConcurrent <= 0 {
+		concurrencyConfig.MaxFileParseConcurrent = 8
+	}
 
 	// Resolve per-address overrides into one map per limiter dimension. Keys are
 	// lowercase addresses; only dimensions whose global limiter is enabled below
@@ -97,6 +104,7 @@ func New(ctrl *ctrl.Ctrl, engine *gin.Engine, allowOrigins []string, concurrency
 		// Configure concurrency limiter to match backend GPU capacity
 		concurrencyLimiter:        middleware.NewConcurrencyLimiter(concurrencyConfig.MaxGlobalConcurrent),
 		perUserConcurrencyLimiter: middleware.NewPerUserConcurrencyLimiter(concurrencyConfig.MaxPerUserConcurrent, concOverrides),
+		fileParseLimiter:          middleware.NewConcurrencyLimiter(concurrencyConfig.MaxFileParseConcurrent),
 	}
 
 	// Initialize per-user rate limiter if configured
@@ -168,6 +176,13 @@ func New(ctrl *ctrl.Ctrl, engine *gin.Engine, allowOrigins []string, concurrency
 
 	logger.Infof("Concurrency limits: global=%d, per-user=%d",
 		concurrencyConfig.MaxGlobalConcurrent, concurrencyConfig.MaxPerUserConcurrent)
+	if ctrl.Service.Type == constant.ServiceTypeTool && ctrl.Service.ServesTool(constant.ToolFileParse) {
+		logger.Infof("Concurrency limit: file-parse=%d", concurrencyConfig.MaxFileParseConcurrent)
+		if concurrencyConfig.MaxFileParseConcurrent >= concurrencyConfig.MaxGlobalConcurrent {
+			logger.Warnf("concurrencyLimit.maxFileParseConcurrent (%d) is not below maxGlobalConcurrent (%d): files can take every slot, and searches and fetches then get 503",
+				concurrencyConfig.MaxFileParseConcurrent, concurrencyConfig.MaxGlobalConcurrent)
+		}
+	}
 
 	// Configure CORS middleware
 	// IMPORTANT: This must handle OPTIONS preflight requests before they reach the proxy handler
@@ -802,6 +817,19 @@ func (p *Proxy) proxyHTTPRequest(ctx *gin.Context) {
 				ctx.Set("ipmLimiter", p.perUserIPMLimiter)
 			}
 		}
+	}
+
+	// File parsing is slow and memory-heavy, so it gets a share of the global cap
+	// and no more: past it a call gets 429 tool_busy, and searches and fetches
+	// keep the rest. Taken after the per-user gates, so a call they refuse never
+	// holds a file-parse slot.
+	if svcType == constant.ServiceTypeTool && ctx.GetString(ctrl.CtxKeyResolvedModel) == constant.ToolFileParse {
+		if !p.fileParseLimiter.Acquire() {
+			p.reject(ctx, monitor.RejectionToolConcurrency, userAddress)
+			p.ctrl.RefuseBusyTool(ctx)
+			return
+		}
+		defer p.fileParseLimiter.Release()
 	}
 
 	// Set rate limit response headers BEFORE forwarding to backend.
