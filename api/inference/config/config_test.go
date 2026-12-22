@@ -4798,3 +4798,40 @@ spml:
 		}
 	}
 }
+
+func TestDefaultConfig_SignatureForwardCap(t *testing.T) {
+	if got := defaultConfig().ConcurrencyLimit.MaxSignatureForwardConcurrent; got != 32 {
+		t.Errorf("default maxSignatureForwardConcurrent = %d, want 32", got)
+	}
+}
+
+func TestLoadConfig_SignatureForwardCap(t *testing.T) {
+	base := `
+service:
+  servingUrl: "http://example.com"
+  targetUrl: "https://backend:8000"
+  inputPrice: "1000"
+  outputPrice: "2000"
+  type: "chatbot"
+  model: "gpt-4"
+  providerType: "standard"
+`
+	for _, tc := range []struct {
+		name, yaml string
+		want       int
+	}{
+		{"unset keeps the default", base, 32},
+		{"configured", base + "concurrencyLimit:\n  maxSignatureForwardConcurrent: 7\n", 7},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("CONFIG_FILE", writeTestConfig(t, tc.yaml))
+			cfg := defaultConfig()
+			if err := loadConfig(cfg); err != nil {
+				t.Fatalf("loadConfig failed: %v", err)
+			}
+			if got := cfg.ConcurrencyLimit.MaxSignatureForwardConcurrent; got != tc.want {
+				t.Errorf("maxSignatureForwardConcurrent = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}

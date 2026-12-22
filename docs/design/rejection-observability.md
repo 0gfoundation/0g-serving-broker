@@ -54,6 +54,7 @@ broker_requests_rejected_total{reason="ipm_limit"}
 broker_requests_rejected_total{reason="concurrency"}        # per-user concurrency cap
 broker_requests_rejected_total{reason="global_concurrency"} # broker-wide maxGlobalConcurrent cap
 broker_requests_rejected_total{reason="backend_overloaded"} # overloadGuard: engine queue / KV saturated
+broker_requests_rejected_total{reason="signature_concurrency"} # signature fetches forwarded to a remote TEE
 broker_requests_rejected_total{reason="model_expired"}      # model past its retirement date
 broker_requests_rejected_total{reason="model_mismatch"}
 broker_requests_rejected_total{reason="insufficient_balance"}
@@ -99,11 +100,22 @@ first time the exclusion is expressible:
 
 ```promql
 # broker faults, excluding deliberate capacity shedding
-rate(broker_request_failures_total{source="broker", code!="global_concurrency"}[5m])
+rate(broker_request_failures_total{source="broker", code!~"global_concurrency|signature_concurrency"}[5m])
 
 # capacity pressure, tracked on its own
-rate(broker_requests_rejected_total{reason=~"global_concurrency|backend_overloaded"}[5m])
+rate(broker_requests_rejected_total{reason=~"global_concurrency|signature_concurrency|backend_overloaded"}[5m])
 ```
+
+`signature_concurrency` is the same kind of 503. A signature fetch
+(`GET /signature/<id>`, no body) does not take a global slot: the response it
+verifies has already completed. The broker answers it from its signature cache,
+or, on a decentralized TargetSeparated provider whose remote TEE signs, forwards
+it upstream; only that forward takes a slot, of a separate cap
+(`concurrencyLimit.maxSignatureForwardConcurrent`, default 32), so a cached
+fetch never hits it. Sustained, it means lookups are waiting on a slow remote TEE
+(a slot is held until the upstream answers or the provider client's total
+timeout passes), or someone unauthenticated is requesting signatures for ids the
+broker does not hold, which can crowd out genuine forwarded lookups.
 
 `backend_overloaded` is a 429 recorded under `source="upstream"`, not `broker`: the
 engine is full and the caller did nothing wrong. It therefore does count toward

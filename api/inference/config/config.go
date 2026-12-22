@@ -1671,6 +1671,15 @@ type ConcurrencyLimitConfig struct {
 	PerUserIPM           int `yaml:"perUserIPM"`           // Max images per minute per user (default: 0 = disabled, text-to-image/image-editing)
 	PerUserIPMBurst      int `yaml:"perUserIPMBurst"`      // Max burst size for per-user IPM limit (default: 0)
 
+	// MaxSignatureForwardConcurrent caps the signature fetches a decentralized
+	// TargetSeparated provider forwards to its remote TEE at once (default: 32;
+	// 0, negative or unset means 32, the cap cannot be turned off). A fetch over
+	// it gets 503. Signature fetches never take a MaxGlobalConcurrent slot, and
+	// one the broker answers from its own cache takes none of these either. These
+	// fetches are unauthenticated and share the provider client's pool of 500
+	// connections with inference, so keep it well below that.
+	MaxSignatureForwardConcurrent int `yaml:"maxSignatureForwardConcurrent"`
+
 	// PerUserOverrides grants specific addresses different per-user limits than
 	// the shared defaults above, without changing the limit for everyone else.
 	// Intended for heavy partners who legitimately need more headroom. Overrides
@@ -4063,6 +4072,8 @@ func defaultConfigBase() *Config {
 			PerUserIPM:           0, // disabled by default
 			PerUserIPMBurst:      0,
 			PerUserOverrides:     nil,
+
+			MaxSignatureForwardConcurrent: 32,
 		},
 		Async: AsyncConfig{
 			Enabled:           true,

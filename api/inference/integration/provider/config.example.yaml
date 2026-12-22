@@ -103,6 +103,9 @@ service:
 #   perUserTPMBurst: 10000     # Max burst size for TPM (default: 0)
 #   perUserIPM: 10             # Max images per minute per user (default: 0 = disabled, text-to-image/image-editing)
 #   perUserIPMBurst: 5         # Max burst size for IPM (default: 0)
+#   maxSignatureForwardConcurrent: 32  # Signature fetches forwarded to a remote TEE at once (default: 32);
+#                                      # signature fetches never take a maxGlobalConcurrent slot;
+#                                      # unauthenticated, so keep it well below 500 (the upstream pool)
 # Optional: shed new inference requests with 429 + Retry-After while a self-hosted
 # sglang engine reports itself saturated. The count-based caps above cannot see a
 # KV cache filled by a few long contexts; this reads the engine's own gauges.

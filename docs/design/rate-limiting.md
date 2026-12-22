@@ -149,6 +149,7 @@ concurrencyLimit:
   perUserTPMBurst: 0         # TPM burst (0 = auto: max(TPM/6, context_length))
   perUserIPM: 10             # Images per minute (0 = disabled)
   perUserIPMBurst: 5         # IPM burst (0 = auto: IPM/6, minimum 1)
+  maxSignatureForwardConcurrent: 32  # Signature fetches forwarded to a remote TEE (0 = default 32; keep well below 500, the upstream pool)
 ```
 
 ### Default Burst Calculation

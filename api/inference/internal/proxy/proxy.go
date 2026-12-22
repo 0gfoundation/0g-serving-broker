@@ -45,6 +45,15 @@ type Proxy struct {
 	perUserRateLimiter        *middleware.PerUserRateLimiter
 	perUserTPMLimiter         *middleware.PerUserTPMLimiter
 	perUserIPMLimiter         *middleware.PerUserTPMLimiter
+
+	// signatureLimiter replaces the global cap for signature fetches that may be
+	// forwarded upstream; see globalConcurrencyMiddleware. Its size is
+	// maxSignatureForwardConcurrent. A slot is held until the upstream answers or
+	// the provider client's total timeout passes, even if the caller has gone; the
+	// bound keeps an unauthenticated caller from opening upstream connections
+	// without limit, and the default is well below the upstream connection pool.
+	signatureLimiter *middleware.ConcurrencyLimiter
+
 	// imageServeLimiter throttles the unauthenticated /v1/proxy/images/{key}/{i}
 	// endpoint per-client-IP. The endpoint bypasses session auth (UUID-as-token
 	// model), so a bandwidth-amplification bound is the only defence against a
@@ -75,6 +84,9 @@ func New(ctrl *ctrl.Ctrl, engine *gin.Engine, allowOrigins []string, concurrency
 	if concurrencyConfig.MaxPerUserConcurrent <= 0 {
 		concurrencyConfig.MaxPerUserConcurrent = 5
 	}
+	if concurrencyConfig.MaxSignatureForwardConcurrent <= 0 {
+		concurrencyConfig.MaxSignatureForwardConcurrent = 32
+	}
 
 	// Resolve per-address overrides into one map per limiter dimension. Keys are
 	// lowercase addresses; only dimensions whose global limiter is enabled below
@@ -97,6 +109,7 @@ func New(ctrl *ctrl.Ctrl, engine *gin.Engine, allowOrigins []string, concurrency
 		// Configure concurrency limiter to match backend GPU capacity
 		concurrencyLimiter:        middleware.NewConcurrencyLimiter(concurrencyConfig.MaxGlobalConcurrent),
 		perUserConcurrencyLimiter: middleware.NewPerUserConcurrencyLimiter(concurrencyConfig.MaxPerUserConcurrent, concOverrides),
+		signatureLimiter:          middleware.NewConcurrencyLimiter(concurrencyConfig.MaxSignatureForwardConcurrent),
 	}
 
 	// Initialize per-user rate limiter if configured
@@ -166,8 +179,13 @@ func New(ctrl *ctrl.Ctrl, engine *gin.Engine, allowOrigins []string, concurrency
 
 	p.rejections = newRejectionAggregator(logger, rejectionFlushInterval)
 
-	logger.Infof("Concurrency limits: global=%d, per-user=%d",
-		concurrencyConfig.MaxGlobalConcurrent, concurrencyConfig.MaxPerUserConcurrent)
+	logger.Infof("Concurrency limits: global=%d, per-user=%d, signature-forward=%d",
+		concurrencyConfig.MaxGlobalConcurrent, concurrencyConfig.MaxPerUserConcurrent,
+		concurrencyConfig.MaxSignatureForwardConcurrent)
+	if concurrencyConfig.MaxSignatureForwardConcurrent >= 256 {
+		logger.Warnf("concurrencyLimit.maxSignatureForwardConcurrent (%d) is near the upstream pool of 500 connections: unauthenticated signature lookups can crowd out inference",
+			concurrencyConfig.MaxSignatureForwardConcurrent)
+	}
 
 	// Configure CORS middleware
 	// IMPORTANT: This must handle OPTIONS preflight requests before they reach the proxy handler
@@ -225,7 +243,8 @@ func New(ctrl *ctrl.Ctrl, engine *gin.Engine, allowOrigins []string, concurrency
 
 	// Apply global concurrency limiting to all service types.
 	// This caps total in-flight requests to match backend GPU capacity,
-	// preventing queue buildup that degrades throughput.
+	// preventing queue buildup that degrades throughput. Signature fetches have
+	// their own limit; see globalConcurrencyMiddleware.
 	p.serviceGroup.Use(p.globalConcurrencyMiddleware())
 
 	// Shed while the engine itself reports saturation. After the global cap so a
@@ -253,10 +272,55 @@ func New(ctrl *ctrl.Ctrl, engine *gin.Engine, allowOrigins []string, concurrency
 //
 // The user address is empty because the cap aborts before ValidateSession
 // resolves one; record() treats "" as "count the total, attribute to no user".
+//
+// A signature fetch (see isSignatureFetch) never takes a slot: it does no
+// inference, and refusing it leaves a response that already completed, and was
+// already paid for upstream, unverified. The few that a provider forwards to
+// its remote TEE take a slot of signatureLimiter instead, at the forward (see
+// acquireSignatureForward), so a lookup the broker answers from its cache never
+// waits on one that went upstream.
 func (p *Proxy) globalConcurrencyMiddleware() gin.HandlerFunc {
-	return middleware.ConcurrencyLimitMiddleware(p.concurrencyLimiter, func(c *gin.Context) {
+	global := middleware.ConcurrencyLimitMiddleware(p.concurrencyLimiter, func(c *gin.Context) {
 		p.reject(c, monitor.RejectionGlobalConcurrency, "")
 	})
+	return func(c *gin.Context) {
+		if isSignatureFetch(c.Request) {
+			c.Next()
+			return
+		}
+		global(c)
+	}
+}
+
+// isSignatureFetch reports whether r is a bodyless GET of /signature/<id>, with
+// one non-empty id segment, on a canonical path. Without a body it cannot make
+// the handler buffer much. proxyHTTPRequest answers every such request from the
+// signature cache (handleSignatureRoute) or with one forwarded lookup.
+func isSignatureFetch(r *http.Request) bool {
+	if r.Method != http.MethodGet || r.ContentLength != 0 {
+		return false
+	}
+	_, targetPath := constant.SplitTargetRoute(r.RequestURI)
+	if constant.UnsafeMatchPath(targetPath) {
+		return false
+	}
+	return strings.HasPrefix(strings.ToLower(targetPath), "/signature/") && constant.IsAllowedFreePath(targetPath)
+}
+
+// acquireSignatureForward takes a signatureLimiter slot for a signature fetch
+// about to be forwarded upstream, or answers 503 and returns false. The caller
+// releases the slot when the forward is done.
+func (p *Proxy) acquireSignatureForward(ctx *gin.Context) bool {
+	if p.signatureLimiter.Acquire() {
+		return true
+	}
+	// Expected capacity shedding, like the global cap.
+	ctx.Set("ignoreError", true)
+	p.reject(ctx, monitor.RejectionSignatureConcurrency, "")
+	ctx.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{
+		"error": "Server is currently processing too many requests. Please try again later.",
+	})
+	return false
 }
 
 // SetOverloadGuard installs the engine-saturation gate. Call before serving;
@@ -567,6 +631,16 @@ func (p *Proxy) proxyHTTPRequest(ctx *gin.Context) {
 				ctx.Set("ignoreError", true)
 				ctx.JSON(http.StatusNotFound, gin.H{"error": "not found"})
 				return
+			}
+
+			// A signature fetch skipped the global cap; going upstream, it needs
+			// a slot of its own cap instead. Taken before the audit line, so a shed
+			// is counted by the rejection summary rather than logged one by one.
+			if isSignatureFetch(ctx.Request) {
+				if !p.acquireSignatureForward(ctx) {
+					return
+				}
+				defer p.signatureLimiter.Release()
 			}
 
 			// Log free endpoint access for audit purposes
@@ -1250,8 +1324,9 @@ func (p *Proxy) handleSignatureRoute(ctx *gin.Context, targetRoute string) bool 
 		return false
 	}
 
-	relativePath := strings.ToLower(ctx.Param("any"))
-	chatID := strings.TrimPrefix(relativePath, "/signature/")
+	// From the derived path, which has no /v1 prefix, query or trailing slash:
+	// /v1/proxy/v1/signature/<id> looks up <id>, as the canonical spelling does.
+	chatID := strings.TrimPrefix(strings.ToLower(targetRoute), "/signature/")
 
 	// Standard providers never sign responses, so no signature is ever cached.
 	// Serve the lookup from the broker cache (which always misses → a 404
