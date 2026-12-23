@@ -595,9 +595,18 @@ func (c *Ctrl) openSealedEnvelope(profile wire.Profile, env wire.Request, e2ee w
 	// reconstructed plaintext before forwarding upstream, so the response-signing
 	// path (which runs post-inference) can no longer see these bytes. Stash the
 	// 32-byte binding so signChatE2EE can combine it with the response hash.
-	reqBindHash, err = proof.FrameBindingHash(env)
-	if err != nil {
-		return nil, nil, reqBindHash, fmt.Errorf("compute e2ee request binding: %w", err)
+	//
+	// The hash canonicalizes the AAD with no size limit of its own, in time that
+	// grows faster than linearly with an object's members. On the tool profile it
+	// runs only once OpenRequestFor's size-bounded checks have passed (SPEC §7.8,
+	// "Cleartext is bounded"), so a caller cannot make the enclave canonicalize
+	// cleartext over the bound. Opening reads the envelope only, so for every
+	// request that opens the hash is the same in either order.
+	bindingFirst := profile != wire.ProfileTool
+	if bindingFirst {
+		if reqBindHash, err = proof.FrameBindingHash(env); err != nil {
+			return nil, nil, reqBindHash, fmt.Errorf("compute e2ee request binding: %w", err)
+		}
 	}
 
 	// Open (verifies v/kem_id, recomputes AAD, HPKE-Open fail-closed, checks
@@ -606,6 +615,11 @@ func (c *Ctrl) openSealedEnvelope(profile wire.Profile, env wire.Request, e2ee w
 	reconstructed, err := wire.OpenRequestFor(profile, c.teeService.EncPrivateKey, env)
 	if err != nil {
 		return nil, nil, reqBindHash, fmt.Errorf("unseal request: %w", err)
+	}
+	if !bindingFirst {
+		if reqBindHash, err = proof.FrameBindingHash(env); err != nil {
+			return nil, nil, reqBindHash, fmt.Errorf("compute e2ee request binding: %w", err)
+		}
 	}
 	return reconstructed, pccrypto.PublicKey(clientEphPub), reqBindHash, nil
 }

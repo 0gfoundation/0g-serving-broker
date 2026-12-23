@@ -12,9 +12,11 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/0gfoundation/0g-pc-e2ee/protocol/proof"
 	"github.com/0gfoundation/0g-pc-e2ee/protocol/wire"
 	"github.com/0glabs/0g-serving-broker/inference/config"
 	constant "github.com/0glabs/0g-serving-broker/inference/const"
@@ -480,5 +482,118 @@ func TestRefuseUnnamedSealedTool(t *testing.T) {
 				wantToolError(t, rec, errToolNameInvalid)
 			}
 		})
+	}
+}
+
+// On the tool profile the §8 binding hash, which canonicalizes the AAD without a
+// limit, runs only once the envelope has opened; on the others it still runs first.
+// An emptied ciphertext fails both, so the error says which ran first.
+func TestOpenSealedEnvelope_BindingOrder(t *testing.T) {
+	// Every other profile the broker opens (profileForRequest and the async path)
+	// keeps the hash first. Its checks are never reached here, so a chat envelope
+	// serves for all of them.
+	for _, p := range []wire.Profile{wire.ProfileChat, wire.ProfileAnthropic, wire.ProfileEmbedding, wire.ProfileDecisions,
+		wire.ProfileImage, wire.ProfileAsyncImage, wire.ProfileSpeech} {
+		t.Run("hash first/"+string(p), func(t *testing.T) {
+			testBindingFirst(t, p)
+		})
+	}
+	for _, tt := range []struct {
+		profile    wire.Profile
+		sealed     func(f *e2eeTestFixture) []byte
+		wantPrefix string
+	}{
+		{wire.ProfileTool, func(f *e2eeTestFixture) []byte { return f.sealToolRequest(t) }, "unseal request: "},
+		{wire.ProfileChat, func(f *e2eeTestFixture) []byte { return f.sealRequest(t, f.signerAddr) }, "compute e2ee request binding: "},
+	} {
+		t.Run(string(tt.profile), func(t *testing.T) {
+			f, _ := newToolFixture(t)
+			var env wire.Request
+			if err := json.Unmarshal(tt.sealed(f), &env); err != nil {
+				t.Fatal(err)
+			}
+			e2ee, err := env.E2EE()
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// Well-formed: opens, and the hash is the envelope's binding hash.
+			_, _, got, err := f.c.openSealedEnvelope(tt.profile, env, e2ee)
+			if err != nil {
+				t.Fatalf("open: %v", err)
+			}
+			if want, _ := proof.FrameBindingHash(env); got != want {
+				t.Errorf("binding hash = %x, want %x", got, want)
+			}
+
+			env["_e2ee"] = withoutCiphertext(t, env["_e2ee"])
+			if _, _, _, err := f.c.openSealedEnvelope(tt.profile, env, e2ee); err == nil || !strings.HasPrefix(err.Error(), tt.wantPrefix) {
+				t.Errorf("emptied ciphertext: err = %v, want prefix %q", err, tt.wantPrefix)
+			}
+		})
+	}
+}
+
+func withoutCiphertext(t *testing.T, raw json.RawMessage) json.RawMessage {
+	t.Helper()
+	var meta map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		t.Fatal(err)
+	}
+	meta["ciphertext"] = json.RawMessage(`""`)
+	return mustRaw(t, meta)
+}
+
+func testBindingFirst(t *testing.T, p wire.Profile) {
+	f, _ := newToolFixture(t)
+	var env wire.Request
+	if err := json.Unmarshal(f.sealRequest(t, f.signerAddr), &env); err != nil {
+		t.Fatal(err)
+	}
+	e2ee, err := env.E2EE()
+	if err != nil {
+		t.Fatal(err)
+	}
+	env["_e2ee"] = withoutCiphertext(t, env["_e2ee"])
+	if _, _, _, err := f.c.openSealedEnvelope(p, env, e2ee); err == nil || !strings.HasPrefix(err.Error(), "compute e2ee request binding: ") {
+		t.Errorf("emptied ciphertext: err = %v, want the binding hash first", err)
+	}
+}
+
+// A sealed tool request whose cleartext is over the tool profile's bound is refused
+// by OpenRequestFor's size check, quickly and before the binding hash, which would
+// canonicalize the whole object (seconds for one this wide). The error pins the
+// refusal; the time pins that nothing canonicalized the object first, the broker
+// (TestOpenSealedEnvelope_BindingOrder pins its order without timing) or the
+// protocol.
+func TestOpenSealedEnvelope_WideToolCleartextIsRefusedFirst(t *testing.T) {
+	f, _ := newToolFixture(t)
+	var env wire.Request
+	if err := json.Unmarshal(f.sealToolRequest(t), &env); err != nil {
+		t.Fatal(err)
+	}
+	e2ee, err := env.E2EE()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wide strings.Builder
+	wide.WriteByte('{')
+	for i := 0; i < 60000; i++ {
+		if i > 0 {
+			wide.WriteByte(',')
+		}
+		fmt.Fprintf(&wide, `"k%d":0`, i)
+	}
+	wide.WriteByte('}')
+	env["wide"] = json.RawMessage(wide.String())
+
+	start := time.Now()
+	_, _, _, err = f.c.openSealedEnvelope(wire.ProfileTool, env, e2ee)
+	took := time.Since(start)
+	if err == nil || !strings.HasPrefix(err.Error(), "unseal request: ") || !strings.Contains(err.Error(), "outside its ciphertext") {
+		t.Fatalf("err = %v, want the size refusal from opening", err)
+	}
+	if took > time.Second {
+		t.Errorf("refusing took %v; the cleartext was canonicalized before the size check", took)
 	}
 }
