@@ -31,6 +31,30 @@ func readBounded(r io.Reader, limit int64) ([]byte, error) {
 
 var errMissingModel = errors.New("missing model")
 
+var errToolCacheControl = errors.New("tools[].cache_control is not supported on /v1/chat/completions")
+
+// New API rc.45 omits tool-level cache_control when it rebuilds Chat
+// Completions. Check only tool objects, never message content or JSON schemas.
+type toolCacheGuard struct{ enforce bool }
+
+func (g *toolCacheGuard) UnmarshalJSON(raw []byte) error {
+	if !g.enforce {
+		return nil
+	}
+	var tools []struct {
+		CacheControl json.RawMessage `json:"cache_control"`
+	}
+	if err := json.Unmarshal(raw, &tools); err != nil {
+		return err
+	}
+	for _, tool := range tools {
+		if tool.CacheControl != nil {
+			return errToolCacheControl
+		}
+	}
+	return nil
+}
+
 // Read only the routing field. File parts are left byte-for-byte unchanged.
 func modelFromBody(contentType string, body []byte) (string, error) {
 	return requestModel(contentType, body, "")
@@ -48,9 +72,11 @@ func requestModel(contentType string, body []byte, op string) (string, error) {
 	case "application/json":
 		var obj struct {
 			Model      json.RawMessage `json:"model"`
+			Tools      toolCacheGuard  `json:"tools"`
 			Async      syncFlag        `json:"async"`
 			Background syncFlag        `json:"background"`
 		}
+		obj.Tools.enforce = op == chatOperation
 		obj.Async.enforce = op != ""
 		// On image requests "background" controls rendering.
 		obj.Background.enforce = op == "/responses"

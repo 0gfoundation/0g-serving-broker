@@ -341,6 +341,15 @@ func (l *Line) submit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	model, err := requestModel(ct, data, op)
+	if errors.Is(err, errToolCacheControl) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		lineJSON(w, map[string]any{"error": map[string]any{
+			"type": "invalid_request_error", "code": "unsupported_tool_cache_control",
+			"param": "tools[].cache_control", "message": errToolCacheControl.Error(), "upstream_response_received": false,
+		}})
+		return
+	}
 	if errors.Is(err, errAsyncRequest) {
 		lineFailure(w, http.StatusBadRequest, "async_not_supported", "", false)
 		return

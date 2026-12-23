@@ -24,6 +24,7 @@
 - [line.go](line.go) 只接受配置的模型和操作组合。与 Standard 一样使用 `Authorization: Bearer <线路令牌>` 和 JSON 或 multipart 中的 `model`。两个上游同名时示例为 `glm-5.2@aliyun` 和 `glm-5.2@zhipu`。允许唯一的裸模型名。存在 `X-0G-Upstream` 时必须匹配，不能用它覆盖路由。服务类型由 URL 路径决定。
 - New API 按原始别名选渠道并映射真实模型，Egress 核对实际渠道、路径、模型、证书和尝试 ID。每个别名只配置一个渠道。配置程序将 RetryTimes 置零并回读；该选项本身不验证渠道映射。
 - 允许转换的 Chat Completions 路由信任同一 CVM 中的 New API 处理消息、工具和响应。Shell 与 Egress 分别检查请求和响应结构、流式结束标记，不再比较转换前后的消息、工具和 choices 摘要。对外请求和响应签名仍然有效，但无法据此发现转换时字段丢失或内容被替换。禁止转换的路由仍逐字节核对请求和响应摘要。
+- New API rc.45 转换 Chat Completions 时会丢弃工具定义上的 `cache_control`。因此 `/v1/chat/completions` 明文和密封请求只要包含 `tools[].cache_control`（包括 `null`），Shell 就会在转发前返回 HTTP 400 和 `unsupported_tool_cache_control`。此检查不适用于消息内容块、函数参数定义或 `/v1/messages`。
 - Egress 按字段检测流式响应中的厂商密钥。若某个字段末尾疑似密钥前缀，最多再等待最长密钥长度的解码后增量字节，原始暂存数据上限为 1 MiB。其他字段交错输出时，可能先放行部分前缀。即使超过等待窗口，后续同字段拼出完整密钥时仍会拦截该帧并中止流。
 - Egress 到厂商使用 HTTP/1.1 长连接，禁止自动回放推理请求体。断连时上游可能已经处理请求，调用方不能据此判断是否已计费。
 - 同步密封请求（含流式）必须在密文中携带 `_teetls_route` 对象，`vendor` 为 Gateway 选定的公开厂商身份。Shell 解密后移除该字段，在调用 New API 前检查身份。缺失、格式错误或只在明文中提供时返回 400，厂商不匹配时返回 403。相同公开身份下的不同渠道不作区分。启用前需配套升级 Gateway，普通非密封请求不受影响。

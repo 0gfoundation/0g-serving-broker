@@ -362,6 +362,7 @@ func TestLineNewAPI(t *testing.T) {
 		require.Equal(t, tee.FormatRoutingProofText(digest([]byte(req)), digest(w.Body.Bytes()), "centralized", "alpha", lab.fp["alpha"]), text)
 	}
 	if managed {
+		t.Run("reject unsupported tool cache control", func(t *testing.T) { testRejectToolCacheControl(t, h, lab, "gpt-4o@alpha") })
 		t.Run("converted tool history and JSON mode", func(t *testing.T) { testConvertedHistory(t, h, lab) })
 		lab.mode.Store(25)
 		req := `{"model":"gpt-4o@alpha","stream":true,"messages":[{"role":"user","content":"call list_csv"}],"tools":[{"type":"function","function":{"name":"list_csv","parameters":{"type":"object"}}}]}`
