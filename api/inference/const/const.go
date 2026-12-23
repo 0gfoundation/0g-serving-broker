@@ -51,6 +51,13 @@ var ToolMaxUnits = map[string]int64{
 	"file-parse": 200, // pages whose text is returned
 }
 
+// ToolNames is each known tool's display name, published by GET /v1/tools.
+var ToolNames = map[string]string{
+	"web-search": "Web Search",
+	"web-fetch":  "Web Fetch",
+	"file-parse": "File Parse",
+}
+
 // Provider type constants for distinguishing between decentralized GPU providers
 // and centralized API providers (e.g., OpenAI, Anthropic).
 //

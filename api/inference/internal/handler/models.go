@@ -524,13 +524,18 @@ func videoPriceVariantsUSD(billing *config.BillingConfig, baseUSD string) []Mode
 //	@Router       /models [get]
 //	@Success      200  {object}  ModelListResponse
 func (h *Handler) GetModels(ctx *gin.Context) {
+	cfg := h.modelsCtrl.GetServiceConfig()
+	// Tools are not models: a tool service lists them on GET /v1/tools instead.
+	if cfg.Type == constant.ServiceTypeTool {
+		ctx.JSON(http.StatusOK, ModelListResponse{Object: "list", Data: []ModelObject{}})
+		return
+	}
+
 	svc, err := h.modelsCtrl.GetCachedService(ctx)
 	if err != nil {
 		handleBrokerError(ctx, err, "get service for models")
 		return
 	}
-
-	cfg := h.modelsCtrl.GetServiceConfig()
 
 	// Multi-model: return one ModelObject per configured model (including the
 	// wildcard "*" entry, so clients learn the catch-all price for unlisted models).
@@ -565,9 +570,6 @@ func (h *Handler) GetModels(ctx *gin.Context) {
 		// compute once and attach to each. RPM + TPM, which are what the token
 		// modalities (chatbot / speech-to-text / embedding) are limited by.
 		concurrencyLimits := h.modelsCtrl.GetConcurrencyLimitConfig()
-		if svc.Type == constant.ServiceTypeTool {
-			concurrencyLimits.PerUserTPM = 0 // not enforced: a tool has no tokens
-		}
 		var sharedLimits *ModelRateLimits
 		if concurrencyLimits.PerUserRPM > 0 || concurrencyLimits.PerUserTPM > 0 {
 			sharedLimits = &ModelRateLimits{
