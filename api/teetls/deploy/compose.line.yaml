@@ -1,0 +1,95 @@
+# Attach the CVM's HTTPS ingress only to the internal frontend network.
+services:
+  shell:
+    image: ${TEETLS_IMAGE:?}
+    command: ["/usr/local/bin/shell"]
+    environment:
+      PORT: "3080"
+      TEETLS_PROOF_TOKEN: ${TEETLS_PROOF_TOKEN:-}
+      TEETLS_LINE_TOKEN: ${TEETLS_LINE_TOKEN:?}
+      NEWAPI_LINE_TOKEN: ${NEWAPI_LINE_TOKEN:?}
+      TEETLS_READ_TOKEN: ${TEETLS_READ_TOKEN:?}
+      NEWAPI_READ_TOKEN: ${NEWAPI_READ_TOKEN:?}
+    volumes:
+      - evidence:/run/teetls
+      - /var/run/dstack.sock:/var/run/dstack.sock
+    expose: ["3080"]
+    networks: [frontend, relay]
+    read_only: true
+    cap_drop: [ALL]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/healthprobe"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+    depends_on:
+      configure:
+        condition: service_completed_successfully
+      egress:
+        condition: service_started
+  egress:
+    image: ${TEETLS_IMAGE:?}
+    command: ["/usr/local/bin/egress"]
+    volumes:
+      - evidence:/run/teetls
+    networks: [vendor, internet]
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+
+  new-api:
+    image: calciumion/new-api@sha256:6c63c7ee9cd5bf7880df3984e99dd3ef07992d7a97538cfb2719adf9d87bc3f9
+    environment:
+      SQL_DSN: postgresql://newapi:${NEWAPI_PG_PASSWORD:?}@newapi-db:5432/newapi
+      SQL_MAX_OPEN_CONNS: "40"
+      SQL_MAX_IDLE_CONNS: "10"
+      SESSION_SECRET: ${NEWAPI_SESSION_SECRET:?}
+      CRYPTO_SECRET: ${NEWAPI_CRYPTO_SECRET:?}
+      GET_MEDIA_TOKEN: "false"
+      ERROR_LOG_ENABLED: "false"
+    networks: [relay, vendor, storage]
+    depends_on:
+      newapi-db:
+        condition: service_healthy
+    restart: unless-stopped
+
+  newapi-db:
+    image: ${NEWAPI_POSTGRES_IMAGE:?}
+    environment:
+      POSTGRES_USER: newapi
+      POSTGRES_DB: newapi
+      POSTGRES_PASSWORD: ${NEWAPI_PG_PASSWORD:?}
+    networks: [storage]
+    volumes: [newapi-data:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U newapi"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  configure:
+    image: ${TEETLS_IMAGE:?}
+    command: ["/usr/local/bin/configure"]
+    networks: [relay]
+    depends_on: [new-api]
+    environment:
+      NEWAPI_URL: http://new-api:3000
+      NEWAPI_TTS_RATIOS: ${NEWAPI_TTS_RATIOS:-}
+      NEWAPI_ADMIN_USER: ${NEWAPI_ADMIN_USER:?}
+      NEWAPI_ADMIN_TOKEN: ${NEWAPI_ADMIN_TOKEN:?}
+    restart: "no"
+
+networks:
+  frontend: {internal: true}
+  relay:
+    internal: true
+  vendor:
+    internal: true
+  storage:
+    internal: true
+  internet: {}
+volumes:
+  evidence: {}
+  newapi-data: {}

@@ -1,0 +1,128 @@
+[[channel]]
+name = "teetls-tokenhub-videos"
+type = 61
+base_url = "http://egress:8080/tokenhub"
+key_env = "NEWAPI_UPSTREAM_TENCENT_KEY"
+group = "teetls-tokenhub"
+models = ["vidu-video-q3-turbo", "vidu-video-q3-pro", "vidu-video-q4-preview"]
+setting = { task_plugin_key = "tokenhub-vidu" }
+
+[[channel]]
+name = "teetls-tokenhub-speech"
+type = 61
+base_url = "http://egress:8080/tokenhub"
+key_env = "NEWAPI_UPSTREAM_TENCENT_KEY"
+group = "teetls-tokenhub"
+models = ["eleven_v4", "eleven_v4_turbo", "eleven_v3", "eleven_multilingual_v2", "eleven_flash_v2_5", "eleven_flash_v2"]
+setting = { task_plugin_key = "tokenhub-tts" }
+
+[[channel]]
+name = "teetls-bailian-speech"
+type = 61
+base_url = "http://egress:8080/bailian"
+key_env = "NEWAPI_UPSTREAM_BAILIAN_KEY"
+group = "teetls-bailian"
+models = ["qwen-audio-3.1-tts-plus"]
+setting = { task_plugin_key = "bailian-tts" }
+
+[[channel]]
+name = "teetls-bailian-videos"
+type = 61
+base_url = "http://egress:8080/bailian"
+key_env = "NEWAPI_UPSTREAM_BAILIAN_KEY"
+group = "teetls-bailian"
+models = ["happyhorse-1.1", "happyhorse-1.0", "happyhorse-1.0-t2v", "happyhorse-1.1-t2v", "wan3.0-video", "happywan"]
+setting = { task_plugin_key = "bailian-video" }
+
+[[channel]]
+name = "teetls-minimax-videos"
+type = 61
+base_url = "http://egress:8080/minimax"
+key_env = "NEWAPI_UPSTREAM_MINIMAX_KEY"
+group = "teetls-minimax"
+models = ["MiniMax-H3"]
+setting = { task_plugin_key = "teetls-minimax-h3" }
+
+[[channel]]
+name = "teetls-seedance-videos"
+type = 61
+base_url = "http://egress:8080/seedance"
+key_env = "NEWAPI_UPSTREAM_SEEDANCE_KEY"
+group = "teetls-seedance"
+models = ["doubao-seedance-2-5-260628", "doubao-seedance-2-0-260128", "doubao-seedance-2-0-fast-260128", "doubao-seedance-2-0-mini-260615"]
+setting = { task_plugin_key = "byteplus-seedance" }
+model_mapping = { "doubao-seedance-2-5-260628" = "dreamina-seedance-2-5-260628", "doubao-seedance-2-0-260128" = "dreamina-seedance-2-0-260128", "doubao-seedance-2-0-fast-260128" = "dreamina-seedance-2-0-fast-260128", "doubao-seedance-2-0-mini-260615" = "dreamina-seedance-2-0-mini-260615" }
+
+[[channel]]
+name = "teetls-tokenhub-minimax-videos"
+type = 61
+base_url = "http://egress:8080/tokenhub-minimax"
+key_env = "NEWAPI_UPSTREAM_TENCENT_KEY"
+group = "teetls-tokenhub-minimax"
+models = ["minimax-video-h3-highspeed", "minimax-video-h3-lite"]
+setting = { task_plugin_key = "tokenhub-minimax-video" }
+
+[[channel]]
+name = "teetls-tokenhub-pixverse-videos"
+type = 61
+base_url = "http://egress:8080/tokenhub-pixverse"
+key_env = "NEWAPI_UPSTREAM_TENCENT_KEY"
+group = "teetls-tokenhub-pixverse"
+models = ["pixverse-video-v6.0-max"]
+setting = { task_plugin_key = "tokenhub-pixverse" }
+
+[[channel]]
+name = "teetls-minimax-tts-speech"
+type = 35
+base_url = "http://egress:8080/minimax-tts/v1/wand/minimax-tts/sync_tts?_="
+key_env = "NEWAPI_UPSTREAM_TENCENT_KEY"
+group = "teetls-minimax-tts"
+models = ["minimax-speech-2.8-hd", "minimax-speech-2.8-turbo", "minimax-speech-2.6-hd", "minimax-speech-2.6-turbo", "minimax-speech-02-hd", "minimax-speech-02-turbo"]
+header_override = { "X-0G-Proof-Request-Id" = "{client_header:X-0G-Proof-Request-Id}" }
+
+[[channel]]
+name = "teetls-openai-transcriptions"
+type = 1
+base_url = "http://egress:8080/openai"
+key_env = "NEWAPI_UPSTREAM_OPENAI_KEY"
+group = "teetls-openai"
+models = ["whisper-1", "gpt-4o-transcribe", "gpt-4o-mini-transcribe", "tts-1", "gpt-4o-mini-tts", "gpt-image-1", "text-embedding-3-small", "gpt-4o"]
+header_override = { "X-0G-Proof-Request-Id" = "{client_header:X-0G-Proof-Request-Id}" }
+
+[[channel]]
+name = "teetls-tokenhub-hy-image-v3-generations"
+type = 61
+base_url = "http://egress:8080/tokenhub-hy-image-v3"
+key_env = "NEWAPI_UPSTREAM_TENCENT_KEY"
+group = "teetls-tokenhub-hy-image-v3"
+models = ["hy-image-v3"]
+setting = { task_plugin_key = "tokenhub-hy-image" }
+
+[[channel]]
+name = "teetls-tokenhub-hy-image-v3-5-preview-generations"
+type = 61
+base_url = "http://egress:8080/tokenhub-hy-image-v3-5-preview"
+key_env = "NEWAPI_UPSTREAM_TENCENT_KEY"
+group = "teetls-tokenhub-hy-image-v3-5-preview"
+models = ["hy-image-v3.5-preview"]
+setting = { task_plugin_key = "tokenhub-hy-image" }
+
+[[channel]]
+name = "teetls-tokenhub-seedream-image-v5-5-generations"
+type = 61
+base_url = "http://egress:8080/tokenhub-seedream-image-v5-5"
+key_env = "NEWAPI_UPSTREAM_TENCENT_KEY"
+group = "teetls-tokenhub-seedream-image-v5-5"
+models = ["seedream-image-v5.5"]
+setting = { task_plugin_key = "tokenhub-hy-image" }
+
+
+# Optional second editing vendor for service.edit.example.yaml.
+[[channel]]
+name = "teetls-second-editor"
+type = 1
+base_url = "http://egress:8080/second-editor"
+key_env = "NEWAPI_UPSTREAM_SECOND_EDITOR_KEY"
+group = "teetls-second-editor"
+models = ["gpt-image-1"]
+header_override = { "X-0G-Proof-Request-Id" = "{client_header:X-0G-Proof-Request-Id}" }

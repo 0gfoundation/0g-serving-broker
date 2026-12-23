@@ -1,0 +1,11 @@
+# Build from api/. Never send the lab, example routes, tests or dotenv files.
+**
+!go.mod
+!go.sum
+!common/**/*.go
+!teetls/*.go
+!teetls/cmd/**/*.go
+!teetls/internal/**/*.go
+**/*_test.go
+!teetls/deploy/production/*.json
+!teetls/deploy/production/plugins/*.js
