@@ -21,6 +21,10 @@ import (
 // can be joined by time to the request it is about. What its counters say about sealed
 // requests is listed in docs/design/param-rules-dry-run.md.
 //
+// Carrying the rules out (param_rules_apply.go) follows the same rule: it counts what
+// it changed and logs nothing per request. docs/design/param-rules-apply.md says what
+// its counter tells its reader.
+//
 // The fingerprint keeps what the removed dumps were actually used for. Length separates
 // "empty" from "unparseable", and the digest prefix makes a failure that repeats
 // identically distinguishable from one that varies — which is what a retry loop needs to

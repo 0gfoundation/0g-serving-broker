@@ -3,7 +3,7 @@ module github.com/0glabs/0g-serving-broker
 go 1.25.0
 
 require (
-	github.com/0gfoundation/0g-param-normalization v0.3.2
+	github.com/0gfoundation/0g-param-normalization v0.5.0
 	github.com/0gfoundation/0g-pc-e2ee/protocol v0.0.0-20261109082046-626c22a6daf2
 	github.com/0gfoundation/0g-storage-client v1.2.2
 	github.com/Dstack-TEE/dstack/sdk/go v0.0.0-20251023024755-9304e6d533e7
@@ -29,6 +29,7 @@ require (
 	github.com/prometheus/client_model v0.6.1
 	github.com/rifflock/lfshook v0.0.0-20180920164130-b9218ef580f5
 	github.com/sirupsen/logrus v1.9.3
+	github.com/stretchr/testify v1.11.1
 	github.com/swaggo/swag v1.16.3
 	github.com/testcontainers/testcontainers-go v0.34.0
 	github.com/testcontainers/testcontainers-go/modules/mysql v0.34.0
@@ -186,7 +187,6 @@ require (
 	github.com/shirou/gopsutil/v3 v3.23.12 // indirect
 	github.com/shoenig/go-m1cpu v0.1.6 // indirect
 	github.com/spf13/pflag v1.0.6 // indirect
-	github.com/stretchr/testify v1.11.1 // indirect
 	github.com/supranational/blst v0.3.16-0.20250831170142-f48500c1fdbe // indirect
 	github.com/syndtr/goleveldb v1.0.1-0.20210819022825-2ae1ddf74ef7 // indirect
 	github.com/tklauser/go-sysconf v0.3.12 // indirect

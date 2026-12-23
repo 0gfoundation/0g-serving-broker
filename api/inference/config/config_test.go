@@ -2,6 +2,7 @@ package config
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -4290,7 +4291,7 @@ func loadSPML(t *testing.T, extra string) error {
 
 func TestSPML_Valid(t *testing.T) {
 	err := loadSPML(t, `
-assay:
+spml:
   verifierUrl: "http://verifier:8200"
   verifierAddress: "0x1111111111111111111111111111111111111111"
 `)
@@ -4299,15 +4300,15 @@ assay:
 	}
 }
 
-// There is no assay.enabled any more: the provider type is the switch. A config
+// There is no spml.enabled any more: the provider type is the switch. A config
 // still carrying the old key must fail loudly rather than be ignored, which is
 // what UnmarshalStrict gives us for free.
-// assay.enabled was removed: providerType: spml is the switch. Unknown keys are
+// spml.enabled was removed: providerType: spml is the switch. Unknown keys are
 // ignored and reported rather than refused (see IgnoredConfigKeys), so the stale key
 // must at least show up in that report. Ignoring it cannot silently turn spml off:
 // spml still refuses to load without its verifier settings (RequiresVerifierURL).
 func TestSPML_ReportsStaleEnabledKey(t *testing.T) {
-	ignored, err := IgnoredConfigKeys([]byte(spmlConfig(t, "assay:\n  enabled: true\n")))
+	ignored, err := IgnoredConfigKeys([]byte(spmlConfig(t, "spml:\n  enabled: true\n")))
 	if err != nil {
 		t.Fatalf("IgnoredConfigKeys: %v", err)
 	}
@@ -4316,25 +4317,136 @@ func TestSPML_ReportsStaleEnabledKey(t *testing.T) {
 			return
 		}
 	}
-	t.Errorf("the removed assay.enabled key must be reported as ignored, got: %v", ignored)
+	t.Errorf("the removed spml.enabled key must be reported as ignored, got: %v", ignored)
+}
+
+func TestSPML_VerifierCutBpsRange(t *testing.T) {
+	for _, bps := range []string{"10001", "-1"} {
+		err := loadSPML(t, `
+spml:
+  verifierUrl: "http://verifier:8200"
+  verifierAddress: "0x1111111111111111111111111111111111111111"
+  payout:
+    enabled: true
+    verifierCutBps: `+bps+`
+`)
+		if err == nil || !strings.Contains(err.Error(), "verifierCutBps") {
+			t.Errorf("verifierCutBps=%s must be refused, got: %v", bps, err)
+		}
+	}
+}
+
+// With payout on the spml recomputes each fee from the flat on-chain price, so
+// any other pricing is refused — in the main file, in an overlay read at startup,
+// and by the check the admin PUT runs on the merged config before it writes it.
+// With payout off there is no invoice, and the pricing stays the operator's choice.
+func TestSPML_PayoutRequiresFlatNativePricing(t *testing.T) {
+	base := func(payout bool) string {
+		return spmlConfig(t, fmt.Sprintf(`
+  type: "chatbot"
+  inputPrice: "1"
+  outputPrice: "1"
+priceFeed:
+  sources: ["coingecko"]
+  updateInterval: "1h"
+  stalenessThreshold: "2h"
+spml:
+  verifierUrl: "http://verifier:8200"
+  verifierAddress: "0x1111111111111111111111111111111111111111"
+  payout:
+    enabled: %v
+`, payout))
+	}
+	const tiers = "tieredPricing:\n  enabled: true\n  tiers:\n    - {maxInputTokens: 0, inputMultiplier: 2, outputMultiplier: 2}\n"
+	usd := func(spelling string) string {
+		return "service:\n  priceDenomination: " + spelling + "\n  inputPrice: \"\"\n  outputPrice: \"\"\n  inputPriceUSDPerMillionTokens: \"1\"\n  outputPriceUSDPerMillionTokens: \"1\"\n"
+	}
+	for _, tc := range []struct {
+		name, pricing string
+		payout        bool
+		refused       string // named in the error; "" = loads
+	}{
+		{"flat", "", true, ""},
+		{"tiers", tiers, true, "tieredPricing"},
+		{"USD", usd("USD"), true, "priceDenomination"},
+		{"usd", usd("usd"), true, "priceDenomination"},
+		{"Usd", usd("Usd"), true, "priceDenomination"},
+		{"tiers, payout off", tiers, false, ""},
+		{"usd, payout off", usd("usd"), false, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			merged, _, err := ApplyOverlay([]byte(base(tc.payout)), []byte(tc.pricing))
+			if err != nil {
+				t.Fatal(err)
+			}
+			check := func(way string, err error) {
+				t.Helper()
+				if tc.refused == "" && err != nil {
+					t.Errorf("%s: should load, got: %v", way, err)
+				}
+				if tc.refused != "" && (err == nil || !strings.Contains(err.Error(), tc.refused) || !strings.Contains(err.Error(), "spml.payout.enabled")) {
+					t.Errorf("%s: want a refusal naming %s and spml.payout.enabled, got: %v", way, tc.refused, err)
+				}
+			}
+			check("admin PUT", ValidateConfigContent(merged))
+			t.Setenv("CONFIG_FILE", writeTestConfig(t, string(merged)))
+			check("main file", loadConfig(defaultConfig()))
+			t.Setenv("CONFIG_FILE", writeTestConfig(t, base(tc.payout)))
+			writeOverlay(t, tc.pricing)
+			check("overlay at startup", loadConfig(defaultConfig()))
+		})
+	}
+}
+
+// spml.pendingMaxAgeSeconds: 24h unless the operator says otherwise, 0 is a real
+// setting (never void a parked request) and must survive the default, and a
+// negative age is refused rather than read as "off".
+func TestSPML_PendingMaxAgeSeconds(t *testing.T) {
+	const base = `
+spml:
+  verifierUrl: "http://verifier:8200"
+  verifierAddress: "0x1111111111111111111111111111111111111111"
+`
+	for _, tc := range []struct {
+		extra string
+		want  int
+	}{
+		{"", 86400},
+		{"  pendingMaxAgeSeconds: 0\n", 0},
+		{"  pendingMaxAgeSeconds: 3600\n", 3600},
+	} {
+		t.Setenv("CONFIG_FILE", writeTestConfig(t, spmlConfig(t, base+tc.extra)))
+		cfg := defaultConfig()
+		if err := loadConfig(cfg); err != nil {
+			t.Fatalf("%q should load, got: %v", tc.extra, err)
+		}
+		if cfg.Spml.PendingMaxAgeSeconds != tc.want {
+			t.Errorf("%q: pendingMaxAgeSeconds = %d, want %d", tc.extra, cfg.Spml.PendingMaxAgeSeconds, tc.want)
+		}
+	}
+
+	err := loadSPML(t, base+"  pendingMaxAgeSeconds: -1\n")
+	if err == nil || !strings.Contains(err.Error(), "pendingMaxAgeSeconds") {
+		t.Errorf("a negative pendingMaxAgeSeconds must be refused, got: %v", err)
+	}
 }
 
 func TestSPML_RequiresVerifierURL(t *testing.T) {
 	err := loadSPML(t, `
-assay:
+spml:
   verifierAddress: "0x1111111111111111111111111111111111111111"
 `)
-	if err == nil || !strings.Contains(err.Error(), "requires assay.verifierUrl") {
+	if err == nil || !strings.Contains(err.Error(), "requires spml.verifierUrl") {
 		t.Errorf("spml without a verifier url must be refused, got: %v", err)
 	}
 }
 
 func TestSPML_RequiresVerifierAddress(t *testing.T) {
 	err := loadSPML(t, `
-assay:
+spml:
   verifierUrl: "http://verifier:8200"
 `)
-	if err == nil || !strings.Contains(err.Error(), "requires assay.verifierAddress") {
+	if err == nil || !strings.Contains(err.Error(), "requires spml.verifierAddress") {
 		t.Errorf("spml without a verifier address must be refused, got: %v", err)
 	}
 }
@@ -4343,7 +4455,7 @@ assay:
 // to an anonymous peer — worse than plaintext, because it looks authenticated.
 func TestSPML_HTTPSRequiresPinOrAttestation(t *testing.T) {
 	err := loadSPML(t, `
-assay:
+spml:
   verifierUrl: "https://verifier:8200"
   verifierAddress: "0x1111111111111111111111111111111111111111"
 `)
@@ -4352,10 +4464,10 @@ assay:
 	}
 
 	if err := loadSPML(t, `
-assay:
+spml:
   verifierUrl: "https://verifier:8200"
   verifierAddress: "0x1111111111111111111111111111111111111111"
-  verifierKeyPin: "0xaa"
+  verifierKeyPin: "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 `); err != nil {
 		t.Errorf("https with a pin should load, got: %v", err)
 	}
@@ -4367,7 +4479,7 @@ assay:
 // running something they are not.
 func TestSPML_AttestationRejectsTappCliSource(t *testing.T) {
 	err := loadSPML(t, `
-assay:
+spml:
   verifierUrl: "http://verifier:8200"
   verifierAddress: "0x1111111111111111111111111111111111111111"
   attestation:
@@ -4380,16 +4492,16 @@ assay:
 }
 
 // expected.image is what the measured boot chain is held against. Without it
-// the check would pass on any image the assay happened to boot.
+// the check would pass on any image the spml happened to boot.
 func TestSPML_AttestationRequiresExpectedImage(t *testing.T) {
 	err := loadSPML(t, `
-assay:
+spml:
   verifierUrl: "http://verifier:8200"
   verifierAddress: "0x1111111111111111111111111111111111111111"
   attestation:
     enabled: true
     source: "tappscan"
-    appId: "assay-verifier"
+    appId: "spml-verifier"
     registry: "0x2222222222222222222222222222222222222222"
     rpcUrl: "https://rpc.example"
     tappscan:
@@ -4403,9 +4515,9 @@ assay:
 
 // You cannot FP32-recompute someone else's API. With the flag gone that
 // combination is not rejected — it is unrepresentable: a centralized provider
-// simply is not spml, so the integration never runs, and leftover assay
+// simply is not spml, so the integration never runs, and leftover spml
 // settings are inert configuration for a path that is off.
-func TestAssayInertOnForwarder(t *testing.T) {
+func TestSpmlInertOnForwarder(t *testing.T) {
 	t.Setenv("CONFIG_FILE", writeTestConfig(t, `
 service:
   servingUrl: "http://example.com"
@@ -4414,7 +4526,7 @@ service:
   verifiability: "TeeML"
   providerType: "centralized"
   providerIdentity: "openai"
-assay:
+spml:
   verifierUrl: "http://verifier:8200"
 `))
 	cfg := &Config{}
@@ -4630,5 +4742,59 @@ func TestModelInfo_Validate_ThinkingTypes(t *testing.T) {
 				t.Fatalf("err = %v, want one containing %q", err, tt.wantErr)
 			}
 		})
+	}
+}
+
+// A bare integer for a time.Duration decodes as nanoseconds: `interval: 600`
+// made the attestation loop poll tappscan without pause. It is read as seconds.
+func TestSPML_AttestationIntervalBareIntegerIsSeconds(t *testing.T) {
+	for in, want := range map[string]time.Duration{"600": 10 * time.Minute, `"45s"`: 45 * time.Second, "0": 10 * time.Minute} {
+		cfg := &Config{}
+		t.Setenv("CONFIG_FILE", writeTestConfig(t, spmlConfig(t, "spml:\n  verifierUrl: \"http://verifier:8200\"\n"+
+			"  verifierAddress: \"0x1111111111111111111111111111111111111111\"\n  attestation:\n    interval: "+in+"\n")))
+		if err := loadConfig(cfg); err != nil {
+			t.Fatal(err)
+		}
+		if got := cfg.Spml.Attestation.IntervalOrDefault(); got != want {
+			t.Errorf("interval: %s -> %s, want %s", in, got, want)
+		}
+	}
+}
+
+// Each of these passed validation and panicked in the boot path instead
+// (ctrl.newSPMLSetup), which the controller's config validation never runs.
+func TestSPML_RefusesMalformedValues(t *testing.T) {
+	const pin = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	attestation := func(onFail, scanURL, scanPin string) string {
+		return `
+spml:
+  verifierUrl: "https://verifier:8200"
+  verifierAddress: "0x1111111111111111111111111111111111111111"
+  attestation:
+    enabled: true
+    onFail: "` + onFail + `"
+    appId: "spml-verifier"
+    registry: "0x2222222222222222222222222222222222222222"
+    rpcUrl: "https://rpc.example"
+    tappscan:
+      url: "` + scanURL + `"
+      pubkeyPin: "` + scanPin + `"
+    expected:
+      image: "gcp/uki/v0.7.0/dev.json"
+`
+	}
+	if err := loadSPML(t, attestation("warn-only", "https://scan.example", pin)); err != nil {
+		t.Fatalf("a well-formed attestation config should load, got: %v", err)
+	}
+	for name, tc := range map[string]struct{ cfg, want string }{
+		"verifierAddress": {"spml:\n  verifierUrl: \"http://verifier:8200\"\n  verifierAddress: \"0x1234\"\n", "spml.verifierAddress"},
+		"verifierKeyPin":  {"spml:\n  verifierUrl: \"https://verifier:8200\"\n  verifierAddress: \"0x1111111111111111111111111111111111111111\"\n  verifierKeyPin: \"0xzz\"\n", "spml.verifierKeyPin"},
+		"onFail":          {attestation("block", "https://scan.example", pin), "onFail"},
+		"tappscan pin":    {attestation("", "https://scan.example", "0xbb"), "tappscan.pubkeyPin"},
+		"tappscan url":    {attestation("", "http://scan.example", pin), "tappscan.url"},
+	} {
+		if err := loadSPML(t, tc.cfg); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: want a validation error naming %s, got: %v", name, tc.want, err)
+		}
 	}
 }

@@ -110,6 +110,12 @@ func Conflict(err error) error { return NewHTTPError(http.StatusConflict, err) }
 // The response body is sanitized before reaching the client (see Response).
 func Internal(err error) error { return NewHTTPError(http.StatusInternalServerError, err) }
 
+// BadGateway wraps err with HTTP 502 Bad Gateway: the request was valid and the
+// upstream answered it, but with a response the broker cannot relay. Unlike 500
+// the message is delivered verbatim (see Response), since it describes what the
+// upstream sent rather than broker internals.
+func BadGateway(err error) error { return NewHTTPError(http.StatusBadGateway, err) }
+
 // ServiceUnavailable wraps err with HTTP 503 Service Unavailable.
 func ServiceUnavailable(err error) error {
 	return NewHTTPError(http.StatusServiceUnavailable, err)

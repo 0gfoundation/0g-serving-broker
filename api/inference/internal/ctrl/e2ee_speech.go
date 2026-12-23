@@ -14,14 +14,17 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	stderrors "errors"
 	"fmt"
 	"maps"
 	"mime/multipart"
+	"net/http"
 	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/0gfoundation/0g-pc-e2ee/protocol/wire"
+	"github.com/gin-gonic/gin"
 )
 
 const (
@@ -334,4 +337,192 @@ func speechScalarToken(v any) (string, bool) {
 	default:
 		return "", false
 	}
+}
+
+// speechNumericQuantityEncoding rewrites the billable duration of a speech
+// response from a quoted number to a JSON number, at the two cleartext locators
+// SPEC §7.3 reads it from (`usage.seconds` and the top-level `duration`), so the
+// frame can be sealed. Everything else in the body is left as the upstream sent
+// it, and a body with nothing to rewrite is returned unchanged, byte for byte.
+//
+// Why the broker does this rather than the protocol accepting the string: §7.3
+// requires the quantity to be a JSON number and puts the obligation on the
+// ENCLAVE ("the enclave MUST write it"), which is the broker — so writing the
+// upstream's value as a number is the broker meeting its own obligation, not
+// relaxing the protocol. The upstreams in production need it: vLLM's
+// verbose_json reports `"duration": "3.0"` (a string in its response model) on
+// every response, so before this every sealed verbose_json transcription was
+// refused after the GPU work had been done, on both mainnet whisper providers.
+// The unsealed path already reads the same string through flexFloat64.
+//
+// Only a string that IS a JSON number literal (RFC 8259 §6) is rewritten, and
+// it is rewritten to exactly that literal: the value the router bills is the
+// digits the upstream wrote, with no float round trip in between. That is
+// narrower than flexFloat64, on purpose — "Inf", "0x1p2", "+3" and ".5" parse as
+// floats but are not JSON numbers, and a value outside the grammar is not one
+// this function can vouch for; it stays a string and the sealer refuses it with
+// its own message, as it always did. Range is not checked here either: a quoted
+// "-1" becomes -1 and the sealer refuses it as negative, so the bounds live in
+// one place (the protocol package) rather than two that could drift.
+func speechNumericQuantityEncoding(body []byte) []byte {
+	var frame map[string]json.RawMessage
+	if err := json.Unmarshal(body, &frame); err != nil || frame == nil {
+		// Not a JSON object: the sealer reports that itself, more precisely.
+		return body
+	}
+	changed := false
+	if n, ok := quotedJSONNumber(frame[fieldDurationLocator]); ok {
+		frame[fieldDurationLocator] = n
+		changed = true
+	}
+	if raw, ok := frame[fieldUsageLocator]; ok {
+		var usage map[string]json.RawMessage
+		// A non-object or null `usage` is left alone: it is malformed in a way
+		// rewriting cannot fix, and the sealer's refusal names it.
+		if err := json.Unmarshal(raw, &usage); err == nil && usage != nil {
+			if n, ok := quotedJSONNumber(usage[fieldSecondsLocator]); ok {
+				usage[fieldSecondsLocator] = n
+				enc, err := marshalNoHTMLEscape(usage)
+				if err != nil {
+					return body
+				}
+				frame[fieldUsageLocator] = enc
+				changed = true
+			}
+		}
+	}
+	if !changed {
+		return body
+	}
+	out, err := marshalNoHTMLEscape(frame)
+	if err != nil {
+		return body
+	}
+	return out
+}
+
+// The §7.3 locators, as the response carries them. Named here rather than
+// imported because the protocol package keeps its field names unexported.
+const (
+	fieldDurationLocator = "duration"
+	fieldUsageLocator    = "usage"
+	fieldSecondsLocator  = "seconds"
+)
+
+// quotedJSONNumber returns the number literal inside a JSON string value, when
+// the string (surrounding whitespace aside) is exactly one JSON number.
+func quotedJSONNumber(raw json.RawMessage) (json.RawMessage, bool) {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || raw[0] != '"' {
+		return nil, false
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return nil, false
+	}
+	lit := []byte(strings.TrimSpace(s))
+	// json.Valid accepts any single JSON value; the first byte narrows that to a
+	// number (a number, and only a number, starts with '-' or a digit), so
+	// "true", "null", "[1]" and a nested quoted string are all excluded.
+	if len(lit) == 0 || !(lit[0] == '-' || (lit[0] >= '0' && lit[0] <= '9')) || !json.Valid(lit) {
+		return nil, false
+	}
+	return json.RawMessage(lit), true
+}
+
+// marshalNoHTMLEscape is json.Marshal without the <, > and & escaping, so the
+// fields this rewrite does not touch keep the bytes the upstream sent.
+func marshalNoHTMLEscape(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
+}
+
+// speechAudioTooShortCode is the error code for a transcription of empty audio,
+// OpenAI's name for the same refusal.
+const speechAudioTooShortCode = "audio_too_short"
+
+// errSpeechAudioTooShort is what the handler returns after answering 400
+// audio_too_short, so the caller logs one refusal rather than a success.
+var errSpeechAudioTooShort = stderrors.New("transcription refused: the upstream reports zero seconds of audio")
+
+// writeSpeechAudioTooShort answers a transcription of empty audio with 400 in
+// OpenAI's error shape. The object form, not this broker's usual
+// `{"error": "<string>"}`, so the code survives the router: it relays an error
+// object carrying `message` and `type` as is, and normalizes the string form
+// into an envelope with no code.
+func writeSpeechAudioTooShort(ctx *gin.Context) {
+	ctx.AbortWithStatusJSON(http.StatusBadRequest, gin.H{
+		"error": gin.H{
+			"message": "The audio file contains no audio (the transcription service reports 0 seconds).",
+			"type":    "invalid_request_error",
+			"param":   "file",
+			"code":    speechAudioTooShortCode,
+		},
+	})
+}
+
+// speechReportsNoAudio reports whether a transcription response states that the
+// upstream processed zero seconds of audio: every duration locator it carries —
+// `usage.seconds`, the top-level `duration`, or both — is exactly 0, written as
+// a JSON number or as a quoted one (vLLM's verbose_json quotes it), and no token
+// count is positive.
+//
+// Conservative on purpose: a locator that is present but is not a number (null,
+// "", "abc") or not zero, a non-object `usage`, or no locator at all is not a
+// report of zero. Those shapes keep the path they had: served and billed as
+// before, or refused by the sealer as unbillable.
+func speechReportsNoAudio(body []byte) bool {
+	var frame map[string]json.RawMessage
+	if err := json.Unmarshal(body, &frame); err != nil || frame == nil {
+		return false
+	}
+	var locators []json.RawMessage
+	if raw, ok := frame[fieldDurationLocator]; ok {
+		locators = append(locators, raw)
+	}
+	if raw, ok := frame[fieldUsageLocator]; ok {
+		// A JSON null decodes to a nil map: no usage block, no locator.
+		var usage map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &usage); err != nil {
+			return false
+		}
+		// A token-billed upstream (gpt-4o-transcribe) that counted anything
+		// processed audio, whatever else it says.
+		for _, k := range []string{"input_tokens", "output_tokens", "total_tokens"} {
+			if v, ok := speechNumberValue(usage[k]); ok && v != 0 {
+				return false
+			}
+		}
+		if raw, ok := usage[fieldSecondsLocator]; ok {
+			locators = append(locators, raw)
+		}
+	}
+	if len(locators) == 0 {
+		return false
+	}
+	for _, raw := range locators {
+		if v, ok := speechNumberValue(raw); !ok || v != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// speechNumberValue reads a JSON number, or a string holding exactly one JSON
+// number literal (the rule speechNumericQuantityEncoding rewrites by).
+func speechNumberValue(raw json.RawMessage) (float64, bool) {
+	raw = bytes.TrimSpace(raw)
+	if lit, ok := quotedJSONNumber(raw); ok {
+		raw = lit
+	}
+	var n *float64
+	if len(raw) == 0 || json.Unmarshal(raw, &n) != nil || n == nil {
+		return 0, false
+	}
+	return *n, true
 }
