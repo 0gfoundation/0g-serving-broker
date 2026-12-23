@@ -48,7 +48,7 @@ var (
 	errUnknownTool            = toolError{http.StatusNotFound, "Unknown tool.", "invalid_request_error", "unknown_tool"}
 	errToolBackendFailed      = toolError{http.StatusBadGateway, "The tool backend failed.", "api_error", "tool_backend_failed"}
 	// errToolModelField answers a request naming its tool by `model`, the field
-	// `tool` replaced (0g-pc SPEC §7.8).
+	// `tool` replaced (contract 3.1).
 	errToolModelField = toolError{http.StatusBadRequest, "Name the tool with the tool field, not model.", "invalid_request_error", "invalid_tool_input"}
 	// errToolNameInvalid answers a request whose `tool` is missing, empty or not a
 	// string. It is malformed, not a tool this broker lacks: the router pauses a
@@ -58,14 +58,17 @@ var (
 
 	// toolServerErrors are the errors a tool server may report. Only the code is taken
 	// from its body, and only if it is one of these: an unknown code is text the
-	// broker cannot vouch for.
+	// broker cannot vouch for. unknown_tool is not among them: AcceptTool has
+	// already found the tool on this broker, so a tool server that does not know
+	// it is misconfigured (or a version behind), the provider's fault, and the
+	// broker answers 404 unknown_tool only for a tool it does not offer itself
+	// (contract 3.1).
 	toolServerErrors = map[string]toolError{
 		"invalid_tool_input":          {http.StatusBadRequest, "The tool input is invalid.", "invalid_request_error", "invalid_tool_input"},
 		"query_empty_after_redaction": {http.StatusBadRequest, "Nothing is left to search for after redaction.", "invalid_request_error", "query_empty_after_redaction"},
 		"unsupported_file_type":       {http.StatusBadRequest, "The file type is not supported.", "invalid_request_error", "unsupported_file_type"},
 		"file_parse_failed":           {http.StatusBadRequest, "The file could not be parsed.", "invalid_request_error", "file_parse_failed"},
 		"tool_busy":                   {http.StatusTooManyRequests, "The tool is busy. Try again later.", "rate_limit_error", "tool_busy"},
-		errUnknownTool.Code:           errUnknownTool,
 		errToolBackendFailed.Code:     errToolBackendFailed,
 	}
 )
@@ -156,11 +159,15 @@ func (c *Ctrl) AcceptTool(ctx *gin.Context, reqBody []byte) bool {
 // RefuseUnnamedSealedTool answers 400 invalid_tool_input, and returns true, for a
 // sealed tool request on /tools/run whose cleartext `tool` is missing, empty or not
 // a string. The proxy asks only once opening it has failed, so a request that
-// opens pays for no second parse; the protocol refuses such an envelope on
-// opening, as an e2ee error the router reads as a bad envelope, and the contract
-// makes it invalid_tool_input (3.1). Anything else is left to the e2ee error.
+// opens pays for no second parse. The protocol refuses such an envelope on
+// opening, as an e2ee error the router reads as a bad envelope; contract 3.1
+// makes it invalid_tool_input instead, unless the broker has no enc key (503)
+// or the key is stale (409), which the proxy answers first. One that names its
+// tool by `model`, as before v2, is told so. Anything else is left to the e2ee
+// error, as is a request with more top-level members than the protocol's bound
+// can hold (tooManyToolMembers), which is refused without being decoded.
 func (c *Ctrl) RefuseUnnamedSealedTool(ctx *gin.Context, targetPath string, reqBody []byte) bool {
-	if targetPath != toolRoute || !hasE2EEMarker(reqBody) {
+	if targetPath != toolRoute || !hasE2EEMarker(reqBody) || tooManyToolMembers(reqBody) {
 		return false
 	}
 	var env map[string]json.RawMessage
@@ -172,6 +179,10 @@ func (c *Ctrl) RefuseUnnamedSealedTool(ctx *gin.Context, targetPath string, reqB
 	}
 	if _, err := wire.ToolName(env); err == nil {
 		return false
+	}
+	if _, model := env["model"]; model {
+		writeToolError(ctx, errToolModelField, monitor.FailureSourceClient)
+		return true
 	}
 	writeToolError(ctx, errToolNameInvalid, monitor.FailureSourceClient)
 	return true

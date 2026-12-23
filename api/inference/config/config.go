@@ -736,7 +736,7 @@ type Service struct {
 	TargetTeeAddress string            `yaml:"targetTeeAddress"`
 	TargetSeparated  bool              `yaml:"targetSeparated"`
 	ProviderStake    string            `yaml:"providerStake"` // Stake amount for first-time service registration (default: 100000000000000000000 = 100 0G)
-	OwnedBy          string            `yaml:"ownedBy"`       // Optional. Organization name for the owned_by field in /v1/models (e.g., "0G Foundation")
+	OwnedBy          string            `yaml:"ownedBy"`       // Organization name for owned_by in /v1/models and, on a tool service, /v1/tools (e.g., "0G Foundation"). Optional, but the router lists a provider only if owned_by is exactly "0G Foundation" (the monitor copies it, and leaves it out when empty)
 	ModelInfo        *ModelInfo        `yaml:"modelInfo"`
 
 	// ProviderType distinguishes between "decentralized" (GPU providers) and "centralized" (OpenAI, Anthropic).

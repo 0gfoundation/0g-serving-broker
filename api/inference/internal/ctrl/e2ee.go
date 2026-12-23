@@ -419,6 +419,16 @@ func (c *Ctrl) MaybeUnsealRequest(ctx *gin.Context, targetPath string, reqBody [
 	if !hasE2EEMarker(reqBody) {
 		return reqBody, nil
 	}
+	if c.Service.Type == constant.ServiceTypeTool && tooManyToolMembers(reqBody) {
+		if !isJSONObject(reqBody) {
+			// Not an object, so not an envelope, as the decoder below would
+			// find: returned unsealed. An object is refused even when its
+			// `_e2ee` is not a top-level member (finding that needs a decode);
+			// only a direct caller can send one.
+			return reqBody, nil
+		}
+		return nil, fmt.Errorf("sealed tool request has more than %d top-level members; at most 16 KiB is allowed outside its ciphertext", maxToolCleartextMembers)
+	}
 
 	var env wire.Request
 	if err := json.Unmarshal(reqBody, &env); err != nil {
@@ -477,7 +487,8 @@ func (c *Ctrl) MaybeUnsealRequest(ctx *gin.Context, targetPath string, reqBody [
 	}
 	// And tool (SPEC §7.8).
 	if profile == wire.ProfileTool && targetPath != toolRoute {
-		return nil, fmt.Errorf("a sealed %s request is only accepted on %s, not %q (SPEC §7.8)", profile, toolRoute, ctx.Request.URL.Path)
+		// The path is not echoed: the caller chose it, at up to a megabyte.
+		return nil, fmt.Errorf("a sealed %s request is only accepted on %s (SPEC §7.8)", profile, toolRoute)
 	}
 
 	reconstructed, clientEphPub, reqBindHash, err := c.openSealedEnvelope(profile, env, e2ee)
@@ -526,6 +537,13 @@ func (c *Ctrl) MaybeUnsealRequest(ctx *gin.Context, targetPath string, reqBody [
 	if respBind != nil {
 		ctx.Set(CtxKeyE2EERespBind, respBind)
 	}
+	if c.Service.Type == constant.ServiceTypeTool {
+		// Nothing the caller chose: a tool service reads no sealed_fields before
+		// the bound (checkSealedEnvelope), and accepts its key_id in any
+		// spelling that decodes to the current key, CR/LF included.
+		c.logger.Debugf("E2EE: unsealed tool request (key_id=%s, bound=%t)", base64.RawURLEncoding.EncodeToString(c.teeService.KeyID), respBind != nil)
+		return forward, nil
+	}
 	c.logger.Debugf("E2EE: unsealed request (sealed_fields=%v, key_id=%s, bound=%t)", e2ee.SealedFields, e2ee.KeyID, respBind != nil)
 	return forward, nil
 }
@@ -536,14 +554,34 @@ func (c *Ctrl) MaybeUnsealRequest(ctx *gin.Context, targetPath string, reqBody [
 // enclave. Shared by the synchronous proxy (MaybeUnsealRequest) and the async
 // submit (UnsealAsyncRequest), so the two cannot disagree about what an
 // openable envelope is. A key_id mismatch wraps ErrE2EEKeyMismatch (→ 409); a
-// missing enc key is ErrE2EEKeyUnavailable (→ 503 on a tool service).
+// missing enc key is ErrE2EEKeyUnavailable (→ 503 on a tool service). On a tool
+// service a malformed key_id is a plain error (→ 400), and no error quotes the
+// caller's envelope as sent: this runs before the protocol bounds its
+// cleartext. The one exception is the 409, which names the stale key_id
+// re-encoded from its 8 decoded bytes (11 characters).
+//
+// For the same reason a tool service decodes only key_id, signer_addr and
+// client_eph_pub here (toolEnvelopeHead), and the returned E2EE carries only
+// those: decoding all of `_e2ee` before the bound let a sealed_fields of
+// millions of "" cost some 33x the body. OpenRequestFor decodes the rest once
+// its 16 KiB bound has passed.
 func (c *Ctrl) checkSealedEnvelope(env wire.Request) (wire.E2EE, error) {
 	if len(c.teeService.EncPrivateKey) == 0 {
 		return wire.E2EE{}, ErrE2EEKeyUnavailable
 	}
-	e2ee, err := env.E2EE()
-	if err != nil {
-		return wire.E2EE{}, fmt.Errorf("sealed request has a malformed %q envelope: %w", e2eeBodyMarker, err)
+	var e2ee wire.E2EE
+	if c.Service.Type == constant.ServiceTypeTool {
+		var head toolEnvelopeHead
+		// The decoder's error can quote a value as sent (a number literal, say).
+		if json.Unmarshal(env[e2eeBodyMarker], &head) != nil {
+			return wire.E2EE{}, fmt.Errorf("sealed request has a malformed %q envelope", e2eeBodyMarker)
+		}
+		e2ee = wire.E2EE{KeyID: head.KeyID, SignerAddr: head.SignerAddr, ClientEphPub: head.ClientEphPub}
+	} else {
+		var err error
+		if e2ee, err = env.E2EE(); err != nil {
+			return wire.E2EE{}, fmt.Errorf("sealed request has a malformed %q envelope: %w", e2eeBodyMarker, err)
+		}
 	}
 
 	// Select the enc key by key_id (SPEC §6). The broker holds a single current
@@ -558,9 +596,71 @@ func (c *Ctrl) checkSealedEnvelope(env wire.Request) (wire.E2EE, error) {
 	// (renamed provider_id → signer_addr upstream in 0g-pc-e2ee #17; same value).
 	// OpenRequest deliberately does not check this — the broker knows its own identity.
 	if !strings.EqualFold(e2ee.SignerAddr, c.teeService.Address.Hex()) {
+		if c.Service.Type == constant.ServiceTypeTool {
+			return wire.E2EE{}, fmt.Errorf("sealed request signer_addr does not match this enclave (%s)", c.teeService.Address.Hex())
+		}
 		return wire.E2EE{}, fmt.Errorf("sealed request signer_addr %q does not match this enclave", e2ee.SignerAddr)
 	}
 	return e2ee, nil
+}
+
+// maxToolCleartextMembers bounds the top-level members of a sealed tool request
+// before it is decoded. The protocol allows 16 KiB outside the ciphertext,
+// counting each distinct member as its name plus its value, at least one byte,
+// so a request with more distinct members can never open. Decoding millions of
+// tiny members into a map first cost some 19x the body. Repeated names count
+// here too, where the protocol keeps only the last: telling them apart would
+// mean holding the names, so a request repeating names this often is refused
+// although the protocol would open it. No conforming sealer repeats a name.
+const maxToolCleartextMembers = 16 << 10
+
+// tooManyToolMembers reports whether body has more than maxToolCleartextMembers
+// top-level members, without decoding it: it counts the commas outside strings
+// one level deep. It does not validate the JSON; a caller that refuses on its
+// answer checks that the body is an object first (isJSONObject).
+func tooManyToolMembers(body []byte) bool {
+	depth, commas := 0, 0
+	inString, escaped := false, false
+	for _, b := range body {
+		switch {
+		case inString:
+			switch {
+			case escaped:
+				escaped = false
+			case b == '\\':
+				escaped = true
+			case b == '"':
+				inString = false
+			}
+		case b == '"':
+			inString = true
+		case b == '{' || b == '[':
+			depth++
+		case b == '}' || b == ']':
+			depth--
+		case b == ',' && depth == 1:
+			if commas++; commas >= maxToolCleartextMembers {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isJSONObject reports whether body is valid JSON whose top level is an object,
+// without building it: json.Valid allocates only in proportion to nesting.
+func isJSONObject(body []byte) bool {
+	trimmed := bytes.TrimLeft(body, " \t\r\n")
+	return len(trimmed) > 0 && trimmed[0] == '{' && json.Valid(body)
+}
+
+// toolEnvelopeHead is the part of a tool request's `_e2ee` the broker reads
+// before the protocol bounds the cleartext. The decoder skips every other
+// member without building it.
+type toolEnvelopeHead struct {
+	KeyID        string `json:"key_id"`
+	SignerAddr   string `json:"signer_addr"`
+	ClientEphPub string `json:"client_eph_pub"`
 }
 
 // openSealedEnvelope opens an envelope that passed checkSealedEnvelope under
@@ -700,13 +800,34 @@ func profileForRequest(svcType, surface string) (p wire.Profile, sealable bool) 
 // ErrE2EEKeyMismatch (→ retriable 409). The current key_id is included as a
 // NON-authoritative hint (a public hash, not the key material and not a trust
 // source): the client must re-fetch and verify the enc key, not trust this value.
+//
+// On a tool service a key_id that is not 8 bytes of base64url is refused as
+// malformed, a plain error the proxy answers 400, not as a mismatch.
 func (c *Ctrl) verifyEncKeyID(b64KeyID string) error {
+	// On a tool service a key_id that is no key id at all is a malformed request
+	// (SPEC §7.8 refuses it as unanswerable), not a stale key: answering it with
+	// the 409 would have the gateway re-seal to a key that was never the issue.
+	// It is compared as the bytes it decodes to, as the protocol reads it, and the
+	// 409 names it in its canonical 11 characters, whatever the caller sent.
 	want := base64.RawURLEncoding.EncodeToString(c.teeService.KeyID)
+	if c.Service.Type == constant.ServiceTypeTool {
+		raw, err := base64.RawURLEncoding.DecodeString(b64KeyID)
+		if err != nil || len(raw) != keyIDLen {
+			return fmt.Errorf("sealed request key_id is not a key id (%d bytes, base64url)", keyIDLen)
+		}
+		if !bytes.Equal(raw, c.teeService.KeyID) {
+			return fmt.Errorf("%w: sealed request key_id %q is not the enclave's current enc key (current %q); re-fetch the enc key and re-seal", ErrE2EEKeyMismatch, base64.RawURLEncoding.EncodeToString(raw), want)
+		}
+		return nil
+	}
 	if b64KeyID != want {
 		return fmt.Errorf("%w: sealed request key_id %q is not the enclave's current enc key (current %q); re-fetch the enc key and re-seal", ErrE2EEKeyMismatch, b64KeyID, want)
 	}
 	return nil
 }
+
+// keyIDLen is the length of an enc key id (SPEC §4.3).
+const keyIDLen = 8
 
 // e2eeSealedRequest reports whether the current request was unsealed (so the
 // response must be sealed), returning the client's response ephemeral key.

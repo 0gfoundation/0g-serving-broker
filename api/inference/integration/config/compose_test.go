@@ -405,6 +405,22 @@ func TestStaticNginxConfigsTakeWhatTheBrokerTakes(t *testing.T) {
 	checkNginxProxyLocation(t, "the generated config", proxy)
 }
 
+// The health monitor reads a tool broker's GET /v1/tools from outside, so every
+// nginx config passes that exact path to the broker.
+func TestNginxConfigsPassTheToolCatalog(t *testing.T) {
+	for _, path := range []string{"../provider/nginx.conf", "../all-in-one/nginx.conf", "main.go"} {
+		conf, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, block, found := strings.Cut(string(conf), "location = /v1/tools {")
+		block, _, _ = strings.Cut(block, "}")
+		if !found || !strings.Contains(block, "proxy_pass http://") || strings.Contains(block, "deny") {
+			t.Errorf("%s: no public location = /v1/tools passed to the broker", path)
+		}
+	}
+}
+
 // checkNginxProxyLocation checks that an nginx /v1/proxy block takes a sealed
 // file and outlasts a tool call.
 func checkNginxProxyLocation(t *testing.T, name, block string) {

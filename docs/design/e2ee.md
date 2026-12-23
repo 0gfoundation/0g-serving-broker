@@ -220,9 +220,16 @@ supply image's missing one.
 
 **`tool` is sealed-only.** On a tool service the proxy refuses an unsealed request to
 any billed route with 400 `encryption_required`, before the session check. It forwards
-no free or auth-only route, and takes no async job. Every error
-of a tool call has a fixed message, and of a tool server's error body only a known
-`code` is used, because errors reach the router in the clear (`ctrl/tool.go`).
+no free or auth-only route, and takes no async job. Errors reach the router in the
+clear, so before the protocol bounds a sealed tool request's cleartext (16 KiB) no
+error quotes caller input: a stale key_id is named only re-encoded from its 8 bytes,
+and others give at most a length or a byte offset. Only `key_id`, `signer_addr` and
+`client_eph_pub` of `_e2ee` are decoded before the bound; the protocol decodes the
+rest after it. A request with more top-level members than the bound can hold
+(16384) is refused before its body is decoded at all. Errors the protocol reports once the bound has passed may quote a
+member of about that size. Of a tool server's error body only a known `code` is used,
+and a tool server's `unknown_tool` (a tool the broker offers) is its fault, answered
+502 `tool_backend_failed` (`ctrl/tool.go`).
 
 One broker can offer several tools, listed in `service.modelPricing`. A tool it does not
 offer is refused with 404 `unknown_tool` by the broker itself (`Ctrl.AcceptTool`), so the

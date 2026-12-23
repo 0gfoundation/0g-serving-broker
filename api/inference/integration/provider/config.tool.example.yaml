@@ -38,6 +38,9 @@ service:
   providerType: "decentralized"
   targetUrl: "http://tool-server:8080"
   servingUrl: <Serving URL>
+  # owned_by in GET /v1/tools. The router lists a tool only if this is exactly
+  # "0G Foundation"; the monitor copies it, and leaves it out when unset.
+  ownedBy: "0G Foundation"
   # The tool name, on chain and in the request. Aliases and renames are refused.
   model: "web-search"
   # Every tool this broker offers, service.model included; the tool server has to serve

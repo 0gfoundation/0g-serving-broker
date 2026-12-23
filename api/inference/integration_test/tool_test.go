@@ -396,7 +396,7 @@ func TestTool_FailuresReturnNoResult(t *testing.T) {
 		{"output missing", respond(200, func(*toolEnv) string { return `{"tool":"web-search","usage":{"units":1}}` }), 502, "tool_backend_failed"},
 		{"invalid input", respond(400, toolErr("invalid_tool_input")), 400, "invalid_tool_input"},
 		{"empty after redaction", respond(400, toolErr("query_empty_after_redaction")), 400, "query_empty_after_redaction"},
-		{"unknown tool", respond(404, toolErr("unknown_tool")), 404, "unknown_tool"},
+		{"unknown tool", respond(404, toolErr("unknown_tool")), 502, "tool_backend_failed"},
 		{"backend failed", respond(502, toolErr("tool_backend_failed")), 502, "tool_backend_failed"},
 		{"unexpected error", respond(500, func(te *toolEnv) string { return te.marker }), 502, "tool_backend_failed"},
 		{"malformed trailer", func(te *toolEnv) func(http.ResponseWriter) {

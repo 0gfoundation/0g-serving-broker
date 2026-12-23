@@ -431,3 +431,35 @@ func TestProxyE2EE_UnnamedToolEnvelope(t *testing.T) {
 		})
 	}
 }
+
+// A tool request naming its tool but carrying a key_id that is no key id is the
+// caller's e2ee fault (400), not the stale key the gateway re-seals on (409).
+func TestProxyE2EE_MalformedToolKeyID(t *testing.T) {
+	e := newE2EEProxyEnv(t)
+	e.p.serviceType = constant.ServiceTypeTool
+	e.p.ctrl.Service = config.Service{Type: constant.ServiceTypeTool, ModelType: "web-search"}
+	sealed, err := wire.SealRequestFor(wire.ProfileTool, e.encPub, wire.Request{
+		"tool": json.RawMessage(`"web-search"`), "input": json.RawMessage(`{"query":"q"}`),
+	}, nil, e.signerHex, e.clientEphPub)
+	if err != nil {
+		t.Fatalf("SealRequestFor: %v", err)
+	}
+	var meta map[string]json.RawMessage
+	if err := json.Unmarshal(sealed["_e2ee"], &meta); err != nil {
+		t.Fatal(err)
+	}
+	meta["key_id"] = json.RawMessage(`"!!!!!!!!!!!"`)
+	sealed["_e2ee"], _ = json.Marshal(meta)
+	body, _ := json.Marshal(sealed)
+
+	w := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(w)
+	ctx.Request = httptest.NewRequest("POST", constant.ServicePrefix+"/tools/run", bytes.NewReader(body))
+	e.p.proxyHTTPRequest(ctx)
+	if want := `{"error":"e2ee: sealed request key_id is not a key id (8 bytes, base64url)"}`; w.Code != http.StatusBadRequest || w.Body.String() != want {
+		t.Errorf("answered %d %s, want 400 %s", w.Code, w.Body, want)
+	}
+	if !ctx.GetBool("ignoreError") {
+		t.Error("ignoreError = false, want the caller's fault")
+	}
+}

@@ -1,7 +1,9 @@
 package ctrl
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,7 +11,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"runtime"
+	"runtime/debug"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -366,7 +371,7 @@ func TestHandleToolServiceError(t *testing.T) {
 		{"empty query", 400, body("query_empty_after_redaction"), toolServerErrors["query_empty_after_redaction"], monitor.FailureSourceClient},
 		{"unsupported file", 400, body("unsupported_file_type"), toolServerErrors["unsupported_file_type"], monitor.FailureSourceClient},
 		{"unreadable file", 400, body("file_parse_failed"), toolServerErrors["file_parse_failed"], monitor.FailureSourceClient},
-		{"unknown tool", 404, body("unknown_tool"), toolServerErrors["unknown_tool"], monitor.FailureSourceClient},
+		{"unknown tool", 404, body("unknown_tool"), errToolBackendFailed, monitor.FailureSourceUpstream},
 		{"busy", 429, body("tool_busy"), toolError{429, "The tool is busy. Try again later.", "rate_limit_error", "tool_busy"}, monitor.FailureSourceUpstream},
 		{"429 without a known code", 429, body("rate_limited"), errToolBackendFailed, monitor.FailureSourceUpstream},
 		{"backend failed", 502, body("tool_backend_failed"), errToolBackendFailed, monitor.FailureSourceUpstream},
@@ -434,7 +439,8 @@ func TestToolServiceRefusesAsyncJobs(t *testing.T) {
 }
 
 // Off a tool service RequestedModel reads the body's model, as ExtractModelName
-// does, and ignores the context: the resolved model is not set when it is read.
+// does, and ignores the context: the request row records the requested id as
+// sent, not what billing resolves it to.
 func TestRequestedModelOffToolService(t *testing.T) {
 	c := &Ctrl{Service: config.Service{Type: constant.ServiceTypeChatbot, ModelType: "default-model"}}
 	for _, tt := range []struct {
@@ -463,14 +469,22 @@ func TestRefuseUnnamedSealedTool(t *testing.T) {
 	for _, tt := range []struct {
 		name, path, body string
 		refused          bool
+		want             toolError
+		message          string // the literal text the caller reads
 	}{
-		{"named", toolRoute, `{"tool":"web-search","input":"x","_e2ee":{}}`, false},
-		{"missing", toolRoute, unnamed, true},
-		{"null", toolRoute, `{"tool":null,"_e2ee":{}}`, true},
-		{"empty", toolRoute, `{"tool":"","_e2ee":{}}`, true},
-		{"not a string", toolRoute, `{"tool":1,"_e2ee":{}}`, true},
-		{"not sealed", toolRoute, `{"input":"_e2ee"}`, false},
-		{"another route", "/chat/completions", unnamed, false},
+		{"named", toolRoute, `{"tool":"web-search","input":"x","_e2ee":{}}`, false, toolError{}, ""},
+		// A `model` added to an envelope that names its tool is what makes it
+		// fail to open: an e2ee error, not the caller's format (contract 3.1).
+		{"named, with model too", toolRoute, `{"tool":"web-search","model":"web-search","input":"x","_e2ee":{}}`, false, toolError{}, ""},
+		{"missing", toolRoute, unnamed, true, errToolNameInvalid, "The tool field must name a tool."},
+		{"null", toolRoute, `{"tool":null,"_e2ee":{}}`, true, errToolNameInvalid, "The tool field must name a tool."},
+		{"empty", toolRoute, `{"tool":"","_e2ee":{}}`, true, errToolNameInvalid, "The tool field must name a tool."},
+		{"not a string", toolRoute, `{"tool":1,"_e2ee":{}}`, true, errToolNameInvalid, "The tool field must name a tool."},
+		{"named by model, as before v2", toolRoute, `{"model":"web-search","_e2ee":{}}`, true, errToolModelField, "Name the tool with the tool field, not model."},
+		{"not sealed", toolRoute, `{"input":"_e2ee"}`, false, toolError{}, ""},
+		// Not JSON (a multipart form with an _e2ee part): the e2ee error answers it.
+		{"not JSON", toolRoute, "--b\r\nContent-Disposition: form-data; name=\"_e2ee\"\r\n\r\n{}\r\n--b--\r\n", false, toolError{}, ""},
+		{"another route", "/chat/completions", unnamed, false, toolError{}, ""},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			rec := httptest.NewRecorder()
@@ -478,8 +492,18 @@ func TestRefuseUnnamedSealedTool(t *testing.T) {
 			if got := c.RefuseUnnamedSealedTool(ctx, tt.path, []byte(tt.body)); got != tt.refused {
 				t.Fatalf("refused = %t, want %t", got, tt.refused)
 			}
-			if tt.refused {
-				wantToolError(t, rec, errToolNameInvalid)
+			if !tt.refused {
+				if rec.Body.Len() != 0 {
+					t.Errorf("wrote %s, want nothing", rec.Body)
+				}
+				return
+			}
+			wantToolError(t, rec, tt.want)
+			if source, _ := ctx.Get(monitor.CtxKeyFailureSource); source != monitor.FailureSourceClient {
+				t.Errorf("failure source = %v, want %q", source, monitor.FailureSourceClient)
+			}
+			if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), `"code":"invalid_tool_input"`) || !strings.Contains(rec.Body.String(), tt.message) {
+				t.Errorf("answered %d %s, want 400 invalid_tool_input saying %q", rec.Code, rec.Body, tt.message)
 			}
 		})
 	}
@@ -595,5 +619,383 @@ func TestOpenSealedEnvelope_WideToolCleartextIsRefusedFirst(t *testing.T) {
 	}
 	if took > time.Second {
 		t.Errorf("refusing took %v; the cleartext was canonicalized before the size check", took)
+	}
+}
+
+// On a tool service a key_id that is not 8 bytes of base64url is malformed, not a
+// stale key: it must not read as the 409 the gateway re-seals on. A well-formed
+// foreign key_id is still the mismatch, and other services keep the mismatch.
+func TestVerifyEncKeyID_MalformedOnToolService(t *testing.T) {
+	foreign := base64.RawURLEncoding.EncodeToString([]byte("12345678"))
+	for _, tt := range []struct {
+		name         string
+		svcType      string
+		keyID        string
+		wantMismatch bool
+	}{
+		{"tool, not base64url", constant.ServiceTypeTool, "!!!!!!!!!!!", false},
+		{"tool, 7 bytes", constant.ServiceTypeTool, base64.RawURLEncoding.EncodeToString([]byte("1234567")), false},
+		{"tool, padded", constant.ServiceTypeTool, foreign + "=", false},
+		{"tool, 9 bytes", constant.ServiceTypeTool, base64.RawURLEncoding.EncodeToString([]byte("123456789")), false},
+		{"tool, 32 bytes", constant.ServiceTypeTool, base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{7}, 32)), false},
+		{"tool, foreign key", constant.ServiceTypeTool, foreign, true},
+		{"tool, empty", constant.ServiceTypeTool, "", false},
+		{"chatbot, not base64url", constant.ServiceTypeChatbot, "!!!!!!!!!!!", true},
+		{"chatbot, empty", constant.ServiceTypeChatbot, "", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f, _ := newToolFixture(t)
+			f.c.Service.Type = tt.svcType
+			err := f.c.verifyEncKeyID(tt.keyID)
+			if err == nil || errors.Is(err, ErrE2EEKeyMismatch) != tt.wantMismatch {
+				t.Errorf("err = %v, want mismatch %v", err, tt.wantMismatch)
+			}
+		})
+	}
+	// The current key is accepted however it is spelled, and a stale one is named
+	// in its canonical form, not as sent.
+	f, _ := newToolFixture(t)
+	current := base64.RawURLEncoding.EncodeToString(f.c.teeService.KeyID)
+	// The last character carries 2 bits past the 8 bytes; the protocol's decoder,
+	// like the broker's, ignores them.
+	const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+	trailing := current[:10] + string(alphabet[strings.IndexByte(alphabet, current[10])^1])
+	for _, spelled := range []string{current, current[:5] + "\r\n" + current[5:], trailing} {
+		if err := f.c.verifyEncKeyID(spelled); err != nil {
+			t.Errorf("current key spelled %q: %v", spelled, err)
+		}
+	}
+	// Other services still compare the string as sent.
+	f.c.Service.Type = constant.ServiceTypeChatbot
+	if err := f.c.verifyEncKeyID(current[:5] + "\n" + current[5:]); !errors.Is(err, ErrE2EEKeyMismatch) {
+		t.Errorf("chatbot, current key with a newline: err = %v, want the mismatch", err)
+	}
+	f.c.Service.Type = constant.ServiceTypeTool
+	err := f.c.verifyEncKeyID(foreign[:5] + strings.Repeat("\n", 1000) + foreign[5:])
+	if !errors.Is(err, ErrE2EEKeyMismatch) || len(err.Error()) > 200 || !strings.Contains(err.Error(), `"`+foreign+`"`) {
+		t.Errorf("stale key with newlines: err = %v", err)
+	}
+}
+
+// Unsealing a ~14 MiB sealed tool request (an 8 MiB file) allocates about 11.5
+// times its body, most of it in protocol code. The test measures that share by
+// making the same protocol calls the broker makes, in the same order (keep them in
+// step with MaybeUnsealRequest and openSealedEnvelope), and caps
+// only what the broker allocates on top, so a protocol bump that allocates more
+// does not fail it. The cap catches any extra broker allocation over about half the body:
+// one more copy of the body or of the decoded input. It counts what is allocated,
+// not what is held at once. A build with the race detector, or with gcflags that
+// include -N or -l (as debuggers use), keeps copies the compiler otherwise
+// removes, so the test skips there.
+func TestUnsealToolRequest_AllocationCap(t *testing.T) {
+	if bi, ok := debug.ReadBuildInfo(); ok {
+		for _, s := range bi.Settings {
+			if (s.Key == "-race" && s.Value == "true") || (s.Key == "-gcflags" && disablesOptimization(s.Value)) {
+				t.Skipf("built with %s=%s, which allocates differently", s.Key, s.Value)
+			}
+		}
+	}
+	f, _ := newToolFixture(t)
+	data := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte("x"), 8<<20))
+	in, err := json.Marshal(map[string]string{"filename": "a.pdf", "file_data": data})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sealed, err := wire.SealRequestFor(wire.ProfileTool, f.encPub, wire.Request{"tool": json.RawMessage(`"file-parse"`), "input": in}, nil, f.signerAddr, f.clientEphPub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := mustRaw(t, sealed)
+	var env wire.Request
+	if err := json.Unmarshal(body, &env); err != nil {
+		t.Fatal(err)
+	}
+	gin.SetMode(gin.TestMode)
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ctx.Request = httptest.NewRequest("POST", constant.ServicePrefix+toolRoute, nil)
+
+	allocated := func(fn func() error) uint64 {
+		t.Helper()
+		runtime.GC()
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		if err := fn(); err != nil {
+			t.Fatal(err)
+		}
+		runtime.ReadMemStats(&after)
+		return after.TotalAlloc - before.TotalAlloc
+	}
+	protocol := allocated(func() error {
+		if _, err := wire.NewResponseSealer(f.clientEphPub); err != nil {
+			return err
+		}
+		opened, err := wire.OpenRequestFor(wire.ProfileTool, f.c.teeService.EncPrivateKey, env)
+		if err != nil {
+			return err
+		}
+		if _, err := proof.FrameBindingHash(env); err != nil {
+			return err
+		}
+		_, _, err = wire.TakeResponseBind(wire.ProfileTool, opened)
+		return err
+	})
+	total := allocated(func() error { _, err := unsealOn(f.c, ctx, body); return err })
+	n := float64(len(body))
+	broker := float64(total) - float64(protocol)
+	t.Logf("allocated %.2fx the body: %.2fx in the protocol, %.2fx in the broker", float64(total)/n, float64(protocol)/n, broker/n)
+	if broker > 3*n {
+		t.Errorf("the broker allocated %.2fx the body on top of the protocol's %.2fx; the cap is 3x", broker/n, float64(protocol)/n)
+	}
+}
+
+// A tool request's `_e2ee` members other than key_id, signer_addr and
+// client_eph_pub are not decoded before the protocol's 16 KiB bound: a
+// sealed_fields of millions of "" (about 33x the body once decoded) is refused
+// by that bound, having cost little more than the body itself.
+func TestUnsealToolRequest_HugeSealedFieldsIsRefusedCheaply(t *testing.T) {
+	if bi, ok := debug.ReadBuildInfo(); ok {
+		for _, s := range bi.Settings {
+			if (s.Key == "-race" && s.Value == "true") || (s.Key == "-gcflags" && disablesOptimization(s.Value)) {
+				t.Skipf("built with %s=%s, which allocates differently", s.Key, s.Value)
+			}
+		}
+	}
+	f, _ := newToolFixture(t)
+	var env map[string]json.RawMessage
+	if err := json.Unmarshal(f.sealToolRequest(t), &env); err != nil {
+		t.Fatal(err)
+	}
+	var e2ee map[string]json.RawMessage
+	if err := json.Unmarshal(env["_e2ee"], &e2ee); err != nil {
+		t.Fatal(err)
+	}
+	huge := make([]byte, 0, 24<<20)
+	huge = append(huge, '[')
+	for len(huge) < 24<<20 {
+		huge = append(huge, `"",`...)
+	}
+	huge = append(huge, `""]`...)
+	e2ee["sealed_fields"] = huge
+	env["_e2ee"] = mustRaw(t, e2ee)
+	body := mustRaw(t, env)
+
+	gin.SetMode(gin.TestMode)
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ctx.Request = httptest.NewRequest("POST", constant.ServicePrefix+toolRoute, nil)
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	_, err := unsealOn(f.c, ctx, body)
+	runtime.ReadMemStats(&after)
+	if err == nil || !strings.Contains(err.Error(), "outside its ciphertext") {
+		t.Fatalf("err = %v, want the protocol's size refusal", err)
+	}
+	if got := float64(after.TotalAlloc-before.TotalAlloc) / float64(len(body)); got > 3 {
+		t.Errorf("refusing allocated %.2fx the body; `_e2ee` was decoded before the bound", got)
+	}
+}
+
+func TestTooManyToolMembers(t *testing.T) {
+	members := func(n int, member string) []byte {
+		b := []byte{'{'}
+		for i := 0; i < n; i++ {
+			if i > 0 {
+				b = append(b, ',')
+			}
+			b = append(b, member...)
+		}
+		return append(b, '}')
+	}
+	for _, tt := range []struct {
+		name string
+		body []byte
+		want bool
+	}{
+		{"at the limit", members(maxToolCleartextMembers, `"":0`), false},
+		{"one over", members(maxToolCleartextMembers+1, `"":0`), true},
+		{"commas in a nested value", []byte(`{"a":[` + strings.Repeat("0,", 2*maxToolCleartextMembers) + `0],"b":{"c":1,"d":2}}`), false},
+		{"commas in a string", []byte(`{"a":"` + strings.Repeat(",", 2*maxToolCleartextMembers) + `"}`), false},
+		{"escaped quote in a string", []byte(`{"a":"\",` + strings.Repeat(",", 2*maxToolCleartextMembers) + `"}`), false},
+		// An escaped backslash does not escape the quote after it.
+		{"escaped backslash before a quote", append([]byte(`{"a":"\\"`), members(maxToolCleartextMembers+1, `"":0`)[1:]...), true},
+		// Counted as sent: the protocol keeps only the last of repeated names.
+		{"repeated names", members(maxToolCleartextMembers+1, `"a":0`), true},
+		{"empty", []byte(`{}`), false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := tooManyToolMembers(tt.body); got != tt.want {
+				t.Errorf("tooManyToolMembers = %t, want %t", got, tt.want)
+			}
+		})
+	}
+}
+
+// Over the member count, a body that is not a JSON object is returned unsealed,
+// as the decoder would find (the proxy then answers it encryption_required);
+// an object is refused as an envelope.
+func TestUnsealToolRequest_ManyMembersNotAnObject(t *testing.T) {
+	f, _ := newToolFixture(t)
+	for _, tt := range []struct {
+		name   string
+		body   string
+		sealed bool
+	}{
+		{"an object", `{"_e2ee":{},"a":0` + strings.Repeat(`,"":0`, maxToolCleartextMembers+1) + `}`, true},
+		{"an object after whitespace", " \n\t{\"_e2ee\":{},\"a\":0" + strings.Repeat(`,"":0`, maxToolCleartextMembers+1) + `}`, true},
+		{"an array", `["_e2ee"` + strings.Repeat(",0", maxToolCleartextMembers+1) + `]`, false},
+		{"not JSON", `{"_e2ee":{}` + strings.Repeat(",", maxToolCleartextMembers+1) + `}`, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+			ctx.Request = httptest.NewRequest("POST", constant.ServicePrefix+toolRoute, nil)
+			got, err := unsealOn(f.c, ctx, []byte(tt.body))
+			if tt.sealed {
+				if err == nil || !strings.Contains(err.Error(), "top-level members") {
+					t.Fatalf("err = %v, want the member-count refusal", err)
+				}
+				return
+			}
+			if err != nil || string(got) != tt.body || ctx.GetBool(CtxKeyE2EESealed) {
+				t.Fatalf("got %d bytes, err %v; want the body back unsealed", len(got), err)
+			}
+		})
+	}
+}
+
+// A sealed tool request with millions of tiny top-level members is refused
+// before it is decoded (some 19x the body as a map), and on that refusal
+// RefuseUnnamedSealedTool does not decode it either.
+func TestUnsealToolRequest_ManyMembersIsRefusedCheaply(t *testing.T) {
+	if bi, ok := debug.ReadBuildInfo(); ok {
+		for _, s := range bi.Settings {
+			if (s.Key == "-race" && s.Value == "true") || (s.Key == "-gcflags" && disablesOptimization(s.Value)) {
+				t.Skipf("built with %s=%s, which allocates differently", s.Key, s.Value)
+			}
+		}
+	}
+	f, _ := newToolFixture(t)
+	sealed := f.sealToolRequest(t)
+	body := make([]byte, 0, 24<<20)
+	body = append(body, sealed[:len(sealed)-1]...)
+	for i := 0; len(body) < 24<<20; i++ {
+		body = append(body, ',', '"')
+		body = strconv.AppendInt(body, int64(i), 36)
+		body = append(body, `":0`...)
+	}
+	body = append(body, '}')
+
+	gin.SetMode(gin.TestMode)
+	rec := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(rec)
+	ctx.Request = httptest.NewRequest("POST", constant.ServicePrefix+toolRoute, nil)
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	_, err := unsealOn(f.c, ctx, body)
+	refused := f.c.RefuseUnnamedSealedTool(ctx, toolRoute, body)
+	runtime.ReadMemStats(&after)
+	if err == nil || !strings.Contains(err.Error(), "top-level members") {
+		t.Fatalf("err = %v, want the member-count refusal", err)
+	}
+	if refused {
+		t.Errorf("RefuseUnnamedSealedTool answered %s, want it left to the e2ee error", rec.Body)
+	}
+	if got := float64(after.TotalAlloc-before.TotalAlloc) / float64(len(body)); got > 0.5 {
+		t.Errorf("refusing allocated %.2fx the body; it was decoded first", got)
+	}
+}
+
+// A tool service quotes none of the caller's envelope in an error, since it runs
+// before the protocol bounds the cleartext: not a signer_addr that is not its own,
+// and not a member it does not decode there (v), which the bound then refuses.
+// Other services keep quoting.
+func TestCheckSealedEnvelope_ToolEchoesNothing(t *testing.T) {
+	huge := strings.Repeat("\x01", 1<<20)
+	for _, tt := range []struct {
+		name  string
+		field string
+		value json.RawMessage
+		// Whether the decoder's error, which other services relay, quotes it.
+		othersQuote bool
+	}{
+		{"signer_addr", "signer_addr", mustRaw(t, huge), true},
+		{"overflowing v", "v", json.RawMessage(strings.Repeat("9", 1<<20)), true},
+		{"key_id a number", "key_id", json.RawMessage(strings.Repeat("9", 1<<20)), false},
+	} {
+		for _, svc := range []string{constant.ServiceTypeTool, constant.ServiceTypeChatbot} {
+			t.Run(tt.name+"/"+svc, func(t *testing.T) {
+				f, _ := newToolFixture(t)
+				f.c.Service.Type = svc
+				var env wire.Request
+				if err := json.Unmarshal(f.sealToolRequest(t), &env); err != nil {
+					t.Fatal(err)
+				}
+				var meta map[string]json.RawMessage
+				if err := json.Unmarshal(env["_e2ee"], &meta); err != nil {
+					t.Fatal(err)
+				}
+				meta[tt.field] = tt.value
+				env["_e2ee"] = mustRaw(t, meta)
+				_, err := f.c.checkSealedEnvelope(env)
+				if tt.field == "v" && svc == constant.ServiceTypeTool {
+					// Not decoded before the bound on a tool service: the
+					// protocol's size check refuses it, quoting only sizes.
+					if err != nil {
+						t.Fatalf("checkSealedEnvelope: %v, want v left to the protocol", err)
+					}
+					ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+					ctx.Request = httptest.NewRequest("POST", constant.ServicePrefix+toolRoute, nil)
+					_, err = unsealOn(f.c, ctx, mustRaw(t, env))
+					if err == nil || !strings.Contains(err.Error(), "outside its ciphertext") {
+						t.Fatalf("err = %v, want the protocol's size refusal", err)
+					}
+				}
+				if err == nil {
+					t.Fatal("accepted")
+				}
+				if tt.field == "key_id" && svc == constant.ServiceTypeTool && err.Error() != `sealed request has a malformed "_e2ee" envelope` {
+					t.Errorf("err = %q, want the fixed malformed-envelope text", err)
+				}
+				if short := len(err.Error()) < 200; short != (svc == constant.ServiceTypeTool || !tt.othersQuote) {
+					t.Errorf("error is %d bytes; a tool service quotes nothing, others still quote", len(err.Error()))
+				}
+			})
+		}
+	}
+}
+
+// disablesOptimization reports whether gcflags turn off optimization or inlining
+// (-N, -l), as a debugger's build does, for any package pattern.
+func disablesOptimization(gcflags string) bool {
+	for _, f := range strings.Fields(gcflags) {
+		if !strings.HasPrefix(f, "-") { // pattern=flag
+			_, f, _ = strings.Cut(f, "=")
+		}
+		if f == "-N" || f == "-l" {
+			return true
+		}
+	}
+	return false
+}
+
+func TestDisablesOptimization(t *testing.T) {
+	for in, want := range map[string]bool{"all=-N -l": true, "-N -l": true, "all=-l": true, "-N": true, "-m=0": false, "-lang=go1.25": false, "-l=4": false, "all=-d=checkptr": false, "": false} {
+		if got := disablesOptimization(in); got != want {
+			t.Errorf("disablesOptimization(%q) = %v, want %v", in, got, want)
+		}
+	}
+}
+
+// A sealed tool request on another route is refused without quoting the path,
+// which the caller chose.
+func TestMaybeUnsealRequest_ToolOffRouteEchoesNoPath(t *testing.T) {
+	f, _ := newToolFixture(t)
+	gin.SetMode(gin.TestMode)
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	path := constant.ServicePrefix + "/chat/completions" + strings.Repeat("/x", 4096)
+	ctx.Request = httptest.NewRequest("POST", path, nil)
+	_, err := f.c.MaybeUnsealRequest(ctx, "/chat/completions", f.sealToolRequest(t))
+	if err == nil || !strings.Contains(err.Error(), "only accepted on "+toolRoute) || strings.Contains(err.Error(), "/x/x") {
+		t.Fatalf("err = %.300v", err)
 	}
 }
