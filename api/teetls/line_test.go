@@ -570,7 +570,11 @@ func TestLineControlGuards(t *testing.T) {
 	must(t, err)
 	raw, err := json.Marshal(sealed)
 	must(t, err)
-	require.Equal(t, 409, invoke(h, "/v1/chat/completions", string(raw), lineSecret, "").Code)
+	w := invoke(h, "/v1/chat/completions", string(raw), lineSecret, "")
+	require.Equal(t, http.StatusConflict, w.Code)
+	require.Equal(t, "application/json", w.Header().Get("Content-Type"))
+	require.Empty(t, w.Header().Get("ZG-Res-Key"))
+	require.JSONEq(t, `{"error":{"type":"invalid_request_error","code":"e2ee_key_mismatch","message":"e2ee_key_mismatch: refresh the quote and re-seal the request","upstream_response_received":false}}`, w.Body.String())
 	require.Zero(t, lab.hits["alpha"].Load())
 }
 

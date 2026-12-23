@@ -330,7 +330,15 @@ func (l *Line) submit(w http.ResponseWriter, r *http.Request) {
 		data, ct, seal, err = l.openTurn(op, raw, async)
 		if err != nil {
 			if errors.Is(err, errStaleKey) {
-				w.WriteHeader(409)
+				// The Gateway only re-seals on this message prefix. This request
+				// has not been dispatched, so retrying with a verified key is safe.
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusConflict)
+				lineJSON(w, map[string]any{"error": map[string]any{
+					"type": "invalid_request_error", "code": "e2ee_key_mismatch",
+					"message":                    "e2ee_key_mismatch: refresh the quote and re-seal the request",
+					"upstream_response_received": false,
+				}})
 			} else {
 				w.WriteHeader(400)
 			}
