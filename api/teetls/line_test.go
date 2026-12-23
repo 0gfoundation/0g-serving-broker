@@ -206,7 +206,7 @@ func testSealRoundtrip(t *testing.T, h *Line, lab *lab, model, vendor string) {
 		msg := wire.Request{"model": modelJSON, "messages": json.RawMessage(`[{"role":"user","content":"private-message"}]`), "stream": json.RawMessage(fmt.Sprint(stream))}
 		msg, err = wire.AttachResponseBind(wire.ProfileChat, msg, priv)
 		must(t, err)
-		sealed, err := wire.SealRequestFor(wire.ProfileChat, h.signer.EncPublicKey, msg, nil, h.signer.Address.Hex(), pub)
+		sealed, err := sealSyncTestRequest(h, wire.ProfileChat, msg, vendor, pub)
 		must(t, err)
 		b, err := json.Marshal(sealed)
 		must(t, err)
@@ -375,6 +375,7 @@ func TestLineNewAPI(t *testing.T) {
 	}
 	testLineMedia(t, h)
 	testSealRoundtrip(t, h, lab, "gpt-4o@beta", "beta")
+	testWrongVendor(t, h, lab, "gpt-4o@beta", "beta", "alpha")
 	if managed {
 		require.Equal(t, 404, invoke(h, "/v1/videos", "{}", lineSecret, "").Code)
 		require.Equal(t, 404, invoke(h, "/v1/async/images/generations", "{}", lineSecret, "").Code)
@@ -890,7 +891,7 @@ func TestLineSealedSyncImage(t *testing.T) {
 	must(t, json.Unmarshal([]byte(`{"model":"gpt-image-1","prompt":"square","response_format":"b64_json","n":2}`), &msg))
 	msg, err = wire.AttachResponseBind(wire.ProfileImage, msg, priv)
 	must(t, err)
-	sealed, err := wire.SealRequestFor(wire.ProfileImage, h.signer.EncPublicKey, msg, nil, h.signer.Address.Hex(), pub)
+	sealed, err := sealSyncTestRequest(h, wire.ProfileImage, msg, "alpha", pub)
 	must(t, err)
 	b, err := json.Marshal(sealed)
 	must(t, err)
@@ -926,7 +927,7 @@ func TestLineSealedDecisions(t *testing.T) {
 	must(t, json.Unmarshal([]byte(`{"model":"vela","state":"private","questions":{"task":{"type":"choice","criteria":{"a":"yes","b":"no"}}}}`), &msg))
 	msg, err = wire.AttachResponseBind(wire.ProfileDecisions, msg, priv)
 	must(t, err)
-	sealed, err := wire.SealRequestFor(wire.ProfileDecisions, h.signer.EncPublicKey, msg, nil, h.signer.Address.Hex(), pub)
+	sealed, err := sealSyncTestRequest(h, wire.ProfileDecisions, msg, "alpha", pub)
 	must(t, err)
 	raw, err := json.Marshal(sealed)
 	must(t, err)
@@ -959,7 +960,7 @@ func TestAsyncTeeRoutePolicy(t *testing.T) {
 		t.Run(tc.status, func(t *testing.T) {
 			priv, pub, err := pc.GenerateRecipientKey()
 			must(t, err)
-			policy, err := json.Marshal(asyncRoutePolicy{Vendor: tc.vendor, Pins: []string{tc.pin}})
+			policy, err := json.Marshal(sealedRoutePolicy{Vendor: tc.vendor, Pins: []string{tc.pin}})
 			must(t, err)
 			req := wire.Request{"model": json.RawMessage(`"gpt-image-1"`), "prompt": json.RawMessage(`"blue"`), "response_format": json.RawMessage(`"b64_json"`), "_teetls_route": policy}
 			req, err = wire.AttachAsyncBind(req, priv)
@@ -1077,4 +1078,101 @@ func TestConvertedChatProofBoundary(t *testing.T) {
 			}
 		})
 	}
+}
+
+func sealSyncTestRequest(h *Line, profile wire.Profile, msg wire.Request, vendor string, pub []byte) (wire.Request, error) {
+	policy, err := json.Marshal(sealedRoutePolicy{Vendor: vendor})
+	if err != nil {
+		return nil, err
+	}
+	msg["_teetls_route"] = policy
+	fields := []string{"_teetls_route", "_bind"}
+	for _, f := range wire.DefaultSealedFieldsFor(profile) {
+		if _, ok := msg[f]; ok && f != "_bind" {
+			fields = append(fields, f)
+		}
+	}
+	return wire.SealRequestFor(profile, h.signer.EncPublicKey, msg, fields, h.signer.Address.Hex(), pub, wire.DefaultUnboundFields()...)
+}
+
+// Exercise an otherwise valid Router rewrite, including the matching clear header.
+func testWrongVendor(t *testing.T, h *Line, lab *lab, alias, actual, expected string) {
+	t.Helper()
+	for _, stream := range []bool{false, true} {
+		priv, pub, err := pc.GenerateRecipientKey()
+		must(t, err)
+		msg := wire.Request{"model": json.RawMessage(`"gpt-4o"`), "messages": json.RawMessage(`[{"role":"user","content":"private"}]`), "stream": json.RawMessage(fmt.Sprint(stream))}
+		msg, err = wire.AttachResponseBind(wire.ProfileChat, msg, priv)
+		must(t, err)
+		sealed, err := sealSyncTestRequest(h, wire.ProfileChat, msg, expected, pub)
+		must(t, err)
+		sealed["model"], err = json.Marshal(alias)
+		must(t, err)
+		raw, err := json.Marshal(sealed)
+		must(t, err)
+		clear, _, turn, err := h.openTurn("/chat/completions", raw, false)
+		must(t, err)
+		require.NotContains(t, string(clear), "_teetls_route")
+		require.Equal(t, expected, turn.route.Vendor)
+		for _, header := range []string{"", actual} {
+			before := lab.hits["alpha"].Load() + lab.hits["beta"].Load()
+			w := invoke(h, "/v1/chat/completions", string(raw), lineSecret, header)
+			require.Equal(t, http.StatusForbidden, w.Code)
+			require.Empty(t, w.Header().Get("ZG-Res-Key"))
+			require.Equal(t, before, lab.hits["alpha"].Load()+lab.hits["beta"].Load())
+		}
+	}
+}
+
+func TestSyncVendorRequired(t *testing.T) {
+	h, lab := setupLine(t, false)
+	testWrongVendor(t, h, lab, "gpt-4o", "alpha", "beta")
+	_, pub, err := pc.GenerateRecipientKey()
+	must(t, err)
+	for _, test := range []struct {
+		name, policy string
+		encrypt      bool
+	}{
+		{"missing", "", false}, {"plaintext", `{"vendor":"alpha"}`, false}, {"empty", `{"vendor":""}`, true}, {"malformed", `"alpha"`, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			msg := wire.Request{"model": json.RawMessage(`"gpt-4o"`), "messages": json.RawMessage(`[{"role":"user","content":"private"}]`)}
+			fields := []string{"messages"}
+			if test.policy != "" {
+				msg["_teetls_route"] = json.RawMessage(test.policy)
+			}
+			if test.encrypt {
+				fields = append(fields, "_teetls_route")
+			}
+			sealed, err := wire.SealRequestFor(wire.ProfileChat, h.signer.EncPublicKey, msg, fields, h.signer.Address.Hex(), pub)
+			must(t, err)
+			raw, err := json.Marshal(sealed)
+			must(t, err)
+			w := invoke(h, "/v1/chat/completions", string(raw), lineSecret, "alpha")
+			require.Equal(t, http.StatusBadRequest, w.Code)
+			require.Empty(t, w.Header().Get("ZG-Res-Key"))
+			require.Zero(t, lab.hits["alpha"].Load())
+		})
+	}
+}
+
+func TestSyncVendorUsesPublicIdentity(t *testing.T) {
+	h, lab := setupLine(t, false)
+	v := lab.cfg.Vendors["alpha"]
+	v.identity = "shared"
+	lab.cfg.Vendors["alpha"] = v
+	testWrongVendor(t, h, lab, "gpt-4o", "shared", "alpha")
+	priv, pub, err := pc.GenerateRecipientKey()
+	must(t, err)
+	msg, err := wire.AttachResponseBind(wire.ProfileChat, wire.Request{"model": json.RawMessage(`"gpt-4o"`), "messages": json.RawMessage(`[{"role":"user","content":"private"}]`)}, priv)
+	must(t, err)
+	sealed, err := sealSyncTestRequest(h, wire.ProfileChat, msg, "shared", pub)
+	must(t, err)
+	raw, err := json.Marshal(sealed)
+	must(t, err)
+	w := invoke(h, "/v1/chat/completions", string(raw), lineSecret, "shared")
+	require.Equal(t, http.StatusOK, w.Code)
+	require.Equal(t, int32(1), lab.hits["alpha"].Load())
+	_, route := signedText(t, h, w.Header().Get("ZG-Res-Key"))
+	require.Contains(t, route, ":centralized:shared:"+lab.fp["alpha"])
 }

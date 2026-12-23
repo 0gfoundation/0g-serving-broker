@@ -222,7 +222,7 @@ func TestDrainSealedHTTP(t *testing.T) {
 		msg := wire.Request{"model": json.RawMessage(`"gpt-4o"`), "messages": json.RawMessage(`[{"role":"user","content":"private-message"}]`), "stream": json.RawMessage(fmt.Sprint(stream))}
 		msg, err = wire.AttachResponseBind(wire.ProfileChat, msg, priv)
 		require.NoError(t, err)
-		sealed, err := wire.SealRequestFor(wire.ProfileChat, h.signer.EncPublicKey, msg, nil, h.signer.Address.Hex(), pub)
+		sealed, err := sealSyncTestRequest(h, wire.ProfileChat, msg, "alpha", pub)
 		require.NoError(t, err)
 		data, err := json.Marshal(sealed)
 		require.NoError(t, err)

@@ -356,6 +356,11 @@ func (l *Line) submit(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(403)
 		return
 	}
+	// The policy names a public vendor, not an internal channel.
+	if seal != nil && seal.route != nil && seal.route.Vendor != identity {
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
 	if pluginPath != "" && v.PluginPaths[op] != pluginPath {
 		w.WriteHeader(404)
 		return
@@ -368,10 +373,6 @@ func (l *Line) submit(w http.ResponseWriter, r *http.Request) {
 	req.Header.Set("X-0G-Local-Proof-Key", id)
 	req.Header.Del("X-0G-Local-Job")
 	if async {
-		if seal != nil && seal.route != nil && seal.route.Vendor != route.vendor {
-			w.WriteHeader(http.StatusForbidden)
-			return
-		}
 		if !validAsyncImageFormat(ct, data, v.InlineImage && op == "/images/generations") {
 			lineFailure(w, 400, "unsupported_async_image_format", "", false)
 			return

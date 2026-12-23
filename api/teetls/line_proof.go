@@ -62,13 +62,13 @@ func makeProof(t *tee.TeeService, req, res, vendor, fp, sealed string) ([]byte, 
 	return json.Marshal(main)
 }
 
-type asyncRoutePolicy struct {
+type sealedRoutePolicy struct {
 	Vendor string   `json:"vendor"`
-	Pins   []string `json:"pins"`
+	Pins   []string `json:"pins,omitempty"`
 }
 
 type sealedTurn struct {
-	route   *asyncRoutePolicy
+	route   *sealedRoutePolicy
 	profile wire.Profile
 	request [32]byte
 	reply   *wire.ResponseSealer
@@ -127,15 +127,19 @@ func (l *Line) openTurn(op string, raw []byte, async bool) ([]byte, string, *sea
 	if err != nil {
 		return nil, ct, nil, err
 	}
-	// Only the submitting Gateway knows the expected vendor and pins. Keep
-	// them bound to this job and never send them to New API or the vendor.
-	if raw, ok := opened["_teetls_route"]; ok {
-		var policy asyncRoutePolicy
-		if !async || !slices.Contains(e.SealedFields, "_teetls_route") || json.Unmarshal(raw, &policy) != nil || policy.Vendor == "" || len(policy.Pins) == 0 {
+	// The router may rewrite the clear model alias. Only the encrypted
+	// vendor identifies the Gateway's intended destination. Consume this
+	// metadata before constructing any upstream payload, including multipart.
+	const field = "_teetls_route"
+	if raw, ok := opened[field]; ok {
+		var policy sealedRoutePolicy
+		if !slices.Contains(e.SealedFields, field) || json.Unmarshal(raw, &policy) != nil || policy.Vendor == "" || (async && len(policy.Pins) == 0) {
 			return nil, ct, nil, errInvalidFrame
 		}
 		s.route = &policy
-		delete(opened, "_teetls_route")
+		delete(opened, field)
+	} else if !async {
+		return nil, ct, nil, errInvalidFrame
 	}
 	if async {
 		s.bind, opened, err = wire.TakeAsyncBind(opened)
