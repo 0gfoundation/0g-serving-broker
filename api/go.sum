@@ -32,6 +32,10 @@ github.com/0gfoundation/0g-pc-e2ee/protocol v0.0.0-20261109082046-626c22a6daf2 h
 github.com/0gfoundation/0g-pc-e2ee/protocol v0.0.0-20261109082046-626c22a6daf2/go.mod h1:HOBpaZZw6LqADPxl+52lYQ6pbMan6lAY6fgq3Q+xCpM=
 github.com/0gfoundation/0g-pc-e2ee/protocol v0.0.0-20261221091042-db1f28c28aad h1:4Sky1XJnP1KZeSLM7YpnDOROp3NRbGOzO9RlGm3v79A=
 github.com/0gfoundation/0g-pc-e2ee/protocol v0.0.0-20261221091042-db1f28c28aad/go.mod h1:iPvMmY6q5Iowsbeh7q9snd08Z91XqxRYrG0d0WgxoJ8=
+github.com/0gfoundation/0g-pc-e2ee/protocol v0.0.0-20261222140512-f85420fdb1df h1:Se7EHemOCVNv4mFfQz8mw+6OogGmxLnJGjWTmu1+wqI=
+github.com/0gfoundation/0g-pc-e2ee/protocol v0.0.0-20261222140512-f85420fdb1df/go.mod h1:iPvMmY6q5Iowsbeh7q9snd08Z91XqxRYrG0d0WgxoJ8=
+github.com/0gfoundation/0g-pc-e2ee/protocol v0.0.0-20261222144251-39ed2df8e9bc h1:jWVMw+rQK1OJup75hsNfiy+5AU+eJ7dcn+8St8amuxU=
+github.com/0gfoundation/0g-pc-e2ee/protocol v0.0.0-20261222144251-39ed2df8e9bc/go.mod h1:iPvMmY6q5Iowsbeh7q9snd08Z91XqxRYrG0d0WgxoJ8=
 github.com/0gfoundation/0g-storage-client v1.2.2 h1:sBcilMSEDw5bc40j/tFKaX6TQCrF17bhZtdZ50rkADg=
 github.com/0gfoundation/0g-storage-client v1.2.2/go.mod h1:1tDzgn0q/bTEmAfkIHpWjvjj9T6P+xz/Ezej6XrD/MY=
 github.com/AdaLogics/go-fuzz-headers v0.0.0-20240806141605-e8a1dd7889d6 h1:He8afgbRMd7mFxO99hRNu+6tazq8nFF9lIwo9JFroBk=

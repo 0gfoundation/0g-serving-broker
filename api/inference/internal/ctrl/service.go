@@ -11,6 +11,7 @@ import (
 
 	"github.com/0glabs/0g-serving-broker/common/errors"
 	"github.com/0glabs/0g-serving-broker/inference/config"
+	constant "github.com/0glabs/0g-serving-broker/inference/const"
 	"github.com/0glabs/0g-serving-broker/inference/contract"
 	providercontract "github.com/0glabs/0g-serving-broker/inference/internal/contract"
 	"github.com/0glabs/0g-serving-broker/inference/internal/modalprice"
@@ -492,7 +493,11 @@ func (c *Ctrl) WhitelistMetricLabels(ctx *gin.Context, reqBody []byte, contentTy
 	// service-level identity). Deriving both halves from one value is what keeps
 	// this counter on the same series as the post-resolution token counters for
 	// the same request.
-	folded := c.boundedModelLabel(ExtractModelName(reqBody, contentType), false)
+	requested := ExtractModelName(reqBody, contentType)
+	if c.Service.Type == constant.ServiceTypeTool {
+		requested = ctx.GetString(CtxKeyResolvedModel) // a tool request names no model
+	}
+	folded := c.boundedModelLabel(requested, false)
 	return folded, c.UpstreamForModel(folded, UpstreamIdentity(ctx))
 }
 

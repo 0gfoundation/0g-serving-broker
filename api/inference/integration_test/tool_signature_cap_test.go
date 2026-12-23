@@ -29,14 +29,14 @@ func TestTool_SignatureFetchTakesNoGlobalSlot(t *testing.T) {
 	release := make(chan struct{})
 	te.replyTo = func(w http.ResponseWriter, body []byte) {
 		var req struct {
-			Model string `json:"model"`
+			Tool string `json:"tool"`
 		}
 		_ = json.Unmarshal(body, &req)
 		if n.Add(1) == 2 {
 			arrived <- struct{}{}
 			<-release
 		}
-		_, _ = io.WriteString(w, te.result(req.Model, "1"))
+		_, _ = io.WriteString(w, te.result(req.Tool, "1"))
 	}
 	toolReq := func() *http.Request {
 		return sealedRequestTo(t, te.testEnv, "/v1/proxy/tools/run", te.sealTool(t, "web-search", fmt.Sprintf(toolInputs["web-search"], te.marker)))

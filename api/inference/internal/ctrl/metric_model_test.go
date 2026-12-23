@@ -238,3 +238,18 @@ func TestWhitelistMetricLabels(t *testing.T) {
 		})
 	}
 }
+
+// A tool request names no model: its whitelist label is the tool AcceptTool
+// recorded, not the service's default tool.
+func TestWhitelistMetricLabels_Tool(t *testing.T) {
+	svc := config.Service{Type: "tool", ModelType: "web-search", ModelPricing: []config.ModelPricingEntry{
+		{Model: "web-search", InputPrice: "0", OutputPrice: "0"}, {Model: "file-parse", InputPrice: "0", OutputPrice: "0"},
+	}}
+	if err := svc.BuildModelPricingMap(); err != nil {
+		t.Fatal(err)
+	}
+	c := &Ctrl{logger: testLogger(), Service: svc}
+	if got, _ := c.WhitelistMetricLabels(ginCtxWithResolvedModel("file-parse"), []byte(`{"tool":"file-parse","input":{}}`), "application/json"); got != "file-parse" {
+		t.Errorf("whitelist label = %q, want file-parse", got)
+	}
+}

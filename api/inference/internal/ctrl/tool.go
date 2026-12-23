@@ -47,7 +47,14 @@ var (
 	errToolEncryptionRequired = toolError{http.StatusBadRequest, "The tool request must be encrypted.", "invalid_request_error", "encryption_required"}
 	errUnknownTool            = toolError{http.StatusNotFound, "Unknown tool.", "invalid_request_error", "unknown_tool"}
 	errToolBackendFailed      = toolError{http.StatusBadGateway, "The tool backend failed.", "api_error", "tool_backend_failed"}
-	errToolRequestTimeout     = toolError{http.StatusRequestTimeout, "The request body did not arrive in time.", "invalid_request_error", "request_timeout"}
+	// errToolModelField answers a request naming its tool by `model`, the field
+	// `tool` replaced (0g-pc SPEC §7.8).
+	errToolModelField = toolError{http.StatusBadRequest, "Name the tool with the tool field, not model.", "invalid_request_error", "invalid_tool_input"}
+	// errToolNameInvalid answers a request whose `tool` is missing, empty or not a
+	// string. It is malformed, not a tool this broker lacks: the router pauses a
+	// provider that answers unknown_tool (contract 3.1).
+	errToolNameInvalid    = toolError{http.StatusBadRequest, "The tool field must name a tool.", "invalid_request_error", "invalid_tool_input"}
+	errToolRequestTimeout = toolError{http.StatusRequestTimeout, "The request body did not arrive in time.", "invalid_request_error", "request_timeout"}
 
 	// toolServerErrors are the errors a tool server may report. Only the code is taken
 	// from its body, and only if it is one of these: an unknown code is text the
@@ -114,22 +121,70 @@ func (c *Ctrl) RefuseBusyToolUnread(ctx *gin.Context) {
 	writeToolError(ctx, toolServerErrors["tool_busy"], monitor.FailureSourceUpstream)
 }
 
-// AcceptTool records which tool an opened request names, or answers 404 unknown_tool
-// and returns false when this service does not offer it.
+// AcceptTool records which tool an opened request names, and returns false after
+// answering when it cannot be run: 400 invalid_tool_input for a request that still
+// carries `model` or names no tool by a non-empty string `tool`, and 404
+// unknown_tool only for a well-formed name this service does not offer.
 //
-// The name is read as the tool server gets it (toolServerRequest), and the reader
-// behind usage and metrics has to see the same one: it also matches a key such as
-// "MODEL", so a body carrying both could run one tool and be counted as another.
+// The name is the request's `tool`, read by its exact key as the protocol binds it
+// and as the tool server gets it (toolServerRequest). The request row and metrics
+// read it from here (RequestedModel), never from the body; the usage of a finished
+// call is the tool checkToolResponse matched in the response, which equals it.
 func (c *Ctrl) AcceptTool(ctx *gin.Context, reqBody []byte) bool {
 	var req map[string]json.RawMessage
-	var tool string
-	if json.Unmarshal(reqBody, &req) != nil || json.Unmarshal(req["model"], &tool) != nil ||
-		!c.Service.ServesTool(tool) || ExtractModelName(reqBody, ctx.GetHeader("Content-Type")) != tool {
+	if json.Unmarshal(reqBody, &req) != nil {
+		writeToolError(ctx, errToolNameInvalid, monitor.FailureSourceClient)
+		return false
+	}
+	if _, ok := req["model"]; ok {
+		writeToolError(ctx, errToolModelField, monitor.FailureSourceClient)
+		return false
+	}
+	tool, err := wire.ToolName(req)
+	if err != nil {
+		writeToolError(ctx, errToolNameInvalid, monitor.FailureSourceClient)
+		return false
+	}
+	if !c.Service.ServesTool(tool) {
 		writeToolError(ctx, errUnknownTool, monitor.FailureSourceClient)
 		return false
 	}
 	ctx.Set(CtxKeyResolvedModel, tool)
 	return true
+}
+
+// RefuseUnnamedSealedTool answers 400 invalid_tool_input, and returns true, for a
+// sealed tool request on /tools/run whose cleartext `tool` is missing, empty or not
+// a string. The proxy asks only once opening it has failed, so a request that
+// opens pays for no second parse; the protocol refuses such an envelope on
+// opening, as an e2ee error the router reads as a bad envelope, and the contract
+// makes it invalid_tool_input (3.1). Anything else is left to the e2ee error.
+func (c *Ctrl) RefuseUnnamedSealedTool(ctx *gin.Context, targetPath string, reqBody []byte) bool {
+	if targetPath != toolRoute || !hasE2EEMarker(reqBody) {
+		return false
+	}
+	var env map[string]json.RawMessage
+	if json.Unmarshal(reqBody, &env) != nil {
+		return false
+	}
+	if _, sealed := env[e2eeBodyMarker]; !sealed {
+		return false
+	}
+	if _, err := wire.ToolName(env); err == nil {
+		return false
+	}
+	writeToolError(ctx, errToolNameInvalid, monitor.FailureSourceClient)
+	return true
+}
+
+// RequestedModel is the model a request names, for usage rows, metrics and the
+// per-model spam block: on a tool service the tool AcceptTool recorded, elsewhere
+// the body's `model` as ExtractModelName reads it. Empty when none is named.
+func (c *Ctrl) RequestedModel(ctx *gin.Context, reqBody []byte) string {
+	if c.Service.Type == constant.ServiceTypeTool {
+		return ctx.GetString(CtxKeyResolvedModel)
+	}
+	return ExtractModelName(reqBody, ctx.Request.Header.Get("Content-Type"))
 }
 
 // toolServerRequest is the body a tool server gets: the two fields of the contract.
@@ -140,7 +195,7 @@ func toolServerRequest(reqBody []byte) ([]byte, error) {
 		return nil, errors.New("tool request is not a JSON object")
 	}
 	for field := range req {
-		if field != "model" && field != "input" {
+		if field != "tool" && field != "input" {
 			delete(req, field)
 		}
 	}
@@ -289,12 +344,12 @@ func checkToolResponse(reqBody, respBody []byte) (tool string, units int64, fram
 		return "", 0, nil, errors.New("response is not a JSON object")
 	}
 
-	var requested string
-	if json.Unmarshal(req["model"], &requested) != nil || requested == "" {
+	requested, err := wire.ToolName(req)
+	if err != nil {
 		return "", 0, nil, errors.New("request names no tool")
 	}
-	if json.Unmarshal(resp["model"], &tool) != nil || tool != requested {
-		return "", 0, nil, errors.New("response model is not the requested tool")
+	if tool, err = wire.ToolName(resp); err != nil || tool != requested {
+		return "", 0, nil, errors.New("response tool is not the requested tool")
 	}
 	maxUnits, ok := constant.ToolMaxUnits[tool]
 	if !ok {
@@ -315,7 +370,7 @@ func checkToolResponse(reqBody, respBody []byte) (tool string, units int64, fram
 	}
 
 	frame, err = json.Marshal(map[string]any{
-		"model":  tool,
+		"tool":   tool,
 		"output": resp["output"],
 		"usage":  map[string]int64{"units": *count},
 	})

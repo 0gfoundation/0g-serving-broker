@@ -27,8 +27,8 @@ import (
 const toolMarker = "MARKER-7f3a91"
 
 const (
-	toolPlainRequest = `{"model":"web-search","input":{"query":"` + toolMarker + `"}}`
-	toolPlainResult  = `{"model":"web-search","output":{"sent_query":"` + toolMarker + `","redactions":[],"results":[]},"usage":{"units":1}}`
+	toolPlainRequest = `{"tool":"web-search","input":{"query":"` + toolMarker + `"}}`
+	toolPlainResult  = `{"tool":"web-search","output":{"sent_query":"` + toolMarker + `","redactions":[],"results":[]},"usage":{"units":1}}`
 )
 
 func newToolFixture(t *testing.T) (*e2eeTestFixture, *mockReconciliationDB) {
@@ -132,12 +132,12 @@ func TestPrepareHTTPRequestForwardsOnlyAllowedToolHeaders(t *testing.T) {
 	} {
 		ctx.Request.Header.Set(k, v)
 	}
-	req, err := f.c.PrepareHTTPRequest(ctx, "http://tool-server:8080/tools/run?q="+toolMarker, []byte(`{"model":"web-search","input":{"query":"q"},"user":"0xabc"}`), constant.ServiceTypeTool)
+	req, err := f.c.PrepareHTTPRequest(ctx, "http://tool-server:8080/tools/run?q="+toolMarker, []byte(`{"tool":"web-search","input":{"query":"q"},"user":"0xabc"}`), constant.ServiceTypeTool)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if body, err := io.ReadAll(req.Body); err != nil || string(body) != `{"input":{"query":"q"},"model":"web-search"}` {
-		t.Errorf("forwarded body = %s (%v), want model and input only", body, err)
+	if body, err := io.ReadAll(req.Body); err != nil || string(body) != `{"input":{"query":"q"},"tool":"web-search"}` {
+		t.Errorf("forwarded body = %s (%v), want tool and input only", body, err)
 	}
 	for k := range req.Header {
 		// Accept-Encoding is the broker's own.
@@ -159,23 +159,23 @@ func TestCheckToolResponse(t *testing.T) {
 		units      int64 // -1 = refused
 	}{
 		{"one unit", toolPlainResult, 1},
-		{"no result found", `{"model":"web-search","output":{},"usage":{"units":0}}`, 0},
-		{"extra fields", `{"model":"web-search","output":{},"usage":{"units":1,"debug":"` + toolMarker + `"},"debug":"` + toolMarker + `"}`, 1},
+		{"no result found", `{"tool":"web-search","output":{},"usage":{"units":0}}`, 0},
+		{"extra fields", `{"tool":"web-search","output":{},"usage":{"units":1,"debug":"` + toolMarker + `"},"debug":"` + toolMarker + `"}`, 1},
 		{"not JSON", toolMarker, -1},
 		{"null", `null`, -1},
-		{"model missing", `{"output":{},"usage":{"units":1}}`, -1},
-		{"another model", `{"model":"file-parse","output":{},"usage":{"units":1}}`, -1},
-		{"output missing", `{"model":"web-search","usage":{"units":1}}`, -1},
-		{"output null", `{"model":"web-search","output":null,"usage":{"units":1}}`, -1},
-		{"output a string", `{"model":"web-search","output":"","usage":{"units":1}}`, -1},
-		{"output an array", `{"model":"web-search","output":[],"usage":{"units":1}}`, -1},
-		{"usage missing", `{"model":"web-search","output":{}}`, -1},
-		{"units missing", `{"model":"web-search","output":{},"usage":{}}`, -1},
-		{"units null", `{"model":"web-search","output":{},"usage":{"units":null}}`, -1},
-		{"units negative", `{"model":"web-search","output":{},"usage":{"units":-1}}`, -1},
-		{"units over the limit", `{"model":"web-search","output":{},"usage":{"units":2}}`, -1},
-		{"units fractional", `{"model":"web-search","output":{},"usage":{"units":0.5}}`, -1},
-		{"units a string", `{"model":"web-search","output":{},"usage":{"units":"1"}}`, -1},
+		{"tool missing", `{"output":{},"usage":{"units":1}}`, -1},
+		{"another tool", `{"tool":"file-parse","output":{},"usage":{"units":1}}`, -1},
+		{"output missing", `{"tool":"web-search","usage":{"units":1}}`, -1},
+		{"output null", `{"tool":"web-search","output":null,"usage":{"units":1}}`, -1},
+		{"output a string", `{"tool":"web-search","output":"","usage":{"units":1}}`, -1},
+		{"output an array", `{"tool":"web-search","output":[],"usage":{"units":1}}`, -1},
+		{"usage missing", `{"tool":"web-search","output":{}}`, -1},
+		{"units missing", `{"tool":"web-search","output":{},"usage":{}}`, -1},
+		{"units null", `{"tool":"web-search","output":{},"usage":{"units":null}}`, -1},
+		{"units negative", `{"tool":"web-search","output":{},"usage":{"units":-1}}`, -1},
+		{"units over the limit", `{"tool":"web-search","output":{},"usage":{"units":2}}`, -1},
+		{"units fractional", `{"tool":"web-search","output":{},"usage":{"units":0.5}}`, -1},
+		{"units a string", `{"tool":"web-search","output":{},"usage":{"units":"1"}}`, -1},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			tool, units, frame, err := checkToolResponse([]byte(toolPlainRequest), []byte(tt.resp))
@@ -202,10 +202,10 @@ func TestCheckToolResponse(t *testing.T) {
 	}
 
 	// A known tool, but not the one requested.
-	if _, _, _, err := checkToolResponse([]byte(`{"model":"file-parse"}`), []byte(toolPlainResult)); err == nil {
+	if _, _, _, err := checkToolResponse([]byte(`{"tool":"file-parse"}`), []byte(toolPlainResult)); err == nil {
 		t.Error("a result of another tool was accepted")
 	}
-	if _, _, _, err := checkToolResponse([]byte(`{"model":"other"}`), []byte(`{"model":"other","output":{},"usage":{"units":1}}`)); err == nil {
+	if _, _, _, err := checkToolResponse([]byte(`{"tool":"other"}`), []byte(`{"tool":"other","output":{},"usage":{"units":1}}`)); err == nil {
 		t.Error("a tool with no known unit limit was accepted")
 	}
 }
@@ -213,8 +213,8 @@ func TestCheckToolResponse(t *testing.T) {
 func TestCheckToolResponseUnitLimits(t *testing.T) {
 	for tool, limit := range map[string]int64{"web-search": 1, "web-fetch": 1, "file-parse": 200} {
 		for units, ok := range map[int64]bool{0: true, limit: true, limit + 1: false} {
-			resp := fmt.Sprintf(`{"model":%q,"output":{},"usage":{"units":%d}}`, tool, units)
-			if _, got, _, err := checkToolResponse([]byte(fmt.Sprintf(`{"model":%q}`, tool)), []byte(resp)); ok != (err == nil) || ok && got != units {
+			resp := fmt.Sprintf(`{"tool":%q,"output":{},"usage":{"units":%d}}`, tool, units)
+			if _, got, _, err := checkToolResponse([]byte(fmt.Sprintf(`{"tool":%q}`, tool)), []byte(resp)); ok != (err == nil) || ok && got != units {
 				t.Errorf("%s, %d units: got %d, %v; want accepted = %t", tool, units, got, err, ok)
 			}
 		}
@@ -228,20 +228,30 @@ func TestAcceptTool(t *testing.T) {
 	}
 	single := config.Service{Type: constant.ServiceTypeTool, ModelType: "web-search"}
 	for _, tt := range []struct {
-		name string
-		svc  config.Service
-		body string
-		tool string // "" = refused
+		name    string
+		svc     config.Service
+		body    string
+		tool    string    // "" = refused
+		refusal toolError // when refused
 	}{
-		{"default tool", multi, `{"model":"web-search"}`, "web-search"},
-		{"second tool", multi, `{"model":"file-parse"}`, "file-parse"},
-		{"known but not offered", multi, `{"model":"web-fetch"}`, ""},
-		{"unknown", multi, `{"model":"` + toolMarker + `"}`, ""},
-		{"no tool named", multi, `{"input":{}}`, ""},
-		{"not a string", multi, `{"model":1}`, ""},
-		{"two spellings of the key", multi, `{"model":"file-parse","MODEL":"web-search"}`, ""},
-		{"single tool", single, `{"model":"web-search"}`, "web-search"},
-		{"single tool, another asked", single, `{"model":"file-parse"}`, ""},
+		{"default tool", multi, `{"tool":"web-search"}`, "web-search", toolError{}},
+		{"second tool", multi, `{"tool":"file-parse"}`, "file-parse", toolError{}},
+		{"known but not offered", multi, `{"tool":"web-fetch"}`, "", errUnknownTool},
+		{"unknown", multi, `{"tool":"` + toolMarker + `"}`, "", errUnknownTool},
+		{"no tool named", multi, `{"input":{}}`, "", errToolNameInvalid},
+		{"empty", multi, `{"tool":""}`, "", errToolNameInvalid},
+		{"null", multi, `{"tool":null}`, "", errToolNameInvalid},
+		{"not a string", multi, `{"tool":1}`, "", errToolNameInvalid},
+		{"not an object", multi, `[]`, "", errToolNameInvalid},
+		// Only the exact key is the tool: it is the one the protocol binds and
+		// the only one the tool server gets.
+		{"another spelling of the key", multi, `{"Tool":"web-search"}`, "", errToolNameInvalid},
+		{"two spellings of the key", multi, `{"tool":"file-parse","TOOL":"web-search"}`, "file-parse", toolError{}},
+		// `model` is the field `tool` replaced (contract 3.1).
+		{"named by model", multi, `{"model":"web-search"}`, "", errToolModelField},
+		{"tool and model", multi, `{"tool":"web-search","model":"web-search"}`, "", errToolModelField},
+		{"single tool", single, `{"tool":"web-search"}`, "web-search", toolError{}},
+		{"single tool, another asked", single, `{"tool":"file-parse"}`, "", errUnknownTool},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			f, _ := newToolFixture(t)
@@ -256,8 +266,11 @@ func TestAcceptTool(t *testing.T) {
 			if got := ctx.GetString(CtxKeyResolvedModel); got != tt.tool {
 				t.Errorf("resolved %q, want %q", got, tt.tool)
 			}
+			if got := f.c.RequestedModel(ctx, []byte(tt.body)); got != tt.tool {
+				t.Errorf("requested model %q, want %q", got, tt.tool)
+			}
 			if tt.tool == "" {
-				wantToolError(t, rec, errUnknownTool)
+				wantToolError(t, rec, tt.refusal)
 				if got := ctx.GetString(monitor.CtxKeyFailureSource); got != monitor.FailureSourceClient {
 					t.Errorf("failure source = %q, want the client", got)
 				}
@@ -301,7 +314,7 @@ func TestHandleToolResponseFailsClosed(t *testing.T) {
 		breakC func(*Ctrl)
 	}{
 		{name: "invalid units", result: strings.Replace(toolPlainResult, `"units":1`, `"units":2`, 1)},
-		{name: "another model", result: strings.Replace(toolPlainResult, `web-search`, `other`, 1)},
+		{name: "another tool", result: strings.Replace(toolPlainResult, `web-search`, `other`, 1)},
 		{name: "signer unavailable", result: toolPlainResult, breakC: func(c *Ctrl) { c.teeService.ProviderSigner = nil }},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -415,5 +428,57 @@ func TestToolServiceRefusesAsyncJobs(t *testing.T) {
 		if f.c.RefuseAsync(svcType, "application/json", []byte(toolPlainRequest)) == "" {
 			t.Errorf("an async %s job was accepted", svcType)
 		}
+	}
+}
+
+// Off a tool service RequestedModel reads the body's model, as ExtractModelName
+// does, and ignores the context: the resolved model is not set when it is read.
+func TestRequestedModelOffToolService(t *testing.T) {
+	c := &Ctrl{Service: config.Service{Type: constant.ServiceTypeChatbot, ModelType: "default-model"}}
+	for _, tt := range []struct {
+		name, contentType, body, want string
+	}{
+		{"JSON", "application/json", `{"model":"asked-model","messages":[]}`, "asked-model"},
+		{"no model", "application/json", `{"messages":[]}`, ""},
+		{"multipart", "multipart/form-data; boundary=b", "--b\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nasked-model\r\n--b--\r\n", "asked-model"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+			ctx.Request = httptest.NewRequest("POST", "/v1/proxy/chat/completions", nil)
+			ctx.Request.Header.Set("Content-Type", tt.contentType)
+			ctx.Set(CtxKeyResolvedModel, "resolved-model")
+			if got := c.RequestedModel(ctx, []byte(tt.body)); got != tt.want {
+				t.Errorf("RequestedModel = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+// The check, run once opening has failed, applies to sealed envelopes on /tools/run only.
+func TestRefuseUnnamedSealedTool(t *testing.T) {
+	c := &Ctrl{Service: config.Service{Type: constant.ServiceTypeTool, ModelType: "web-search"}}
+	unnamed := `{"input":"x","_e2ee":{}}`
+	for _, tt := range []struct {
+		name, path, body string
+		refused          bool
+	}{
+		{"named", toolRoute, `{"tool":"web-search","input":"x","_e2ee":{}}`, false},
+		{"missing", toolRoute, unnamed, true},
+		{"null", toolRoute, `{"tool":null,"_e2ee":{}}`, true},
+		{"empty", toolRoute, `{"tool":"","_e2ee":{}}`, true},
+		{"not a string", toolRoute, `{"tool":1,"_e2ee":{}}`, true},
+		{"not sealed", toolRoute, `{"input":"_e2ee"}`, false},
+		{"another route", "/chat/completions", unnamed, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			ctx, _ := gin.CreateTestContext(rec)
+			if got := c.RefuseUnnamedSealedTool(ctx, tt.path, []byte(tt.body)); got != tt.refused {
+				t.Fatalf("refused = %t, want %t", got, tt.refused)
+			}
+			if tt.refused {
+				wantToolError(t, rec, errToolNameInvalid)
+			}
+		})
 	}
 }

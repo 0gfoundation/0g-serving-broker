@@ -692,6 +692,8 @@ func (p *Proxy) proxyHTTPRequest(ctx *gin.Context) {
 			// key_id in the message is a hint only — the client must re-verify the key.
 			// Empty context so the message stays token-prefixed for the router match.
 			p.handleBrokerError(ctx, errors.NewConflict("%s", err.Error()), "")
+		} else if svcType == constant.ServiceTypeTool && p.ctrl.RefuseUnnamedSealedTool(ctx, targetPath, reqBody) {
+			// A tool envelope naming no tool: malformed input, not an e2ee fault.
 		} else {
 			// Hard fail-closed: tampered AAD, malformed envelope, unusable ephemeral
 			// key, provider_id mismatch — not retriable by re-fetching a key.
@@ -1039,7 +1041,7 @@ func (p *Proxy) proxyHTTPRequest(ctx *gin.Context) {
 		middleware.SetRateLimitHeaders(ctx, ctx.Request.URL.Path, rpmInfo, resourceInfo, resourceType)
 	}
 
-	reqModelName := ctrl.ExtractModelName(reqBody, ctx.Request.Header.Get("Content-Type"))
+	reqModelName := p.ctrl.RequestedModel(ctx, reqBody)
 
 	// Check whether this caller is blocked for spamming THIS model name.
 	//
@@ -1133,7 +1135,7 @@ func (p *Proxy) proxyHTTPRequest(ctx *gin.Context) {
 		p.metrics.RecordWhitelistRequest(svcType, wlModel, wlUpstream)
 		// Raw on purpose: the DB row records the user-requested id verbatim;
 		// only the metric label above goes through the bounded fold.
-		modelName := ctrl.ExtractModelName(reqBody, ctx.Request.Header.Get("Content-Type"))
+		modelName := p.ctrl.RequestedModel(ctx, reqBody)
 		if modelName == "" {
 			modelName = p.ctrl.Service.ModelType
 		}
@@ -1279,7 +1281,7 @@ func (p *Proxy) proxyHTTPRequest(ctx *gin.Context) {
 	// Unit is the default billing unit for the service type; the STT token-billed
 	// path corrects it to tokens where counts are finalized.
 	req.Unit = constant.DefaultBillingUnitForService(svcType)
-	req.ModelName = ctrl.ExtractModelName(reqBody, ctx.Request.Header.Get("Content-Type"))
+	req.ModelName = p.ctrl.RequestedModel(ctx, reqBody)
 	if req.ModelName == "" {
 		req.ModelName = p.ctrl.Service.ModelType
 	}

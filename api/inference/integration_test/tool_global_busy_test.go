@@ -30,7 +30,7 @@ func TestTool_GlobalCapFullIsToolBusy(t *testing.T) {
 	var once sync.Once
 	te.replyTo = func(w http.ResponseWriter, body []byte) {
 		var req struct {
-			Model string `json:"model"`
+			Tool string `json:"tool"`
 		}
 		_ = json.Unmarshal(body, &req)
 		hold := false
@@ -39,7 +39,7 @@ func TestTool_GlobalCapFullIsToolBusy(t *testing.T) {
 			arrived <- struct{}{}
 			<-release
 		}
-		_, _ = io.WriteString(w, te.result(req.Model, "1"))
+		_, _ = io.WriteString(w, te.result(req.Tool, "1"))
 	}
 	toolReq := func(tool string) *http.Request {
 		return sealedRequestTo(t, te.testEnv, "/v1/proxy/tools/run", te.sealTool(t, tool, fmt.Sprintf(toolInputs[tool], te.marker)))

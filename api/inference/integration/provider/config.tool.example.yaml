@@ -41,9 +41,10 @@ service:
   # The tool name, on chain and in the request. Aliases and renames are refused.
   model: "web-search"
   # Every tool this broker offers, service.model included; the tool server has to serve
-  # them all. A request for any other tool gets 404 unknown_tool. Leave the list out to
-  # offer service.model alone. Adding or removing the whole list changes the on-chain
-  # additionalInfo, so the owner has to acknowledge the TEE signer again.
+  # them all, and GET /v1/tools lists them. A request for any other tool gets 404
+  # unknown_tool. Leave the list out to offer service.model alone. Adding or removing
+  # the whole list changes the on-chain additionalInfo, so the owner has to acknowledge
+  # the TEE signer again.
   modelPricing:
     - model: "web-search"
     - model: "web-fetch"

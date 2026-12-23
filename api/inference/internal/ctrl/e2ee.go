@@ -137,8 +137,8 @@ const (
 // Every profile but tool, which has a set of its own: see responseUnboundFields.
 var e2eeResponseUnboundFields = []string{"model", "x_0g_trace"}
 
-// e2eeToolResponseUnboundFields leaves `model` out: on a tool response it says which
-// tool ran, and the router and client check it, so it must be signed (SPEC §7.8).
+// e2eeToolResponseUnboundFields: a tool response carries no `model`. Its `tool` says
+// which tool ran, and the router and client check it, so it must be signed (SPEC §7.8).
 var e2eeToolResponseUnboundFields = []string{"x_0g_trace"}
 
 // responseUnboundFields is the unbound set a response of this profile declares.

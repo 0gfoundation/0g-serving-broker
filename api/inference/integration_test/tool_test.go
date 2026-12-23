@@ -11,6 +11,7 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -136,7 +137,7 @@ func setupToolsEnvWith(t *testing.T, whitelisted bool, opt func(*config.Config),
 }
 
 func (te *toolEnv) result(tool, units string) string {
-	return `{"model":"` + tool + `","output":{"sent_query":"` + te.marker + `","redactions":[],"results":[{"url":"https://` +
+	return `{"tool":"` + tool + `","output":{"sent_query":"` + te.marker + `","redactions":[],"results":[{"url":"https://` +
 		te.marker + `.example"}]},"usage":{"units":` + units + `},"debug":"` + te.marker + `"}`
 }
 
@@ -148,7 +149,7 @@ func (te *toolEnv) seal(t *testing.T) sealedClient {
 func (te *toolEnv) sealTool(t *testing.T, tool, input string) sealedClient {
 	t.Helper()
 	return sealFor(t, te.testEnv, wire.ProfileTool, wire.Request{
-		"model": json.RawMessage(`"` + tool + `"`),
+		"tool":  json.RawMessage(`"` + tool + `"`),
 		"input": json.RawMessage(input),
 	}, nil)
 }
@@ -301,8 +302,18 @@ func TestTool_SealedRequestEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("client cannot open the response: %v", err)
 	}
-	if !strings.Contains(string(opened["output"]), te.marker) || string(opened["usage"]) != `{"units":1}` || string(opened["model"]) != `"web-search"` {
+	if !strings.Contains(string(opened["output"]), te.marker) || string(opened["usage"]) != `{"units":1}` || string(opened["tool"]) != `"web-search"` {
 		t.Errorf("opened response = %v", opened)
+	}
+
+	// The router refuses a tool response that frees anything but its trace (contract
+	// 3.2), so the frame the broker signs declares exactly that.
+	var sealedMeta wire.E2EE
+	if err := json.Unmarshal(frame["_e2ee"], &sealedMeta); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(sealedMeta.UnboundFields, []string{"x_0g_trace"}) {
+		t.Errorf("unbound_fields = %q, want [x_0g_trace]", sealedMeta.UnboundFields)
 	}
 
 	// The signature is served by the broker itself and verifies.
@@ -320,9 +331,25 @@ func TestTool_SealedRequestEndToEnd(t *testing.T) {
 		t.Fatalf("signature does not verify: %v", err)
 	}
 
+	// The router's and gateway's key-free check passes on what the broker signed,
+	// with the router's trace added too, and fails on a frame naming another tool.
+	traced := wire.Response{"x_0g_trace": json.RawMessage(`{"id":"r"}`)}
+	for k, v := range frame {
+		traced[k] = v
+	}
+	for name, resp := range map[string]wire.Response{"as signed": frame, "with a trace": traced} {
+		if err := wire.MatchToolResponse(reqEnv, resp); err != nil {
+			t.Errorf("MatchToolResponse %s: %v", name, err)
+		}
+	}
+	traced["tool"] = json.RawMessage(`"web-fetch"`)
+	if wire.MatchToolResponse(reqEnv, traced) == nil {
+		t.Error("MatchToolResponse accepts a frame naming another tool")
+	}
+
 	// Changing either signed field breaks both the signature and the client's open;
 	// x_0g_trace is the router's to add.
-	for field, value := range map[string]string{"model": `"other"`, "usage": `{"units":0}`, "x_0g_trace": `{"id":"r"}`} {
+	for field, value := range map[string]string{"tool": `"other"`, "usage": `{"units":0}`, "x_0g_trace": `{"id":"r"}`} {
 		changed := wire.Response{}
 		for k, v := range frame {
 			changed[k] = v
@@ -363,10 +390,10 @@ func TestTool_FailuresReturnNoResult(t *testing.T) {
 		status int
 		code   string
 	}{
-		{"units missing", respond(200, func(te *toolEnv) string { return `{"model":"web-search","output":"` + te.marker + `"}` }), 502, "tool_backend_failed"},
+		{"units missing", respond(200, func(te *toolEnv) string { return `{"tool":"web-search","output":"` + te.marker + `"}` }), 502, "tool_backend_failed"},
 		{"units over the limit", respond(200, func(te *toolEnv) string { return te.result("web-search", "2") }), 502, "tool_backend_failed"},
-		{"another model", respond(200, func(te *toolEnv) string { return te.result("other", "1") }), 502, "tool_backend_failed"},
-		{"output missing", respond(200, func(*toolEnv) string { return `{"model":"web-search","usage":{"units":1}}` }), 502, "tool_backend_failed"},
+		{"another tool", respond(200, func(te *toolEnv) string { return te.result("other", "1") }), 502, "tool_backend_failed"},
+		{"output missing", respond(200, func(*toolEnv) string { return `{"tool":"web-search","usage":{"units":1}}` }), 502, "tool_backend_failed"},
 		{"invalid input", respond(400, toolErr("invalid_tool_input")), 400, "invalid_tool_input"},
 		{"empty after redaction", respond(400, toolErr("query_empty_after_redaction")), 400, "query_empty_after_redaction"},
 		{"unknown tool", respond(404, toolErr("unknown_tool")), 404, "unknown_tool"},
@@ -432,7 +459,7 @@ func (te *toolEnv) wantError(t *testing.T, w *httptest.ResponseRecorder, status 
 func TestTool_UnsealedRequestIsRefused(t *testing.T) {
 	te := setupToolEnv(t, true)
 	for _, path := range []string{"/v1/proxy/tools/run", "/v1/proxy/v1/tools/run", "/v1/proxy/chat/completions", "/v1/proxy/images/generations"} {
-		req := httptest.NewRequest("POST", path, strings.NewReader(`{"model":"web-search","input":{"query":"`+te.marker+`"}}`))
+		req := httptest.NewRequest("POST", path, strings.NewReader(`{"tool":"web-search","input":{"query":"`+te.marker+`"}}`))
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Authorization", createAuthHeader(t, te.privateKey, te.providerAddr))
 		w := httptest.NewRecorder()
@@ -543,8 +570,15 @@ func TestTool_SeveralToolsOnOneBroker(t *testing.T) {
 						t.Fatalf("answered %d %s (%v)", w.Code, w.Body, err)
 					}
 					opened, err := wire.OpenResponseFor(wire.ProfileTool, sc.ephPriv, frame)
-					if err != nil || string(opened["model"]) != `"`+tt.tool+`"` || string(opened["usage"]) != `{"units":`+tt.units+`}` {
+					if err != nil || string(opened["tool"]) != `"`+tt.tool+`"` || string(opened["usage"]) != `{"units":`+tt.units+`}` {
 						t.Errorf("opened %v (%v)", opened, err)
+					}
+					var reqEnv wire.Request
+					if err := json.Unmarshal(sc.envelope, &reqEnv); err != nil {
+						t.Fatal(err)
+					}
+					if err := wire.MatchToolResponse(reqEnv, frame); err != nil {
+						t.Errorf("MatchToolResponse: %v", err)
 					}
 				} else {
 					te.wantError(t, w, tt.status, "tool_backend_failed")
@@ -590,7 +624,7 @@ func TestTool_NewToolErrorsAndRefusals(t *testing.T) {
 	calls := len(te.calls)
 	te.wantError(t, postSealed(t, te.testEnv, "/v1/proxy/tools/run", te.sealTool(t, "web-fetch", `{"url":"`+te.marker+`"}`)), http.StatusNotFound, "unknown_tool")
 	for _, tool := range []string{"web-fetch", "file-parse"} { // in the clear
-		body := `{"model":"` + tool + `","input":` + fmt.Sprintf(toolInputs[tool], te.marker) + `}`
+		body := `{"tool":"` + tool + `","input":` + fmt.Sprintf(toolInputs[tool], te.marker) + `}`
 		w := httptest.NewRecorder()
 		te.engine.ServeHTTP(w, httptest.NewRequest("POST", "/v1/proxy/tools/run", strings.NewReader(body)))
 		te.wantError(t, w, http.StatusBadRequest, "encryption_required")
@@ -648,10 +682,10 @@ func TestTool_FileParseCap(t *testing.T) {
 			held := 0
 			te.replyTo = func(w http.ResponseWriter, body []byte) {
 				var req struct {
-					Model string `json:"model"`
+					Tool string `json:"tool"`
 				}
 				_ = json.Unmarshal(body, &req)
-				if req.Model == "file-parse" {
+				if req.Tool == "file-parse" {
 					holding.Lock()
 					hold := held < tc.cap
 					if hold {
@@ -663,7 +697,7 @@ func TestTool_FileParseCap(t *testing.T) {
 						<-release
 					}
 				}
-				_, _ = io.WriteString(w, te.result(req.Model, "1"))
+				_, _ = io.WriteString(w, te.result(req.Tool, "1"))
 			}
 
 			holders := make([]*httptest.ResponseRecorder, tc.cap)

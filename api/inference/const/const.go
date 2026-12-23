@@ -32,8 +32,8 @@ const (
 	// load-time guard in config.go.
 	ServiceTypeDecisions = "decisions"
 	// ServiceTypeTool is a server-side tool run inside this CVM (POST /tools/run):
-	// the request's `model` names the tool, `input` is its arguments, and the
-	// response carries `output` and a billable `usage.units`. Sealed requests only
+	// the request's `tool` names the tool, `input` is its arguments, and the
+	// response carries `tool`, `output` and a billable `usage.units`. Sealed requests only
 	// (0g-pc SPEC §7.8), synchronous, never metered in tokens. The caller's charge is
 	// the router's; the broker's own price must be 0 (see validateToolService).
 	ServiceTypeTool = "tool"

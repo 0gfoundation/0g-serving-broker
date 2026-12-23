@@ -52,10 +52,10 @@ func TestTool_LargeBodiesTakeFileSlots(t *testing.T) {
 	held := 0
 	te.replyTo = func(w http.ResponseWriter, body []byte) {
 		var req struct {
-			Model string `json:"model"`
+			Tool string `json:"tool"`
 		}
 		_ = json.Unmarshal(body, &req)
-		if req.Model == "file-parse" && len(body) > 1<<20 {
+		if req.Tool == "file-parse" && len(body) > 1<<20 {
 			holding.Lock()
 			hold := held < fileCap
 			if hold {
@@ -67,7 +67,7 @@ func TestTool_LargeBodiesTakeFileSlots(t *testing.T) {
 				<-release
 			}
 		}
-		_, _ = io.WriteString(w, te.result(req.Model, "1"))
+		_, _ = io.WriteString(w, te.result(req.Tool, "1"))
 	}
 
 	holders := make([]*httptest.ResponseRecorder, fileCap)
