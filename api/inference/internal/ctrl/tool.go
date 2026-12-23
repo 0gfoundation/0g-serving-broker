@@ -165,9 +165,9 @@ func (c *Ctrl) AcceptTool(ctx *gin.Context, reqBody []byte) bool {
 // or the key is stale (409), which the proxy answers first. One that names its
 // tool by `model`, as before v2, is told so. Anything else is left to the e2ee
 // error, as is a request with more top-level members than the protocol's bound
-// can hold (tooManyToolMembers), which is refused without being decoded.
+// can hold (toolMembersOverBound), which is refused without being decoded.
 func (c *Ctrl) RefuseUnnamedSealedTool(ctx *gin.Context, targetPath string, reqBody []byte) bool {
-	if targetPath != toolRoute || !hasE2EEMarker(reqBody) || tooManyToolMembers(reqBody) {
+	if targetPath != toolRoute || !hasE2EEMarker(reqBody) || toolMembersOverBound(reqBody) {
 		return false
 	}
 	var env map[string]json.RawMessage

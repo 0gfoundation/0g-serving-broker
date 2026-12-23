@@ -677,8 +677,8 @@ func TestVerifyEncKeyID_MalformedOnToolService(t *testing.T) {
 	}
 }
 
-// Unsealing a ~14 MiB sealed tool request (an 8 MiB file) allocates about 11.5
-// times its body, most of it in protocol code. The test measures that share by
+// Unsealing a ~14 MiB sealed tool request (an 8 MiB file) allocates about 4
+// times its body, 1.5 of them in protocol code. The test measures that share by
 // making the same protocol calls the broker makes, in the same order (keep them in
 // step with MaybeUnsealRequest and openSealedEnvelope), and caps
 // only what the broker allocates on top, so a protocol bump that allocates more
@@ -729,11 +729,8 @@ func TestUnsealToolRequest_AllocationCap(t *testing.T) {
 		if _, err := wire.NewResponseSealer(f.clientEphPub); err != nil {
 			return err
 		}
-		opened, err := wire.OpenRequestFor(wire.ProfileTool, f.c.teeService.EncPrivateKey, env)
+		opened, _, err := wire.OpenRequestForWithBinding(wire.ProfileTool, f.c.teeService.EncPrivateKey, env)
 		if err != nil {
-			return err
-		}
-		if _, err := proof.FrameBindingHash(env); err != nil {
 			return err
 		}
 		_, _, err = wire.TakeResponseBind(wire.ProfileTool, opened)
@@ -745,6 +742,11 @@ func TestUnsealToolRequest_AllocationCap(t *testing.T) {
 	t.Logf("allocated %.2fx the body: %.2fx in the protocol, %.2fx in the broker", float64(total)/n, float64(protocol)/n, broker/n)
 	if broker > 3*n {
 		t.Errorf("the broker allocated %.2fx the body on top of the protocol's %.2fx; the cap is 3x", broker/n, float64(protocol)/n)
+	}
+	// What a concurrent file upload holds is the whole: a protocol bump that
+	// copies the decoded ciphertext (about 0.75x the body) once more shows here.
+	if float64(total) > 4.5*n {
+		t.Errorf("unsealing allocated %.2fx the body; the cap is 4.5x", float64(total)/n)
 	}
 }
 
@@ -795,7 +797,7 @@ func TestUnsealToolRequest_HugeSealedFieldsIsRefusedCheaply(t *testing.T) {
 	}
 }
 
-func TestTooManyToolMembers(t *testing.T) {
+func TestToolMembersOverBound(t *testing.T) {
 	members := func(n int, member string) []byte {
 		b := []byte{'{'}
 		for i := 0; i < n; i++ {
@@ -817,14 +819,18 @@ func TestTooManyToolMembers(t *testing.T) {
 		{"commas in a string", []byte(`{"a":"` + strings.Repeat(",", 2*maxToolCleartextMembers) + `"}`), false},
 		{"escaped quote in a string", []byte(`{"a":"\",` + strings.Repeat(",", 2*maxToolCleartextMembers) + `"}`), false},
 		// An escaped backslash does not escape the quote after it.
-		{"escaped backslash before a quote", append([]byte(`{"a":"\\"`), members(maxToolCleartextMembers+1, `"":0`)[1:]...), true},
+		{"escaped backslash before a quote", append([]byte(`{"a":"\\",`), members(maxToolCleartextMembers, `"":0`)[1:]...), true},
 		// Counted as sent: the protocol keeps only the last of repeated names.
 		{"repeated names", members(maxToolCleartextMembers+1, `"a":0`), true},
 		{"empty", []byte(`{}`), false},
+		// Not a valid object, however many commas: no envelope, left to the
+		// decoder, which returns it unsealed.
+		{"invalid JSON over the bound", members(maxToolCleartextMembers+1, `"":`), false},
+		{"an array over the bound", []byte("[" + strings.Repeat("0,", maxToolCleartextMembers+1) + "0]"), false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := tooManyToolMembers(tt.body); got != tt.want {
-				t.Errorf("tooManyToolMembers = %t, want %t", got, tt.want)
+			if got := toolMembersOverBound(tt.body); got != tt.want {
+				t.Errorf("toolMembersOverBound = %t, want %t", got, tt.want)
 			}
 		})
 	}
@@ -852,6 +858,16 @@ func TestUnsealToolRequest_ManyMembersNotAnObject(t *testing.T) {
 			if tt.sealed {
 				if err == nil || !strings.Contains(err.Error(), "top-level members") {
 					t.Fatalf("err = %v, want the member-count refusal", err)
+				}
+				// Contract 3.1: refused 400 before the key checks, also by a
+				// broker without its enc key.
+				keyed := f.c.teeService
+				keyless := *keyed
+				keyless.EncPrivateKey = nil
+				f.c.teeService = &keyless
+				defer func() { f.c.teeService = keyed }()
+				if _, err := unsealOn(f.c, ctx, []byte(tt.body)); err == nil || errors.Is(err, ErrE2EEKeyUnavailable) || !strings.Contains(err.Error(), "top-level members") {
+					t.Fatalf("keyless broker: err = %v, want the member-count refusal", err)
 				}
 				return
 			}

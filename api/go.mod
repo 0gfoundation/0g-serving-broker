@@ -4,7 +4,7 @@ go 1.25.0
 
 require (
 	github.com/0gfoundation/0g-param-normalization v0.5.0
-	github.com/0gfoundation/0g-pc-e2ee/protocol v0.0.0-20261223060527-e52cfb488b89
+	github.com/0gfoundation/0g-pc-e2ee/protocol v0.0.0-20261223100149-618ecad11360
 	github.com/0gfoundation/0g-storage-client v1.2.2
 	github.com/Dstack-TEE/dstack/sdk/go v0.0.0-20251023024755-9304e6d533e7
 	github.com/andybalholm/brotli v1.1.0

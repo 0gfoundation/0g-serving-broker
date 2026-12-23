@@ -419,14 +419,9 @@ func (c *Ctrl) MaybeUnsealRequest(ctx *gin.Context, targetPath string, reqBody [
 	if !hasE2EEMarker(reqBody) {
 		return reqBody, nil
 	}
-	if c.Service.Type == constant.ServiceTypeTool && tooManyToolMembers(reqBody) {
-		if !isJSONObject(reqBody) {
-			// Not an object, so not an envelope, as the decoder below would
-			// find: returned unsealed. An object is refused even when its
-			// `_e2ee` is not a top-level member (finding that needs a decode);
-			// only a direct caller can send one.
-			return reqBody, nil
-		}
+	if c.Service.Type == constant.ServiceTypeTool && toolMembersOverBound(reqBody) {
+		// An object, refused even when its `_e2ee` is not a top-level member
+		// (finding that needs a decode); only a direct caller can send one.
 		return nil, fmt.Errorf("sealed tool request has more than %d top-level members; at most 16 KiB is allowed outside its ciphertext", maxToolCleartextMembers)
 	}
 
@@ -447,7 +442,8 @@ func (c *Ctrl) MaybeUnsealRequest(ctx *gin.Context, targetPath string, reqBody [
 	}
 
 	// Everything the receiver is responsible for now runs inside
-	// wire.OpenRequestFor below (SPEC §12): the sealed set covers this profile's
+	// wire.OpenRequestFor below, or wire.OpenRequestForWithBinding on the tool
+	// profile (SPEC §12): the sealed set covers this profile's
 	// payload, and the pinned cleartext field is present, correctly valued, not
 	// sealed away and not declared unbound. Resolve the profile here — the
 	// protocol package cannot know which endpoint this broker serves.
@@ -604,54 +600,24 @@ func (c *Ctrl) checkSealedEnvelope(env wire.Request) (wire.E2EE, error) {
 	return e2ee, nil
 }
 
-// maxToolCleartextMembers bounds the top-level members of a sealed tool request
-// before it is decoded. The protocol allows 16 KiB outside the ciphertext,
-// counting each distinct member as its name plus its value, at least one byte,
-// so a request with more distinct members can never open. Decoding millions of
-// tiny members into a map first cost some 19x the body. Repeated names count
-// here too, where the protocol keeps only the last: telling them apart would
-// mean holding the names, so a request repeating names this often is refused
-// although the protocol would open it. No conforming sealer repeats a name.
+// maxToolCleartextMembers is the protocol's bound on the top-level members of a
+// tool message (wire.CheckToolMembers), named in the refusal.
 const maxToolCleartextMembers = 16 << 10
 
-// tooManyToolMembers reports whether body has more than maxToolCleartextMembers
-// top-level members, without decoding it: it counts the commas outside strings
-// one level deep. It does not validate the JSON; a caller that refuses on its
-// answer checks that the body is an object first (isJSONObject).
-func tooManyToolMembers(body []byte) bool {
-	depth, commas := 0, 0
-	inString, escaped := false, false
-	for _, b := range body {
-		switch {
-		case inString:
-			switch {
-			case escaped:
-				escaped = false
-			case b == '\\':
-				escaped = true
-			case b == '"':
-				inString = false
-			}
-		case b == '"':
-			inString = true
-		case b == '{' || b == '[':
-			depth++
-		case b == '}' || b == ']':
-			depth--
-		case b == ',' && depth == 1:
-			if commas++; commas >= maxToolCleartextMembers {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// isJSONObject reports whether body is valid JSON whose top level is an object,
-// without building it: json.Valid allocates only in proportion to nesting.
-func isJSONObject(body []byte) bool {
-	trimmed := bytes.TrimLeft(body, " \t\r\n")
-	return len(trimmed) > 0 && trimmed[0] == '{' && json.Valid(body)
+// toolMembersOverBound reports whether body is a JSON object with more
+// top-level members than the protocol allows a tool message, counted as sent
+// and without decoding it (wire.CheckToolMembers, SPEC §7.8). Decoding
+// millions of tiny members into a map first cost some 19x the body. A body
+// that is not a valid JSON object is not over the bound: it is no envelope,
+// and the decoder after this check returns it unsealed (encryption_required).
+//
+// CheckToolMembers counts and then validates the JSON, so a body under the
+// bound is read twice more before it is decoded.
+func toolMembersOverBound(body []byte) bool {
+	err := wire.CheckToolMembers(body)
+	// CheckToolMembers stops counting at the bound before it validates, so a
+	// body over it may still be invalid JSON.
+	return err != nil && !errors.Is(err, wire.ErrNotJSONObject) && json.Valid(body)
 }
 
 // toolEnvelopeHead is the part of a tool request's `_e2ee` the broker reads
@@ -698,15 +664,21 @@ func (c *Ctrl) openSealedEnvelope(profile wire.Profile, env wire.Request, e2ee w
 	//
 	// The hash canonicalizes the AAD with no size limit of its own, in time that
 	// grows faster than linearly with an object's members. On the tool profile it
-	// runs only once OpenRequestFor's size-bounded checks have passed (SPEC §7.8,
+	// runs only once the open's size-bounded checks have passed (SPEC §7.8,
 	// "Cleartext is bounded"), so a caller cannot make the enclave canonicalize
-	// cleartext over the bound. Opening reads the envelope only, so for every
-	// request that opens the hash is the same in either order.
-	bindingFirst := profile != wire.ProfileTool
-	if bindingFirst {
-		if reqBindHash, err = proof.FrameBindingHash(env); err != nil {
-			return nil, nil, reqBindHash, fmt.Errorf("compute e2ee request binding: %w", err)
+	// cleartext over the bound. There the open returns the hash itself, from the
+	// AAD and ciphertext it has already decoded (wire.OpenRequestForWithBinding),
+	// equal to FrameBindingHash(env); hashing the envelope apart decoded it all a
+	// second time, at some 2.75x the body.
+	if profile == wire.ProfileTool {
+		reconstructed, reqBindHash, err := wire.OpenRequestForWithBinding(profile, c.teeService.EncPrivateKey, env)
+		if err != nil {
+			return nil, nil, reqBindHash, fmt.Errorf("unseal request: %w", err)
 		}
+		return reconstructed, pccrypto.PublicKey(clientEphPub), reqBindHash, nil
+	}
+	if reqBindHash, err = proof.FrameBindingHash(env); err != nil {
+		return nil, nil, reqBindHash, fmt.Errorf("compute e2ee request binding: %w", err)
 	}
 
 	// Open (verifies v/kem_id, recomputes AAD, HPKE-Open fail-closed, checks
@@ -715,11 +687,6 @@ func (c *Ctrl) openSealedEnvelope(profile wire.Profile, env wire.Request, e2ee w
 	reconstructed, err := wire.OpenRequestFor(profile, c.teeService.EncPrivateKey, env)
 	if err != nil {
 		return nil, nil, reqBindHash, fmt.Errorf("unseal request: %w", err)
-	}
-	if !bindingFirst {
-		if reqBindHash, err = proof.FrameBindingHash(env); err != nil {
-			return nil, nil, reqBindHash, fmt.Errorf("compute e2ee request binding: %w", err)
-		}
 	}
 	return reconstructed, pccrypto.PublicKey(clientEphPub), reqBindHash, nil
 }
