@@ -362,6 +362,7 @@ func TestLineNewAPI(t *testing.T) {
 		require.Equal(t, tee.FormatRoutingProofText(digest([]byte(req)), digest(w.Body.Bytes()), "centralized", "alpha", lab.fp["alpha"]), text)
 	}
 	if managed {
+		t.Run("converted tool history and JSON mode", func(t *testing.T) { testConvertedHistory(t, h, lab) })
 		lab.mode.Store(25)
 		req := `{"model":"gpt-4o@alpha","stream":true,"messages":[{"role":"user","content":"call list_csv"}],"tools":[{"type":"function","function":{"name":"list_csv","parameters":{"type":"object"}}}]}`
 		w := invoke(h, "/v1/chat/completions", req, lineSecret, "")
@@ -370,7 +371,7 @@ func TestLineNewAPI(t *testing.T) {
 		require.Equal(t, 260, bytes.Count(w.Body.Bytes(), bytes.Repeat([]byte("a"), 4096)))
 		require.True(t, strings.Contains(w.Body.String(), "[DONE]"))
 		text, _ := signedText(t, h, w.Header().Get("ZG-Res-Key"))
-		require.Contains(t, text, ":alpha:"+lab.fp["alpha"])
+		require.Equal(t, tee.FormatRoutingProofText(digest([]byte(req)), digest(w.Body.Bytes()), "centralized", "alpha", lab.fp["alpha"]), text)
 	}
 	testLineMedia(t, h)
 	testSealRoundtrip(t, h, lab, "gpt-4o@beta", "beta")
@@ -985,6 +986,94 @@ func TestAsyncTeeRoutePolicy(t *testing.T) {
 			if tc.status == "failed" {
 				require.Empty(t, w.Header().Get("ZG-Res-Key"))
 				require.NotContains(t, w.Body.String(), "data")
+			}
+		})
+	}
+}
+
+// Check the actual vendor request as well as the proof over the external bytes.
+func testConvertedHistory(t *testing.T, h *Line, lab *lab) {
+	lab.mode.Store(mockJSONMode)
+	defer lab.mode.Store(0)
+	const messages = `[
+ {"role":"user","content":"查天气"},
+ {"role":"assistant","tool_calls":[{"id":"call_1","type":"function","function":{"name":"weather","arguments":"{\"city\":\"上海\"}"}}]},
+ {"role":"tool","tool_call_id":"call_1","content":"晴"},
+ {"role":"user","content":"Return JSON"}]`
+	const tools = `[{"type":"function","function":{"name":"weather","parameters":{"type":"object","properties":{"city":{"type":"string"},"cities":{"type":"array","items":{"type":"string","enum":["北京","上海"]}},"limit":{"type":"integer","minimum":1.0}}}}}]`
+	for _, stream := range []bool{false, true} {
+		req := fmt.Sprintf(`{"model":"gpt-4o@alpha","messages":%s,"tools":%s,"tool_choice":"auto","response_format":{"type":"json_object"},"stream":%t}`, messages, tools, stream)
+		before := lab.hits["alpha"].Load()
+		w := invoke(h, "/v1/chat/completions", req, lineSecret, "")
+		require.Equal(t, 200, w.Code)
+		require.Equal(t, before+1, lab.hits["alpha"].Load())
+		var wire struct {
+			Model    string
+			Messages []json.RawMessage
+			Tools    json.RawMessage
+			Choice   string          `json:"tool_choice"`
+			Format   json.RawMessage `json:"response_format"`
+			Stream   bool
+		}
+		require.NoError(t, json.Unmarshal(lab.wireChat.Load().([]byte), &wire))
+		require.Equal(t, "gpt-4o", wire.Model)
+		require.Equal(t, stream, wire.Stream)
+		require.Equal(t, "auto", wire.Choice)
+		require.JSONEq(t, `{"type":"json_object"}`, string(wire.Format))
+		require.JSONEq(t, tools, string(wire.Tools))
+		require.Len(t, wire.Messages, 4)
+		require.JSONEq(t, `{"role":"user","content":"查天气"}`, string(wire.Messages[0]))
+		require.JSONEq(t, `{"role":"user","content":"Return JSON"}`, string(wire.Messages[3]))
+		require.JSONEq(t, `{"role":"tool","tool_call_id":"call_1","content":"晴"}`, string(wire.Messages[2]))
+		var assistant struct {
+			Calls []struct {
+				ID       string
+				Function struct{ Name, Arguments string }
+			} `json:"tool_calls"`
+		}
+		require.NoError(t, json.Unmarshal(wire.Messages[1], &assistant))
+		require.Len(t, assistant.Calls, 1)
+		require.Equal(t, "call_1", assistant.Calls[0].ID)
+		require.Equal(t, "weather", assistant.Calls[0].Function.Name)
+		require.JSONEq(t, `{"city":"上海"}`, assistant.Calls[0].Function.Arguments)
+		require.Contains(t, w.Body.String(), `{\"ok\":true}`)
+		require.Equal(t, stream, strings.Contains(w.Body.String(), "[DONE]"))
+		text, _ := signedText(t, h, w.Header().Get("ZG-Res-Key"))
+		require.Equal(t, tee.FormatRoutingProofText(digest([]byte(req)), digest(w.Body.Bytes()), "centralized", "alpha", lab.fp["alpha"]), text)
+	}
+}
+
+func TestConvertedChatProofBoundary(t *testing.T) {
+	h, lab := setupLine(t, false)
+	v := lab.cfg.Vendors["alpha"]
+	v.AllowConversion = true
+	lab.cfg.Vendors["alpha"] = v
+	for _, tc := range []struct {
+		name   string
+		mode   int32
+		stream bool
+	}{
+		{"wrong host", 5, false}, {"expired", 6, false}, {"untrusted", 7, false}, {"vendor mismatch", 14, false}, {"truncated", 4, true}, {"rotated certificate", 8, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lab.e.client.CloseIdleConnections()
+			lab.mode.Store(tc.mode)
+			req := fmt.Sprintf(`{"model":"gpt-4o","messages":[{"role":"user","content":"hello"}],"stream":%t}`, tc.stream)
+			w := invoke(h, "/v1/chat/completions", req, lineSecret, "")
+			id := w.Header().Get("ZG-Res-Key")
+			if tc.mode == 8 {
+				require.Equal(t, 200, w.Code)
+				require.Contains(t, w.Body.String(), "[DONE]")
+				text, _ := signedText(t, h, id)
+				require.Equal(t, tee.FormatRoutingProofText(digest([]byte(req)), digest(w.Body.Bytes()), "centralized", "alpha", lab.fp["alpha2"]), text)
+				return
+			}
+			if !tc.stream {
+				require.GreaterOrEqual(t, w.Code, 400)
+			}
+			require.NotContains(t, w.Body.String(), "[DONE]")
+			if id != "" {
+				require.Equal(t, 404, invoke(h, "/v1/signature/"+id, "", lineSecret, "").Code)
 			}
 		})
 	}

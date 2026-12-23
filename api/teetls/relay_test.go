@@ -33,15 +33,21 @@ func must(t *testing.T, err error) {
 	}
 }
 
+const (
+	mockJSONMode = 26
+	mockTimeout  = 27
+)
+
 type lab struct {
-	cfg     *Config
-	e       *Egress
-	shell   *Shell
-	hits    map[string]*atomic.Int32
-	fp      map[string]string
-	mode    atomic.Int32
-	ordinal atomic.Int32
-	swap    [2]chan string
+	cfg      *Config
+	e        *Egress
+	shell    *Shell
+	hits     map[string]*atomic.Int32
+	fp       map[string]string
+	mode     atomic.Int32
+	ordinal  atomic.Int32
+	wireChat atomic.Value // []byte captured by the mock vendor
+	swap     [2]chan string
 }
 
 func certificate(t *testing.T, host string, expired bool) tls.Certificate {
@@ -158,6 +164,14 @@ func newLabWithTasks(t *testing.T, real bool, dir string) *lab {
 			w.Header().Set("Content-Type", "application/json")
 			w.Header().Set(tee.HeaderUpstreamCertFingerprint, strings.Repeat("0", 64))
 			body, _ := io.ReadAll(r.Body)
+			if mode == mockTimeout {
+				select {
+				case <-r.Context().Done():
+				case <-time.After(4 * time.Second):
+					t.Error("timed out POST was not cancelled")
+				}
+				return
+			}
 			if mode == 24 {
 				// Drop the connection after consuming the whole POST.
 				if r.ProtoMajor != 1 || len(body) == 0 {
@@ -213,6 +227,10 @@ func newLabWithTasks(t *testing.T, real bool, dir string) *lab {
 				id := name
 				if len(in.Messages) > 0 {
 					id += "-" + in.Messages[0].Content
+				}
+				if mode == mockJSONMode {
+					l.wireChat.Store(body)
+					id = `{"ok":true}`
 				}
 				if mode == 15 || mode == 16 {
 					id = fmt.Sprintf("reply-%d", l.ordinal.Add(1))
@@ -717,5 +735,37 @@ func TestEgressTerminalReceipt(t *testing.T) {
 	l.e.ServeHTTP(w, req)
 	if !seen {
 		t.Fatal(recorder.Code, recorder.Body.String())
+	}
+}
+
+func TestVendorConcurrentPostFailure(t *testing.T) {
+	for name, mode := range map[string]int32{"disconnect": 24, "timeout": mockTimeout} {
+		t.Run(name, func(t *testing.T) {
+			l := newLab(t, false)
+			l.e.client.Timeout = time.Second
+			l.checkChat(t, 8, false)
+			l.mode.Store(mode)
+			var wg sync.WaitGroup
+			for i := range 8 {
+				wg.Go(func() {
+					vendor := []string{"alpha", "beta"}[i%2]
+					code, _, fp, err := l.chat(vendor, fmt.Sprintf("failure-%d", i), i%4 < 2)
+					if (err == nil && code < 400) || fp != "" {
+						t.Errorf("unexpected success or proof for request %d: %d", i, code)
+					}
+				})
+			}
+			wg.Wait()
+			for _, vendor := range []string{"alpha", "beta"} {
+				if hits := l.hits[vendor].Load(); hits != 8 {
+					t.Errorf("%s: got %d POSTs, want 4 warmup + 4 failed", vendor, hits)
+				}
+			}
+			if l.e.store.Stats().Active != 0 {
+				t.Fatal("failed attempt left active evidence")
+			}
+			l.mode.Store(0)
+			l.checkChat(t, 2, true)
+		})
 	}
 }

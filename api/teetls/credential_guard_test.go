@@ -3,6 +3,7 @@ package teetls
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -221,4 +222,42 @@ func TestCredentialGuardWindow(t *testing.T) {
 	got, err = io.ReadAll(newBody(first + ":" + strings.Repeat(" ", maxSSELine-2) + "\n" + end))
 	require.ErrorIs(t, err, errUnsafeReply)
 	require.Empty(t, got)
+}
+
+func TestCredentialGuardParallelTools(t *testing.T) {
+	const key = "sk-test-value"
+	const end = "data: [DONE]\n\n"
+	delta := func(choice, tool int, args string) string {
+		return fmt.Sprintf("data: "+`{"choices":[{"index":%d,"delta":{"tool_calls":[{"index":%d,"function":{"arguments":"%s"}}]}}]}`+"\n\n", choice, tool, args)
+	}
+	for split := 1; split < len(key); split++ {
+		prefix, tail := key[:split], key[split:]
+		// Encode the first byte after each split as a JSON escape.
+		escaped := fmt.Sprintf("\\u%04x%s", tail[0], tail[1:])
+		for _, tc := range []struct {
+			choice, tool int
+			reject       bool
+		}{
+			{0, 0, true}, {0, 1, false}, {1, 0, false},
+		} {
+			wire := delta(0, 0, prefix) + delta(0, 2, "x") + delta(tc.choice, tc.tool, escaped) + end
+			var completed, cancelled bool
+			b := verifiedBody{
+				ReadCloser: io.NopCloser(iotest.OneByteReader(strings.NewReader(wire))),
+				stream:     streamDigest{operation: chatOperation, chat: true},
+				guard:      &streamGuard{e: &Egress{upstreamKeys: map[string]string{"alpha": key}}, partial: make(map[deltaField]string)},
+				finish:     func(string) error { completed = true; return nil }, cancel: func() { cancelled = true },
+			}
+			got, err := io.ReadAll(&b)
+			if tc.reject {
+				require.ErrorIs(t, err, errUnsafeReply)
+				require.Empty(t, got)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, wire, string(got))
+			}
+			require.Equal(t, tc.reject, cancelled)
+			require.Equal(t, !tc.reject, completed)
+		}
+	}
 }
