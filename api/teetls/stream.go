@@ -25,7 +25,7 @@ type streamDigest struct {
 	standaloneDone bool
 	chat           bool
 	invalid        bool
-	payload        hash.Hash
+	sawChoices     bool
 }
 
 func (d *streamDigest) add(data []byte) {
@@ -98,6 +98,7 @@ func (d *streamDigest) endLine() {
 	var event struct {
 		Type    string
 		Error   json.RawMessage
+		Usage   json.RawMessage
 		Choices []struct {
 			FinishReason string `json:"finish_reason"`
 		}
@@ -107,17 +108,11 @@ func (d *streamDigest) endLine() {
 		return
 	}
 	if d.chat {
-		choices, err := chatPayload(payload, "choices", true)
-		if err != nil {
+		if len(event.Choices) > 0 {
+			d.sawChoices = true
+		} else if len(event.Usage) == 0 || string(event.Usage) == "null" {
 			d.invalid = true
 			return
-		}
-		if len(choices) > 0 {
-			if d.payload == nil {
-				d.payload = sha256.New()
-			}
-			d.payload.Write(choices)
-			d.payload.Write([]byte{'\n'})
 		}
 	}
 	for _, choice := range event.Choices {
@@ -154,7 +149,7 @@ func failureEvent(name string) bool {
 func (d *streamDigest) finish() (string, bool) {
 	// Only a blank line dispatches an SSE event. EOF cannot synthesize
 	// the missing delimiter or finish a partial data line.
-	if len(d.line) > 0 || d.oversized || d.eventOpen || !d.terminal || d.invalid || (d.chat && d.payload == nil) || d.sum == nil {
+	if len(d.line) > 0 || d.oversized || d.eventOpen || !d.terminal || d.invalid || (d.chat && !d.sawChoices) || d.sum == nil {
 		return "", false
 	}
 	return hex.EncodeToString(d.sum.Sum(nil)), true
@@ -172,7 +167,7 @@ type verifiedBody struct {
 	io.ReadCloser
 	reader           *bufio.Reader
 	stream           streamDigest
-	finish           func(string, string) error
+	finish           func(string) error
 	cancel           func()
 	beforeRelease    func(string) error
 	normalizeChatEnd bool
@@ -241,17 +236,8 @@ func (b *verifiedBody) next() error {
 	}
 	if !b.stream.terminal && !b.stream.finishSeen && !terminalHint(line) && err != io.EOF {
 		if g := b.guard; g != nil {
-			if len(g.partial) > 0 {
-				if len(g.held)+len(line) > maxSSELine {
-					return errUnsafeReply
-				}
-				g.held = append(g.held, line...)
-				return nil
-			}
-			if len(g.held) > 0 {
-				line = append(g.held, line...)
-				g.held = nil
-			}
+			b.ready, err = g.release(line)
+			return err
 		}
 		b.ready = line
 		return nil
@@ -294,7 +280,7 @@ func (b *verifiedBody) next() error {
 	if !ok {
 		return io.ErrUnexpectedEOF
 	}
-	if err := b.finish(sum, b.stream.payloadHash()); err != nil {
+	if err := b.finish(sum); err != nil {
 		return err
 	}
 	if b.beforeRelease != nil {
@@ -322,13 +308,6 @@ func (b *verifiedBody) Close() error {
 		b.cancel()
 	}
 	return b.ReadCloser.Close()
-}
-
-func (d *streamDigest) payloadHash() string {
-	if d.payload == nil {
-		return ""
-	}
-	return hex.EncodeToString(d.payload.Sum(nil))
 }
 
 // Accept exactly one finished choice with usage on that event or in

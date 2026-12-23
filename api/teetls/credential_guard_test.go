@@ -71,6 +71,7 @@ func TestCredentialGuardReply(t *testing.T) {
 				body.Reader = io.MultiReader(body.Reader, iotest.ErrReader(context.DeadlineExceeded))
 			}
 			l.e.client.Transport = guardTransport(func(r *http.Request) (*http.Response, error) {
+				require.Nil(t, r.GetBody, "vendor POST must not be rewindable")
 				resp, err := base.RoundTrip(r)
 				require.NoError(t, err)
 				resp.Body.Close()
@@ -82,9 +83,7 @@ func TestCredentialGuardReply(t *testing.T) {
 				return resp, nil
 			})
 			id := strings.Repeat("b", 32)
-			hash, err := chatHash([]byte(request), "messages")
-			require.NoError(t, err)
-			must(t, l.e.store.Reserve(id, evidence.Expectation{Vendor: "alpha", Model: "gpt-4o", WireModel: "gpt-4o", Operation: chatOperation, ChatHash: hash}))
+			must(t, l.e.store.Reserve(id, evidence.Expectation{Vendor: "alpha", Model: "gpt-4o", WireModel: "gpt-4o", Operation: chatOperation}))
 			req := httptest.NewRequest("POST", "/alpha/v1/chat/completions", strings.NewReader(request))
 			req.Header.Set("Content-Type", "application/json")
 			req.Header.Set(evidence.Header, id)
@@ -150,7 +149,7 @@ func TestCredentialGuardStream(t *testing.T) {
 				ReadCloser: io.NopCloser(iotest.OneByteReader(strings.NewReader(wire))),
 				stream:     streamDigest{operation: "/chat/completions"},
 				guard:      &streamGuard{e: e, partial: make(map[deltaField]string)},
-				finish: func(hash, _ string) error {
+				finish: func(hash string) error {
 					completed = true
 					require.Equal(t, digest([]byte(wire)), hash)
 					return nil
@@ -171,4 +170,55 @@ func TestCredentialGuardStream(t *testing.T) {
 			require.True(t, cancelled)
 		})
 	}
+}
+
+func TestCredentialGuardWindow(t *testing.T) {
+	const key = "sk-abcdef"
+	name := func(s string) string {
+		return `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"` + s + `"}}]}}]}` + "\n\n"
+	}
+	arg := func(s string) string {
+		return `data: {"choices":[{"delta":{"tool_calls":[{"index":1,"function":{"arguments":"` + s + `"}}]}}]}` + "\n\n"
+	}
+	const end = "data: [DONE]\n\n"
+	first := name("list_files")
+	newBody := func(raw string) *verifiedBody {
+		return &verifiedBody{
+			ReadCloser: io.NopCloser(strings.NewReader(raw)), stream: streamDigest{operation: chatOperation, chat: true},
+			guard:  &streamGuard{e: &Egress{upstreamKeys: map[string]string{"a": "xyz", "b": key}}, partial: make(map[deltaField]string)},
+			finish: func(sum string) error { require.Equal(t, digest([]byte(raw)), sum); return nil }, cancel: func() {},
+		}
+	}
+	// Count decoded bytes only, not the JSON, SSE delimiters or escape bytes.
+	for _, size := range []int{len(key) - 1, len(key), len(key) + 1} {
+		middle := arg(strings.Repeat(`\u0061`, size))
+		b := newBody(first + middle + name(key[1:]) + end)
+		got, err := io.ReadAll(b)
+		require.ErrorIs(t, err, errUnsafeReply)
+		if size < len(key) {
+			require.Empty(t, got)
+		} else {
+			require.Equal(t, first+middle, string(got))
+		}
+	}
+	// Each new partial gets its own hold, even as an older one expires.
+	b := newBody(first + arg(strings.Repeat("a", len(key))+"sk-") + arg("abcdef") + end)
+	got, err := io.ReadAll(b)
+	require.ErrorIs(t, err, errUnsafeReply)
+	require.Equal(t, first, string(got))
+	// A stale name must not block ongoing arguments or require a terminal.
+	raw := first + strings.Repeat(arg(strings.Repeat("a", 4096)), 300) + end
+	b = newBody(raw)
+	for i := 0; i < 3; i++ {
+		require.NoError(t, b.next())
+	}
+	require.NotEmpty(t, b.ready)
+	require.False(t, b.done)
+	got, err = io.ReadAll(b)
+	require.NoError(t, err)
+	require.Equal(t, raw, string(got))
+	// Framing alone may not bypass the raw buffer limit.
+	got, err = io.ReadAll(newBody(first + ":" + strings.Repeat(" ", maxSSELine-2) + "\n" + end))
+	require.ErrorIs(t, err, errUnsafeReply)
+	require.Empty(t, got)
 }

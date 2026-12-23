@@ -38,9 +38,8 @@ func TestConvertedChatEnd(t *testing.T) {
 				stream:           streamDigest{operation: "/chat/completions", chat: true},
 				normalizeChatEnd: tc.convert,
 				cancel:           func() { cancelled = true },
-				finish: func(sum, choices string) error {
+				finish: func(sum string) error {
 					require.Equal(t, digest([]byte(raw)), sum)
-					require.NotEmpty(t, choices)
 					published = true
 					return nil
 				},
@@ -90,9 +89,8 @@ func TestMiniMaxStreamEnd(t *testing.T) {
 			raw := delta + tc.tail
 			for _, enabled := range []bool{true, false} {
 				published, cancelled := false, false
-				b := verifiedBody{ReadCloser: io.NopCloser(strings.NewReader(raw)), stream: streamDigest{operation: "/chat/completions", chat: true}, normalizeChatEnd: true, miniMaxEnd: enabled, cancel: func() { cancelled = true }, finish: func(sum, choices string) error {
+				b := verifiedBody{ReadCloser: io.NopCloser(strings.NewReader(raw)), stream: streamDigest{operation: "/chat/completions", chat: true}, normalizeChatEnd: true, miniMaxEnd: enabled, cancel: func() { cancelled = true }, finish: func(sum string) error {
 					require.Equal(t, digest([]byte(raw)), sum)
-					require.NotEmpty(t, choices)
 					published = true
 					return nil
 				}}

@@ -273,6 +273,29 @@ func strFrom(t *testing.T, w *httptest.ResponseRecorder, key string) string {
 	return s
 }
 
+// The managed fixture uses vendor-alpha, so the v in list_csv is a key prefix.
+func writeToolStream(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	emit := func(fn map[string]string, first bool) {
+		tool := map[string]any{"index": 0, "function": fn}
+		if first {
+			tool["id"] = "call_1"
+			tool["type"] = "function"
+		}
+		frame := map[string]any{"id": "chatcmpl-tool", "object": "chat.completion.chunk", "model": "gpt-4o", "choices": []any{map[string]any{"index": 0, "delta": map[string]any{"tool_calls": []any{tool}}}}}
+		b, _ := json.Marshal(frame)
+		fmt.Fprintf(w, "data: %s\n\n", b)
+		w.(http.Flusher).Flush()
+	}
+	emit(map[string]string{"name": "list_csv", "arguments": ""}, true)
+	emit(map[string]string{"arguments": `{"data":"`}, false)
+	for range 260 {
+		emit(map[string]string{"arguments": strings.Repeat("a", 4096)}, false)
+	}
+	emit(map[string]string{"arguments": `"}`}, false)
+	fmt.Fprint(w, `data: {"id":"chatcmpl-tool","object":"chat.completion.chunk","model":"gpt-4o","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}`+"\n\ndata: [DONE]\n\n")
+}
+
 func TestLineNewAPI(t *testing.T) {
 	if os.Getenv("TEETLS_LINE_TEST") != "1" {
 		t.Skip("isolated line Compose only")
@@ -326,6 +349,28 @@ func TestLineNewAPI(t *testing.T) {
 				require.Equal(t, 200, control(h, "DELETE", drainToken).Code)
 			}
 		}
+	}
+	// rc.45 may drop optional nulls and render integral JSON numbers
+	// without a decimal. The proof still binds the caller-facing bytes.
+	for _, req := range []string{
+		`{"model":"gpt-4o@alpha","messages":[{"role":"assistant","content":"ok","refusal":null},{"role":"user","content":"hello"}]}`,
+		`{"model":"gpt-4o@alpha","messages":[{"role":"user","content":"hello"}],"tools":[{"type":"function","function":{"name":"list_files","strict":null,"parameters":{"type":"object","properties":{"limit":{"type":"number","minimum":1.0}}}}}]}`,
+	} {
+		w := invoke(h, "/v1/chat/completions", req, lineSecret, "")
+		require.Equal(t, 200, w.Code)
+		text, _ := signedText(t, h, w.Header().Get("ZG-Res-Key"))
+		require.Equal(t, tee.FormatRoutingProofText(digest([]byte(req)), digest(w.Body.Bytes()), "centralized", "alpha", lab.fp["alpha"]), text)
+	}
+	if managed {
+		lab.mode.Store(25)
+		req := `{"model":"gpt-4o@alpha","stream":true,"messages":[{"role":"user","content":"call list_csv"}],"tools":[{"type":"function","function":{"name":"list_csv","parameters":{"type":"object"}}}]}`
+		w := invoke(h, "/v1/chat/completions", req, lineSecret, "")
+		lab.mode.Store(0)
+		require.Equal(t, 200, w.Code)
+		require.Equal(t, 260, bytes.Count(w.Body.Bytes(), bytes.Repeat([]byte("a"), 4096)))
+		require.True(t, strings.Contains(w.Body.String(), "[DONE]"))
+		text, _ := signedText(t, h, w.Header().Get("ZG-Res-Key"))
+		require.Contains(t, text, ":alpha:"+lab.fp["alpha"])
 	}
 	testLineMedia(t, h)
 	testSealRoundtrip(t, h, lab, "gpt-4o@beta", "beta")

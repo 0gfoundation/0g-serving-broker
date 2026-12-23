@@ -13,7 +13,6 @@ type Expectation struct {
 	VideoReadySeconds int `json:",omitempty"`
 	BrokerRequestHash string
 	SpeechHash        string
-	ChatHash          string
 	WireModel         string
 	Vendor            string
 	Model             string
@@ -22,14 +21,13 @@ type Expectation struct {
 
 type Record struct {
 	Expectation
-	AssetHash        string
-	PublicTaskID     string
-	Host             string
-	Fingerprint      string
-	RequestHash      string
-	ResponseHash     string
-	ChatHashResponse string
-	Status           int
+	AssetHash    string
+	PublicTaskID string
+	Host         string
+	Fingerprint  string
+	RequestHash  string
+	ResponseHash string
+	Status       int
 }
 
 type slot struct {

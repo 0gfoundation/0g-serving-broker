@@ -79,18 +79,29 @@ type deltaField struct {
 	name         string
 }
 
-// Track only suffixes which are still possible key prefixes. Keep the
-// corresponding raw lines private until all pending matches are resolved.
+// Keep matching per field even after its output window expires. A late
+// continuation can expose a prefix, but the completing frame is rejected.
+// A stalled name or ID must not hold an entire stream of tool arguments.
 type streamGuard struct {
 	e       *Egress
 	partial map[deltaField]string
+	window  int
+	decoded int64
+	matched bool
 	held    []byte
+	pending []holdPoint
+}
+
+type holdPoint struct {
+	start     int
+	releaseAt int64
 }
 
 func (g *streamGuard) appendDelta(field deltaField, text string) error {
 	if text == "" {
 		return nil
 	}
+	g.decoded += int64(len(text))
 	s := g.partial[field] + text
 	delete(g.partial, field)
 	if g.e.echoed(s) {
@@ -103,6 +114,7 @@ func (g *streamGuard) appendDelta(field deltaField, text string) error {
 					return errUnsafeReply
 				}
 				g.partial[field] = strings.Clone(key[:i])
+				g.matched = true
 				break
 			}
 		}
@@ -110,7 +122,48 @@ func (g *streamGuard) appendDelta(field deltaField, text string) error {
 	return nil
 }
 
+// Only lines ending in a possible prefix start a hold. Count decoded delta
+// bytes, not SSE framing. Keep earlier lines in wire order until safe to emit.
+func (g *streamGuard) release(line []byte) ([]byte, error) {
+	if len(g.partial) == 0 {
+		g.pending = nil
+	}
+	for len(g.pending) > 0 && g.pending[0].releaseAt <= g.decoded {
+		g.pending = g.pending[1:]
+	}
+	if g.matched && len(g.partial) > 0 {
+		if g.window == 0 {
+			for _, key := range g.e.upstreamKeys {
+				g.window = max(g.window, len(key))
+			}
+		}
+		g.pending = append(g.pending, holdPoint{len(g.held), g.decoded + int64(g.window)})
+	}
+	if len(g.pending) == 0 {
+		if len(g.held) == 0 {
+			return line, nil
+		}
+		ready := append(g.held, line...)
+		g.held = nil
+		return ready, nil
+	}
+	n := g.pending[0].start
+	ready := g.held[:n:n]
+	if n > 0 {
+		g.held = g.held[n:]
+		for i := range g.pending {
+			g.pending[i].start -= n
+		}
+	}
+	if len(g.held)+len(line) > maxSSELine {
+		return nil, errUnsafeReply
+	}
+	g.held = append(g.held, line...)
+	return ready, nil
+}
+
 func (g *streamGuard) check(line []byte) error {
+	g.matched = false
 	if g.e.echoed(string(line)) {
 		return errUnsafeReply
 	}

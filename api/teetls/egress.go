@@ -30,9 +30,13 @@ type Egress struct {
 }
 
 func NewEgress(cfg *Config) *Egress {
-	transport := &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12},
+	// HTTP/2 can replay a POST internally, outside the one-shot evidence claim.
+	// Keep HTTP/1.1 pooling, but do not negotiate h2 with vendors.
+	protocols := new(http.Protocols)
+	protocols.SetHTTP1(true)
+	transport := &http.Transport{Protocols: protocols, TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12},
 		MaxIdleConns: 200, MaxIdleConnsPerHost: 64, IdleConnTimeout: 90 * time.Second,
-		TLSHandshakeTimeout: 10 * time.Second, ForceAttemptHTTP2: true, DisableCompression: true}
+		TLSHandshakeTimeout: 10 * time.Second, DisableCompression: true}
 	return &Egress{config: cfg, tasks: videoTasks{entries: make(map[string]*videoBinding)}, store: evidence.New(cfg.MaxAttempts, cfg.timeout(), time.Duration(cfg.ReadySeconds)*time.Second),
 		client: &http.Client{Transport: transport, Timeout: cfg.timeout(), CheckRedirect: noRedirect}}
 }
@@ -96,18 +100,18 @@ func (e *Egress) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "speech payload mismatch", 403)
 		return
 	}
-	if exp.ChatHash != "" {
-		actual, err := chatHash(data, "messages")
-		if err != nil || actual != exp.ChatHash {
-			http.Error(w, "chat payload mismatch", 403)
-			return
-		}
+	chat := exp.Operation == chatOperation && route.AllowConversion
+	if chat && !validChatMessages(data) {
+		http.Error(w, "invalid chat payload", http.StatusBadRequest)
+		return
 	}
 	request, err := http.NewRequestWithContext(r.Context(), r.Method, route.Origin+"/"+path, bytes.NewReader(data))
 	if err != nil {
 		http.Error(w, "invalid destination", 500)
 		return
 	}
+	// NewRequest populates GetBody for bytes.Reader. Never rewind a vendor POST.
+	request.GetBody = nil
 	if exp.Operation == "/videos" {
 		public := r.Header.Get(taskHeader)
 		key := taskKey(vendor, public)
@@ -176,7 +180,7 @@ func (e *Egress) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		completed = e.videoCreated(w, r, resp, id, record)
 		return
 	}
-	if exp.ChatHash != "" && resp.StatusCode/100 == 2 && !isStream(resp.Header.Get("Content-Type")) {
+	if chat && resp.StatusCode/100 == 2 && !isStream(resp.Header.Get("Content-Type")) {
 		body := inspected
 		if body == nil {
 			body, err = readBounded(resp.Body, e.config.MaxBodyBytes)
@@ -185,9 +189,8 @@ func (e *Egress) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "invalid chat reply", 502)
 			return
 		}
-		record.ChatHashResponse, err = chatHash(body, "choices")
 		record.ResponseHash = digest(body)
-		if err != nil || e.store.Complete(id, record) != nil {
+		if !validChatChoices(body) || e.store.Complete(id, record) != nil {
 			http.Error(w, "invalid chat evidence", 502)
 			return
 		}
@@ -201,7 +204,7 @@ func (e *Egress) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(resp.StatusCode)
 	hash := sha256.New()
 	streaming := isStream(resp.Header.Get("Content-Type"))
-	stream := streamDigest{operation: exp.Operation, chat: exp.ChatHash != ""}
+	stream := streamDigest{operation: exp.Operation, chat: chat}
 	if exp.Operation == "/messages" && route.Operations[exp.Operation] == "/chat/completions" {
 		stream.operation = "/chat/completions"
 	}
@@ -211,9 +214,8 @@ func (e *Egress) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if streaming && resp.StatusCode/100 == 2 {
 		source = &verifiedBody{ReadCloser: resp.Body, guard: guard, stream: stream, normalizeChatEnd: route.AllowConversion,
 			miniMaxEnd: route.publicIdentity(vendor) == "minimax" && exp.Operation == "/chat/completions",
-			cancel:     func() { e.store.Cancel(id) }, finish: func(sum, choices string) error {
+			cancel:     func() { e.store.Cancel(id) }, finish: func(sum string) error {
 				record.ResponseHash = sum
-				record.ChatHashResponse = choices
 				if err := e.store.Complete(id, record); err != nil {
 					return err
 				}

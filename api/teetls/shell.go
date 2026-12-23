@@ -167,14 +167,11 @@ func (s *Shell) forward(req *http.Request, identity, billedModel string, publish
 		}
 		wireModel = vendor.videoWireModel(wireModel, payload)
 	}
-	var chat string
-	if operation == "/chat/completions" && vendor.AllowConversion {
-		chat, err = chatHash(body, "messages")
-		if err != nil {
-			return nil, brokererrors.NewBadRequest("invalid chat payload")
-		}
+	chat := operation == chatOperation && vendor.AllowConversion
+	if chat && !validChatMessages(body) {
+		return nil, brokererrors.NewBadRequest("invalid chat payload")
 	}
-	expected := evidence.Expectation{ChatHash: chat, BrokerRequestHash: originalHash, WireModel: wireModel, SpeechHash: audioHash, Vendor: identity, Model: model, Operation: operation}
+	expected := evidence.Expectation{BrokerRequestHash: originalHash, WireModel: wireModel, SpeechHash: audioHash, Vendor: identity, Model: model, Operation: operation}
 	if operation == "/videos" {
 		expected.VideoReadySeconds = s.config.VideoReadySeconds
 	}
@@ -239,7 +236,7 @@ func (s *Shell) forward(req *http.Request, identity, billedModel string, publish
 	}()
 	var publicTaskID, speechURLHash string
 	var imageRecord *evidence.Record
-	finish := func(responseHash, chatResponse string) error {
+	finish := func(responseHash string) error {
 		var record evidence.Record
 		var err error
 		if imageRecord != nil {
@@ -254,9 +251,6 @@ func (s *Shell) forward(req *http.Request, identity, billedModel string, publish
 		if !valid || record.Expectation != expected || !strings.EqualFold(record.Host, expectedHost) || record.Status/100 != 2 || record.PublicTaskID != publicTaskID || (operation == "/audio/speech" && record.AssetHash != speechURLHash) {
 			return errors.New("TeeTLS evidence mismatch")
 		}
-		if chat != "" && (chatResponse == "" || record.ChatHashResponse != chatResponse) {
-			return errors.New("chat payload changed in conversion")
-		}
 		if !vendor.AllowConversion && (record.ResponseHash != responseHash || record.RequestHash != digest(body)) {
 			return errors.New("TeeTLS transformed payload outside approved policy")
 		}
@@ -268,7 +262,7 @@ func (s *Shell) forward(req *http.Request, identity, billedModel string, publish
 			resp.Body.Close()
 			return nil, errors.New("unexpected event stream")
 		}
-		resp.Body = &verifiedBody{stream: streamDigest{operation: operation, chat: chat != ""}, ReadCloser: resp.Body, finish: finish, cancel: func() { s.control.Cancel(id) }}
+		resp.Body = &verifiedBody{stream: streamDigest{operation: operation, chat: chat}, ReadCloser: resp.Body, finish: finish, cancel: func() { s.control.Cancel(id) }}
 		handedOff = true
 		return resp, nil
 	}
@@ -302,14 +296,10 @@ func (s *Shell) forward(req *http.Request, identity, billedModel string, publish
 		resp.ContentLength = int64(len(data))
 		resp.Header.Del("Content-Length")
 	}
-	var chatResponse string
-	if chat != "" {
-		chatResponse, err = chatHash(data, "choices")
-		if err != nil {
-			return nil, err
-		}
+	if chat && !validChatChoices(data) {
+		return nil, errors.New("invalid chat reply")
 	}
-	if err = finish(digest(data), chatResponse); err != nil {
+	if err = finish(digest(data)); err != nil {
 		return nil, err
 	}
 	resp.Body = io.NopCloser(bytes.NewReader(data))

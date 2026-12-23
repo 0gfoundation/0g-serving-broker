@@ -258,7 +258,7 @@ func TestFailedStreamNoSignature(t *testing.T) {
 		{"/audio/transcriptions", "data: [DONE]\n"},
 		{"/responses", "data: {\"type\":\"response.completed\"}\n\ndata: {\"type\":\"error\"}\n"},
 	} {
-		body := verifiedBody{ReadCloser: io.NopCloser(strings.NewReader(tc.data)), stream: streamDigest{operation: tc.op}, cancel: func() {}, finish: func(string, string) error { t.Fatal("accepted failed stream", tc); return nil }}
+		body := verifiedBody{ReadCloser: io.NopCloser(strings.NewReader(tc.data)), stream: streamDigest{operation: tc.op}, cancel: func() {}, finish: func(string) error { t.Fatal("accepted failed stream", tc); return nil }}
 		if _, err := io.ReadAll(&body); err == nil {
 			t.Fatal(tc)
 		}
@@ -270,7 +270,7 @@ func TestStreamDelimiter(t *testing.T) {
 		for _, end := range []string{"", "\n", "\r\n", "\n\n", "\r\n\r\n"} {
 			published := false
 			data := "data: {}\n\ndata: " + terminal + end
-			body := verifiedBody{ReadCloser: io.NopCloser(strings.NewReader(data)), stream: streamDigest{operation: op}, cancel: func() {}, finish: func(string, string) error { published = true; return nil }}
+			body := verifiedBody{ReadCloser: io.NopCloser(strings.NewReader(data)), stream: streamDigest{operation: op}, cancel: func() {}, finish: func(string) error { published = true; return nil }}
 			_, err := io.ReadAll(&body)
 			want := strings.Count(end, "\n") == 2
 			if published != want || (err == nil) != want {
@@ -324,7 +324,7 @@ func TestLineChat(t *testing.T) {
 func TestInvalidEventCannotReleaseTerminal(t *testing.T) {
 	for _, prefix := range []string{"data:", "event: error", "data: invalid", " data: [DONE]", "\tdata: [DONE]", " event: message_stop"} {
 		t.Run(prefix, func(t *testing.T) {
-			body := verifiedBody{ReadCloser: io.NopCloser(strings.NewReader("data: {}\n\n" + prefix + "\n\ndata: [DONE]\n\n")), stream: streamDigest{operation: "/chat/completions"}, cancel: func() {}, finish: func(string, string) error { t.Fatal("unexpected publication"); return nil }}
+			body := verifiedBody{ReadCloser: io.NopCloser(strings.NewReader("data: {}\n\n" + prefix + "\n\ndata: [DONE]\n\n")), stream: streamDigest{operation: "/chat/completions"}, cancel: func() {}, finish: func(string) error { t.Fatal("unexpected publication"); return nil }}
 			out, err := io.ReadAll(&body)
 			if err == nil || string(out) != "data: {}\n\n" {
 				t.Fatalf("released invalid stream %q: %v", out, err)

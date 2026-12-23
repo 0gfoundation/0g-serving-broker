@@ -17,6 +17,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"os"
 	"strings"
 	"sync"
@@ -157,6 +158,13 @@ func newLabWithTasks(t *testing.T, real bool, dir string) *lab {
 			w.Header().Set("Content-Type", "application/json")
 			w.Header().Set(tee.HeaderUpstreamCertFingerprint, strings.Repeat("0", 64))
 			body, _ := io.ReadAll(r.Body)
+			if mode == 24 {
+				// Drop the connection after consuming the whole POST.
+				if r.ProtoMajor != 1 || len(body) == 0 {
+					t.Error("expected HTTP/1.1 POST")
+				}
+				panic(http.ErrAbortHandler)
+			}
 			switch r.URL.Path {
 			case "/videos":
 				fmt.Fprint(w, `{"id":"job_42","status":"queued"}`)
@@ -212,6 +220,10 @@ func newLabWithTasks(t *testing.T, real bool, dir string) *lab {
 				if mode == 22 {
 					in.Stream = !in.Stream
 				}
+				if in.Stream && mode == 25 {
+					writeToolStream(w)
+					return
+				}
 				if in.Stream {
 					w.Header().Set("Content-Type", "text/event-stream")
 					fmt.Fprintf(w, "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"content\":%q},\"finish_reason\":null}]}\n\n", id)
@@ -239,6 +251,7 @@ func newLabWithTasks(t *testing.T, real bool, dir string) *lab {
 			}
 			return &cert, nil
 		}}
+		server.EnableHTTP2 = true
 		server.StartTLS()
 		t.Cleanup(server.Close)
 		addresses[host+":443"] = server.Listener.Addr().String()
@@ -328,7 +341,8 @@ func newLabWithTasks(t *testing.T, real bool, dir string) *lab {
 				w2 := httptest.NewRecorder()
 				l.e.ServeHTTP(w2, r)
 				w.Header().Set("Content-Type", w2.Header().Get("Content-Type"))
-				fmt.Fprint(w, strings.ReplaceAll(w2.Body.String(), "original", "swapped"))
+				// A converter may emit an explicit optional null field.
+				fmt.Fprint(w, strings.ReplaceAll(w2.Body.String(), `"index":0`, `"index":0,"logprobs":null`))
 				return
 			}
 			if l.mode.Load() == 10 {
@@ -391,6 +405,39 @@ func (l *lab) checkChat(t *testing.T, n int, stream bool) {
 		t.Fatal(l.e.store.Stats())
 	}
 }
+
+func TestVendorPostNoReplay(t *testing.T) {
+	l := newLab(t, false)
+	tr := l.e.client.Transport
+	var reused atomic.Int32
+	l.e.client.Transport = guardTransport(func(r *http.Request) (*http.Response, error) {
+		if r.GetBody != nil {
+			t.Error("vendor POST is rewindable")
+		}
+		trace := &httptrace.ClientTrace{GotConn: func(i httptrace.GotConnInfo) {
+			if i.Reused {
+				reused.Add(1)
+			}
+		}}
+		res, err := tr.RoundTrip(r.WithContext(httptrace.WithClientTrace(r.Context(), trace)))
+		if err == nil && res.ProtoMajor != 1 {
+			t.Error("negotiated HTTP/2")
+		}
+		return res, err
+	})
+	for range 2 {
+		code, _, fp, err := l.chat("alpha", "warm", false)
+		if err != nil || code != 200 || fp != l.fp["alpha"] {
+			t.Fatal(code, err)
+		}
+	}
+	l.mode.Store(24)
+	code, _, fp, err := l.chat("alpha", "drop", false)
+	if (err == nil && code < 400) || fp != "" || l.hits["alpha"].Load() != 3 || reused.Load() != 2 || l.e.store.Stats().Active != 0 {
+		t.Fatal("unexpected replay, connection usage or receipt", code, err, l.hits["alpha"].Load(), reused.Load())
+	}
+}
+
 func TestTransport(t *testing.T) {
 	l := newLab(t, false)
 	for _, n := range []int{1, 10, 50, 100} {
@@ -435,23 +482,24 @@ func TestNewAPI(t *testing.T) {
 	}
 }
 
-// Chat conversion permits envelope changes but must reject substituted choices.
+// The converter is trusted for chat content, but never for routing or evidence.
 func TestConversionBoundary(t *testing.T) {
 	l := newLab(t, false)
 	v := l.cfg.Vendors["alpha"]
 	v.AllowConversion = true
 	l.cfg.Vendors["alpha"] = v
-	for _, mode := range []int32{9, 12, 13, 14} {
+	for _, mode := range []int32{9, 12, 13} {
 		l.mode.Store(mode)
 		code, data, fp, err := l.chat("alpha", "original", mode == 13)
-		if strings.Contains(data, "[DONE]") || strings.Contains(data, `"finish_reason":"stop"`) {
-			t.Fatal("unverified terminal released")
+		if err != nil || code != 200 || fp != l.fp["alpha"] || (mode == 13 && !strings.Contains(data, "[DONE]")) {
+			t.Fatalf("conversion %d: %d %v", mode, code, err)
 		}
-		if mode == 12 && code >= 400 && fp == "" {
-			continue
-		}
-		if err == nil || fp != "" {
-			t.Fatalf("mode %d: %d %q %v", mode, code, data, err)
+	}
+	for _, mode := range []int32{4, 10, 11, 14} {
+		l.mode.Store(mode)
+		code, data, fp, err := l.chat("alpha", "original", true)
+		if (err == nil && code == 200) || fp != "" || strings.Contains(data, "[DONE]") || strings.Contains(data, `"finish_reason":"stop"`) {
+			t.Fatalf("mode %d: invalid evidence accepted", mode)
 		}
 	}
 }
@@ -512,7 +560,9 @@ func TestConcurrentIdenticalRequests(t *testing.T) {
 			t.Run(fmt.Sprintf("stream=%v/swap=%v", stream, swap), func(t *testing.T) {
 				l := newLab(t, false)
 				v := l.cfg.Vendors["alpha"]
-				v.AllowConversion = true
+				// Only byte-preserving routes promise to detect a converter
+				// swapping two otherwise valid payloads.
+				v.AllowConversion = !swap
 				l.cfg.Vendors["alpha"] = v
 				if swap {
 					l.mode.Store(16)
