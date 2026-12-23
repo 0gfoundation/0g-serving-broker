@@ -14,10 +14,9 @@
 | TEETLS_UPSTREAM_*_KEY | egress | 每个获批渠道使用独立的原始密钥，变量名与 credential_alias 一致 |
 | TEETLS_LINE_TOKEN | shell | 与 Router 共享的推理凭证 |
 | TEETLS_READ_TOKEN | shell | 与 Router 共享的账单查询凭证 |
-| TEETLS_PROOF_TOKEN | shell | 与 Gateway 共享的证明查询凭证 |
 | TEETLS_DRAIN_TOKEN | shell | 可选，仅授权运维人员排空和恢复实例，不分发给 Router 或 Gateway |
 
-四个 Token 分别使用至少 32 字节的独立随机值。向调用方分发时沿用各自的密钥管理。未完成分发前不要接入 Router/Gateway。
+三个 Token 分别使用至少 32 字节的独立随机值。向调用方分发时沿用各自的密钥管理。未完成分发前不要接入 Router/Gateway。
 
 ## 文本模型与厂商授权
 
@@ -104,7 +103,7 @@ python3 tools/check-services.py
 1. 验证新实例的 Quote、模型、真实推理和签名。把 Router、Worker、Gateway 的新流量切到新实例，同时确保旧请求仍能向旧实例取证明和查账。
 2. 对旧实例 PUT，确认 `enabled` 和 `draining` 为 true。继续查询状态。若 `rejected_requests` 增加或 `last_rejected_at` 更新，说明仍有调用方请求旧地址，排查后再停机。需要回滚时先 DELETE 并验证旧机恢复，再切流。
 3. 等待 `drained=true`。这表示本地处于排空模式，已接收的推理、受保护的读取及待领取的密封证明均已清空。`active_requests` 包含读请求体及等待上游的时间，`active_streams` 是其中正在输出流的子集。`last_inference_at` 是最近一次准入时间，包括随后验证失败的请求。Quote、定价等公开探测不会阻塞排空。
-4. `pending_proofs` 仅跟踪密封响应。配置了 PROOF 凭证时，仅该凭证成功写出签名响应并 flush 后才记为已领取。证明仍可在原缓存期内重复读取。未领取而过期的证明计入 `expired_unfetched_proofs`，核对新增异常。该指标不能证明 Gateway 已收到并验签。另行核实 Gateway 无待验签请求、Router 对账完成、旧地址不再被引用，再停机。不要只根据 drained 自动删除 CVM。
+4. `pending_proofs` 仅跟踪密封响应。任何持有 ZG-Res-Key 的调用方均可匿名读取证明，首次成功写出并 flush 后记为已领取。证明仍可在原缓存期内重复读取。未领取而过期的证明计入 `expired_unfetched_proofs`，核对新增异常。该指标不能证明 Gateway 已收到并验签。另行核实 Gateway 无待验签请求、Router 对账完成、旧地址不再被引用，再停机。不要只根据 drained 自动删除 CVM。
 5. 排空标记在同一卷上跨 Shell 重启保留。计数、签名缓存和时间戳仅保存在进程内。如果 `started_at` 发生变化，需重新核实上游消费和调用方状态。未配置控制令牌及目录时，READ 仍可观察状态，控制不可用。仅配置一项或复用其他凭证时 Shell 启动失败。
 
 ## 启动与故障处理

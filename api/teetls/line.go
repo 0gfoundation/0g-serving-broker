@@ -29,7 +29,6 @@ import (
 // user authorization. The upstream New API token never crosses this boundary.
 type LineConfig struct {
 	AccessEnv     string
-	ProofEnv      string // optional read-only Gateway credential for /v1/signature/
 	TokenEnv      string
 	ReadEnv       string
 	AdminEnv      string
@@ -45,11 +44,11 @@ type lineRoute struct {
 type Line struct {
 	drain drainState
 	*pluginHandler
-	ctx                      context.Context
-	catalog                  map[string]lineRoute
-	readKey, admin, proofKey string
-	tokenVendor              string
-	jobs                     *lineJobs
+	ctx            context.Context
+	catalog        map[string]lineRoute
+	readKey, admin string
+	tokenVendor    string
+	jobs           *lineJobs
 }
 
 func lineCatalog(c *Config) (map[string]lineRoute, error) {
@@ -124,12 +123,11 @@ func buildLine(ctx context.Context, c *Config, t *tee.TeeService) (*Line, error)
 	}
 	a := c.Line
 	secret, read, admin := os.Getenv(a.AccessEnv), os.Getenv(a.ReadEnv), os.Getenv(a.AdminEnv)
-	proofKey := os.Getenv(a.ProofEnv)
-	if a.ProofEnv != "" && len(proofKey) < 32 || a.ReadEnv != "" && read == "" || !distinctTokens(secret, os.Getenv(a.TokenEnv), read, admin, proofKey) {
+	if a.ReadEnv != "" && read == "" || !distinctTokens(secret, os.Getenv(a.TokenEnv), read, admin) {
 		return nil, errors.New("missing or reused supply line credentials")
 	}
 	p := &pluginHandler{shell: s, signer: t, secret: secret, proofs: make(map[string]cachedProof)}
-	l := &Line{pluginHandler: p, ctx: ctx, catalog: routes, readKey: read, admin: admin, proofKey: proofKey}
+	l := &Line{pluginHandler: p, ctx: ctx, catalog: routes, readKey: read, admin: admin}
 	if err := l.initDrain(); err != nil {
 		return nil, err
 	}
@@ -221,9 +219,21 @@ func (l *Line) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			l.meta(w, r)
 			return
 		}
+		if id, ok := strings.CutPrefix(path, "/v1/signature/"); ok {
+			if id == "" || strings.Contains(id, "/") {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			if l.jobProof(w, id) {
+				return
+			}
+			l.track(&l.drain.reads, 1)
+			defer l.track(&l.drain.reads, -1)
+			l.serveProof(w, id)
+			return
+		}
 	}
-	proofRead := r.Method == http.MethodGet && strings.HasPrefix(path, "/v1/signature/") && authorized(r, l.proofKey)
-	if !proofRead && !authorized(r, l.secret) {
+	if !authorized(r, l.secret) {
 		w.WriteHeader(401)
 		return
 	}
@@ -237,15 +247,6 @@ func (l *Line) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			l.track(&l.drain.reads, 1)
 			defer l.track(&l.drain.reads, -1)
 			l.meta(w, r)
-			return
-		}
-		if id, ok := strings.CutPrefix(path, "/v1/signature/"); ok {
-			if l.jobProof(w, id) {
-				return
-			}
-			l.track(&l.drain.reads, 1)
-			defer l.track(&l.drain.reads, -1)
-			l.serveProof(w, id, proofRead)
 			return
 		}
 		if l.readJob(w, r) {

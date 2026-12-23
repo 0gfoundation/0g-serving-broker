@@ -98,7 +98,6 @@ services:
       TEETLS_INTERNAL_DIR: /auth
       TEETLS_LINE_TOKEN: ${TEETLS_LINE_TOKEN}
       TEETLS_READ_TOKEN: ${TEETLS_READ_TOKEN}
-      TEETLS_PROOF_TOKEN: ${TEETLS_PROOF_TOKEN}
       # drain: TEETLS_DRAIN_TOKEN: ${TEETLS_DRAIN_TOKEN}
       # drain: TEETLS_DRAIN_DIR: /var/lib/teetls/drain
       PORT: "3080"

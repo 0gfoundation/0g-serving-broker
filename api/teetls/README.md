@@ -29,7 +29,7 @@
 - Egress 到厂商使用 HTTP/1.1 长连接，禁止自动回放推理请求体。断连时上游可能已经处理请求，调用方不能据此判断是否已计费。
 - 同步密封请求（含流式）必须在密文中携带 `_teetls_route` 对象，`vendor` 为 Gateway 选定的公开厂商身份。Shell 解密后移除该字段，在调用 New API 前检查身份。缺失、格式错误或只在明文中提供时返回 400，厂商不匹配时返回 403。相同公开身份下的不同渠道不作区分。启用前需配套升级 Gateway，普通非密封请求不受影响。
 - 线路密钥只给可信调用系统。**同一令牌代表一个租户**，可使用这一线路的模型。用户级鉴权、任务归属、余额、扣费与重试由接入方负责。不要将线路密钥分发给终端用户。独立测试使用合成数据。
-- Router 的 `tee_enabled` 默认关闭，Gateway 默认不加载 TeeTLS 信任策略。两端都显式配置后，Gateway 才会选择匹配的密封线路，验证 Quote、响应签名和路由证明。多厂商密封线路使用 `模型@厂商` 别名，避免缺失厂商标识。
+- Router 为 teetls 和 teetls- 开头的线路分配 0x00000001 前缀，Gateway 默认不加载 TeeTLS 信任策略。两端都显式配置后，Gateway 才会选择匹配的密封线路，验证 Quote、响应签名和路由证明。多厂商密封线路使用 `模型@厂商` 别名，避免缺失厂商标识。
 
 | 接口 | 凭据与处理 |
 | --- | --- |
@@ -41,7 +41,7 @@
 | POST `/v1/images/generations`、`/v1/images/edits` | 同步图像请求。密封图片仅支持生成 |
 | POST `/v1/decisions` | 支持密封 state 和 questions。需有实际提供该操作的 New API 渠道或插件和上游 |
 | GET `/v1/quote?legacy=false`、`/v1/e2ee/pubkey` | 只读身份信息。独立验证 Quote 签名、DCAP、部署身份、度量值和公钥绑定。历史兼容参数 legacy 缺省为 true |
-| GET `/v1/signature/{key}` | 用线路令牌或只读证明令牌查询 ZG-Res-Key。普通响应为五段路由证明，密封响应校验主签名和 routing_proof，两者必须绑定相同的密文摘要 |
+| GET `/v1/signature/{key}` | 凭 ZG-Res-Key 匿名查询。普通响应为五段路由证明，密封响应校验主签名和 routing_proof，两者必须绑定相同的密文摘要 |
 
 普通证据在内存中一次性领取，默认 4096 个槽，完成后保留 30 秒。已发布的普通签名默认缓存 20 分钟。证书指纹只能证明受信程序连接的直接 HTTPS 服务。配置中转站时不能推断其后端真实模型。
 
@@ -84,9 +84,9 @@
 
 ### Gateway 只读查询
 
-示例已声明 `"ProofEnv": "TEETLS_PROOF_TOKEN"`。启用时必须提供此变量，并在 Shell 和 Gateway 的密钥管理中设置同一个随机值，长度至少 32 字节，与线路、账单和 New API 令牌分开。Gateway 仅可用此令牌执行 `GET /v1/signature/{key}`。不配置 `ProofEnv` 时沿用原来的线路认证。不要把推理或账单令牌配置给 Gateway。
+证明查询不要求令牌。持有 ZG-Res-Key 的任何人都能在缓存有效期内读取签名、摘要、厂商身份及证书指纹，请避免在公开日志中记录查询 URL。
 
-Router 的 server 和 worker 对同一线路设置 `tee_enabled: true`，聊天、图片生成、语音转写、向量和 Decisions 可在路由预览中声明密封能力。同步图片密封要求 b64_json，按实际交付的图片数填充 usage.output_images，并保留其他用量字段。Gateway 还需要独立配置 `ZG_GATEWAY_TEETLS_LINES_FILE`。切换配置时等 worker 刷新模型后再放量。
+Router 的 server 和 worker 使用相同的 TeeTLS 线路名和 HTTPS 地址，聊天、图片生成、语音转写、向量和 Decisions 可在路由预览中声明密封能力。同步图片密封要求 b64_json，按实际交付的图片数填充 usage.output_images，并保留其他用量字段。Gateway 还需要独立配置 `ZG_GATEWAY_TEETLS_LINES_FILE`。切换配置时等 worker 刷新模型后再放量。
 
 ### 加密线路的模型准入
 

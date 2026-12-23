@@ -22,7 +22,6 @@ import (
 
 const drainToken = "operator-fixture-0123456789abcdef012345"
 const readToken = "read-fixture-0123456789abcdef012345"
-const proofToken = "proof-fixture-0123456789abcdef012345"
 
 func drainFixture(t *testing.T) *Line {
 	t.Helper()
@@ -30,7 +29,6 @@ func drainFixture(t *testing.T) *Line {
 	t.Setenv("TEETLS_DRAIN_TOKEN", drainToken)
 	h, _ := setupLine(t, false)
 	h.readKey = readToken
-	h.proofKey = proofToken
 	return h
 }
 
@@ -40,7 +38,9 @@ func control(h *Line, method, key string) *httptest.ResponseRecorder {
 		path += "-status"
 	}
 	r := httptest.NewRequest(method, path, nil)
-	r.Header.Set("Authorization", "Bearer "+key)
+	if key != "" {
+		r.Header.Set("Authorization", "Bearer "+key)
+	}
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, r)
 	return w
@@ -57,7 +57,7 @@ func statusOf(t *testing.T, h *Line) drainStatus {
 
 func TestDrainAuthAndPersistence(t *testing.T) {
 	h := drainFixture(t)
-	for _, key := range []string{"", lineSecret, proofToken, readToken} {
+	for _, key := range []string{"", lineSecret, "unrelated", readToken} {
 		for _, m := range []string{"PUT", "DELETE"} {
 			require.Equal(t, 401, control(h, m, key).Code)
 		}
@@ -176,14 +176,12 @@ func TestDrainProofLifecycle(t *testing.T) {
 	add("sealed")
 	require.Equal(t, 200, control(h, "PUT", drainToken).Code)
 	path := "/v1/signature/sealed"
-	require.Equal(t, 200, invoke(h, path, "", lineSecret, "").Code)
 	req := httptest.NewRequest("GET", path, nil)
-	req.Header.Set("Authorization", "Bearer "+proofToken)
 	h.ServeHTTP(failedFlush{httptest.NewRecorder()}, req)
 	require.Equal(t, 1, statusOf(t, h).PendingProofs)
 	require.False(t, statusOf(t, h).Drained)
 	for range 2 {
-		require.Equal(t, 200, invoke(h, path, "", proofToken, "").Code)
+		require.Equal(t, 200, invoke(h, path, "", "", "").Code)
 	}
 	require.True(t, statusOf(t, h).Drained)
 	add("expired")
@@ -206,7 +204,9 @@ func TestDrainSealedHTTP(t *testing.T) {
 		t.Helper()
 		r, err := http.NewRequest(method, srv.URL+path, bytes.NewReader(data))
 		require.NoError(t, err)
-		r.Header.Set("Authorization", "Bearer "+key)
+		if key != "" {
+			r.Header.Set("Authorization", "Bearer "+key)
+		}
 		r.Header.Set("Content-Type", "application/json")
 		resp, err := client.Do(r)
 		require.NoError(t, err)
@@ -233,7 +233,7 @@ func TestDrainSealedHTTP(t *testing.T) {
 		call("PUT", "/internal/drain", drainToken, nil, 200)
 		call("POST", "/v1/chat/completions", lineSecret, data, 503)
 		require.Equal(t, 1, statusOf(t, h).PendingProofs)
-		_, body = call("GET", "/v1/signature/"+id, proofToken, nil, 200)
+		_, body = call("GET", "/v1/signature/"+id, "", nil, 200)
 		require.Contains(t, string(body), "routing_proof")
 		_, body = call("GET", "/internal/drain-status", readToken, nil, 200)
 		var s drainStatus

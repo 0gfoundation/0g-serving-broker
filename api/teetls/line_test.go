@@ -443,7 +443,6 @@ func TestLineConfig(t *testing.T) {
 	catalog, err := lineCatalog(cfg)
 	must(t, err)
 	require.Len(t, catalog, 3)
-	require.Equal(t, "TEETLS_PROOF_TOKEN", cfg.Line.ProofEnv)
 	require.Equal(t, "zhipu", catalog["glm-5.2@zhipu"].vendor)
 	z := cfg.Vendors["zhipu"]
 	z.Models["other@aliyun"] = "other"
@@ -862,30 +861,29 @@ func TestEquivalentLineKeysRejected(t *testing.T) {
 	}
 }
 
-func TestGatewayProofToken(t *testing.T) {
-	h, lab := setupLine(t, false)
-	lab.cfg.Line.ProofEnv = "TEST_PROOF"
-	for _, bad := range []string{"", "short", "sk-" + lineSecret} {
-		t.Setenv("TEST_PROOF", bad)
-		_, err := NewLine(t.Context(), lab.cfg, h.signer)
-		require.Error(t, err)
-	}
-	key := strings.Repeat("p", 32)
-	t.Setenv("TEST_PROOF", key)
-	line, err := NewLine(t.Context(), lab.cfg, h.signer)
-	must(t, err)
+func TestPublicProofOnly(t *testing.T) {
+	line, _ := setupLine(t, false)
 	const path = "/v1/chat/completions"
 	const raw = `{"model":"gpt-4o","messages":[{"role":"user","content":"hello"}]}`
-	require.Equal(t, 401, invoke(line, path, raw, key, "").Code)
-	for _, p := range []string{"/api/log/", "/api/task", "/v1/models", "/v1/videos/id", "/v1/async/jobs/id"} {
-		require.Equal(t, 401, invoke(line, p, "", key, "").Code)
+	for _, key := range []string{"", "bad"} {
+		require.Equal(t, 401, invoke(line, path, raw, key, "").Code)
+		for _, p := range []string{"/api/log/", "/api/task", "/v1/models", "/v1/videos/id", "/v1/async/jobs/id", "/internal/drain-status"} {
+			require.Equal(t, 401, invoke(line, p, "", key, "").Code, p)
+		}
 	}
 	w := invoke(line, path, raw, lineSecret, "")
 	require.Equal(t, 200, w.Code)
 	proof := "/v1/signature/" + w.Header().Get("ZG-Res-Key")
-	require.Equal(t, 200, invoke(line, proof, "", key, "").Code)
-	require.Equal(t, 401, invoke(line, proof, "", "bad", "").Code)
-	require.Equal(t, 401, invoke(line, proof, raw, key, "").Code)
+	for _, key := range []string{"", "bad", lineSecret} {
+		got := invoke(line, proof, "", key, "")
+		require.Equal(t, 200, got.Code)
+		require.Equal(t, "no-store", got.Header().Get("Cache-Control"))
+		require.Contains(t, got.Body.String(), "signature")
+		require.NotContains(t, got.Body.String(), "hello")
+	}
+	require.Equal(t, 401, invoke(line, proof, raw, "", "").Code)
+	require.Equal(t, 404, invoke(line, proof+"/extra", "", "", "").Code)
+	require.Equal(t, 404, invoke(line, "/v1/signature/missing", "", "", "").Code)
 }
 
 func TestLineSealedSyncImage(t *testing.T) {

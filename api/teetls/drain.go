@@ -43,7 +43,7 @@ func (l *Line) initDrain() error {
 	if dir == "" && d.key == "" {
 		return nil
 	}
-	if !filepath.IsAbs(dir) || len(d.key) < 32 || !distinctTokens(l.secret, os.Getenv(l.shell.config.Line.TokenEnv), l.readKey, l.admin, l.proofKey, d.key) {
+	if !filepath.IsAbs(dir) || len(d.key) < 32 || !distinctTokens(l.secret, os.Getenv(l.shell.config.Line.TokenEnv), l.readKey, l.admin, d.key) {
 		return errors.New("drain requires an absolute state directory and an independent credential")
 	}
 	fi, err := os.Stat(dir)
@@ -141,9 +141,9 @@ func (l *Line) track(n *int, delta int) {
 	l.mu.Unlock()
 }
 
-// Only a successful write to the configured proof reader discharges the
-// obligation. Leave the proof cached for retries until its original expiry.
-func (l *Line) serveProof(w http.ResponseWriter, id string, gateway bool) {
+// A successful public read clears pending status without identifying the reader.
+// Keep the proof cached for retries until its original expiry.
+func (l *Line) serveProof(w http.ResponseWriter, id string) {
 	l.mu.Lock()
 	proof, found := l.proofs[id]
 	l.mu.Unlock()
@@ -152,7 +152,7 @@ func (l *Line) serveProof(w http.ResponseWriter, id string, gateway bool) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	if err := json.NewEncoder(w).Encode(json.RawMessage(proof.body)); err != nil || !proof.pending || (!gateway && l.proofKey != "") {
+	if err := json.NewEncoder(w).Encode(json.RawMessage(proof.body)); err != nil || !proof.pending {
 		return
 	}
 	if err := http.NewResponseController(w).Flush(); err != nil {
