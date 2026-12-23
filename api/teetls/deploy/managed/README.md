@@ -30,7 +30,7 @@
 
 ### 选择模型
 
-[联调配置](../profiles/staging-preview/line.json) 为 8 路联调各选一个文本模型，[pricing.json](../profiles/staging-preview/pricing.json) 只提供基础倍率，不含缓存和阶梯价。全部禁用时模型、价格均返回空列表，推理被拒绝。启用时，按以下示例修改 line.json 的对应部分。
+[Staging 配置](../profiles/staging/line.json) 为 8 个渠道各选一个文本模型，[pricing.json](../profiles/staging/pricing.json) 只提供基础倍率，不含缓存和阶梯价。全部禁用时模型、价格均返回空列表，推理被拒绝。启用时，按以下示例修改 line.json 的对应部分。
 
 ```json
 {
@@ -59,32 +59,27 @@
 
 ### 部署门槛
 
-仅验证注入时使用 `--isolate-egress` 移除 Egress 的公网网络，只连接内部 vendor 网络。不提供上游服务时不能验证推理。生成器默认不申请渠道密钥。获批时逐个指定 `--upstream-key TEETLS_UPSTREAM_EXAMPLE_CHAT_KEY`，只传变量名。首次测试使用假密钥。按 provider-deploy PR #76 的要求，新建独立 candidate，并由 Ops 团队审核完整 manifest 与 Compose 摘要，加入 RECEIVERS 后才能投递。清单或镜像摘要变化都要重新审核。旧 preview 不能复用该清单。
+仅验证注入时使用 `--isolate-egress` 移除 Egress 的公网网络，只连接内部 vendor 网络。不提供上游服务时不能验证推理。生成器默认不申请渠道密钥。获批时逐个指定 `--upstream-key TEETLS_UPSTREAM_EXAMPLE_CHAT_KEY`，只传变量名。首次测试使用假密钥。请核对目标环境的服务策略、渠道授权和 Secret 映射。
 
 ## 发布前准备
 
-在 GitHub Actions 选择 **Publish TeeTLS image**，始终从 main 运行工作流。选择以下一组输入。可选的 `expected_sha` 是预期的完整 40 位提交 SHA，填写后若解析结果不同则停止。
+在 GitHub Actions 选择 **Publish TeeTLS image**，工作流只接受从 main 手动发起的构建，使用触发时的 main 提交。可选的 `expected_sha` 须与该提交的完整 40 位 SHA 一致。发布使用以下两个 profile。
 
-| 用途 | profile | source_ref |
-| --- | --- | --- |
-| 临时联调 | staging-preview | 本仓库分支名，例如 feat/teetls-supply-line |
-| 正式 Staging | staging | main 或 refs/tags/vX.Y.Z |
-| 正式生产 | production | main 或 refs/tags/vX.Y.Z |
+| profile | 配置 |
+| --- | --- |
+| staging（默认） | 使用已合入 main 的 Staging 模型和价格 |
+| production | 需要单独审核并合入生产配置，缺失时停止构建 |
 
-main 指触发时的提交。临时分支名在解析作业运行时解析为 SHA。正式版本标签必须指向该 main 提交或其祖先。标签使用完整引用，如 `refs/tags/v1.2.3`。注意创建 v 开头的标签可能触发仓库原有 Broker 发布流程，TeeTLS 本身不要求创建标签。
-
-三个 profile 均由手动触发，构建检查通过后直接进入发布作业，无需配置 GitHub Environment 或等待环境审批。请确认两个 GHCR 包各自的写入权限和 CVM 按 digest 拉取镜像的权限。镜像中包含路由、价格和插件，调整可见性前检查这些信息是否允许公开。所有配置只能存凭证变量名。
-
-每个 profile 独立使用 `deploy/profiles/<profile>/` 下的 line.json、pricing.json 和可选的 plugins/*.js。首次仅提供联调配置，正式发布前将审核过的对应目录合入 main。缺少配置会失败，不会回退到联调配置。三个环境均使用不可变 digest 部署。生产验收时应核对签名中的 profile 为 production，不能仅凭镜像仓库或 Tag 判断。这里的 render.py 和 cvm.yaml 仅生成 staging-preview 联调部署清单，生产部署需另行审核服务、上游凭证映射和 CVM 资源。
+每个 profile 独立使用 `deploy/profiles/<profile>/` 下的 line.json、pricing.json 和可选的 plugins/*.js。缺少配置不会回退到其他环境。镜像中包含路由、价格和插件，请确认可见性，只存凭证变量名。请确认工作流有 GHCR 写入权限，CVM 可按 digest 拉取镜像。
 
 ## 镜像和部署清单
 
-1. 核对 [临时联调路由](../profiles/staging-preview/line.json) 和 [计费倍率](../profiles/staging-preview/pricing.json)。首次仅验收禁用状态下的启动、隔离与刷新。
-2. 选择 staging-preview 并指定已推送的功能分支。只读构建作业运行 go vet、竞态测试、linux/amd64 构建和断网 configure check。部署前在工作流摘要中核对源提交和配置目录的 Git tree ID。发布作业校验镜像归档、架构和标签，将联调镜像推送至 `ghcr.io/0gfoundation/teetls-preview`，按 digest 签名、验证并生成 SLSA v1 构建来源证明。正式 staging 和 production 共用 `ghcr.io/0gfoundation/teetls`。签名身份对应 main 上的工作流，注解 source、source_ref、profile、profile_tree 分别记录源 SHA、完整 Git 引用、环境和配置目录版本。
-3. 在 api/teetls 运行下列命令生成新目录。生成器仅用于 staging-preview，请使用 teetls-preview 包的真实 digest。下例假定两仓库并列放置，生成器拒绝覆盖已有目录。
+1. 核对 [Staging 路由](../profiles/staging/line.json) 和 [计费倍率](../profiles/staging/pricing.json)。
+2. 选择 staging。只读构建作业运行 go vet、竞态测试、linux/amd64 构建和断网 configure check。发布作业校验归档、架构和标签，将镜像推送至 `ghcr.io/0gfoundation/teetls`，按 digest 签名、验证并生成 SLSA v1 构建来源证明。核对签名注解 source、source_ref、profile、profile_tree，确认源 SHA、main 引用、环境和配置目录版本。生产验收须确认 profile 为 production。
+3. 在 api/teetls 运行下列命令生成新的 Staging 目录。使用工作流摘要中的镜像 digest，按获批渠道重复添加 `--upstream-key` 参数。生成器拒绝覆盖已有目录。生产部署需另行审核清单。
 
 ```sh
-python3 deploy/managed/render.py "$DIGEST" ../../../provider-deploy/candidates/teetls-staging-v4
+python3 deploy/managed/render.py --enable-drain --upstream-key TEETLS_UPSTREAM_EXAMPLE_CHAT_KEY "$DIGEST" ../../../provider-deploy/candidates/teetls-staging-v7
 cd ../../../provider-deploy
 python3 tools/check-services.py
 ```
@@ -94,29 +89,7 @@ python3 tools/check-services.py
 
 ## 蓝绿发布和排空
 
-从 `api/teetls` 生成候选。下面两种模式互斥。省略开关时不开启排空控制。两种模式都只在 Shell 中启用，并单独挂载可写的 drain-state 卷。
-
-### 临时联调
-
-```sh
-python3 deploy/managed/render.py --preview-drain "$DIGEST" ../../../provider-deploy/candidates/teetls-staging-v4
-```
-
-仅 `staging-preview` 的镜像配置允许 `Line.AllowPreviewDrain=true`。同时要求 Shell 环境变量 `TEETLS_PREVIEW_DRAIN=true`，且不得设置独立的 DRAIN 令牌。生成器不会额外申请 Secret。运维人员需同时获得本环境的 READ 和 PROOF 凭证，使用以下 Python 表达式在内存中计算本节中 DRAIN 对应的 Bearer 值。不要打印、持久化、记录到日志或通过命令行参数传递该值。
-
-```python
-import hashlib, hmac, os
-
-key = os.environ["TEETLS_PROOF_TOKEN"].encode()
-message = b"teetls-preview-drain-v1\x00" + os.environ["TEETLS_READ_TOKEN"].encode()
-bearer = hmac.new(key, message, hashlib.sha256).hexdigest()
-```
-
-同一组凭证产生相同控制令牌。临时读取权限到期不会使它失效。结束联调后轮换两份凭证并刷新实例。禁止在正式配置中复制预览许可或开关。
-
-### 独立运维凭证
-
-正式 Staging 和生产需省略 `AllowPreviewDrain` 及 `TEETLS_PREVIEW_DRAIN`，请 Owner 将 `TEETLS_DRAIN_TOKEN` 映射到独立的 `service-teetls-drain-token`，确认 provider-ops 策略已经生效。镜像构建不需要该 Token。预览生成器的 `--enable-drain` 可用于演练这种模式，正式部署应使用正式镜像和审核后的清单。
+正式部署请使用 `--enable-drain` 在 Shell 中挂载独立的 drain-state 卷并注入 `TEETLS_DRAIN_TOKEN`。请 Owner 将它映射到独立的 `service-teetls-drain-token` 并确认 provider-ops 策略生效。镜像构建不需要该 Token。省略开关时不开启排空控制。
 
 ### 操作流程
 
@@ -132,7 +105,7 @@ bearer = hmac.new(key, message, hashlib.sha256).hexdigest()
 2. 对旧实例 PUT，确认 `enabled` 和 `draining` 为 true。继续查询状态。若 `rejected_requests` 增加或 `last_rejected_at` 更新，说明仍有调用方请求旧地址，排查后再停机。需要回滚时先 DELETE 并验证旧机恢复，再切流。
 3. 等待 `drained=true`。这表示本地处于排空模式，已接收的推理、受保护的读取及待领取的密封证明均已清空。`active_requests` 包含读请求体及等待上游的时间，`active_streams` 是其中正在输出流的子集。`last_inference_at` 是最近一次准入时间，包括随后验证失败的请求。Quote、定价等公开探测不会阻塞排空。
 4. `pending_proofs` 仅跟踪密封响应。配置了 PROOF 凭证时，仅该凭证成功写出签名响应并 flush 后才记为已领取。证明仍可在原缓存期内重复读取。未领取而过期的证明计入 `expired_unfetched_proofs`，核对新增异常。该指标不能证明 Gateway 已收到并验签。另行核实 Gateway 无待验签请求、Router 对账完成、旧地址不再被引用，再停机。不要只根据 drained 自动删除 CVM。
-5. 排空标记在同一卷上跨 Shell 重启保留。计数、签名缓存和时间戳仅保存在进程内。如果 `started_at` 发生变化，需重新核实上游消费和调用方状态。未开启预览且未配置控制令牌及目录时，READ 仍可观察状态，控制不可用。仅配置一项或复用其他凭证时 Shell 启动失败。
+5. 排空标记在同一卷上跨 Shell 重启保留。计数、签名缓存和时间戳仅保存在进程内。如果 `started_at` 发生变化，需重新核实上游消费和调用方状态。未配置控制令牌及目录时，READ 仍可观察状态，控制不可用。仅配置一项或复用其他凭证时 Shell 启动失败。
 
 ## 启动与故障处理
 

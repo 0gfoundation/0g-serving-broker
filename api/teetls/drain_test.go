@@ -243,61 +243,14 @@ func TestDrainSealedHTTP(t *testing.T) {
 	}
 }
 
-func TestPreviewDrain(t *testing.T) {
+func TestLegacyPreviewCannotEnableDrain(t *testing.T) {
 	t.Setenv("TEETLS_DRAIN_TOKEN", "")
 	t.Setenv("TEETLS_DRAIN_DIR", "")
-	t.Setenv("TEETLS_PREVIEW_DRAIN", "")
-	h, _ := setupLine(t, false)
-	cfg := h.shell.config
-	cfg.Line.ProofEnv = "TEST_PREVIEW_PROOF"
-	cfg.Line.ReadEnv = "TEST_PREVIEW_READ"
-	cfg.Line.AdminEnv = "TEST_PREVIEW_ADMIN"
-	t.Setenv(cfg.Line.AdminEnv, "new-api-admin")
-	t.Setenv(cfg.Line.ProofEnv, proofToken)
-	t.Setenv(cfg.Line.ReadEnv, readToken)
-	makeLine := func() (*Line, error) { return NewLine(t.Context(), cfg, h.signer) }
-	t.Setenv("TEETLS_DRAIN_DIR", t.TempDir())
 	t.Setenv("TEETLS_PREVIEW_DRAIN", "true")
-	_, err := makeLine()
-	require.Error(t, err, "must reject preview in a normal profile")
-	cfg.Line.AllowPreviewDrain = true
-	preview, err := makeLine()
-	require.NoError(t, err)
-	// Independent Python hmac fixture using the readToken and proofToken constants.
-	const combined = "83b38eef7d81f57bf4f159410d772b12386cfc3579b2fb246087d5d8158c73dd"
-	for _, key := range []string{"", lineSecret, readToken, proofToken, drainToken} {
-		require.Equal(t, 401, control(preview, "PUT", key).Code)
-	}
-	require.Equal(t, 200, control(preview, "PUT", combined).Code)
-	require.True(t, statusOf(t, preview).Draining)
-	require.Equal(t, 200, control(preview, "DELETE", combined).Code)
-	cfg.Line.ProofEnv = ""
-	_, err = makeLine()
-	require.Error(t, err)
-	cfg.Line.ProofEnv = "TEST_PREVIEW_PROOF"
-	t.Setenv("TEETLS_DRAIN_TOKEN", drainToken)
-	_, err = makeLine()
-	require.Error(t, err, "must not override dedicated credentials")
-	t.Setenv("TEETLS_PREVIEW_DRAIN", "yes")
-	_, err = makeLine()
-	require.Error(t, err)
-	t.Setenv("TEETLS_PREVIEW_DRAIN", "false")
-	dedicated, err := makeLine()
-	require.NoError(t, err)
-	require.Equal(t, 401, control(dedicated, "PUT", combined).Code)
-	require.Equal(t, 200, control(dedicated, "PUT", drainToken).Code)
-}
-
-func TestPreviewDrainProfiles(t *testing.T) {
-	paths, err := filepath.Glob("deploy/profiles/*/line.json")
-	require.NoError(t, err)
-	require.NotEmpty(t, paths)
-	for _, path := range paths {
-		raw, err := os.ReadFile(path)
-		require.NoError(t, err)
-		var cfg Config
-		require.NoError(t, json.Unmarshal(raw, &cfg))
-		require.NotNil(t, cfg.Line)
-		require.Equal(t, filepath.Base(filepath.Dir(path)) == "staging-preview", cfg.Line.AllowPreviewDrain, path)
-	}
+	h, _ := setupLine(t, false)
+	h.readKey = readToken
+	require.False(t, statusOf(t, h).Enabled)
+	t.Setenv("TEETLS_DRAIN_DIR", t.TempDir())
+	_, err := NewLine(t.Context(), h.shell.config, h.signer)
+	require.ErrorContains(t, err, "independent credential")
 }

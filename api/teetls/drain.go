@@ -1,9 +1,6 @@
 package teetls
 
 import (
-	"crypto/hmac"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -43,21 +40,6 @@ func (l *Line) initDrain() error {
 	d.started = time.Now().UTC()
 	d.key = os.Getenv("TEETLS_DRAIN_TOKEN")
 	dir := os.Getenv("TEETLS_DRAIN_DIR")
-	switch os.Getenv("TEETLS_PREVIEW_DRAIN") {
-	case "", "false":
-	case "true":
-		if !l.shell.config.Line.AllowPreviewDrain || d.key != "" || len(l.readKey) < 32 || len(l.proofKey) < 32 {
-			return errors.New("preview drain requires an opted-in profile, read and proof credentials, and no dedicated drain token")
-		}
-		// Neither the Router nor the Gateway holds both credentials. Do not
-		// transmit either of them to the control endpoint.
-		mac := hmac.New(sha256.New, []byte(l.proofKey))
-		mac.Write([]byte("teetls-preview-drain-v1\x00"))
-		mac.Write([]byte(l.readKey))
-		d.key = hex.EncodeToString(mac.Sum(nil))
-	default:
-		return errors.New("expected true or false for TEETLS_PREVIEW_DRAIN")
-	}
 	if dir == "" && d.key == "" {
 		return nil
 	}

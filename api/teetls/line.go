@@ -28,15 +28,14 @@ import (
 // One configured line represents one trusted Router tenant. Router owns end
 // user authorization. The upstream New API token never crosses this boundary.
 type LineConfig struct {
-	AllowPreviewDrain bool
-	AccessEnv         string
-	ProofEnv          string // optional read-only Gateway credential for /v1/signature/
-	TokenEnv          string
-	ReadEnv           string
-	AdminEnv          string
-	Group             string
-	JobsDirectory     string
-	MaxJobs           int
+	AccessEnv     string
+	ProofEnv      string // optional read-only Gateway credential for /v1/signature/
+	TokenEnv      string
+	ReadEnv       string
+	AdminEnv      string
+	Group         string
+	JobsDirectory string
+	MaxJobs       int
 }
 
 type lineRoute struct {

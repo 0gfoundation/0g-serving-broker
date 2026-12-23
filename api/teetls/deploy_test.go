@@ -21,7 +21,7 @@ func TestProductionBuildContext(t *testing.T) {
 	require.NoError(t, err)
 	matcher, err := patternmatcher.New(patterns)
 	require.NoError(t, err)
-	for _, profile := range []string{"staging-preview", "staging", "production"} {
+	for _, profile := range []string{"staging", "production"} {
 		for _, file := range []string{"line.json", "pricing.json", "plugins/task.js"} {
 			path := "teetls/deploy/profiles/" + profile + "/" + file
 			excluded, err := matcher.MatchesOrParentMatches(path)
@@ -51,6 +51,7 @@ func TestRenderChatPolicy(t *testing.T) {
 	for _, bad := range []string{"TEETLS_READ_TOKEN", "NEWAPI_UPSTREAM_A_KEY", "TEETLS_UPSTREAM_0G_PC_KEY", "TEETLS_UPSTREAM_A_KEY\nB", "TEETLS_UPSTREAM_not_KEY"} {
 		require.Error(t, exec.Command("python3", append(args, "--upstream-key", bad)...).Run())
 	}
+	require.Error(t, exec.Command("python3", append(args, "--preview-drain")...).Run())
 	keys := []string{"TEETLS_UPSTREAM_A_KEY", "TEETLS_UPSTREAM_B_KEY"}
 	for _, key := range keys {
 		args = append(args, "--upstream-key", key)
@@ -59,6 +60,8 @@ func TestRenderChatPolicy(t *testing.T) {
 	require.NoError(t, err, string(out))
 	b, err := os.ReadFile(filepath.Join(dir, "docker-compose.yml"))
 	require.NoError(t, err)
+	require.Equal(t, 5, strings.Count(string(b), "ghcr.io/0gfoundation/teetls@"+args[2]))
+	require.NotContains(t, string(b), "TEETLS_PREVIEW_DRAIN")
 	var doc struct {
 		Services map[string]struct {
 			Environment map[string]string

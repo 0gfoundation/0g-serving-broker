@@ -31,7 +31,7 @@ func TestReleaseProfiles(t *testing.T) {
 			p, err := readPlan(filepath.Join(profile, "line.json"), profile, true)
 			require.NoError(t, err)
 			require.NotEmpty(t, p.Metadata)
-			if entry.Name() == "staging-preview" {
+			if entry.Name() == "staging" {
 				require.Len(t, p.Channels, 8)
 				require.Len(t, p.Metadata, 8)
 				for _, c := range p.Channels {
@@ -81,7 +81,7 @@ func TestManagedModelPlan(t *testing.T) {
 
 // Both configure check and provision must stop before touching New API.
 func TestManagedPlanRejectsAsync(t *testing.T) {
-	const profile = "../../deploy/profiles/staging-preview"
+	const profile = "../../deploy/profiles/staging"
 	var cfg teetls.Config
 	data, err := os.ReadFile(filepath.Join(profile, "line.json"))
 	require.NoError(t, err)
@@ -97,7 +97,7 @@ func TestManagedPlanRejectsAsync(t *testing.T) {
 }
 
 func TestChatProvisionNeedsEgress(t *testing.T) {
-	const profile = "../../deploy/profiles/staging-preview"
+	const profile = "../../deploy/profiles/staging"
 	file := filepath.Join(profile, "line.json")
 	_, err := readPlan(file, profile, true)
 	require.NoError(t, err)
@@ -112,7 +112,7 @@ func TestChatCatalogProjection(t *testing.T) {
 	defer os.RemoveAll(dir)
 	sock := filepath.Join(dir, "c.sock")
 	file := filepath.Join(dir, "line.json")
-	raw, err := os.ReadFile("../../deploy/profiles/staging-preview/line.json")
+	raw, err := os.ReadFile("../../deploy/profiles/staging/line.json")
 	require.NoError(t, err)
 	var profile map[string]any
 	require.NoError(t, json.Unmarshal(raw, &profile))
