@@ -170,7 +170,8 @@ type Metrics struct {
 	// for dashboard back-compat. The provider_address const label identifies the
 	// BROKER; provider_identity identifies which upstream behind it served the
 	// request, so the two are complementary, not redundant.
-	FailureCount *prometheus.CounterVec
+	FailureCount       *prometheus.CounterVec
+	ChatUsageAnomalies *prometheus.CounterVec
 
 	overloadGuardUp, overloadGuardShedding prometheus.Gauge
 
@@ -516,6 +517,12 @@ func NewMetrics(serverName, providerAddress string, reg prometheus.Registerer) *
 	reg.MustRegister(m.RoutingProofSkippedTotal)
 	reg.MustRegister(m.RequestRejectedTotal)
 	reg.MustRegister(m.FailureCount)
+	m.ChatUsageAnomalies = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name:        "broker_chat_usage_anomalies_total",
+		Help:        "Chat streams with missing input or with both counts zero. A response may match both reasons.",
+		ConstLabels: constLabels,
+	}, []string{"reason", "outcome", "model"})
+	reg.MustRegister(m.ChatUsageAnomalies)
 	m.paramPlan = newParamPlanMetrics(constLabels, reg)
 	return m
 }

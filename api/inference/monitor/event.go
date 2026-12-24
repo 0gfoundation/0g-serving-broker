@@ -107,3 +107,19 @@ func (m *EventMetrics) RecordRevenueTransfer(amountNeuron *big.Int) {
 	amount0G, _ := new(big.Float).Quo(amountFloat, oneZG).Float64()
 	m.RevenueTransfer0GTotal.Add(amount0G)
 }
+
+// NewPruneObserver registers the same per-provider counter in the server
+// and event processes. Each records only the rows its own DELETE removed.
+func NewPruneObserver(serverName, providerAddress string, reg prometheus.Registerer) func(int64) {
+	rows := prometheus.NewCounter(prometheus.CounterOpts{
+		Name:        "broker_zero_count_requests_pruned_total",
+		Help:        "Requests deleted with zero input and output counts, including rejected requests.",
+		ConstLabels: prometheus.Labels{"server": serverName, "provider_address": providerAddress},
+	})
+	reg.MustRegister(rows)
+	return func(n int64) {
+		if n > 0 {
+			rows.Add(float64(n))
+		}
+	}
+}

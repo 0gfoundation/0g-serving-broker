@@ -107,6 +107,9 @@ func addInstance(mgr manager.Manager, name string, conf *config.Config, teeServi
 	if err != nil {
 		panic(err)
 	}
+	if metrics != nil {
+		db.OnRequestsPruned = monitor.NewPruneObserver(conf.Service.ServingURL, contract.ProviderAddress, prometheus.DefaultRegisterer)
+	}
 	// contract.LockTime is a time.Duration; AutoSettleBufferTime is now also
 	// a Duration. The pre-#507 checks compared integer seconds.
 	if conf.Interval.AutoSettleBufferTime > contract.LockTime {

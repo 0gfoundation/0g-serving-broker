@@ -19,6 +19,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	pccrypto "github.com/0gfoundation/0g-pc-e2ee/protocol/crypto"
 	"github.com/0gfoundation/0g-pc-e2ee/protocol/proof"
@@ -404,6 +405,16 @@ func (c *Ctrl) MaybeUnsealRequest(ctx *gin.Context, targetPath string, reqBody [
 		return reqBody, nil
 	}
 
+	// Check the original controls before the envelope map is re-encoded.
+	if c.Service.Type == "chatbot" && chatRouteFormat(targetPath) != "" {
+		if err := checkSealedChatFields(reqBody, "model", "stream", "stream_options"); err != nil {
+			return nil, err
+		}
+		if err := checkSealedChatFields(env["stream_options"], "include_usage"); err != nil {
+			return nil, err
+		}
+	}
+
 	// Confirmed sealed from here on: fail-closed on any error.
 	e2ee, err := c.checkSealedEnvelope(env)
 	if err != nil {
@@ -498,6 +509,82 @@ func (c *Ctrl) MaybeUnsealRequest(ctx *gin.Context, targetPath string, reqBody [
 	}
 	c.logger.Debugf("E2EE: unsealed request (sealed_fields=%v, key_id=%s, bound=%t)", e2ee.SealedFields, e2ee.KeyID, respBind != nil)
 	return forward, nil
+}
+
+// checkSealedChatFields runs only after wire.Request has validated the JSON.
+// Inspect direct member names without retaining their values or copying the
+// options object. Nested objects have their own independent field names.
+func checkSealedChatFields(body []byte, controls ...string) error {
+	body = bytes.TrimSpace(body)
+	if len(body) == 0 || body[0] != '{' {
+		return nil
+	}
+	depth, seen := 0, 0
+	for i := 0; i < len(body); i++ {
+		switch body[i] {
+		case '{', '[':
+			depth++
+		case '}', ']':
+			depth--
+		case '"':
+			start := i + 1
+			for i++; body[i] != '"'; i++ {
+				if body[i] == '\\' {
+					i++
+				}
+			}
+			if depth != 1 || !bytes.HasPrefix(bytes.TrimLeft(body[i+1:], " \t\r\n"), []byte(":")) {
+				continue
+			}
+			key := body[start:i]
+			// Each control character takes at most six bytes as a Unicode escape.
+			var buf [6 * len("stream_options")]byte
+			if len(key) > len(buf) {
+				continue
+			}
+			if bytes.IndexByte(key, '\\') >= 0 {
+				key = sealedControlName(key, buf[:0])
+			}
+			for j, name := range controls {
+				if !bytes.EqualFold(key, []byte(name)) {
+					continue
+				}
+				if !bytes.Equal(key, []byte(name)) {
+					return errors.NewBadRequest("expected lowercase chat control %s", name)
+				}
+				if seen&(1<<j) != 0 {
+					if name == "include_usage" {
+						return errors.NewBadRequest("repeated include_usage")
+					}
+					return errors.NewBadRequest("invalid or repeated chat controls")
+				}
+				seen |= 1 << j
+			}
+		}
+	}
+	return nil
+}
+
+// Only Unicode escapes can spell a character in a control name. JSON syntax
+// and escape lengths have already been checked by the envelope decoder.
+func sealedControlName(key, dst []byte) []byte {
+	for len(key) > 0 {
+		if key[0] != '\\' {
+			dst = append(dst, key[0])
+			key = key[1:]
+			continue
+		}
+		if key[1] != 'u' {
+			return nil
+		}
+		code, err := strconv.ParseUint(string(key[2:6]), 16, 16)
+		if err != nil {
+			return nil
+		}
+		dst = utf8.AppendRune(dst, rune(code))
+		key = key[6:]
+	}
+	return dst
 }
 
 // checkSealedEnvelope runs the receiver checks that need no profile, on a body

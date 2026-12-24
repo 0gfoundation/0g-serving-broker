@@ -544,9 +544,17 @@ func TestPruneRequest_DeletesUnrelatedOldZeroOutputRequest(t *testing.T) {
 	seedVideoRequest(t, d, "plain-old")
 
 	backdateRequestCreatedAt(t, d, "plain-old", time.Now().Add(-2*time.Hour))
-
-	if err := d.PruneRequest(1 * time.Hour); err != nil {
-		t.Fatalf("PruneRequest: %v", err)
+	seedVideoRequest(t, d, "another-old")
+	backdateRequestCreatedAt(t, d, "another-old", time.Now().Add(-2*time.Hour))
+	var removed int64
+	d.OnRequestsPruned = func(n int64) { removed += n }
+	for i := 0; i < 2; i++ {
+		if err := d.PruneRequest(1 * time.Hour); err != nil {
+			t.Fatalf("PruneRequest: %v", err)
+		}
+		if removed != 2 {
+			t.Fatalf("removed = %d, want 2", removed)
+		}
 	}
 
 	if _, err := d.GetRequest("plain-old"); !errors.Is(err, gorm.ErrRecordNotFound) {
