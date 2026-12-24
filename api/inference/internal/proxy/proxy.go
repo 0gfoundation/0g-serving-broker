@@ -23,6 +23,7 @@ import (
 	"github.com/0glabs/0g-serving-broker/inference/config"
 	constant "github.com/0glabs/0g-serving-broker/inference/const"
 	"github.com/0glabs/0g-serving-broker/inference/internal/ctrl"
+	"github.com/0glabs/0g-serving-broker/inference/internal/overload"
 	"github.com/0glabs/0g-serving-broker/inference/model"
 	"github.com/0glabs/0g-serving-broker/inference/monitor"
 )
@@ -30,6 +31,8 @@ import (
 type Proxy struct {
 	ctrl   *ctrl.Ctrl
 	logger log.Logger
+	// metrics is this instance's broker metrics (ctrl's), nil when monitoring is off.
+	metrics *monitor.Metrics
 
 	allowOrigins              []string
 	serviceRoutesLock         sync.RWMutex
@@ -54,9 +57,12 @@ type Proxy struct {
 	// unbounded under a flood) with a Prometheus counter plus a bounded
 	// periodic summary log. See rejection.go.
 	rejections *rejectionAggregator
+
+	// overloadGuard is nil unless overloadGuard.enabled; see SetOverloadGuard.
+	overloadGuard *overload.Guard
 }
 
-func New(ctrl *ctrl.Ctrl, engine *gin.Engine, allowOrigins []string, enableMonitor bool, concurrencyConfig config.ConcurrencyLimitConfig, logger log.Logger) *Proxy {
+func New(ctrl *ctrl.Ctrl, engine *gin.Engine, allowOrigins []string, concurrencyConfig config.ConcurrencyLimitConfig, logger log.Logger) *Proxy {
 	// Ensure allowOrigins is not empty
 	if len(allowOrigins) == 0 {
 		allowOrigins = []string{"*"}
@@ -84,6 +90,7 @@ func New(ctrl *ctrl.Ctrl, engine *gin.Engine, allowOrigins []string, enableMonit
 		allowOrigins: allowOrigins,
 		ctrl:         ctrl,
 		logger:       logger,
+		metrics:      ctrl.Metrics(),
 		serviceGroup: engine.Group(constant.ServicePrefix),
 		// Configure rate limiter: 15 requests per second with burst of 20
 		rateLimiter: middleware.NewRateLimiter(rate.Limit(15), 20),
@@ -208,8 +215,9 @@ func New(ctrl *ctrl.Ctrl, engine *gin.Engine, allowOrigins []string, enableMonit
 	// per-user 429s are emitted inside the handler, so those were already
 	// wrapped regardless of order.) Registered AFTER cors so cross-origin
 	// preflight OPTIONS that cors short-circuits are not counted as traffic.
-	if enableMonitor {
-		p.serviceGroup.Use(monitor.TrackMetrics())
+	// Monitoring is on exactly when the controller holds this instance's metrics.
+	if p.metrics != nil {
+		p.serviceGroup.Use(p.metrics.TrackMetrics())
 	}
 
 	// Apply rate limiting middleware
@@ -219,6 +227,10 @@ func New(ctrl *ctrl.Ctrl, engine *gin.Engine, allowOrigins []string, enableMonit
 	// This caps total in-flight requests to match backend GPU capacity,
 	// preventing queue buildup that degrades throughput.
 	p.serviceGroup.Use(p.globalConcurrencyMiddleware())
+
+	// Shed while the engine itself reports saturation. After the global cap so a
+	// request that would be refused for count anyway is attributed to that gate.
+	p.serviceGroup.Use(p.overloadGuardMiddleware())
 
 	// Apply request size limit middleware (32MB)
 	p.serviceGroup.Use(middleware.RequestSizeLimitMiddleware(middleware.MaxRequestSize))
@@ -243,8 +255,71 @@ func New(ctrl *ctrl.Ctrl, engine *gin.Engine, allowOrigins []string, enableMonit
 // resolves one; record() treats "" as "count the total, attribute to no user".
 func (p *Proxy) globalConcurrencyMiddleware() gin.HandlerFunc {
 	return middleware.ConcurrencyLimitMiddleware(p.concurrencyLimiter, func(c *gin.Context) {
-		p.rejections.record(c, monitor.RejectionGlobalConcurrency, "")
+		p.reject(c, monitor.RejectionGlobalConcurrency, "")
 	})
+}
+
+// SetOverloadGuard installs the engine-saturation gate. Call before serving;
+// the middleware is registered in New and consults whatever is set here.
+func (p *Proxy) SetOverloadGuard(g *overload.Guard) {
+	p.overloadGuard = g
+}
+
+// overloadErrorBody is the error envelope of the API family the path speaks.
+// The router first retries a shed request on another provider if it has one;
+// when it has none, it passes this status, Retry-After and body through
+// unchanged (the body is already that family's canonical envelope), so the
+// caller sees "temporarily overloaded" instead of a generic "provider request
+// failed" — and a client calling the broker directly gets a shape its SDK
+// understands. On /messages that is Anthropic's
+// overloaded_error type; Anthropic itself pairs it with status 529, but its SDKs
+// (and Claude Code) retry a 429 just the same.
+func overloadErrorBody(path string, retryAfter int) gin.H {
+	msg := fmt.Sprintf("The model is temporarily overloaded. Please retry in %d seconds.", retryAfter)
+	// Trimmed like apiFormatForPath, so every path the rest of the broker treats
+	// as Anthropic gets the Anthropic envelope here too.
+	if strings.HasSuffix(strings.TrimRight(path, "/"), "/messages") {
+		return gin.H{"type": "error", "error": gin.H{"type": "overloaded_error", "message": msg}}
+	}
+	return gin.H{"error": gin.H{"message": msg, "type": "server_error", "code": "model_overloaded"}}
+}
+
+// overloadGuardMiddleware rejects new inference requests with 429 while the
+// engine is saturated. Only POSTs are gated: GETs on this group (model list,
+// signature and image retrieval) do not load the engine, and refusing a
+// signature fetch would make a response that already completed unverifiable.
+//
+// 429, not 503: the 0G router counts a provider 5xx as a failure (three trip
+// its breaker and drop the endpoint until the next provider sync). A 429 it
+// relays with Retry-After and, with router.throttle_window_seconds > 0 (5 on
+// mainnet and staging), treats as capacity: skip the endpoint briefly if a
+// sibling has room, never mark it unhealthy. With that window at 0 — its kill
+// switch — a 429 is counted as a failure too, so a 429 is the better of the two
+// statuses, not a guarantee. Either way the router tries another provider for
+// the model first, when there is one. A deliberate shed must not read as the box being
+// broken.
+func (p *Proxy) overloadGuardMiddleware() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if c.Request.Method != http.MethodPost {
+			c.Next()
+			return
+		}
+		overloaded, _ := p.overloadGuard.Check()
+		if !overloaded {
+			c.Next()
+			return
+		}
+		// Expected capacity shedding, kept out of ErrorCount like the global
+		// concurrency cap. Attributed to upstream, not client: the caller did
+		// nothing wrong, the engine is full — which is exactly what the upstream
+		// capacity alerts watch for.
+		c.Set("ignoreError", true)
+		c.Set(monitor.CtxKeyFailureSource, monitor.FailureSourceUpstream)
+		p.reject(c, monitor.RejectionBackendOverloaded, "")
+		retryAfter := p.overloadGuard.RetryAfterSeconds()
+		c.Header("Retry-After", strconv.Itoa(retryAfter))
+		c.AbortWithStatusJSON(http.StatusTooManyRequests, overloadErrorBody(c.Request.URL.Path, retryAfter))
+	}
 }
 
 // buildPerUserOverrides converts the operator-supplied per-address override
@@ -389,6 +464,13 @@ func (p *Proxy) proxyHTTPRequest(ctx *gin.Context) {
 	// handed to MaybeUnsealRequest for the E2EE profile's route scoping. A second
 	// copy of it was a bypass; see SplitTargetRoute.
 	targetRoute, targetPath := constant.SplitTargetRoute(ctx.Request.RequestURI)
+	if constant.UnsafeMatchPath(targetPath) {
+		p.logger.Warnf("Refused non-canonical proxy path: path=%s, method=%s, remote=%s, user_agent=%s",
+			targetPath, ctx.Request.Method, ctx.Request.RemoteAddr, ctx.Request.UserAgent())
+		ctx.Set("ignoreError", true)
+		p.handleBrokerError(ctx, errors.NewBadRequest("invalid request path"), "")
+		return
+	}
 	if targetRoute != "/" {
 		targetURL += targetRoute
 	}
@@ -454,7 +536,7 @@ func (p *Proxy) proxyHTTPRequest(ctx *gin.Context) {
 		// Check if this path matches any free prefixes (attestation, signature, etc.)
 		isFree := false
 		for _, prefix := range constant.FreePrefixes {
-			if strings.HasPrefix(strings.ToLower(targetPath), prefix) {
+			if constant.MatchesPrefix(targetPath, prefix) {
 				isFree = true
 				break
 			}
@@ -476,6 +558,14 @@ func (p *Proxy) proxyHTTPRequest(ctx *gin.Context) {
 					"error": "LLM attestation report is not available for this provider. " +
 						"This service forwards to an upstream API without local TEE attestation.",
 				})
+				return
+			}
+
+			if !constant.IsAllowedFreePath(targetPath) {
+				p.logger.Warnf("Blocked free-prefix path outside allowlist: path=%s, method=%s, remote=%s, user_agent=%s",
+					targetPath, ctx.Request.Method, ctx.Request.RemoteAddr, ctx.Request.UserAgent())
+				ctx.Set("ignoreError", true)
+				ctx.JSON(http.StatusNotFound, gin.H{"error": "not found"})
 				return
 			}
 
@@ -658,19 +748,19 @@ func (p *Proxy) proxyHTTPRequest(ctx *gin.Context) {
 		// log-amplification vector in #542). Rejections are now recorded to the
 		// Prometheus counter and summarized periodically by p.rejections.
 		if !middleware.CheckPerUserRateLimit(p.perUserRateLimiter, ctx, userAddress) {
-			p.rejections.record(ctx, monitor.RejectionRateLimit, userAddress)
+			p.reject(ctx, monitor.RejectionRateLimit, userAddress)
 			return
 		}
 		if !middleware.CheckPerUserTPMLimit(p.perUserTPMLimiter, ctx, userAddress, svcType) {
-			p.rejections.record(ctx, monitor.RejectionTPMLimit, userAddress)
+			p.reject(ctx, monitor.RejectionTPMLimit, userAddress)
 			return
 		}
 		if !middleware.CheckPerUserIPMLimit(p.perUserIPMLimiter, ctx, userAddress, svcType) {
-			p.rejections.record(ctx, monitor.RejectionIPMLimit, userAddress)
+			p.reject(ctx, monitor.RejectionIPMLimit, userAddress)
 			return
 		}
 		if !middleware.CheckPerUserConcurrency(p.perUserConcurrencyLimiter, ctx, userAddress) {
-			p.rejections.record(ctx, monitor.RejectionConcurrency, userAddress)
+			p.reject(ctx, monitor.RejectionConcurrency, userAddress)
 			return
 		}
 		defer p.perUserConcurrencyLimiter.Release(userAddress)
@@ -755,7 +845,7 @@ func (p *Proxy) proxyHTTPRequest(ctx *gin.Context) {
 		if blockModel == "" {
 			blockModel = p.ctrl.Service.ModelType
 		}
-		rateLimiter := ctrl.GetRateLimiter()
+		rateLimiter := p.ctrl.MismatchLimiter()
 		if blocked, blockedUntil := rateLimiter.IsBlocked(userAddress, blockModel); blocked {
 			// User is blocked - return error immediately without processing.
 			// Recorded (not per-event logged) because a blocked client that keeps
@@ -763,7 +853,7 @@ func (p *Proxy) proxyHTTPRequest(ctx *gin.Context) {
 			// expires — the same unbounded-log concern as the rate-limit gate.
 			ctx.Set("ignoreError", true)
 			remainingTime := blockedUntil.Sub(time.Now())
-			p.rejections.record(ctx, monitor.RejectionModelMismatch, userAddress)
+			p.reject(ctx, monitor.RejectionModelMismatch, userAddress)
 
 			ctx.JSON(http.StatusTooManyRequests, gin.H{
 				"error": fmt.Sprintf("Rate limit exceeded: too many invalid model requests for %q. Please try again in %v", blockModel, remainingTime.Round(time.Minute)),
@@ -801,7 +891,7 @@ func (p *Proxy) proxyHTTPRequest(ctx *gin.Context) {
 	if exp, ok := p.ctrl.Service.ModelExpirationFor(modelForExpiry, ctrl.UpstreamIdentity(ctx)); ok && time.Now().After(exp) {
 		ctx.Set("ignoreError", true)
 		// record stamps CtxKeyRejectionReason for the unified failure metric.
-		p.rejections.record(ctx, monitor.RejectionModelExpired, userAddress)
+		p.reject(ctx, monitor.RejectionModelExpired, userAddress)
 		// 410 is cacheable by default; an operator can re-enable the model by
 		// extending expirationDate and restarting, so forbid caching to ensure
 		// the rejection never outlives the config that produced it.
@@ -826,7 +916,7 @@ func (p *Proxy) proxyHTTPRequest(ctx *gin.Context) {
 		// identity header: these counters record before allowlist validation, and
 		// raw user strings as label values are an unbounded-cardinality vector.
 		wlModel, wlUpstream := p.ctrl.WhitelistMetricLabels(ctx, reqBody, ctx.Request.Header.Get("Content-Type"))
-		monitor.RecordWhitelistRequest(svcType, wlModel, wlUpstream)
+		p.metrics.RecordWhitelistRequest(svcType, wlModel, wlUpstream)
 		// Raw on purpose: the DB row records the user-requested id verbatim;
 		// only the metric label above goes through the bounded fold.
 		modelName := ctrl.ExtractModelName(reqBody, ctx.Request.Header.Get("Content-Type"))
@@ -863,6 +953,14 @@ func (p *Proxy) proxyHTTPRequest(ctx *gin.Context) {
 			p.handleBrokerError(ctx, err, "prepare HTTP request")
 			return
 		}
+		// PrepareHTTPRequest detaches the upstream call from the caller so a client
+		// hang-up cannot cut short the completion it is billed for. Whitelisted
+		// traffic is never billed here, so that reason does not hold, and finishing
+		// the work anyway only burns the engine: the router abandons an attempt
+		// that misses its first-token deadline and retries elsewhere, and the
+		// detached copy kept decoding on the saturated engine it was fleeing.
+		// Tie it to the caller, so the upstream (and sglang behind it) aborts too.
+		httpReq = httpReq.WithContext(ctx.Request.Context())
 
 		// Get billing prices (won't be used for billing, but needed for processing)
 		prices, err := p.ctrl.GetBillingPrices(ctx)
@@ -985,7 +1083,7 @@ func (p *Proxy) proxyHTTPRequest(ctx *gin.Context) {
 		// exist), so handleBrokerError logs nothing. Record the classified reason
 		// it stashed in the context (defaulting to upstream_error for unclassified
 		// server-side failures) so these rejections are observable again.
-		p.rejections.record(ctx, rejectionReasonFromContext(ctx), userAddress)
+		p.reject(ctx, rejectionReasonFromContext(ctx), userAddress)
 		p.handleBrokerError(ctx, err, "validate request")
 		return
 	}
@@ -1169,6 +1267,16 @@ func (p *Proxy) handleSignatureRoute(ctx *gin.Context, targetRoute string) bool 
 			return true
 		}
 
+		ctx.JSON(http.StatusOK, sig)
+		return true
+	}
+
+	// Decentralized TargetSeparated: the remote TEE signs, so the lookup normally
+	// goes upstream. A sealed E2EE reply is the exception — the broker signs its
+	// §8 binding and caches it under the chatKey it returned as ZG-Res-Key — so
+	// serve a cache hit here. Forwarding that chatKey upstream finds nothing
+	// (Redpill: 404 "receipt id not found"), and the client fails the request.
+	if sig, err := p.ctrl.GetChatSignature(chatID); err == nil {
 		ctx.JSON(http.StatusOK, sig)
 		return true
 	}

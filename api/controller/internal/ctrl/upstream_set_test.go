@@ -25,8 +25,10 @@ func recordCtrl(t *testing.T, on bool, svc config.Service, emitErr error) (*Ctrl
 	return &Ctrl{
 		config:     config.ControllerConfig{RecordUpstreamSet: on},
 		fullConfig: &config.Config{Service: svc},
-		emitter:    &fakeEmitter{log: l, err: emitErr},
-		logger:     testLogger(t),
+		// Recording reads the broker's TARGET_URL first (adoptBrokerTargetURL).
+		dockerClient: fakeChangeDaemon(t, l, okPull),
+		emitter:      &fakeEmitter{log: l, err: emitErr},
+		logger:       testLogger(t),
 	}, l
 }
 
@@ -494,7 +496,7 @@ func TestConfigChangeRecordsUnknownWhenTheNewContentCannotBeRead(t *testing.T) {
 		// A dotted vendor FQDN with no providerIdentity: upstreamsFromConfig refuses it
 		// because the host cannot be a record name. Measured on five deprecated
 		// deployments, so it is a real config shape and not an invented one.
-		{"a vendor host with no identity", "service:\n  model: m\n  targetUrl: https://api.red-pill.ai/v1\n"},
+		{"a vendor host with no identity", "service:\n  model: m\n  targetUrl: https://api.red-pill.ai/v1\n  targetSeparated: true\n  targetTeeAddress: \"0x1111111111111111111111111111111111111111\"\n"},
 		// Two distinct URLs deriving one name — the writer cannot say which is which.
 		{"two upstreams deriving one name", "service:\n  model: m\n  type: chatbot\n  providerType: standard\n  targetUrl: https://a.example/v1\n  providerIdentity: vendor\n  modelPricing:\n    - model: m\n      targetUrl: https://b.example/v1\n      providerIdentity: vendor\n      inputPrice: \"1\"\n      outputPrice: \"1\"\n"},
 	} {
@@ -617,5 +619,43 @@ func TestRecordIsAFunctionOfTheConfigNotItsOrder(t *testing.T) {
 	}
 	if ga, gb := emitted(la), emitted(lb); len(ga) != 1 || len(gb) != 1 || ga[0] != gb[0] {
 		t.Errorf("the same config recorded two ways:\n %q\n %q", ga, gb)
+	}
+}
+
+// A decentralized provider with one engine per model — the shape inference/config
+// admits for multi-model on a decentralized provider — records as a readable set, one
+// member per engine, named after its compose service. (Config refuses at load any
+// decentralized multi-model config this derivation cannot record; the refusals are
+// tested in inference/config.)
+func TestDecentralizedMultiModelEnginesRecordAReadableSet(t *testing.T) {
+	svc, err := config.ServiceFromYAML([]byte(`
+service:
+  targetUrl: http://embed-8b:8000/v1
+  type: embedding
+  model: a
+  modelPricing:
+    - model: a
+      inputPrice: "300"
+    - model: b
+      inputPrice: "100"
+      targetUrl: http://embed-06b:8000/v1
+`))
+	if err != nil {
+		t.Fatalf("ServiceFromYAML() = %v", err)
+	}
+	members, err := upstreamsFromConfig(svc)
+	if err != nil {
+		t.Fatalf("upstreamsFromConfig() = %v", err)
+	}
+	if _, err := attest.RenderUpstreamSet(members); err != nil {
+		t.Fatalf("RenderUpstreamSet() = %v", err)
+	}
+	got := map[string]string{}
+	for _, m := range members {
+		got[m.Name] = m.URL
+	}
+	want := map[string]string{"embed-8b": "http://embed-8b:8000/v1", "embed-06b": "http://embed-06b:8000/v1"}
+	if len(got) != len(want) || got["embed-8b"] != want["embed-8b"] || got["embed-06b"] != want["embed-06b"] {
+		t.Errorf("members = %v, want %v", got, want)
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -23,6 +24,7 @@ import (
 	"github.com/0glabs/0g-serving-broker/common/tee"
 	"github.com/0glabs/0g-serving-broker/controller/internal/attestproxy"
 	"github.com/0glabs/0g-serving-broker/controller/internal/docker"
+	"github.com/0glabs/0g-serving-broker/inference/cmd/validateconfig"
 	"github.com/0glabs/0g-serving-broker/inference/config"
 	"github.com/0glabs/0g-serving-broker/inference/contract"
 )
@@ -245,6 +247,32 @@ type Ctrl struct {
 	// reaches the broker. See boundUpstreamSetHash.
 	setHashMu       sync.RWMutex
 	boundSetHashVal string
+	// boundSetPayload is the rendered set boundSetHashVal is the hash of — what the state
+	// document (state.go) states as the bound set. "" whenever the hash is.
+	boundSetPayload string
+
+	// setUnreadable is set when, on a CVM without a ledger, the permitted set could not be
+	// stated. With a ledger the invalidation record says so and the unbound key is the
+	// honest answer; without one nothing would say so, and the unbound key would serve a
+	// deployment whose destinations nobody can name. So no key is served at all — see
+	// CurrentKeyIdentity. Guarded by setHashMu; cleared by any successful bind.
+	setUnreadable bool
+
+	// ledger is LedgerEnvVar, read once at startup.
+	ledger ledgerMode
+
+	// instances are the extra broker/event pairs this controller manages beside the
+	// primary one (InstancesEnvVar). Fixed at startup, like the admin list.
+	instances []Instance
+
+	// configDir is the directory of in-process instance configs
+	// (config.InstancesDirEnvVar), read from the controller's own environment; ""
+	// when the primary processes serve the primary instance alone. See
+	// inprocess.go.
+	configDir string
+
+	// enginesEnabled is EnginesEnvVar, read once at startup. See CreateEngine.
+	enginesEnabled bool
 }
 
 // boundUpstreamSetHash reports the set hash keys are currently derived for, or "" for
@@ -268,10 +296,39 @@ func (c *Ctrl) boundUpstreamSetHash() string {
 }
 
 // bindUpstreamSetHash records what keys are derived for from now on. "" unbinds.
-func (c *Ctrl) bindUpstreamSetHash(hash string) {
+func (c *Ctrl) bindUpstreamSetHash(hash string) { c.bindUpstreamSet(hash, "") }
+
+// bindUpstreamSet binds the keys to a set: its hash, and the rendered payload it is the hash
+// of, which the state document carries.
+func (c *Ctrl) bindUpstreamSet(hash, payload string) {
 	c.setHashMu.Lock()
 	defer c.setHashMu.Unlock()
 	c.boundSetHashVal = hash
+	c.boundSetPayload = payload
+	c.setUnreadable = false
+}
+
+// markUpstreamSetUnreadable makes CurrentKeyIdentity refuse until a set is bound again.
+func (c *Ctrl) markUpstreamSetUnreadable() {
+	c.setHashMu.Lock()
+	defer c.setHashMu.Unlock()
+	c.boundSetHashVal = ""
+	c.boundSetPayload = ""
+	c.setUnreadable = true
+}
+
+// boundUpstreamSetState reads the bound hash and the unreadable mark together, so no reader
+// sees the moment between unbinding and marking.
+func (c *Ctrl) boundUpstreamSetState() (hash string, unreadable bool) {
+	hash, _, unreadable = c.boundUpstreamSetSnapshot()
+	return hash, unreadable
+}
+
+// boundUpstreamSetSnapshot is boundUpstreamSetState with the payload, all under one lock.
+func (c *Ctrl) boundUpstreamSetSnapshot() (hash, payload string, unreadable bool) {
+	c.setHashMu.RLock()
+	defer c.setHashMu.RUnlock()
+	return c.boundSetHashVal, c.boundSetPayload, c.setUnreadable
 }
 
 // NewCtrl creates a new controller
@@ -296,9 +353,18 @@ func NewCtrl(fullConfig *config.Config, logger log.Logger) (*Ctrl, error) {
 		allowedIPs[ip] = true
 	}
 
+	ledger, err := parseLedger(os.Getenv(LedgerEnvVar))
+	if err != nil {
+		return nil, err
+	}
+
 	// One client for both jobs it does over that socket: appending to RTMR3, and deriving the
 	// per-image key whose address goes into the record.
 	dstackClient := dstack.NewDstackClient()
+	var emitter EventEmitter = dstackClient
+	if ledger == ledgerNone {
+		emitter = noLedger{}
+	}
 
 	ctrl := &Ctrl{
 		config:       cfg,
@@ -309,11 +375,29 @@ func NewCtrl(fullConfig *config.Config, logger log.Logger) (*Ctrl, error) {
 		// refused to start without it would take the read-only endpoints down too.
 		// An upgrade attempted without the socket fails at the emit, before
 		// anything is touched, which is the outcome that matters.
-		emitter:        dstackClient,
+		emitter:        emitter,
 		deriver:        dstackSignerDeriver{client: dstackClient},
+		ledger:         ledger,
 		adminAddresses: adminAddresses,
 		allowedIPs:     allowedIPs,
 		logger:         logger,
+	}
+
+	instances, err := parseInstances(os.Getenv(InstancesEnvVar), cfg.ConfigFile, cfg.RecordUpstreamSet || ledger == ledgerNone)
+	if err != nil {
+		return nil, err
+	}
+	ctrl.instances = instances
+	ctrl.configDir = strings.TrimSpace(os.Getenv(config.InstancesDirEnvVar))
+	if err := checkConfigDir(ctrl.configDir, instances); err != nil {
+		return nil, err
+	}
+	if ctrl.configDir != "" {
+		logger.Infof("Serving in-process instances from %s", ctrl.configDir)
+	}
+	ctrl.enginesEnabled = os.Getenv(EnginesEnvVar) == "on"
+	for _, in := range instances {
+		logger.Infof("Managing extra instance %q: broker=%s event=%s ingress=%s config=%s", in.Name, in.Broker, in.Event, in.Ingress, in.ConfigFile)
 	}
 
 	// Initialize ServingContract for deleting services (required)
@@ -430,13 +514,13 @@ func (c *Ctrl) getContainerName(alias string) string {
 	case "prometheus":
 		return containerPrometheus
 	default:
-		return ""
+		return c.instanceContainer(alias)
 	}
 }
 
 // GetAllManagedContainerAliases returns all managed container aliases
 func (c *Ctrl) GetAllManagedContainerAliases() []string {
-	return []string{"broker", "event", "ingress", "prometheus-init", "prometheus"}
+	return append([]string{"broker", "event", "ingress", "prometheus-init", "prometheus"}, c.instanceAliases()...)
 }
 
 // GetContainerStatus gets the status of a specific container
@@ -447,6 +531,18 @@ func (c *Ctrl) GetContainerStatus(ctx context.Context, alias string) (*docker.Co
 	}
 
 	return c.dockerClient.GetContainerStatus(ctx, containerName)
+}
+
+// GetContainerLogs returns the last tail lines of a managed container's stdout and
+// stderr. Read-only, resolved by alias like GetContainerStatus. It exists because a
+// production CVM has no SSH and keeps public logs off, so without it a crash-looping
+// container shows an operator nothing but "restarting".
+func (c *Ctrl) GetContainerLogs(ctx context.Context, alias string, tail int) (string, error) {
+	containerName := c.getContainerName(alias)
+	if containerName == "" {
+		return "", &InvalidContainerError{Alias: alias}
+	}
+	return c.dockerClient.GetContainerLogs(ctx, containerName, strconv.Itoa(tail))
 }
 
 // GetAllContainersStatus gets the status of all managed containers
@@ -493,6 +589,10 @@ func (c *Ctrl) StartContainer(ctx context.Context, alias string) error {
 	}
 	defer c.changing.Unlock()
 
+	if err := c.checkInstanceOnRef(ctx, alias); err != nil {
+		return err
+	}
+
 	return c.dockerClient.StartContainer(ctx, containerName)
 }
 
@@ -513,6 +613,10 @@ func (c *Ctrl) StopContainer(ctx context.Context, alias string) error {
 	}
 	defer c.changing.Unlock()
 
+	if err := c.checkInstanceExact(ctx, alias); err != nil {
+		return err
+	}
+
 	return c.dockerClient.StopContainer(ctx, containerName)
 }
 
@@ -532,6 +636,10 @@ func (c *Ctrl) RestartContainer(ctx context.Context, alias string) error {
 		return ErrChangeInProgress
 	}
 	defer c.changing.Unlock()
+
+	if err := c.checkInstanceOnRef(ctx, alias); err != nil {
+		return err
+	}
 
 	return c.dockerClient.RestartContainer(ctx, containerName)
 }
@@ -583,7 +691,6 @@ func (c *Ctrl) ApplyCoreConfig(ctx context.Context, configContent string) error 
 	if err := config.ValidateConfigContent([]byte(configContent)); err != nil {
 		return &InvalidConfigError{Err: err}
 	}
-
 	if !c.changing.TryLock() {
 		return ErrChangeInProgress
 	}
@@ -592,6 +699,44 @@ func (c *Ctrl) ApplyCoreConfig(ctx context.Context, configContent string) error 
 	// Detached and bounded for the same reasons as UpdateImages.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), configChangeTimeout)
 	defer cancel()
+
+	// With in-process instances the primary config is one of a set the same
+	// process serves, and a change it accepts alone — a servingUrl host, wallet or
+	// database an instance already uses — still stops every instance. Under the
+	// lock, so the instance files cannot move between this check and the write.
+	if c.hasInProcessInstances() {
+		if err := c.validateInProcessSet(ctx, []byte(configContent), "", nil); err != nil {
+			return err
+		}
+	} else if c.configDir != "" {
+		// No instance files yet, but this controller expects them: the broker must
+		// read the same directory, or the set recorded once they appear would leave
+		// the broker's instances out. A controller without CONFIG_DIR does not look —
+		// a single-instance deployment's config change touches nothing new.
+		_, brokerConfigDir, err := c.brokerInstanceEnv(ctx)
+		if err != nil {
+			return &UnconfirmedConfigError{Err: fmt.Errorf("reading the broker container's environment: %w", err)}
+		}
+		if err := c.checkConfigDirAgrees(brokerConfigDir); err != nil {
+			return err
+		}
+	}
+
+	// Keys this controller's broker code does not know are ignored rather than refused
+	// (config.decodeConfig), and their values are not validated by this code at all. That
+	// is only safe if the broker and event containers that restart onto the file load it.
+	// A container hot-switched to another digest may run an older image that decodes
+	// strictly, or a newer one that reads a key and rejects its value — either way it
+	// would crash-loop on the file after the change is already in RTMR3, the incident
+	// described above. So accept only what is known to load (see checkIgnoredKeysAreSafe)
+	// and refuse the rest.
+	//
+	// Under the lock, so no image change can swap the broker between this check and
+	// the write it guards; on the detached, bounded ctx, like every other docker call
+	// made while holding it.
+	if err := c.checkIgnoredKeysAreSafe(ctx, configContent, primaryTargets); err != nil {
+		return &UnconfirmedConfigError{Err: err}
+	}
 
 	sum := sha256.Sum256([]byte(configContent))
 	if err := c.emitter.EmitEvent(ctx, attest.EventConfigUpdate, []byte(hex.EncodeToString(sum[:]))); err != nil {
@@ -606,12 +751,18 @@ func (c *Ctrl) ApplyCoreConfig(ctx context.Context, configContent string) error 
 	// over the file this call is about to replace — see RecordUpstreamSetFromContent. An
 	// earlier version superseded the record with one a reader refuses instead, which left
 	// every config change reading as unknown until the next boot.
+	// Either failure below may come after the new set was recorded or bound, so the abort
+	// restores the set of the file on disk as well as the config record (restoreUpstreamSet).
 	if err := c.RecordUpstreamSetFromContent(ctx, configContent); err != nil {
-		return c.abortConfigChange(ctx, err)
+		err = c.abortConfigChange(ctx, err)
+		c.restoreUpstreamSet(ctx, "ApplyCoreConfig")
+		return err
 	}
 
 	if err := os.WriteFile(c.config.ConfigFile, []byte(configContent), 0644); err != nil {
-		return c.abortConfigChange(ctx, err)
+		err = c.abortConfigChange(ctx, err)
+		c.restoreUpstreamSet(ctx, "ApplyCoreConfig")
+		return err
 	}
 
 	// Restart both broker and event since they share the config.
@@ -658,18 +809,24 @@ func (c *Ctrl) ApplyCoreConfig(ctx context.Context, configContent string) error 
 // though — a restart that fails for any other reason is reported, because the
 // alternative is a provider that is unreachable and says nothing about it.
 func (c *Ctrl) reloadIngress(ctx context.Context) error {
-	err := c.dockerClient.RestartContainer(ctx, containerIngress)
+	return c.restartIngress(ctx, containerIngress)
+}
+
+// restartIngress is reloadIngress for a named proxy, so an extra instance's ingress
+// gets the same treatment as the primary one.
+func (c *Ctrl) restartIngress(ctx context.Context, name string) error {
+	err := c.dockerClient.RestartContainer(ctx, name)
 	if err == nil {
-		c.logger.Infof("[reloadIngress] Restarted %s so it re-resolves the recreated containers", containerIngress)
+		c.logger.Infof("[reloadIngress] Restarted %s so it re-resolves the recreated containers", name)
 		return nil
 	}
 
 	var notFound *docker.ContainerNotFoundError
 	if errors.As(err, &notFound) {
-		c.logger.Infof("[reloadIngress] No %s in this deployment; nothing in front of the broker to re-resolve", containerIngress)
+		c.logger.Infof("[reloadIngress] No %s in this deployment; nothing in front of the broker to re-resolve", name)
 		return nil
 	}
-	return fmt.Errorf("restarting %s so it re-resolves the recreated containers: %w", containerIngress, err)
+	return fmt.Errorf("restarting %s so it re-resolves the recreated containers: %w", name, err)
 }
 
 // AmbiguousContainerError is returned when a container the upgrade must act on cannot
@@ -844,6 +1001,18 @@ type InvalidConfigError struct {
 	Err error
 }
 
+// UnconfirmedConfigError refuses content that decodes but that the controller cannot
+// confirm the containers restarting onto it will load (see checkIgnoredKeysAreSafe) —
+// the content may be fine; what failed is the confirmation. Reported as 400, like
+// InvalidConfigError, because nothing was recorded and the caller must act.
+type UnconfirmedConfigError struct {
+	Err error
+}
+
+func (e *UnconfirmedConfigError) Error() string {
+	return "config not applied, it could not be confirmed safe: " + e.Err.Error()
+}
+
 func (e *InvalidConfigError) Error() string {
 	return "invalid config format: " + e.Err.Error()
 }
@@ -992,6 +1161,14 @@ func (c *Ctrl) SyncService(ctx context.Context, imageName, imageDigest string) e
 // 2. Stop containers (event -> broker)
 // 3. Recreate containers (broker -> event)
 // 4. Sync service to contract (only after containers are running with new image)
+//
+// Extra instances (InstancesEnvVar) move with the primary pair at every step, and that
+// is not optional. They sign through this controller, whose key is derived from the
+// primary broker's image, so an upgrade that recreated only the primary would leave
+// them on the old image signing under the new image's key. Their stops precede the
+// record for the same reason the primary's do; their recreates follow it. Their
+// contract sync is their own broker's: it rewrites the image fields and pushes its
+// signer on every start, from the IMAGE_REPO / IMAGE_DIGEST pair written below.
 func (c *Ctrl) UpdateImages(ctx context.Context, digest string) (*docker.ImageUpdateResult, error) {
 	if err := ValidateDigest(digest); err != nil {
 		return nil, err
@@ -1013,11 +1190,23 @@ func (c *Ctrl) UpdateImages(ctx context.Context, digest string) (*docker.ImageUp
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), upgradeTimeout)
 	defer cancel()
 
+	// The config on disk may carry keys this controller's broker code ignores —
+	// pushing them ahead of the image that reads them is the intended workflow. The
+	// target is normally that newer image. But if it is an older one that still
+	// decodes strictly (a rollback past unknown-key tolerance), the broker will refuse
+	// to start on the file. Newer and older cannot be told apart from a digest, so
+	// this warns rather than refuses.
+	warning := c.ignoredKeysImageWarning(ctx, digest)
+	if warning != "" {
+		c.logger.Warnf("[UpdateImages] %s", warning)
+	}
+
 	// The one reference this upgrade runs on. Built once so the record, the pull,
 	// the recreate and the contract sync cannot end up describing different images.
 	ref := c.config.ImageRepo + "@" + digest
 
 	result := &docker.ImageUpdateResult{
+		Warning:           warning,
 		Image:             ref,
 		UpdatedContainers: make([]docker.ContainerUpdateResult, 0),
 	}
@@ -1042,6 +1231,13 @@ func (c *Ctrl) UpdateImages(ctx context.Context, digest string) (*docker.ImageUp
 		return nil, err
 	}
 	if err := c.verifyExactContainer(ctx, eventName); err != nil {
+		return nil, err
+	}
+	// The extra instances, inspected before anything is touched: which can be upgraded,
+	// which containers must be stopped, which were running. See planInstances for why a
+	// container with no exact match is reported as gone rather than refused.
+	plan, err := c.planInstances(ctx)
+	if err != nil {
 		return nil, err
 	}
 
@@ -1089,9 +1285,23 @@ func (c *Ctrl) UpdateImages(ctx context.Context, digest string) (*docker.ImageUp
 
 	// Step 2: Stop containers in reverse dependency order (event -> broker)
 	c.logger.Info("[UpdateImages] Stopping containers...")
+	// Every extra instance first, and all of it before the record: the record must not
+	// exist while ANY broker is alive that is not on ref, and these sign under the same
+	// key as the primary.
+	for _, name := range plan.stop {
+		if err := c.dockerClient.StopContainer(ctx, name); err != nil {
+			if _, ok := err.(*docker.ContainerNotFoundError); !ok {
+				c.restartRunning(ctx, plan, "a failed stop")
+				result.Success = false
+				result.Error = "failed to stop " + name + ": " + err.Error()
+				return result, err
+			}
+		}
+	}
 	if err := c.dockerClient.StopContainer(ctx, eventName); err != nil {
 		// Log error but continue - container might not exist
 		if _, ok := err.(*docker.ContainerNotFoundError); !ok {
+			c.restartRunning(ctx, plan, "a failed stop")
 			result.Success = false
 			result.Error = "failed to stop event container: " + err.Error()
 			return result, err
@@ -1101,6 +1311,7 @@ func (c *Ctrl) UpdateImages(ctx context.Context, digest string) (*docker.ImageUp
 	// Then stop broker
 	if err := c.dockerClient.StopContainer(ctx, brokerName); err != nil {
 		if _, ok := err.(*docker.ContainerNotFoundError); !ok {
+			c.restartRunning(ctx, plan, "a failed stop")
 			result.Success = false
 			result.Error = "failed to stop broker container: " + err.Error()
 			return result, err
@@ -1149,6 +1360,7 @@ func (c *Ctrl) UpdateImages(ctx context.Context, digest string) (*docker.ImageUp
 				c.logger.Errorf("[UpdateImages] Could not restart %s after failing to record the change: %v", name, startErr)
 			}
 		}
+		c.restartRunning(ctx, plan, "failing to record the change")
 		result.Success = false
 		result.Error = "failed to record the image change in RTMR3: " + err.Error()
 		return result, fmt.Errorf("recording the image change to %s in RTMR3: %w", ref, err)
@@ -1165,7 +1377,14 @@ func (c *Ctrl) UpdateImages(ctx context.Context, digest string) (*docker.ImageUp
 		// handler reports result.Error, not the returned error, when the result
 		// is non-nil — and "RTMR3 is left overstating" is the half an operator
 		// has to act on.
-		err = c.abortImageChange(ctx, err)
+		aborted := c.abortImageChange(ctx, err)
+		// Only when the record was put back: abortImageChange returns cause itself
+		// exactly then. Otherwise the ledger still names ref, and starting any
+		// old-image instance would be the state the record's invariant forbids.
+		if aborted == err {
+			c.restartOnRef(ctx, plan)
+		}
+		err = aborted
 		result.Success = false
 		result.Error = "failed to recreate broker container: " + err.Error()
 		return result, err
@@ -1176,11 +1395,28 @@ func (c *Ctrl) UpdateImages(ctx context.Context, digest string) (*docker.ImageUp
 	// the health wait, the ingress reload, the event container, the contract sync
 	// — can fail without changing which image the broker is running.
 
+	// The extra instances, now that the record names ref and the primary broker is on
+	// it. Each one is carried all the way — broker, health, event, ingress — before the
+	// primary continues, so a later failure on the primary's side cannot strand them
+	// half-upgraded. A failure can leave an instance's old container in place, stopped
+	// and on the old image; the start paths refuse it (checkInstanceOnRef) so it stays
+	// down, which is the direction the record allows. The failure is reported with
+	// whatever the primary's own outcome is, on every return below.
+	instErr := c.upgradeInstances(ctx, ref, plan, result)
+	withInst := func(res *docker.ImageUpdateResult, err error) (*docker.ImageUpdateResult, error) {
+		if instErr == nil {
+			return res, err
+		}
+		res.Success = false
+		res.Error += "; and " + instErr.Error()
+		return res, errors.Join(err, instErr)
+	}
+
 	// Wait for broker to become healthy before starting event
 	if err := c.dockerClient.WaitForHealthy(ctx, brokerName, 2*time.Minute); err != nil {
 		result.Success = false
 		result.Error = "broker container failed to become healthy: " + err.Error()
-		return result, err
+		return withInst(result, err)
 	}
 
 	// Reload ingress container (to re-resolve broker's new IP)
@@ -1203,7 +1439,7 @@ func (c *Ctrl) UpdateImages(ctx context.Context, digest string) (*docker.ImageUp
 	if err != nil {
 		result.Success = false
 		result.Error = "failed to recreate event container: " + err.Error()
-		return result, err
+		return withInst(result, err)
 	}
 
 	// Before the contract write, because this is what restores traffic: the proxy in
@@ -1215,7 +1451,7 @@ func (c *Ctrl) UpdateImages(ctx context.Context, digest string) (*docker.ImageUp
 		// operation did not finish" is exactly this.
 		result.Success = false
 		result.Error = err.Error() + " — the new image is running and recorded, but nothing outside the CVM can reach it until this is done"
-		return result, err
+		return withInst(result, err)
 	}
 
 	// Step 4: Sync service in the contract with new image digest
@@ -1232,7 +1468,13 @@ func (c *Ctrl) UpdateImages(ctx context.Context, digest string) (*docker.ImageUp
 	if err := c.SyncService(ctx, c.config.ImageRepo, imageInfo.Digest); err != nil {
 		result.Success = false
 		result.Error = "failed to sync service: " + err.Error()
-		return result, err
+		return withInst(result, err)
+	}
+
+	if instErr != nil {
+		result.Success = false
+		result.Error = "the primary broker is upgraded, but " + instErr.Error()
+		return result, instErr
 	}
 
 	result.Success = true
@@ -1320,7 +1562,139 @@ func (c *Ctrl) CurrentKeyIdentity(ctx context.Context) (attestproxy.KeyIdentity,
 	if err != nil {
 		return attestproxy.KeyIdentity{}, err
 	}
-	return attestproxy.KeyIdentity{Digest: digest, UpstreamSetHash: c.boundUpstreamSetHash()}, nil
+	// After the digest, and both halves under one lock: the docker call above can take a
+	// while, and a set invalidated during it must not be served as the unbound key.
+	hash, unreadable := c.boundUpstreamSetState()
+	if unreadable {
+		return attestproxy.KeyIdentity{}, fmt.Errorf("the permitted upstream set cannot be stated and this CVM has no ledger to say so; serving no key until a readable set is recorded")
+	}
+	return attestproxy.KeyIdentity{Digest: digest, UpstreamSetHash: hash}, nil
+}
+
+// target is a container that restarts onto a config file and decodes it: role names it
+// in errors.
+type target struct{ name, role string }
+
+// primaryTargets restart onto the primary config (ApplyCoreConfig); an extra instance's
+// pair restarts onto its own (see instanceTargets).
+var primaryTargets = []target{{containerBroker, "the broker"}, {containerEvent, "the event service"}}
+
+// checkIgnoredKeysAreSafe refuses content carrying keys this controller's broker code
+// would ignore, unless every target that restarts onto the file is known to load it.
+// See the call site in ApplyCoreConfig for why. They are known to when:
+//
+//   - all run the controller's own image — the same code, which ignores the keys and
+//     already passed ValidateConfigContent; or
+//   - otherwise, each target's own image accepts the content when asked directly: the
+//     controller runs that image's validator (the 0g-validate-config applet) inside the
+//     container. That judges the keys AND their values with the code that will actually
+//     read them — the state after pushing a key and then hot-switching the broker to the
+//     image that reads it, where further pushes adjusting that key must not be blocked.
+//     An image too old to have the applet cannot confirm anything and is refused.
+func (c *Ctrl) checkIgnoredKeysAreSafe(ctx context.Context, content string, targets []target) error {
+	ignored, err := config.IgnoredConfigKeys([]byte(content))
+	if err != nil {
+		return err // ValidateConfigContent decoded the same bytes first, so not expected; fail closed
+	}
+	if len(ignored) == 0 {
+		return nil
+	}
+	why := c.sameImageAsController(ctx, targets)
+	if why == nil {
+		return nil
+	}
+	refused := c.runningImagesAccept(ctx, content, targets)
+	if refused == nil {
+		return nil
+	}
+	names := make([]string, len(ignored))
+	for i, k := range ignored {
+		names[i] = k.String()
+	}
+	return fmt.Errorf("the config has keys this controller's broker code does not read (%s); %v, and %v. Fix the content, or push it while those containers run the controller's image",
+		strings.Join(names, ", "), why, refused)
+}
+
+// sameImageAsController returns nil when every target runs the controller's own image,
+// else why not.
+func (c *Ctrl) sameImageAsController(ctx context.Context, targets []target) error {
+	own, err := c.ownDigest(ctx)
+	if err != nil {
+		return err
+	}
+	for _, t := range targets {
+		d, err := c.containerDigest(ctx, t.name)
+		if err != nil {
+			return err
+		}
+		if d != own {
+			return fmt.Errorf("%s runs %s but this controller runs %s", t.role, d, own)
+		}
+	}
+	return nil
+}
+
+// brokerBinary is the image's entrypoint binary, which carries every applet.
+const brokerBinary = "/usr/bin/broker"
+
+// runningImagesAccept asks each target's own image whether it loads content, returning
+// nil when all do, else why not. The content goes in on the exec's stdin and the verdict
+// comes back on its output: nothing is staged on disk (the candidate carries resolved
+// secrets), and nothing depends on where the config volume is mounted inside.
+func (c *Ctrl) runningImagesAccept(ctx context.Context, content string, targets []target) error {
+	for _, t := range targets {
+		code, out, err := c.dockerClient.RunInContainer(ctx, t.name, []string{brokerBinary, "0g-validate-config", "-"}, []byte(content))
+		if err != nil {
+			// Typically the container is not running — e.g. crash-looping on a value its
+			// image rejects — and docker cannot exec into it. Content without the ignored
+			// keys needs no confirmation, so that is the way back.
+			return fmt.Errorf("%s's image could not be asked to validate it (%v); if it is down, push the config without these keys to bring it back, then add them again", t.role, err)
+		}
+		if code != 0 {
+			return fmt.Errorf("%s's image refuses it (exit %d): %s", t.role, code, out)
+		}
+		// Exit 0 alone is not enough: docker reports 0 for an exec whose code is null,
+		// e.g. one that never started. Only the applet's own confirmation counts.
+		if !strings.Contains(out, validateconfig.OK) {
+			return fmt.Errorf("%s's image did not confirm the config (output %q)", t.role, out)
+		}
+	}
+	return nil
+}
+
+// ignoredKeysImageWarning returns a warning when a config on disk (the primary's, or an
+// extra instance's — both restart onto the switched image) has keys this controller's
+// broker code ignores and target is not the controller's own image, or "" otherwise.
+// Best effort, never failing the upgrade: an unreadable or undecodable file yields no
+// warning, while an unreadable controller digest counts as "not the same image" and
+// warns — the cautious reading.
+func (c *Ctrl) ignoredKeysImageWarning(ctx context.Context, target string) string {
+	files := []string{c.config.ConfigFile}
+	for _, in := range c.instances {
+		files = append(files, in.ConfigFile)
+	}
+	var names []string
+	for _, f := range files {
+		data, err := os.ReadFile(f)
+		if err != nil {
+			c.logger.Warnf("[UpdateImages] cannot read %s to check it for ignored keys: %v", f, err)
+			continue
+		}
+		ignored, err := config.IgnoredConfigKeys(data)
+		if err != nil {
+			continue
+		}
+		for _, k := range ignored {
+			names = append(names, k.String()+" in "+f)
+		}
+	}
+	if len(names) == 0 {
+		return ""
+	}
+	if own, err := c.ownDigest(ctx); err == nil && own == target {
+		return ""
+	}
+	return fmt.Sprintf("a config on disk has keys this controller's broker code does not read (%s). The image being switched to is expected to read them, but no image that reads them has validated their values yet; if it rejects one, or is an older image that decodes config strictly (before unknown-key tolerance), those containers will refuse to start. Check first with: docker run --rm -i <that image> 0g-validate-config - < config.yaml", strings.Join(names, ", "))
 }
 
 // RunningBrokerDigest reports the digest of the image the broker container runs.
@@ -1330,24 +1704,48 @@ func (c *Ctrl) CurrentKeyIdentity(ctx context.Context) (attestproxy.KeyIdentity,
 // container at all. A key derived from a guess would still produce signatures that verify,
 // which is the one outcome worse than refusing to sign.
 func (c *Ctrl) RunningBrokerDigest(ctx context.Context) (string, error) {
-	status, err := c.dockerClient.GetContainerStatus(ctx, containerBroker)
+	return c.containerDigest(ctx, containerBroker)
+}
+
+// containerDigest is RunningBrokerDigest for any container, by exact name. The extra
+// instances are held to the primary's digest through it (checkOnRef), and resolving
+// both sides with one function is what keeps that comparison like for like.
+func (c *Ctrl) containerDigest(ctx context.Context, name string) (string, error) {
+	status, err := c.dockerClient.GetContainerStatus(ctx, name)
 	if err != nil {
-		return "", fmt.Errorf("reading the broker's image: %w", err)
+		return "", fmt.Errorf("reading %s's image: %w", name, err)
 	}
 	if status == nil {
-		return "", fmt.Errorf("no %s container", containerBroker)
+		return "", fmt.Errorf("no %s container", name)
 	}
 	// Container lookup falls back to a shortest-substring match, which is fine for a status
 	// endpoint and not for this: a neighbour's digest would key a signature the client
 	// attributes to the broker.
-	if status.Name != containerBroker {
-		return "", fmt.Errorf("%q resolved to container %q, not the broker", containerBroker, status.Name)
+	if status.Name != name {
+		return "", fmt.Errorf("%q resolved to container %q, not the one asked for", name, status.Name)
 	}
+	return c.statusDigest(ctx, status, name)
+}
+
+// ownDigest is the digest of the image the controller itself runs. Its container is
+// found by hostname, like every other place the controller identifies itself, rather
+// than by a container name the deployment may not set.
+func (c *Ctrl) ownDigest(ctx context.Context) (string, error) {
+	status, err := c.dockerClient.SelfContainerStatus(ctx)
+	if err != nil {
+		return "", fmt.Errorf("reading the controller's own image: %w", err)
+	}
+	return c.statusDigest(ctx, status, "the controller")
+}
+
+// statusDigest resolves an inspected container to the digest of the image it runs,
+// refusing anything it cannot pin down exactly. label names it in errors.
+func (c *Ctrl) statusDigest(ctx context.Context, status *docker.ContainerStatus, label string) (string, error) {
 	// A reference that pins a digest already names the image the container was created on,
 	// and no lookup can improve on it.
 	if _, digest, pinned := strings.Cut(status.Image, "@"); pinned {
 		if !imageDigestPattern.MatchString(digest) {
-			return "", fmt.Errorf("the broker runs %q, whose digest is malformed", status.Image)
+			return "", fmt.Errorf("%s runs %q, whose digest is malformed", label, status.Image)
 		}
 		return digest, nil
 	}
@@ -1361,7 +1759,7 @@ func (c *Ctrl) RunningBrokerDigest(ctx context.Context) (string, error) {
 	// from the image a reviewer approved while the unreviewed one answered, which is the
 	// exact substitution this whole arrangement exists to prevent.
 	if status.ImageID == "" {
-		return "", fmt.Errorf("the broker runs %q, which pins no digest, and the daemon reported no image ID", status.Image)
+		return "", fmt.Errorf("%s runs %q, which pins no digest, and the daemon reported no image ID", label, status.Image)
 	}
 	info, err := c.dockerClient.GetImageInfo(ctx, status.ImageID)
 	if err != nil {

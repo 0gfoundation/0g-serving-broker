@@ -10,8 +10,10 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/0glabs/0g-serving-broker/common/attest"
 	"github.com/0glabs/0g-serving-broker/common/videospec"
 	constant "github.com/0glabs/0g-serving-broker/inference/const"
+	"github.com/0glabs/0g-serving-broker/inference/internal/modalprice"
 )
 
 // UpstreamIdentityHeader is the request header the router sets to name the
@@ -31,7 +33,7 @@ var ErrModelNotFound = errors.New("model not found")
 // models without enumerating every one.
 const ModelWildcard = "*"
 
-// ModelPricingEntry defines per-model pricing for centralized multi-model providers.
+// ModelPricingEntry defines per-model pricing for multi-model providers.
 // Each entry represents a model that the broker can serve with its own pricing.
 // Prices are expressed in the SERVICE's priceDenomination: NATIVE entries use
 // InputPrice/OutputPrice (neuron per token), USD entries use the USD-per-1M-token
@@ -139,6 +141,12 @@ type ModelPricingEntry struct {
 	// when enabled.
 	CacheTokenBilling *CacheTokenBillingConfig `yaml:"cacheTokenBilling"`
 
+	// ModalityPricing optionally overrides the service-level modalityPricing
+	// for THIS model (nil falls back to it). Published per-model in GET
+	// /v1/models as pricing.modality_pricing. Not combinable with tiers or a
+	// cache discount on this model.
+	ModalityPricing *modalprice.Published `yaml:"modalityPricing,omitempty"`
+
 	// InjectBodyFields is the per-model counterpart of service.injectBodyFields:
 	// top-level key/value pairs merged into the forwarded chat body for requests
 	// resolved to THIS model. It is deep-merged ON TOP of the service-level map
@@ -163,6 +171,11 @@ type ModelPricingEntry struct {
 	// and it is only supported for the chatbot service type. Empty/unset means the
 	// service-level list applies unchanged.
 	StripBodyFields []string `yaml:"stripBodyFields"`
+
+	// RequestProfile is the per-model counterpart of service.requestProfile and
+	// overrides it for requests resolved to THIS model, so a multi-upstream
+	// service can normalize only the entry its self-hosted engine serves.
+	RequestProfile string `yaml:"requestProfile"`
 
 	// AdditionalSecret is the per-model counterpart of service.additionalSecret:
 	// outbound header name/value pairs (typically the upstream API key, e.g.
@@ -1250,20 +1263,41 @@ func (e *ModelPricingEntry) maxTierMultipliers(serviceTiers []PricingTier) (inNu
 	return inNum, inDen, outNum, outDen
 }
 
+// maxModalityFactors is the largest multiple of this entry's input / output
+// price its effective modality shape (its own, else serviceModality) can bill
+// a token at (1/1 each when it has none). It is folded into the on-chain
+// ceiling for the same reason tiers are: the ceiling is advertised as the
+// worst-case per-token price of every served model, a consumer budgets a
+// request off it, and GetBillingPrices bills at it whenever the per-model
+// entry cannot be resolved — so a blended per-token price above it would be a
+// settled charge nobody was ever quoted. Validation already parsed the shape;
+// an unparsable one here is treated as flat.
+func (e *ModelPricingEntry) maxModalityFactors(serviceModality *modalprice.Published) (in, out *big.Rat) {
+	m := serviceModality
+	if e.ModalityPricing != nil {
+		m = e.ModalityPricing
+	}
+	p, _ := m.Parse()
+	return p.MaxFactors()
+}
+
 // MaxModelPricesNative returns the maximum tier-adjusted InputPrice and
 // OutputPrice (neuron) across all NATIVE model pricing entries. serviceTiers is
 // the service-level tier fallback for entries without their own tiers.
 // Precondition: every entry's prices have already been validated as parseable
 // integers (validate() enforces this before the only call site).
-func (s *Service) MaxModelPricesNative(serviceTiers []PricingTier) (maxInput, maxOutput string) {
+func (s *Service) MaxModelPricesNative(serviceTiers []PricingTier, serviceModality *modalprice.Published) (maxInput, maxOutput string) {
 	maxIn := big.NewInt(0)
 	maxOut := big.NewInt(0)
 	for i := range s.ModelPricing {
 		entry := &s.ModelPricing[i]
 		inNum, inDen, outNum, outDen := entry.maxTierMultipliers(serviceTiers)
+		modIn, modOut := entry.maxModalityFactors(serviceModality)
 		if v, ok := new(big.Int).SetString(entry.InputPrice, 10); ok {
 			v.Mul(v, big.NewInt(inNum))
 			v.Div(v, big.NewInt(inDen))
+			v.Mul(v, modIn.Num())
+			v.Div(v, modIn.Denom())
 			if v.Cmp(maxIn) > 0 {
 				maxIn = v
 			}
@@ -1271,6 +1305,8 @@ func (s *Service) MaxModelPricesNative(serviceTiers []PricingTier) (maxInput, ma
 		if v, ok := new(big.Int).SetString(entry.OutputPrice, 10); ok {
 			v.Mul(v, big.NewInt(outNum))
 			v.Div(v, big.NewInt(outDen))
+			v.Mul(v, modOut.Num())
+			v.Div(v, modOut.Denom())
 			if v.Cmp(maxOut) > 0 {
 				maxOut = v
 			}
@@ -1285,20 +1321,23 @@ func (s *Service) MaxModelPricesNative(serviceTiers []PricingTier) (maxInput, ma
 // on-chain ceiling covering every served model at its worst-case tier.
 // Precondition: every entry's USD prices have already been validated as
 // non-negative decimals (validate() enforces this before the only call site).
-func (s *Service) MaxModelUSDPrices(serviceTiers []PricingTier) (maxInput, maxOutput string) {
+func (s *Service) MaxModelUSDPrices(serviceTiers []PricingTier, serviceModality *modalprice.Published) (maxInput, maxOutput string) {
 	maxIn := new(big.Rat)
 	maxOut := new(big.Rat)
 	for i := range s.ModelPricing {
 		entry := &s.ModelPricing[i]
 		inNum, inDen, outNum, outDen := entry.maxTierMultipliers(serviceTiers)
+		modIn, modOut := entry.maxModalityFactors(serviceModality)
 		if r, ok := new(big.Rat).SetString(entry.InputPriceUSDPerMillionTokens); ok {
 			r.Mul(r, big.NewRat(inNum, inDen))
+			r.Mul(r, modIn)
 			if r.Cmp(maxIn) > 0 {
 				maxIn = r
 			}
 		}
 		if r, ok := new(big.Rat).SetString(entry.OutputPriceUSDPerMillionTokens); ok {
 			r.Mul(r, big.NewRat(outNum, outDen))
+			r.Mul(r, modOut)
 			if r.Cmp(maxOut) > 0 {
 				maxOut = r
 			}
@@ -1370,18 +1409,45 @@ func validateModelPricing(cfg *Config) error {
 		return nil
 	}
 	svc := &cfg.Service
-	if !svc.IsForwarder() {
-		return fmt.Errorf("invalid config: service.modelPricing is only supported when providerType is 'centralized' or 'standard'")
-	}
 	// Per-model billing is wired only for the modalities whose request path
-	// resolves the request model before billing: chatbot + speech-to-text (token
-	// billing) and video-generation (per-effective-second billing). On other
-	// modalities the allowlist would never run and every request would silently
-	// fall back to the on-chain max price, so reject at load time.
+	// resolves the request model before billing: chatbot + speech-to-text +
+	// embedding (token billing) and video-generation (per-effective-second
+	// billing). On other modalities the allowlist would never run and every
+	// request would silently fall back to the on-chain max price, so reject at
+	// load time.
 	switch svc.Type {
-	case constant.ServiceTypeChatbot, constant.ServiceTypeSpeechToText, constant.ServiceTypeVideoGeneration:
+	case constant.ServiceTypeChatbot, constant.ServiceTypeSpeechToText, constant.ServiceTypeEmbedding, constant.ServiceTypeVideoGeneration:
 	default:
-		return fmt.Errorf("invalid config: service.modelPricing is only supported for service type '%s', '%s', or '%s', got '%s'", constant.ServiceTypeChatbot, constant.ServiceTypeSpeechToText, constant.ServiceTypeVideoGeneration, svc.Type)
+		return fmt.Errorf("invalid config: service.modelPricing is only supported for service type '%s', '%s', '%s', or '%s', got '%s'", constant.ServiceTypeChatbot, constant.ServiceTypeSpeechToText, constant.ServiceTypeEmbedding, constant.ServiceTypeVideoGeneration, svc.Type)
+	}
+	// A decentralized provider fronting several models is several engines inside
+	// its own CVM (e.g. one sglang per model on a shared GPU). That is the whole
+	// case, so each per-model targetUrl must name an engine container: the provider
+	// signs responses as its own TEE's output, and a per-model targetUrl comes from
+	// the config file, which compose_hash does not measure (see applyTargetURLEnv).
+	// A routable one would let an unattested config line send a model's traffic to
+	// an external API and have the reply signed as TEE-computed, so the host must
+	// be a bare label (a compose service name), never an IP literal or a dotted
+	// name.
+	//
+	// That is a shape check, the same one validateInEnclaveTarget relies on, and
+	// NOT proof the label is a service in this CVM's compose: nothing here reads
+	// the compose, and a label Docker's DNS does not know is passed to the host
+	// resolver, where a search domain could complete it off-box. The destination
+	// is checkable only when the controller records the upstream set
+	// (controller.recordUpstreamSet, off by default), which names every engine URL
+	// in RTMR3; with it off, this shape check is all there is. So this also
+	// refuses any config that record could not express, whether or not recording
+	// is on, so that turning it on never finds the set unrecordable (see
+	// validateDecentralizedModelTargets).
+	//
+	// targetSeparated is refused: there the remote TEE at targetTeeAddress signs,
+	// and there is one address, so a model routed anywhere else would be signed
+	// by a key the chain does not name for it.
+	if !svc.IsForwarder() {
+		if err := validateDecentralizedModelTargets(svc); err != nil {
+			return err
+		}
 	}
 	// service.model is the default billed (and forwarded-upstream) model for
 	// requests that omit the model field; it must be set.
@@ -1404,6 +1470,19 @@ func validateModelPricing(cfg *Config) error {
 	for i := range svc.ModelPricing {
 		entry := &svc.ModelPricing[i]
 		if err := validateModelPricingEntry(i, entry, svc.Type, isUSD, svc.IsCentralized()); err != nil {
+			return err
+		}
+		// The effective shape, tiers and cache discount of this model, resolved
+		// the way billing resolves them (entry first, else service level).
+		modality, cache := cfg.ModalityPricing, cfg.CacheTokenBilling
+		if entry.ModalityPricing != nil {
+			modality = entry.ModalityPricing
+		}
+		if entry.CacheTokenBilling != nil {
+			cache = *entry.CacheTokenBilling
+		}
+		if err := validateModalityPricing(fmt.Sprintf("service.modelPricing[%d].modalityPricing", i), modality,
+			len(entry.Tiers) > 0 || cfg.TieredPricing.Enabled, cache); err != nil {
 			return err
 		}
 		if entry.Model == ModelWildcard {
@@ -1455,6 +1534,12 @@ func validateModelPricing(cfg *Config) error {
 	for i := range svc.ModelPricing {
 		entry := &svc.ModelPricing[i]
 		if entry.TargetURL == "" && entry.ProviderIdentity == "" {
+			continue
+		}
+		// Forwarder-only: a decentralized provider has no routing proof to mislabel,
+		// and its in-CVM engines normally take no upstream key (one started with
+		// --api-key needs this entry's own additionalSecret; nothing warns).
+		if !svc.IsForwarder() {
 			continue
 		}
 		if (entry.TargetURL == "") != (entry.ProviderIdentity == "") {
@@ -1551,15 +1636,84 @@ func validateModelPricing(cfg *Config) error {
 	if !hasWildcard && svc.GetModelPricing(svc.ModelType) == nil {
 		return fmt.Errorf("invalid config: service.model '%s' must be one of the service.modelPricing entries (or add a '%s' wildcard entry)", svc.ModelType, ModelWildcard)
 	}
-	// Auto-set the service-level on-chain ceiling to the tier-adjusted max over all
-	// models. The existing single-price machinery (native registration / USD price
+	// Auto-set the service-level on-chain ceiling to the tier- and
+	// modality-adjusted max over all models. The existing single-price machinery (native registration / USD price
 	// feed) then advertises a ceiling covering every served model at worst-case tier.
 	if isUSD {
 		svc.InputPriceUSDPerMillionTokens, svc.OutputPriceUSDPerMillionTokens =
-			svc.MaxModelUSDPrices(cfg.TieredPricing.Tiers)
+			svc.MaxModelUSDPrices(cfg.TieredPricing.Tiers, cfg.ModalityPricing)
 	} else {
 		svc.InputPrice, svc.OutputPrice =
-			svc.MaxModelPricesNative(cfg.TieredPricing.Tiers)
+			svc.MaxModelPricesNative(cfg.TieredPricing.Tiers, cfg.ModalityPricing)
+	}
+	return nil
+}
+
+// UpstreamCandidates lists the destinations svc permits, in config order, for the
+// controller's upstream record: service.targetUrl, then each modelPricing targetUrl.
+// Each entry is attributed to its own providerIdentity, falling back to the
+// service-level one — the real semantics, since config only WARNS when a forwarder
+// entry sets targetUrl without providerIdentity. Raw values: on the config-change
+// path the controller reads the config through ServiceFromYAML, which normalizes
+// nothing, so this must not either.
+func UpstreamCandidates(svc *Service) []attest.UpstreamCandidate {
+	out := []attest.UpstreamCandidate{{URL: svc.TargetURL, Identity: svc.ProviderIdentity, Where: "service.targetUrl"}}
+	for i := range svc.ModelPricing {
+		e := &svc.ModelPricing[i]
+		identity := e.ProviderIdentity
+		if identity == "" {
+			identity = svc.ProviderIdentity
+		}
+		out = append(out, attest.UpstreamCandidate{URL: e.TargetURL, Identity: identity, Where: fmt.Sprintf("service.modelPricing[%q]", e.Model)})
+	}
+	return out
+}
+
+// validateDecentralizedModelTargets applies validateModelPricing's decentralized
+// rules to every per-model targetUrl, then requires the whole config to be one the
+// controller can record: it derives the upstream set exactly as the controller does
+// (UpstreamCandidates → attest.UpstreamsFromCandidates) and renders it, so any shape
+// the recorder would refuse — two engines deriving one name, one URL under two
+// identities, an unnameable service target, an uppercase identity, a trailing slash,
+// credentials or a query in a URL — is refused here at load instead of leaving the
+// controller to record the set as unreadable. Runs before per-entry normalization on
+// purpose: on the config-change path the controller sees the raw config.
+//
+// Evaluated in THIS process's environment, so TARGET_URL is whichever this process
+// has. The controller loads the same file with its own environment; a deployment
+// whose file targetUrl differs from the broker's TARGET_URL can pass here and be
+// refused there. Keep the file's service.targetUrl equal to TARGET_URL.
+func validateDecentralizedModelTargets(svc *Service) error {
+	// Under targetSeparated the remote TEE at targetTeeAddress signs, and there is
+	// one address and one remote target, so there is nothing per-model to route
+	// and the in-CVM rule below does not describe that target. Say so plainly
+	// rather than refusing it as a malformed engine URL.
+	if svc.TargetSeparated {
+		return fmt.Errorf("invalid config: service.modelPricing is not supported on a decentralized provider with targetSeparated (one remote TEE at targetTeeAddress signs every reply, so models cannot be routed to engines of their own)")
+	}
+	// service.targetUrl is the default model's engine and every entry without its
+	// own targetUrl, so it is held to the same rule. Without this a decentralized
+	// multi-model config could point it at a vendor API and have the replies
+	// signed as TEE-computed — including the centralized config that merely
+	// forgot providerType, which the forwarder-only gate used to catch.
+	if err := validateDecentralizedModelTarget(svc.TargetURL); err != nil {
+		return fmt.Errorf("invalid config: service.targetUrl on a decentralized multi-model provider: %w", err)
+	}
+	for i := range svc.ModelPricing {
+		entry := &svc.ModelPricing[i]
+		if entry.TargetURL == "" {
+			continue
+		}
+		if err := validateDecentralizedModelTarget(entry.TargetURL); err != nil {
+			return fmt.Errorf("invalid config: service.modelPricing[%d].targetUrl (model %q): %w", i, entry.Model, err)
+		}
+	}
+	members, err := attest.UpstreamsFromCandidates(UpstreamCandidates(svc))
+	if err == nil {
+		_, err = attest.RenderUpstreamSet(members)
+	}
+	if err != nil {
+		return fmt.Errorf("invalid config: a decentralized multi-model provider's upstreams must be recordable by the controller: %w", err)
 	}
 	return nil
 }
@@ -1627,6 +1781,11 @@ func validateModelPricingEntry(i int, entry *ModelPricingEntry, serviceType stri
 		}
 		entry.StripBodyFields = normalized
 	}
+	if entry.RequestProfile != "" {
+		if err := validateRequestProfile(fmt.Sprintf("service.modelPricing[%d].requestProfile", i), entry.RequestProfile, serviceType); err != nil {
+			return err
+		}
+	}
 	// The wildcard catch-all has no concrete id to rewrite to — ValidateModelAllowlist
 	// forwards a wildcard-served model verbatim — so an upstreamModel on the "*"
 	// entry would be silently dropped at runtime. Reject it rather than mislead.
@@ -1693,10 +1852,10 @@ func validateModelPricingEntry(i int, entry *ModelPricingEntry, serviceType stri
 // provider it must be HTTPS, mirroring the service-level rule, because the routing
 // proof binds resp.TLS which is only populated over TLS. ProviderIdentity is
 // normalized to a lowercase machine key in place, exactly like the service-level
-// field (modelPricing is forwarder-only, so this is never reached for a
-// decentralized provider). Both empty is the common case and a no-op.
+// field. A decentralized provider's targetUrl is further confined to its own CVM
+// by validateModelPricing. Both empty is the common case and a no-op.
 func validateModelUpstream(i int, entry *ModelPricingEntry, serviceType string, isCentralized bool) error {
-	// Per-model upstream overrides are a chatbot-only feature. The video path
+	// Per-model upstream overrides are refused for video only. The video path
 	// (video.go / video_poll.go) builds its poll/content URLs from the SERVICE
 	// targetUrl and never threads the resolved model's EffectiveTargetURL /
 	// EffectiveProviderIdentity — so a per-model targetUrl here would poll the
@@ -1804,6 +1963,24 @@ func validateVideoModelEntry(i int, entry *ModelPricingEntry, isUSD bool) error 
 func validateTokenModelEntry(i int, entry *ModelPricingEntry, serviceType string, isUSD bool) error {
 	if entry.OutputPriceUSDPerSecond != "" {
 		return fmt.Errorf("invalid config: service.modelPricing[%d].outputPriceUSDPerSecond is only valid for video-generation (model '%s')", i, entry.Model)
+	}
+	// Embedding bills PromptTokens × InputPrice only (updateEmbeddingWithUsage),
+	// so an output price would be advertised and folded into the on-chain max
+	// while never charged. Refuse a non-zero one and pin the unused side to "0" —
+	// the rule loadConfig applies to a single-model USD embedding service, applied
+	// here in both denominations. An explicit "0" passes, so re-validating a
+	// normalized entry is a no-op.
+	if serviceType == constant.ServiceTypeEmbedding {
+		if !isZeroOrEmptyPrice(entry.OutputPrice) || !isZeroOrEmptyPrice(entry.OutputPriceUSDPerMillionTokens) {
+			return fmt.Errorf("invalid config: service.modelPricing[%d] must not set an output price for service type '%s' (embedding has no completion/output side to price) (model '%s')", i, serviceType, entry.Model)
+		}
+		// Only this denomination's field: a stray field of the other one is left
+		// for the denomination check below to refuse.
+		if isUSD {
+			entry.OutputPriceUSDPerMillionTokens = "0"
+		} else {
+			entry.OutputPrice = "0"
+		}
 	}
 	if isUSD {
 		if entry.InputPrice != "" || entry.OutputPrice != "" {

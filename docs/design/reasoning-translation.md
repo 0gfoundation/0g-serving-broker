@@ -20,7 +20,7 @@ same on/off concept. The dialects actually seen in the model catalog:
 | OpenAI                 | `reasoning_effort`     | top-level (no translation needed)                 |
 | Qwen3 / GLM on vLLM    | `chat_template_kwargs` | `chat_template_kwargs.enable_thinking` = `bool`   |
 | DeepSeek / Qwen on DashScope | `enable_thinking`| top-level `enable_thinking` = `bool`              |
-| MiniMax                | `thinking`             | `thinking` = `{"type": "enabled"｜"disabled"}`    |
+| MiniMax / Zhipu GLM    | `thinking`             | `thinking` = `{"type": …}`, values per model — see [Per-model `thinking` types](#per-model-thinking-types) |
 | OpenRouter             | `reasoning`            | `reasoning` = `{"enabled": bool}`                 |
 
 Note the **advertised name is not always the toggle key**: a vLLM model advertises
@@ -43,8 +43,8 @@ less than the request's `max_tokens`) and the broker has no basis to compute it.
 Writing `{"type": "enabled"}` without it would be rejected by the upstream. The
 broker distinguishes the two dialects by the model's `supportedFormats`: a
 `thinking` advertisement is only treated as a target when `supportedFormats`
-does not declare the Anthropic surface (`requiresAnthropicBudgetTokens` in
-`reasoning.go`). Affected models (e.g. `claude-opus-4-8`, `claude-sonnet-5`)
+does not declare the Anthropic surface (`requiresAnthropicBudgetTokens` in the
+shared library's `reasoning.go`). Affected models (e.g. `claude-opus-4-8`, `claude-sonnet-5`)
 neither get `reasoning_effort` translated nor advertised — a client on the
 Anthropic surface sets `thinking` (with `budget_tokens`) directly, as normal.
 
@@ -67,12 +67,13 @@ Two edge cases in that check are deliberate, not oversights:
   `AdvertisedSupportedParameters` genuinely can't be surface-scoped (it feeds
   one static list into `GET /v1/models` regardless of surface), but
   *translation* runs at request time, where the actual surface is already
-  known (`apiFormatForPath` in `proxy.go`, computed one call before
-  `TranslateReasoning` runs) — a surface-aware fix is possible without touching
+  known (`apiFormatForPath` in `proxy.go`, passed to the shared library as
+  `Request.Format`) — a surface-aware fix is possible without touching
   advertisement. It was deliberately not built: no shipped config combines
   `thinking` with a dual-surface declaration today, and the fix would mean
-  threading the surface through `TranslateReasoning` → `nativeReasoningParam`
-  and updating every call site (including most of `reasoning_test.go`) to
+  threading the surface through the library's `translateReasoning` →
+  `nativeReasoningParam` and updating every call site (including most of its
+  `reasoning_test.go`) to
   guard against a case nothing currently exercises. Revisit if a real
   dual-surface + `thinking` config is ever needed.
 
@@ -102,15 +103,17 @@ name it recognizes as a native thinking control (`enable_thinking`, …) and pic
 that as the translation **target**. `reasoning_effort` is never a target — it is
 the translation *input*. A model that advertises no native control (a genuine
 OpenAI-surface upstream) gets no translation: `reasoning_effort` passes through
-untouched.
+untouched. (By this translation, that is. A row with parameter rules may
+have had its level rewritten just before it: [param-rules-apply.md](param-rules-apply.md).)
 
 ### 2. The `switch` (input → output)
 
 The client's `reasoning_effort` is first normalized to a binary intent:
 
 ```
-none, minimal   → Off
-low, medium, high (any other non-empty value) → On
+none            → Off
+minimal, low, medium, high (any other non-empty value) → On
+  (minimal on a model with only an on/off switch: Off, see Open questions)
 absent / ""     → Unset  → emit nothing, upstream default stands
 ```
 
@@ -127,15 +130,17 @@ case "chat_template_kwargs": // Qwen3/GLM on vLLM: nested bool
     bodyMap["chat_template_kwargs"]["enable_thinking"] = on
 case "enable_thinking":      // DashScope: top-level bool
     bodyMap["enable_thinking"] = on
-case "thinking":             // MiniMax: object
-    bodyMap["thinking"] = map[string]any{"type": onOff(on)} // "enabled"｜"disabled"
+case "thinking":             // MiniMax / Zhipu GLM: object
+    bodyMap["thinking"] = map[string]any{"type": thinkingType} // resolved per model
 case "reasoning":            // OpenRouter: object
     bodyMap["reasoning"]["enabled"] = on
 }
 ```
 
-The shape of each native control (bool, or MiniMax's object) lives inline in its
-`switch` arm — so there is no separate `type` / on-value / off-value data to store.
+The shape of each native control (bool, or an object) lives inline in its
+`switch` arm, and so do its values — with one exception, the `thinking` object's
+`type`, whose accepted values differ per model (see
+[Per-model `thinking` types](#per-model-thinking-types)).
 A new object-shaped control is simply another `case` that builds its own shape; the
 set of names recognized in step 1 stays in sync with the `switch` cases by
 construction (same vocabulary). The apply step returns whether it wrote anything,
@@ -169,6 +174,13 @@ translated exactly as it was before this path existed: the bool alone.
 without `chat_template_kwargs` in `supportedParameters`, so both mistakes fail at
 load time rather than on a live request.
 
+On a row the library's built-in parameter rules name and whose rules mark some
+levels supported (glm-5.3, glm-5.3-flash), the levels written are the rules',
+not the declared ones (K26; [param-rules-apply.md](param-rules-apply.md)): the
+declaration then only says that the template takes a graded level. Those
+levels are the ones measured on the row; a template that rejected one would
+fail at runtime, not at load.
+
 When levels are declared, `resolveChatTemplateEffort` maps the request onto them:
 the **deepest declared level that does not exceed the request**, or the
 shallowest declared level when the request is shallower than everything
@@ -190,18 +202,69 @@ Two properties motivate that rule over forwarding the client's value verbatim:
   deeper still: on GLM-5.2's `high`/`max`, a client asking for `low` is better
   served by `high` than by the default `max`.
 
-Depth applies only to a thinking-*on* request: `none` (and `minimal`, see below)
-is fully expressed by `enable_thinking: false`, and pairing that with a level
+Depth applies only to a thinking-*on* request: `none` is fully expressed by `enable_thinking: false`, and pairing that with a level
 would be contradictory. The precedence rule below still comes first — a client
 that wrote its own nested `reasoning_effort` gets neither key derived for it.
+
+## Per-model `thinking` types
+
+The `thinking` object's on/off values are the one place where the dialect does
+not fix the values: they differ per model, even within one vendor. Measured
+against `api.minimax.io` on 2026-11-04/05:
+
+| Model | `"enabled"` | `"adaptive"` | `"disabled"` |
+|---|---|---|---|
+| MiniMax-M3 | **400** `invalid thinking.type: "enabled" (allowed: adaptive, disabled)` | 200, thinks | 200, no reasoning |
+| MiniMax-M3.1-Flash | 200 | 200 | **400** `requires adaptive thinking` |
+| MiniMax-M2.7 / M2.5 | 200 | 200 | 200 (still reasons) |
+
+The broker used to write `"enabled"` for every thinking-on request, so every
+`reasoning_effort` above `minimal` failed on MiniMax-M3 (0g-router#1229). A
+model therefore declares the values its upstream accepts:
+
+```yaml
+supportedParameters: [temperature, tools, thinking, reasoning_split]
+thinkingTypes: [adaptive, disabled]   # MiniMax-M3
+```
+
+`resolveThinkingType` then picks:
+
+- **on** — `adaptive` when declared, otherwise `enabled`. `adaptive` is preferred
+  because every MiniMax model accepts it; like `enabled` it leaves the depth to
+  the model.
+- **off** — `disabled` when declared. A model that declares no `disabled` cannot
+  turn thinking off (MiniMax-M3.1-Flash), so nothing is translated: the request
+  is forwarded as the client sent it and the upstream answers it. Silently
+  dropping the client's `none` would bill reasoning the client tried to turn off;
+  what the broker *should* do there is the open question below.
+
+A model that declares nothing keeps the pair the broker has always written,
+`enabled` / `disabled`, so a configuration written before the knob existed is
+translated exactly as before. Declared values are written in their canonical
+lower-case spelling. `ModelInfo.Validate` rejects an unknown value, a list with
+no value that turns thinking on, a list without `thinking` in
+`supportedParameters`, and a list on a model declaring the `anthropic` surface
+(where `thinking` is never translated) — each of those would otherwise load and
+then change nothing: the request path writes only the three known values, so a
+misspelt one is silently ignored and the requests it was meant to fix keep
+getting `enabled` or go out untranslated. Two cases it does
+not catch: `thinkingTypes` is read only when `thinking` is the translation target,
+so a model listing another native control before it (e.g. `chat_template_kwargs`)
+translates into that one and ignores the declaration; and on a model served by
+several upstreams the declaration belongs on each entry's `modelInfo`, since a
+per-model `modelInfo` replaces the service-level one wholesale.
 
 ### Why not a per-model translation table
 
 An earlier draft proposed a per-model `{param, placement, type, on, off}` config
-block. That is redundant with the `switch`: placement/type/values are properties of
-the *named* parameter, not of the model, so they belong in one shared `switch`,
-not duplicated into every model's config. The model only needs to declare *which*
-native name its upstream speaks — which it already does via `supportedParameters`.
+block. That is mostly redundant with the `switch`: placement and shape are
+properties of the *named* parameter, not of the model, so they belong in one shared
+`switch`, not duplicated into every model's config. The model only needs to declare
+*which* native name its upstream speaks — which it already does via
+`supportedParameters`. Values are the exception, and only where they measurably
+differ between models speaking the same dialect: that is what the two declarations
+that do exist, `reasoningEffortLevels` and `thinkingTypes`, carry — value sets, never
+placement or shape.
 
 ## Precedence: explicit native parameter wins
 
@@ -211,6 +274,8 @@ Because `supportedParameters` advertises both names, a client may send
 > If the client already set the native parameter (in its wire location), it is
 > left untouched and `reasoning_effort` is not translated. The broker only derives
 > the native value from `reasoning_effort` when the native parameter is absent.
+> (A row's parameter rules, which run just before, may still rewrite the
+> top-level level: [param-rules-apply.md](param-rules-apply.md).)
 
 This keeps the explicit/advanced path authoritative and prevents the broker from
 writing two conflicting controls into one upstream body.
@@ -256,15 +321,14 @@ value. This is why no `defaultOn` flag is needed.
 
 ## Open questions
 
-- Whether `none` vs `minimal` should ever differ (today both → `Off`). In OpenAI's
-  semantics `minimal` means "very little reasoning" and `none` is the off switch,
-  so `Off` is an approximation for `minimal`. Mapping it to the shallowest
-  declared level *only on models that declare levels* was considered and
-  rejected: the same request would then mean "off" on one provider and "shallow"
-  on another for one canonical model id, which is the class of inconsistency this
-  work is trying to remove. Changing it uniformly is a behaviour change for every
-  dialect (DashScope, MiniMax, OpenRouter included) and belongs in its own
-  decision.
+- ~~Whether `none` vs `minimal` should ever differ.~~ Decided (library
+  v0.4.1): `minimal` is the lowest level of thinking, as OpenAI and OpenRouter
+  define it: the shallowest declared level on a model that declares levels.
+  On a model with only an on/off switch it is written as off, the nearer of
+  the two to the lowest level (on at the default depth is the farthest); on
+  beside another switch that is not off (the string `"false"` and `0` count
+  as not off; a switch the broker strips first does not count) or where off
+  cannot be written. Before, both were `Off` everywhere (#557, kept in #712).
 - What `reasoning_effort: none` should do on an upstream that *cannot* disable
   thinking. Zhipu/Tencent-hosted GLM-5.3 rejects it outright (`该模型始终思考，
   不支持关闭思考；请使用 low、high 或 max`, HTTP 400) while a self-hosted vLLM
@@ -272,7 +336,9 @@ value. This is why no `defaultOn` flag is needed.
   canonical model id the portable request either works or 400s depending on which
   provider the router picked. Options: reject broker-side with a clear error, or
   downgrade to the shallowest supported level. Needs a config field expressing
-  "this upstream cannot turn thinking off".
+  "this upstream cannot turn thinking off". On the `thinking` dialect that field
+  now exists — `thinkingTypes` without `disabled` — and the broker forwards such
+  a request unchanged; the other dialects have no equivalent yet.
 - Whether to validate an inbound native parameter against the model's declared
   `supportedParameters` and reject mismatches, or forward leniently (today:
   lenient — an explicit native parameter is forwarded untouched).

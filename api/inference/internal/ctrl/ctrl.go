@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/patrickmn/go-cache"
 
 	"github.com/0glabs/0g-serving-broker/common/log"
@@ -18,8 +19,10 @@ import (
 	providercontract "github.com/0glabs/0g-serving-broker/inference/internal/contract"
 	"github.com/0glabs/0g-serving-broker/inference/internal/db"
 	"github.com/0glabs/0g-serving-broker/inference/internal/lora"
+	"github.com/0glabs/0g-serving-broker/inference/internal/modalprice"
 	"github.com/0glabs/0g-serving-broker/inference/internal/pricefeed"
 	"github.com/0glabs/0g-serving-broker/inference/model"
+	"github.com/0glabs/0g-serving-broker/inference/monitor"
 )
 
 // asyncDB is the interface for database operations used by the async job subsystem.
@@ -33,6 +36,7 @@ type asyncDB interface {
 	DeleteExpiredAsyncJobs() error
 	UpdateAsyncJobExpiry(jobID string, expiresAt *time.Time) error
 	CompleteAsyncJobWithBilling(jobID string, responseBody []byte, responseHeaders []byte, expiresAt *time.Time, requestHash string, outputFee string, totalFee string, outputCount int64) error
+	StoreSealedAsyncResult(jobID string, frame, ciphertext []byte) error
 }
 
 // videoPollDB is the interface for database operations used by the video-generation
@@ -100,12 +104,19 @@ type Ctrl struct {
 	contract         *providercontract.ProviderContract
 	svcCache         *cache.Cache
 	logger           log.Logger
+	// metrics is this instance's broker metrics; nil when monitoring is off.
+	metrics *monitor.Metrics
+	// mismatchLimiter blocks callers repeatedly requesting a model this instance
+	// does not serve; see MismatchLimiter.
+	mismatchLimiter     *ModelMismatchLimiter
+	mismatchLimiterOnce sync.Once
 
 	autoSettleBufferTime time.Duration
 	minSettlementFee     *big.Int
 
 	Service           config.Service
 	cacheTokenBilling config.CacheTokenBillingConfig
+	modalityPricing   *modalprice.Published
 	tieredPricing     config.TieredPricingConfig
 	priceFeed         config.PriceFeedConfig
 	concurrencyLimit  config.ConcurrencyLimitConfig
@@ -137,6 +148,68 @@ type Ctrl struct {
 
 	teeService          *tee.TeeService
 	chatCacheExpiration time.Duration
+
+	// hooks is what this provider type adds to the shared path; read through
+	// providerHooks(), never directly.
+	hooks providerHooks
+
+	// spmlVerdictFilter, when true, records the Spml verifier's ZG-Verdict
+	// per request and gates settlement on it (gateSettlementWithSpml). Set
+	// from providerType "spml"; inert for every other provider type.
+	spmlVerdictFilter bool
+	// spmlAttestor is the Phase-2 attestation loop (nil = attestation off);
+	// it supplies the live TLS pin and the settlement/invoice gate.
+	spmlAttestor *spmlAttestor
+	// spmlAttCache memoises the relayed spml attestation (see attestation_relay.go).
+	spmlAttCache *spmlAttestationCache
+	// spmlVoucherCache memoises relayed vouchers per payee (see payout_relay.go).
+	spmlVoucherCache spmlVoucherCache
+	// spmlVerifierAddress, when non-nil, is the verifier's secp256k1 signing
+	// address (cfg.Spml.VerifierAddress). A verdict is then only recorded if
+	// ZG-Verdict-Sig recovers to this address over the verdict + request hash —
+	// the verdict decides settlement, so it must be authenticated. nil = legacy
+	// trust-the-header mode.
+	spmlVerifierAddress *common.Address
+	// spmlStrictVerdict records INVALID_SIG (settlement-excluded) for
+	// responses whose verdict is missing/unverifiable, so header stripping
+	// can't launder a REJECT. Only meaningful with spmlVerifierAddress set.
+	spmlStrictVerdict bool
+	// spmlRejectGates decides whether a REJECT withholds settlement or is
+	// only recorded (see config.Spml.RejectGatesSettlement — off while the
+	// LDD thresholds are uncalibrated). INVALID_SIG and VOID withhold either
+	// way.
+	spmlRejectGates bool
+	// spmlPendingMaxAge bounds how long strict mode keeps a request parked
+	// that the spml has no audit record of (config
+	// Spml.PendingMaxAgeSeconds); past it the request is voided. 0 = never.
+	// With payout on it also bounds the park of a payable request that has
+	// no node attribution; past it that one settles unattributed.
+	spmlPendingMaxAge time.Duration
+	// spmlVerifierURL, when non-empty, is where settlement fetches the
+	// batch's final verdicts (POST {url}/v1/settlement/check) before
+	// deciding to settle — required to resolve PENDING verdicts from the
+	// verifier's non-blocking mode. Empty = decide on recorded verdicts only.
+	spmlVerifierURL string
+	// spmlCheckWaitMs is forwarded as wait_ms on the settlement check: how
+	// long the verifier may hold the request waiting for in-flight audits.
+	spmlCheckWaitMs int
+	// spmlPayoutEnabled drives the SPML voucher flow: after settlement the
+	// broker accumulates each settled request's fee onto its node's
+	// cumulative and invoices the verifier for signed PayoutVouchers.
+	spmlPayoutEnabled bool
+	// spmlVerifierCutBps is the spml's cut in basis points of each newly
+	// settled amount (the on-chain cut cap independently bounds it).
+	spmlVerifierCutBps int64
+	// spmlPayees remembers the payout addresses already listed on-chain
+	// (allowSpmlNode is permanent), so each costs one lookup per process.
+	spmlPayees sync.Map
+	// spmlPayeesSwept is set once every payee the spml has vouched for is
+	// known to be listed; false (a fresh process, or a listing that failed)
+	// makes the next round sweep the spml's voucher list (sweepSpmlPayees).
+	spmlPayeesSwept atomic.Bool
+	// ensureSpmlNode lists a payee on-chain if missing; nil means the
+	// contract's own EnsureSpmlNode. A field so tests can stand in for the chain.
+	ensureSpmlNode func(ctx context.Context, node common.Address) (bool, error)
 
 	// Session validation cache
 	sessionCache *cache.Cache
@@ -301,6 +374,14 @@ func New(
 		}
 	}
 
+	// teeml adds nothing to the shared path; spml adds the spml's.
+	var hooks providerHooks = noHooks{}
+	var spml *spmlSetup
+	if cfg.Service.IsSPML() {
+		spml = newSPMLSetup(cfg, teeService, logger)
+		hooks = spml.hooks
+	}
+
 	p := &Ctrl{
 		autoSettleBufferTime: cfg.Interval.AutoSettleBufferTime,
 		minSettlementFee:     minSettlementFee,
@@ -312,6 +393,7 @@ func New(
 		contract:             contract,
 		Service:              cfg.Service,
 		cacheTokenBilling:    cfg.CacheTokenBilling,
+		modalityPricing:      cfg.ModalityPricing,
 		tieredPricing:        cfg.TieredPricing,
 		priceFeed:            cfg.PriceFeed,
 		concurrencyLimit:     cfg.ConcurrencyLimit,
@@ -320,6 +402,8 @@ func New(
 		priceCache:           priceCache,
 		svcCache:             svcCache,
 		teeService:           teeService,
+		hooks:                hooks,
+		spmlAttCache:         &spmlAttestationCache{ttl: constant.SpmlAttestationRelayTTL},
 		chatCacheExpiration:  cfg.ChatCacheExpiration,
 		logger:               logger,
 		// Initialize session cache with 5 minute expiration and cleanup every 10 minutes
@@ -334,7 +418,8 @@ func New(
 		// Optimized for single backend container with many concurrent users
 		// Timeouts are configurable via providerHttp config for different GPU/model requirements
 		httpClient: &http.Client{
-			Timeout: cfg.ProviderHttp.TotalTimeout, // Overall request timeout
+			Timeout:       cfg.ProviderHttp.TotalTimeout, // Overall request timeout
+			CheckRedirect: sameOriginRedirectsOnly,
 			Transport: &http.Transport{
 				// Connection pool settings for high concurrency scenarios
 				MaxIdleConns:          200,                                    // Increased total idle connections to handle more concurrent users
@@ -347,6 +432,7 @@ func New(
 				DisableKeepAlives:     false,                                  // Enable connection reuse (critical)
 				DisableCompression:    false,                                  // Allow gzip compression
 				ForceAttemptHTTP2:     false,                                  // Use HTTP/1.1 for stability
+				TLSClientConfig:       hooks.upstreamTLS(),
 			},
 		},
 		// Initialize whitelist users map
@@ -378,6 +464,12 @@ func New(
 		logger.Info("Whitelist: disabled")
 	}
 
+	if spml != nil {
+		spml.apply(p, cfg, logger)
+	}
+
+	p.warnRulesNameMismatches()
+
 	return p
 }
 
@@ -401,9 +493,26 @@ func (c *Ctrl) GetConcurrencyLimitConfig() config.ConcurrencyLimitConfig {
 	return c.concurrencyLimit
 }
 
+// SetMetrics sets this instance's broker metrics. Call it before serving; nil
+// (the default) leaves monitoring off.
+func (c *Ctrl) SetMetrics(m *monitor.Metrics) {
+	c.metrics = m
+}
+
+// Metrics returns this instance's broker metrics, nil when monitoring is off.
+func (c *Ctrl) Metrics() *monitor.Metrics {
+	return c.metrics
+}
+
 // GetTieredPricingConfig returns the tiered pricing configuration.
 func (c *Ctrl) GetTieredPricingConfig() config.TieredPricingConfig {
 	return c.tieredPricing
+}
+
+// GetModalityPricingConfig returns the service-level modality price shape
+// (nil when unset).
+func (c *Ctrl) GetModalityPricingConfig() *modalprice.Published {
+	return c.modalityPricing
 }
 
 // GetCacheTokenBillingConfig returns the cache token billing configuration.

@@ -2,9 +2,13 @@ package providercontract
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
+	"github.com/ethereum/go-ethereum/common"
+
 	"github.com/0glabs/0g-serving-broker/inference/config"
+	"github.com/0glabs/0g-serving-broker/inference/contract"
 )
 
 // TestBuildAdditionalInfo_ProviderTypeGating verifies the on-chain additionalInfo
@@ -42,7 +46,7 @@ func TestBuildAdditionalInfo_ProviderTypeGating(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			raw, err := buildAdditionalInfo(tc.service, "", "", config.TieredPricingConfig{}, config.CacheTokenBillingConfig{})
+			raw, err := buildAdditionalInfo(tc.service, "", "")
 			if err != nil {
 				t.Fatalf("buildAdditionalInfo: %v", err)
 			}
@@ -104,6 +108,81 @@ func TestIsServiceNotFoundMessage(t *testing.T) {
 			got := isServiceNotFoundMessage(tc.msg)
 			if got != tc.want {
 				t.Errorf("isServiceNotFoundMessage(%q) = %v, want %v", tc.msg, got, tc.want)
+			}
+		})
+	}
+}
+
+// additionalInfo carries only what a verifier needs to trust the signer. The
+// contract resets the TEE acknowledgement whenever it changes, so a price shape
+// in it would take a TEE provider out of routing on every price change made
+// through the admin overlay. Prices are served by GET /v1/models instead.
+func TestBuildAdditionalInfo_NoPriceShapes(t *testing.T) {
+	identity := map[string]bool{
+		"VerifierURL": true, "TEEVerifier": true, "TargetSeparated": true, "TargetTeeAddress": true,
+		"ImageName": true, "ImageDigest": true, "ProviderType": true, "ProviderIdentity": true,
+		"MultiModel": true, "priceDenomination": true,
+	}
+	for _, svc := range []config.Service{
+		{ProviderType: "decentralized", InputPrice: "1", OutputPrice: "2"},
+		{ProviderType: "centralized", ProviderIdentity: "openai", InputPrice: "3", OutputPrice: "4"},
+	} {
+		raw, err := buildAdditionalInfo(svc, "img", "sha256:00")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var info map[string]interface{}
+		if err := json.Unmarshal([]byte(raw), &info); err != nil {
+			t.Fatal(err)
+		}
+		for k := range info {
+			if !identity[k] {
+				t.Errorf("additionalInfo key %q is not an identity field: %s", k, raw)
+			}
+		}
+		for _, k := range []string{"tieredPricing", "cacheTokenBilling", "modalityPricing"} {
+			if strings.Contains(raw, k) {
+				t.Errorf("additionalInfo carries %s: %s", k, raw)
+			}
+		}
+	}
+	a, _ := buildAdditionalInfo(config.Service{ProviderType: "decentralized", InputPrice: "1", OutputPrice: "2"}, "img", "sha256:00")
+	b, _ := buildAdditionalInfo(config.Service{ProviderType: "decentralized", InputPrice: "5", OutputPrice: "9"}, "img", "sha256:00")
+	if a != b {
+		t.Errorf("a price change changed additionalInfo: %s vs %s", a, b)
+	}
+}
+
+// TestSupersededBy: a price tick may only write over its own record. After a provider moves to a new CVM (same
+// address, new URL and TEE signer) the old broker's tick must see that the record is no longer its own.
+func TestSupersededBy(t *testing.T) {
+	own := common.HexToAddress("0x1111111111111111111111111111111111111111")
+	other := common.HexToAddress("0x2222222222222222222222222222222222222222")
+	url := "https://compute-network-19e.integratenetwork.work"
+	cases := []struct {
+		name    string
+		onChain contract.Service
+		want    []string // substrings; none = not superseded
+	}{
+		{"own record", contract.Service{Url: url, TeeSignerAddress: own}, nil},
+		{"new CVM: url and signer", contract.Service{Url: "https://compute-network-19f.integratenetwork.work", TeeSignerAddress: other},
+			[]string{"url https://compute-network-19f", "TEE signer " + other.Hex()}},
+		{"same url, other signer", contract.Service{Url: url, TeeSignerAddress: other}, []string{"TEE signer"}},
+		{"other url, same signer", contract.Service{Url: url + "/", TeeSignerAddress: own}, []string{"url "}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := SupersededBy(tc.onChain, url, own)
+			if len(tc.want) == 0 && got != "" {
+				t.Fatalf("own record reported superseded: %q", got)
+			}
+			if len(tc.want) > 0 && got == "" {
+				t.Fatalf("superseded record not reported")
+			}
+			for _, w := range tc.want {
+				if !strings.Contains(got, w) {
+					t.Fatalf("%q lacks %q", got, w)
+				}
 			}
 		})
 	}

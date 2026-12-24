@@ -303,6 +303,15 @@ func (d *DB) Migrate() error {
 			},
 		},
 		{
+			ID: "add-verdict-to-request",
+			Migrate: func(tx *gorm.DB) error {
+				type Request struct {
+					Verdict string `gorm:"type:varchar(16);not null;default:''"`
+				}
+				return tx.AutoMigrate(&Request{})
+			},
+		},
+		{
 			ID: "create-hourly-usage-stat",
 			Migrate: func(tx *gorm.DB) error {
 				// Retained hourly rollup for broker↔provider reconciliation. Bucketed
@@ -335,6 +344,15 @@ func (d *DB) Migrate() error {
 				// docs/design/provider-reconciliation.md.
 				type Request struct {
 					RateClass string `gorm:"type:varchar(64);not null;default:''"`
+				}
+				return tx.AutoMigrate(&Request{})
+			},
+		},
+		{
+			ID: "add-node-to-request",
+			Migrate: func(tx *gorm.DB) error {
+				type Request struct {
+					Node string `gorm:"type:varchar(64);not null;default:''"`
 				}
 				return tx.AutoMigrate(&Request{})
 			},
@@ -433,7 +451,76 @@ func (d *DB) Migrate() error {
 				return tx.AutoMigrate(&AdapterKey{})
 			},
 		},
+		{
+			ID: "create-assay-payout",
+			Migrate: func(tx *gorm.DB) error {
+				type AssayPayout struct {
+					Node           string     `gorm:"type:varchar(64);primaryKey"`
+					Cumulative     string     `gorm:"type:varchar(255);not null;default:'0'"`
+					Epoch          int64      `gorm:"type:bigint;not null;default:0"`
+					PendingCovered string     `gorm:"type:text;not null"`
+					Invoiced       bool       `gorm:"type:tinyint(1);not null;default:0"`
+					UpdatedAt      *time.Time `gorm:"type:datetime"`
+				}
+				return tx.AutoMigrate(&AssayPayout{})
+			},
+		},
+		{
+			// A sealed async image result (0g-pc SPEC §7.5). Nullable columns, so the
+			// migration is additive and a binary predating it ignores them. The
+			// ciphertext gets its own LONGBLOB rather than going into response_body
+			// (MEDIUMBLOB, 16 MiB): stored as base64 inside the frame it would cost
+			// ≈1.78× the raw images and break n=4 jobs that fit today. Widening
+			// response_body on a hot table instead would not be additive.
+			ID: "add-sealed-result-to-async-job",
+			Migrate: func(tx *gorm.DB) error {
+				type AsyncJob struct {
+					SealedFrame  []byte `gorm:"type:blob"`
+					SealedResult []byte `gorm:"type:longblob"`
+				}
+				return tx.AutoMigrate(&AsyncJob{})
+			},
+		},
+		{ID: "settlement-remaining-fee", Migrate: func(tx *gorm.DB) error {
+			if tx.Migrator().HasColumn(&model.Request{}, "SettlementRemaining") {
+				return nil
+			}
+			return tx.Migrator().AddColumn(&model.Request{}, "SettlementRemaining")
+		}},
+		{ID: "widen-settlement-request-hashes", Migrate: func(tx *gorm.DB) error {
+			return tx.Exec("ALTER TABLE pending_settlement MODIFY request_hashes LONGTEXT NOT NULL").Error
+		}},
+		{ID: "journal-signed-settlement-broadcasts", Migrate: func(tx *gorm.DB) error { return tx.AutoMigrate(&model.SettlementBroadcast{}) }},
 	})
 
 	return errors.Wrap(m.Migrate(), "migrate database")
+}
+
+// MigrateSPML applies payout migrations only for an SPML instance.
+func (d *DB) MigrateSPML() error {
+	m := gormigrate.New(d.db, &gormigrate.Options{UseTransaction: false}, []*gormigrate.Migration{
+		{
+			ID: "create-spml-payout",
+			Migrate: func(tx *gorm.DB) error {
+				return tx.AutoMigrate(&model.SpmlPayout{})
+			},
+		},
+		{
+			// pending_covered grows one entry per settled request while the
+			// spml is unreachable; TEXT (64 KB, ~950 hashes) overflowed in a
+			// busy hour and the failed upsert then lost that round's accrual.
+			ID: "spml-payout-pending-covered-longtext",
+			Migrate: func(tx *gorm.DB) error {
+				return tx.Exec("ALTER TABLE spml_payout MODIFY pending_covered LONGTEXT NOT NULL").Error
+			},
+		},
+		{
+			ID: "create-spml-writeoff",
+			Migrate: func(tx *gorm.DB) error {
+				return tx.AutoMigrate(&model.SpmlWriteoff{})
+			},
+		},
+	})
+
+	return errors.Wrap(m.Migrate(), "migrate SPML payout database")
 }

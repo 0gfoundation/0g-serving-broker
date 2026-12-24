@@ -66,14 +66,17 @@ func Main() {
 	// without this the set is UpstreamsUnrecorded, which reads as "nothing bounds where
 	// plaintext goes". And RTMR3 is cleared at every boot, so it has to be every start.
 	//
-	// Logged rather than fatal. A failed emit leaves the set unrecorded, which is where
-	// every deployment already is, so refusing to start would trade today's fail-open
-	// state for a new way to be down — and the enforcement that actually closes it is
-	// binding the set hash into the signing key's derivation path, where no set means no
-	// key and the deployment cannot serve at all. That is mechanical; a Fatal here would
-	// only be a second, weaker copy of it.
+	// Fatal: a deployment that cannot record and bind where its plaintext may go must not
+	// serve as though it had. This used to log and carry on, on the argument that the binding
+	// itself would stop a deployment with no set — but the binding ran only after a
+	// successful emit, so a failed emit left the keys unbound and the deployment serving
+	// (doc/design/report-data-v2.md §4.4). Without a ledger (ZG_CONTROLLER_LEDGER=none) no
+	// emit is attempted and this only fails on a binding error.
+	//
+	// Only reached when the set is recorded: recordUpstreamSet on, or no ledger. Every
+	// deployment with a ledger and the switch off is unaffected.
 	if err := controller.RecordUpstreamSet(context.Background()); err != nil {
-		logger.Errorf("Could not record the permitted upstream set; this deployment starts with nothing in RTMR3 bounding where plaintext may go: %v", err)
+		logger.Fatalf("Could not record and bind the permitted upstream set: %v (on dstack 0.6, which has no RTMR3 ledger for applications, set %s=none on the controller)", err, ctrl.LedgerEnvVar)
 	}
 
 	// Serve quotes and derived keys to the broker, when a deployment has asked for it.
@@ -92,6 +95,9 @@ func Main() {
 		// only ever derived for the image that is actually running — and, once a set is
 		// recorded, for the destinations that deployment permits.
 		proxy := attestproxy.New(socket, tee.DefaultDstackSocket, controller.CurrentKeyIdentity, logger)
+		// report_data v2: the state document the broker serves next to its quote, and the only
+		// v2 report_data this proxy quotes (doc/design/report-data-v2.md).
+		proxy.SetStateSource(controller.StateDocument)
 		defer func() { _ = proxy.Close() }()
 		defer stopProxy()
 
@@ -101,6 +107,21 @@ func Main() {
 			// was down.
 			if err := proxy.Serve(proxyCtx); err != nil {
 				logger.Fatalf("Attestation proxy on %s failed: %v", socket, err)
+			}
+		}()
+	}
+
+	// And the ingress's socket: the forwarded methods only, no signing. Same lifetime
+	// rules as above.
+	if socket := os.Getenv(attestproxy.ReadOnlySocketEnvVar); socket != "" {
+		proxyCtx, stopProxy := context.WithCancel(context.Background())
+		proxy := attestproxy.NewReadOnly(socket, tee.DefaultDstackSocket, logger)
+		defer func() { _ = proxy.Close() }()
+		defer stopProxy()
+
+		go func() {
+			if err := proxy.Serve(proxyCtx); err != nil {
+				logger.Fatalf("Read-only attestation proxy on %s failed: %v", socket, err)
 			}
 		}()
 	}

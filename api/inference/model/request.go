@@ -4,17 +4,20 @@ import "time"
 
 type Request struct {
 	Model
-	UserAddress  string `gorm:"type:varchar(255);not null;uniqueIndex:processed_userAddress_nonce" json:"userAddress" binding:"required" immutable:"true"`
-	Nonce        string `gorm:"type:varchar(255);not null;index:processed_userAddress_nonce" json:"nonce" binding:"required" immutable:"true"`
-	ServiceName  string `gorm:"type:varchar(255);not null" json:"serviceName" binding:"required" immutable:"true"`
-	InputFee     string `gorm:"type:varchar(255);not null" json:"inputFee" binding:"required" immutable:"true"`
-	OutputFee    string `gorm:"type:varchar(255);not null" json:"outputFee" binding:"required" immutable:"true"`
-	Fee          string `gorm:"type:varchar(255);not null" json:"fee" binding:"required" immutable:"true"`
-	Signature    string `gorm:"type:varchar(255);not null" json:"signature" binding:"required" immutable:"true"`
-	TeeSignature string `gorm:"type:varchar(255);not null" json:"teeSignature" binding:"required" immutable:"true"`
-	RequestHash  string `gorm:"type:varchar(255);not null;primaryKey" json:"requestHash" binding:"required" immutable:"true"`
-	Processed    bool   `gorm:"type:tinyint(1);not null;default:0;index:processed_userAddress_nonce" json:"processed"`
-	VLLMProxy    bool   `gorm:"type:tinyint(1);not null;default:0" json:"vllmProxy"`
+	// SettlementRemaining is set after a receipt partially pays this request.
+	// Fee remains the original charge for attribution and usage reporting.
+	SettlementRemaining *string `gorm:"type:varchar(255)" json:"-"`
+	UserAddress         string  `gorm:"type:varchar(255);not null;uniqueIndex:processed_userAddress_nonce" json:"userAddress" binding:"required" immutable:"true"`
+	Nonce               string  `gorm:"type:varchar(255);not null;index:processed_userAddress_nonce" json:"nonce" binding:"required" immutable:"true"`
+	ServiceName         string  `gorm:"type:varchar(255);not null" json:"serviceName" binding:"required" immutable:"true"`
+	InputFee            string  `gorm:"type:varchar(255);not null" json:"inputFee" binding:"required" immutable:"true"`
+	OutputFee           string  `gorm:"type:varchar(255);not null" json:"outputFee" binding:"required" immutable:"true"`
+	Fee                 string  `gorm:"type:varchar(255);not null" json:"fee" binding:"required" immutable:"true"`
+	Signature           string  `gorm:"type:varchar(255);not null" json:"signature" binding:"required" immutable:"true"`
+	TeeSignature        string  `gorm:"type:varchar(255);not null" json:"teeSignature" binding:"required" immutable:"true"`
+	RequestHash         string  `gorm:"type:varchar(255);not null;primaryKey" json:"requestHash" binding:"required" immutable:"true"`
+	Processed           bool    `gorm:"type:tinyint(1);not null;default:0;index:processed_userAddress_nonce" json:"processed"`
+	VLLMProxy           bool    `gorm:"type:tinyint(1);not null;default:0" json:"vllmProxy"`
 	// Optimized count fields for efficient aggregation
 	InputCount  int64 `gorm:"type:bigint;not null;default:0" json:"inputCount"`
 	OutputCount int64 `gorm:"type:bigint;not null;default:0" json:"outputCount"`
@@ -47,9 +50,24 @@ type Request struct {
 	// and should not be included in another settlement batch
 	Settling bool `gorm:"type:tinyint(1);not null;default:0" json:"settling"`
 	// ModelName stores the actual model requested for this inference (e.g., "qwen3-max").
-	// For multi-model centralized providers, this is the user's requested model.
+	// For multi-model providers, this is the user's requested model.
 	// For single-model providers, this is the configured ModelType.
 	ModelName string `gorm:"type:varchar(255);not null;default:''" json:"modelName"`
+	// Node is the GPU backend that served this request, from the verifier's
+	// ZG-Node response header (the spml's node registry id). Payout
+	// attribution: each settled request's fee accrues to this node's
+	// cumulative (docs/spml-design §4 step 9).
+	Node string `gorm:"type:varchar(64);not null;default:''" json:"node"`
+	// Verdict is the Spml/LDD audit result: first the one the verifier reports
+	// via the ZG-Verdict response header (PENDING / UNVERIFIED, or a final
+	// PASS / REJECT), then the final one from its settlement check (PASS /
+	// REJECT / UNVERIFIED / VOID), or a locally recorded INVALID_SIG /
+	// UNVERIFIED_LOST (the constant.SpmlVerdict* values). Empty when the Spml
+	// integration is disabled or the upstream set no header. The settlement
+	// gate acts on it: VOID and INVALID_SIG rows are deleted unsettled, PENDING
+	// ones wait, and a REJECT is left out of settlement only when
+	// spml.rejectGatesSettlement is on (ctrl.gateSettlementWithSpml).
+	Verdict string `gorm:"type:varchar(16);not null;default:''" json:"verdict"`
 	// IsWhitelisted indicates if this request is from a whitelisted user.
 	// Whitelisted users receive full response processing (stream handling, TEE signing)
 	// but bypass billing/settlement operations.

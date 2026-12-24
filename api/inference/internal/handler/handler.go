@@ -14,20 +14,24 @@ import (
 	"github.com/0glabs/0g-serving-broker/common/middleware"
 	"github.com/0glabs/0g-serving-broker/inference/config"
 	"github.com/0glabs/0g-serving-broker/inference/internal/ctrl"
+	"github.com/0glabs/0g-serving-broker/inference/internal/modalprice"
 	"github.com/0glabs/0g-serving-broker/inference/internal/pricefeed"
 	"github.com/0glabs/0g-serving-broker/inference/internal/proxy"
 	"github.com/0glabs/0g-serving-broker/inference/model"
+	"github.com/0glabs/0g-serving-broker/inference/monitor"
 )
 
 // asyncCtrl is the interface for controller operations used by the async job handlers.
 // The real *ctrl.Ctrl satisfies this interface. Tests can inject a mock implementation.
 type asyncCtrl interface {
 	IsAsyncEnabled() bool
-	RefuseAsync(contentType string, reqBody []byte) string
+	RefuseAsync(svcType, contentType string, reqBody []byte) string
+	UnsealAsyncRequest(svcType string, reqBody []byte) (*ctrl.SealedAsyncRequest, error)
 	ValidateSession(ctx *gin.Context) (string, error)
 	IsWhitelistedUser(userAddress string) bool
 	WhitelistMetricLabels(ctx *gin.Context, reqBody []byte, contentType string) (model, upstream string)
-	SubmitAsyncJob(ctx *gin.Context, userAddress, svcType string, reqHeaders, reqBody []byte, isWhitelisted bool) (string, error)
+	Metrics() *monitor.Metrics
+	SubmitAsyncJob(ctx *gin.Context, userAddress, svcType string, reqHeaders, reqBody []byte, isWhitelisted bool, sealed *ctrl.SealedAsyncRequest) (string, error)
 	GetAsyncJob(jobID string) (model.AsyncJob, error)
 }
 
@@ -38,6 +42,7 @@ type modelsCtrl interface {
 	GetServiceConfig() config.Service
 	GetTieredPricingConfig() config.TieredPricingConfig
 	GetCacheTokenBillingConfig() config.CacheTokenBillingConfig
+	GetModalityPricingConfig() *modalprice.Published
 	GetConcurrencyLimitConfig() config.ConcurrencyLimitConfig
 	GetPriceFeedSnapshot() (snap pricefeed.Snapshot, stalenessThreshold, updateInterval time.Duration, isUSD bool)
 }
@@ -101,6 +106,21 @@ func (h *Handler) Register(r *gin.Engine) {
 	// group.GET("/request", corsMiddleware(), h.ListRequest)
 
 	group.GET("/quote", corsMiddleware(), middleware.RateLimitMiddleware(h.rateLimiter), h.GetQuote)
+	// spml only (see docs/design/spml-verification-settlement.md); a teeml broker
+	// serves exactly the routes it did before spml existed.
+	if h.ctrl.Service.IsSPML() {
+		// The spml's identity document, relayed. Public and unauthenticated by
+		// design: it exists to be read by auditors, and every field in it is
+		// checkable against the chain rather than against this broker.
+		group.GET("/attestation/spml", corsMiddleware(), middleware.RateLimitMiddleware(h.rateLimiter), h.GetSpmlAttestation)
+		group.GET("/attestation/spml/scan", corsMiddleware(), middleware.RateLimitMiddleware(h.rateLimiter), h.GetSpmlScan)
+		// SPML payout: a GPU node fetches its own voucher here (authenticated by
+		// its payout key). The spml publishes no interface a node can reach, so
+		// this relay is the node's only route to it — the broker forwards the
+		// spml's signed voucher, it does not issue one. The node still submits
+		// the claim() transaction to the contract itself.
+		group.GET("/payout/voucher", corsMiddleware(), middleware.RateLimitMiddleware(h.rateLimiter), h.GetPayoutVoucher)
+	}
 	// E2EE (0g-pc SPEC §4.3): advertise the enclave HPKE enc key so a client can
 	// fetch enc_pub / key_id without parsing the quote itself (it MUST still verify
 	// enc_pub against the quote's report_data).
@@ -126,6 +146,10 @@ func (h *Handler) Register(r *gin.Engine) {
 	// so an operator can compare it against the upstream's statement. See
 	// docs/design/provider-reconciliation.md.
 	group.GET("/admin/reconciliation", corsMiddleware(), middleware.RateLimitMiddleware(h.rateLimiter), h.Reconcile)
+
+	// Runtime changes to prices, limits and the whitelist, when the deployment opts in
+	// (admin_overlay.go). Off unless ZG_ADMIN_ADDRESSES and CONFIG_OVERLAY_FILE are set.
+	h.registerAdminOverlay(group)
 
 	// Async job endpoints (OpenAI-style paths)
 	asyncGroup := group.Group("/async")

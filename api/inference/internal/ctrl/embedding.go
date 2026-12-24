@@ -3,11 +3,13 @@ package ctrl
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
 	"unicode/utf8"
 
+	"github.com/0gfoundation/0g-pc-e2ee/protocol/proof"
 	"github.com/google/uuid"
 
 	"github.com/0glabs/0g-serving-broker/common/errors"
@@ -23,6 +25,12 @@ import (
 // embeddingMetricLabel is the Prometheus service_type label value, matching
 // speechToTextMetricLabel's underscore convention for this family.
 const embeddingMetricLabel = "embedding"
+
+// embeddingRoute is the only route a sealed embedding envelope is opened on
+// (see MaybeUnsealRequest), as it appears in constant.TargetRoute — the proxy
+// strips the service prefix and the /v1 segment before matching, so it carries
+// neither.
+const embeddingRoute = "/embeddings"
 
 // EmbeddingResponse is the OpenAI Embeddings API response shape this handler
 // actually reads. `data`/`object` are opaque to billing and pass through in
@@ -54,6 +62,52 @@ type EmbeddingUsage struct {
 	TotalTokens  int `json:"total_tokens"`
 }
 
+// withEmbeddingUsage returns body with a top-level `usage.prompt_tokens` set to
+// promptTokens, the input token count the broker bills (SPEC §7.4).
+//
+// The sealed path must publish it even when the upstream sent no `usage`: the
+// router's fallback estimator measures the request's `input`, which is sealed,
+// so without this count it has nothing accurate to bill on. The count stays
+// bound, so the seal AAD and the §8 signature cover it.
+//
+// An upstream usage object is kept and only "prompt_tokens" is overridden;
+// `total_tokens` is not synthesized when absent.
+func withEmbeddingUsage(body []byte, promptTokens int) ([]byte, error) {
+	var resp map[string]json.RawMessage
+	if err := json.Unmarshal(body, &resp); err != nil || resp == nil {
+		// fmt.Errorf rather than errors.Wrap: a `null` body gives a nil map and a
+		// nil err, and errors.Wrap(nil, …) would return nil.
+		return nil, fmt.Errorf("attach usage.prompt_tokens: embedding response is not a JSON object: %w", err)
+	}
+
+	// Adopt the upstream's usage only when it is an object. Decoding into a
+	// separate variable keeps a `null` usage from leaving a nil map to write to.
+	usage := map[string]json.RawMessage{}
+	if raw, ok := resp["usage"]; ok {
+		var upstream map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &upstream); err == nil && upstream != nil {
+			usage = upstream
+		}
+	}
+	count, err := json.Marshal(promptTokens)
+	if err != nil {
+		return nil, errors.Wrap(err, "attach usage.prompt_tokens: encode count")
+	}
+	usage["prompt_tokens"] = count
+
+	merged, err := json.Marshal(usage)
+	if err != nil {
+		return nil, errors.Wrap(err, "attach usage.prompt_tokens: encode usage")
+	}
+	resp["usage"] = merged
+
+	out, err := json.Marshal(resp)
+	if err != nil {
+		return nil, errors.Wrap(err, "attach usage.prompt_tokens: encode response")
+	}
+	return out, nil
+}
+
 // handleEmbeddingResponse handles the OpenAI Embeddings API response
 // (POST /embeddings). Always synchronous — the real OpenAI Embeddings API has
 // no `stream` parameter — so there is only one response path here, unlike
@@ -62,7 +116,10 @@ func (c *Ctrl) handleEmbeddingResponse(ctx *gin.Context, resp *http.Response, _ 
 	defer resp.Body.Close()
 
 	chatKey := uuid.NewString()
-	if !c.Service.TargetSeparated || c.Service.IsCentralized() {
+	// A sealed turn always gets the handle: the sealed path below signs §8 on
+	// every topology, and an E2EE client refuses a response it cannot verify.
+	_, e2eeSealed := e2eeSealedRequest(ctx)
+	if !c.Service.TargetSeparated || c.Service.IsCentralized() || e2eeSealed {
 		ctx.Writer.Header().Set("ZG-Res-Key", chatKey)
 	}
 
@@ -87,50 +144,10 @@ func (c *Ctrl) handleEmbeddingResponse(ctx *gin.Context, resp *http.Response, _ 
 		body = c.sanitizeForwarderResponseBodyExcept(ctx, body, resp.Header.Get("Content-Encoding"), "data", "")
 	}
 
-	// Signing: centralized providers get a routing proof (TLS cert fingerprint
-	// bound at request time); an in-network decentralized provider gets a plain
-	// content signature. Mirrors chatbot's identical dispatch and — critically —
-	// chatbot's cache-BEFORE-flush ordering (signChatResponse / handleChargingResponse):
-	// cache the signature before the body reaches the client, so that by the time
-	// it reads ZG-Res-Key and fetches GET /v1/proxy/signature/{chatID}, the
-	// signature already resolves rather than racing a post-flush cache write
-	// (issue #619). Signs `body`, which is the sanitized bytes as of the
-	// reassignment above (identical to what will be written to the client).
-	//
-	// The two cases are NOT symmetric on error, matching signChatResponse exactly:
-	//   - IsCentralized(): a missing/malformed TLS fingerprint is an expected,
-	//     non-fatal condition (no sidecar report, etc.) — log and continue. A
-	//     404 on the signature endpoint is more honest than blocking a request
-	//     that has nothing to do with TLS evidence being absent.
-	//   - !TargetSeparated: signChatWithKey only fails when the TEE signer
-	//     itself fails, which is a genuine broker fault — fail closed rather
-	//     than serve a body the client can never verify.
-	switch {
-	case c.Service.IsCentralized():
-		fingerprint := ctx.GetString(CtxKeyUpstreamCertFingerprint)
-		if err := c.signCentralizedRoutingProof(reqBody, body, chatKey, fingerprint, ""); err != nil {
-			c.logger.Errorf("routing proof not created for embedding %s: %v", chatKey, err)
-		}
-	case !c.Service.TargetSeparated:
-		if err := c.signChatWithKey(reqBody, body, chatKey); err != nil {
-			c.handleBrokerError(ctx, errors.Internal(err), "sign embedding response")
-			return err
-		}
-	}
-
-	if _, writeErr := ctx.Writer.Write(body); writeErr != nil {
-		if c.isClientDisconnectError(writeErr) {
-			ctx.Set("ignoreError", true)
-			c.logger.Warnf("Client disconnected during embedding response, billing for completed response (%d bytes)", len(body))
-		} else {
-			c.handleBrokerError(ctx, writeErr, "write embedding response")
-			// Still proceed to billing below.
-		}
-	}
-
 	// Decompress (if the forwarder sanitization above did not already, i.e. a
 	// non-forwarder provider) so usage can be parsed regardless of upstream
-	// compression.
+	// compression. Done before signing and flushing because the sealed path
+	// puts the billable count in the frame (§7.4).
 	decompressedBody := body
 	if contentEncoding := resp.Header.Get("Content-Encoding"); contentEncoding != "" && !c.Service.IsForwarder() {
 		if decoded, derr := decodeBody(body, contentEncoding); derr == nil {
@@ -170,11 +187,124 @@ func (c *Ctrl) handleEmbeddingResponse(ctx *gin.Context, resp *http.Response, _ 
 		}
 	}
 
+	// E2EE (SPEC §7.4): seal `data` to the client's ephemeral key and publish the
+	// billable input count as cleartext `usage.prompt_tokens`, so the router bills
+	// without holding the vectors. `decompressedBody` stays PLAINTEXT for the
+	// billing below; the §8 signature binds the on-wire aad‖ciphertext of the
+	// sealed frame instead.
+	outBody := body
+	signedEarly := false
+	if e2eeSealed {
+		// The sealed frame is freshly marshalled JSON, so whatever the upstream
+		// said about its encoding no longer describes what the client receives.
+		// Sealing from `decompressedBody` also means an undecodable compressed
+		// body fails closed below (it is not a JSON object) rather than being
+		// sealed as opaque bytes.
+		ctx.Writer.Header().Del("Content-Encoding")
+
+		// With the profile in hand, what can still fail below is the upstream's
+		// body (not a JSON object, or no `data`), so attribute it upstream. A
+		// missing profile is broker state and keeps the default bucket.
+		_, profileInHand := e2eeProfile(ctx)
+
+		withUsage, usageErr := withEmbeddingUsage(decompressedBody, usage.PromptTokens)
+		if usageErr != nil {
+			// Fail-closed: never forward plaintext vectors for a sealed request.
+			// ZG-Res-Key went into the header map before the body was read, and
+			// nothing has been flushed yet, so drop the handle — otherwise a sealed
+			// client is handed a chatID that resolves to no signature.
+			ctx.Writer.Header().Del("ZG-Res-Key")
+			if profileInHand {
+				ctx.Set(monitor.CtxKeyFailureSource, monitor.FailureSourceUpstream)
+			}
+			c.handleBrokerError(ctx, usageErr, "sealed embedding response")
+			return usageErr
+		}
+		sealed, _, respBindHash, sealErr := c.maybeSealNonStreamResponse(ctx, withUsage)
+		if sealErr != nil {
+			ctx.Writer.Header().Del("ZG-Res-Key")
+			if profileInHand {
+				ctx.Set(monitor.CtxKeyFailureSource, monitor.FailureSourceUpstream)
+			}
+			c.handleBrokerError(ctx, sealErr, "seal embedding response")
+			return sealErr
+		}
+		outBody = sealed
+
+		reqBindHash, ok := e2eeReqBindHash(ctx)
+		if !ok {
+			err := fmt.Errorf("e2ee embedding response: request binding hash missing from context")
+			ctx.Writer.Header().Del("ZG-Res-Key")
+			c.handleBrokerError(ctx, err, "sign embedding response")
+			return err
+		}
+		// signChatResponse rather than this handler's own centralized/in-network
+		// switch below: the sealed turn owes §8 AND, on a centralized provider, the
+		// routing proof nested inside it — neither of which that switch can
+		// produce. Both paths pass reqModel.Upstream as the provider identity.
+		e2eeSignedText := proof.SignedTextE2EEFromHashes(reqBindHash, respBindHash)
+		if err := c.signChatResponse(ctx, reqBody, outBody, chatKey, e2eeSignedText, reqModel.Upstream); err != nil {
+			// A broker fault (signChatE2EE fails when the TEE signer does), so 500.
+			ctx.Writer.Header().Del("ZG-Res-Key")
+			c.handleBrokerError(ctx, errors.Internal(err), "sign embedding response")
+			return err
+		}
+		signedEarly = true
+	}
+
+	// Signing for the UNSEALED turn: centralized providers get a routing proof
+	// (TLS cert fingerprint bound at request time); an in-network decentralized
+	// provider gets a plain content signature. Mirrors chatbot's identical
+	// dispatch and — critically — chatbot's cache-BEFORE-flush ordering
+	// (signChatResponse / handleChargingResponse): cache the signature before the
+	// body reaches the client, so that by the time it reads ZG-Res-Key and fetches
+	// GET /v1/proxy/signature/{chatID}, the signature already resolves rather than
+	// racing a post-flush cache write (issue #619). Signs `body`, the sanitized
+	// bytes (identical to what will be written to the client on this path).
+	//
+	// The two cases are NOT symmetric on error, matching signChatResponse exactly:
+	//   - IsCentralized(): a missing/malformed TLS fingerprint is an expected,
+	//     non-fatal condition (no sidecar report, etc.) — log and continue. A
+	//     404 on the signature endpoint is more honest than blocking a request
+	//     that has nothing to do with TLS evidence being absent.
+	//   - !TargetSeparated: signChatWithKey only fails when the TEE signer
+	//     itself fails, which is a genuine broker fault — fail closed rather
+	//     than serve a body the client can never verify.
+	//
+	// Skipped when the sealed path above already signed: a sealed turn's signature
+	// is §8 over the on-wire ciphertext, which this switch cannot produce.
+	if !signedEarly {
+		switch {
+		case c.Service.IsCentralized():
+			fingerprint := ctx.GetString(CtxKeyUpstreamCertFingerprint)
+			// reqModel.Upstream is the providerIdentity of the upstream that served the
+			// model (UpstreamForModel), as chatbot/STT pass it.
+			if err := c.signCentralizedRoutingProof(reqBody, body, chatKey, fingerprint, reqModel.Upstream); err != nil {
+				c.logger.Errorf("routing proof not created for embedding %s: %v", chatKey, err)
+			}
+		case !c.Service.TargetSeparated:
+			if err := c.signChatWithKey(reqBody, body, chatKey); err != nil {
+				c.handleBrokerError(ctx, errors.Internal(err), "sign embedding response")
+				return err
+			}
+		}
+	}
+
+	if _, writeErr := ctx.Writer.Write(outBody); writeErr != nil {
+		if c.isClientDisconnectError(writeErr) {
+			ctx.Set("ignoreError", true)
+			c.logger.Warnf("Client disconnected during embedding response, billing for completed response (%d bytes)", len(outBody))
+		} else {
+			c.handleBrokerError(ctx, writeErr, "write embedding response")
+			// Still proceed to billing below.
+		}
+	}
+
 	if reqModel.IsWhitelisted {
 		metricModel := c.metricModel(ctx)
 		metricUpstream := c.metricUpstream(ctx)
-		monitor.RecordTokens(embeddingMetricLabel, metricModel, metricUpstream, int64(usage.PromptTokens), 0)
-		monitor.RecordWhitelistTokens(embeddingMetricLabel, metricModel, metricUpstream, int64(usage.PromptTokens), 0)
+		c.metrics.RecordTokens(embeddingMetricLabel, metricModel, metricUpstream, int64(usage.PromptTokens), 0)
+		c.metrics.RecordWhitelistTokens(embeddingMetricLabel, metricModel, metricUpstream, int64(usage.PromptTokens), 0)
 		// Stamp the applied input-length tier so whitelisted embedding traffic (unbilled
 		// by the broker, but still billed by the vendor at the tiered rate) reconciles
 		// per-tier like billable traffic — mirrors decodeAndProcess's identical stamp for
@@ -195,24 +325,9 @@ func (c *Ctrl) handleEmbeddingResponse(ctx *gin.Context, resp *http.Response, _ 
 // embedding has no completion/output side, so OutputPrice plays no part here,
 // the same input-only convention speech-to-text's duration mode follows.
 func (c *Ctrl) updateEmbeddingWithUsage(ctx *gin.Context, usage *EmbeddingUsage, requestHash string) error {
-	prices, err := c.GetBillingPrices(ctx)
+	inputPrice, rateClass, err := c.embeddingInputPrice(ctx, usage.PromptTokens)
 	if err != nil {
-		return errors.Wrap(err, "get billing prices for embedding billing")
-	}
-
-	// Tiered (input-length-based) pricing applies to every service type per
-	// TieredPricingConfig's contract ("all downstream fee calculations use the
-	// correct tiered price") and is advertised for embedding in GET /v1/models
-	// the same as any other service (models.go's tiered_pricing population
-	// isn't gated by service type) — so it must be applied here too, not just
-	// in chatbot's updateAccountWithUsage. Embedding has no per-model tier
-	// table of its own (multi-model pricing isn't wired for this service
-	// type — see validateModelPricing), so effectiveTiers falls straight to
-	// the service-level config when enabled.
-	tiers := c.effectiveTiers(prices.Tiers)
-	inputPrice, rateClass, err := embeddingTieredInputPrice(tiers, prices.InputPrice, usage.PromptTokens)
-	if err != nil {
-		return errors.Wrap(err, "apply tiered pricing for embedding")
+		return err
 	}
 
 	fee, err := util.Multiply(inputPrice, int64(usage.PromptTokens))
@@ -228,10 +343,36 @@ func (c *Ctrl) updateEmbeddingWithUsage(ctx *gin.Context, usage *EmbeddingUsage,
 
 	metricModel := c.metricModel(ctx)
 	metricUpstream := c.metricUpstream(ctx)
-	monitor.RecordTokens(embeddingMetricLabel, metricModel, metricUpstream, int64(usage.PromptTokens), 0)
+	c.metrics.RecordTokens(embeddingMetricLabel, metricModel, metricUpstream, int64(usage.PromptTokens), 0)
 
 	c.consumeTPMLimiter(ctx, usage.PromptTokens)
 	return nil
+}
+
+// embeddingInputPrice is the per-token input price updateEmbeddingWithUsage
+// charges for promptTokens, and the rate_class it records: the resolved model's
+// price with its tier applied. Split out so the price a request is actually
+// charged is testable without a DB.
+func (c *Ctrl) embeddingInputPrice(ctx *gin.Context, promptTokens int) (price, rateClass string, err error) {
+	prices, err := c.GetBillingPrices(ctx)
+	if err != nil {
+		return "", "", errors.Wrap(err, "get billing prices for embedding billing")
+	}
+
+	// Tiered (input-length-based) pricing applies to every service type per
+	// TieredPricingConfig's contract ("all downstream fee calculations use the
+	// correct tiered price") and is advertised for embedding in GET /v1/models
+	// the same as any other service (models.go's tiered_pricing population
+	// isn't gated by service type) — so it must be applied here too, not just
+	// in chatbot's updateAccountWithUsage. On a multi-model provider
+	// prices.Tiers is the resolved model's own table; effectiveTiers falls
+	// back to the service-level config when that is empty.
+	tiers := c.effectiveTiers(prices.Tiers)
+	price, rateClass, err = embeddingTieredInputPrice(tiers, prices.InputPrice, promptTokens)
+	if err != nil {
+		return "", "", errors.Wrap(err, "apply tiered pricing for embedding")
+	}
+	return price, rateClass, nil
 }
 
 // embeddingTieredInputPrice applies input-length tiered pricing (if any tiers

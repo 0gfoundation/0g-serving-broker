@@ -1,0 +1,19 @@
+# Input fragments for the supply-lines channel configuration. Give each
+# shell credential its own group, with exactly one eligible channel per model.
+[[channel]]
+name = "teetls-aliyun"
+type = 1
+base_url = "http://egress:8080/aliyun"
+key_env = "NEWAPI_UPSTREAM_ALIYUN_KEY"
+group = "teetls-aliyun"
+models = ["glm-5.2"]
+header_override = { "X-0G-Proof-Request-Id" = "{client_header:X-0G-Proof-Request-Id}" }
+
+[[channel]]
+name = "teetls-zhipu"
+type = 1
+base_url = "http://egress:8080/zhipu"
+key_env = "NEWAPI_UPSTREAM_ZHIPU_KEY"
+group = "teetls-zhipu"
+models = ["glm-5.2"]
+header_override = { "X-0G-Proof-Request-Id" = "{client_header:X-0G-Proof-Request-Id}" }

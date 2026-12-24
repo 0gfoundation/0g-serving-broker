@@ -1,6 +1,7 @@
 package constant
 
 import (
+	"path"
 	"strings"
 	"time"
 
@@ -44,6 +45,18 @@ const (
 	ProviderTypeDecentralized = "decentralized"
 	ProviderTypeCentralized   = "centralized"
 	ProviderTypeStandard      = "standard"
+	// ProviderTypeSPML is a decentralized provider whose inference is
+	// LDD-verified and whose GPUs are paid from the on-chain spml pool.
+	//
+	// It is a SPECIALIZATION of decentralized, not a fourth kind of upstream:
+	// the model is still co-located, so IsForwarder() stays false and every
+	// branch written as "not a forwarder" keeps behaving correctly. What the
+	// separate value buys is a single place to assert SPML's preconditions —
+	// they are otherwise spread across the spml block, the attestation block
+	// and the service block, and today nothing stops a configuration that
+	// cannot work (centralized + spml.enabled being the clearest: you cannot
+	// FP32-recompute someone else's API).
+	ProviderTypeSPML = "spml"
 )
 
 // VerifiabilityStandard is the verifiability marker written on-chain for a
@@ -101,6 +114,125 @@ const (
 const (
 	PriceDenominationNative = "NATIVE"
 	PriceDenominationUSD    = "USD"
+)
+
+// Spml (Immaculate/LDD) verifiable-inference integration.
+const (
+	// HeaderZGVerdict is the response header the Spml verifier sets with the
+	// per-request LDD audit result (one of the SpmlVerdict* values below).
+	HeaderZGVerdict = "ZG-Verdict"
+
+	// HeaderZGVerdictSig is the verifier's secp256k1 EIP-191 signature (0x-hex,
+	// 65 bytes) over SpmlVerdictDomain + "|" + verdict + "|" + requestHash,
+	// checked by recovering the signer and comparing it with
+	// spml.verifierAddress. It binds the
+	// verdict to this broker request so the settlement-affecting header can't
+	// be forged or replayed by whatever sits at targetUrl.
+	HeaderZGVerdictSig = "ZG-Verdict-Sig"
+
+	// HeaderZGRequestHash is sent BY the broker ON the upstream request: the
+	// request's settlement hash. The verifier folds it into the signed verdict
+	// payload, making each signature single-use.
+	HeaderZGRequestHash = "ZG-Request-Hash"
+
+	// HeaderZGNode is the response header naming the GPU backend that served
+	// the request (the verifier's node registry id) — end-to-end attribution
+	// for per-node payout cumulatives.
+	HeaderZGNode = "ZG-Node"
+
+	// SpmlInvoicePath is the verifier endpoint the broker posts per-node
+	// cumulatives to after settlement (SPML payout step 10).
+	SpmlInvoicePath = "/v1/payout/invoice"
+
+	// SpmlAttestationPath is the verifier's public identity document. Unlike the
+	// invoice and voucher paths this one authenticates nobody: it exists to be read
+	// by auditors, and everything in it is checkable against the chain rather than
+	// against us.
+	SpmlAttestationPath = "/v1/attestation"
+
+	// SpmlAttestationRelayTTL bounds how stale a relayed attestation may be. Short
+	// enough that an upgrade shows up quickly; long enough that polling auditors do
+	// not turn into load on the verifier. The response carries fetched_at so the
+	// caller can apply a stricter bound of its own.
+	SpmlAttestationRelayTTL = 10 * time.Minute
+
+	// SpmlVouchersPath is the verifier endpoint listing the latest voucher per
+	// node. GPU nodes used to call it directly; they no longer can — the spml
+	// publishes no interface a node can reach, so the broker relays it (see
+	// RelaySpmlVoucher). The broker is the only party that dials the spml.
+	SpmlVouchersPath = "/v1/payout/vouchers"
+
+	// SpmlVouchersFetchDomain is what the broker signs to read the spml's
+	// voucher ledger. GET /v1/payout/vouchers is authenticated the same way as
+	// the money POSTs — same key, same ZG-Body-Sig header, same on-chain
+	// teeSigner check — but a GET has no body, and a signature over an empty
+	// one is a constant: capture it once and it reads the ledger forever. So a
+	// timestamped payload stands in for the body:
+	//
+	//	SpmlVouchersFetchDomain + "|" + <unix seconds>
+	//
+	// with the same seconds echoed in HeaderZGBodyTs so the spml can bound
+	// how long the signature stays good.
+	SpmlVouchersFetchDomain = "spml-vouchers-v1"
+
+	// HeaderZGBodyTs carries the timestamp inside the signed fetch payload.
+	HeaderZGBodyTs = "ZG-Body-Ts"
+
+	// SpmlVerdictDomain domain-separates verdict signatures from the GPU
+	// node's commitment signatures ("spml-commitment-v1").
+	SpmlVerdictDomain = "spml-verdict-v1"
+
+	// SpmlVoucherFetchDomain domain-separates the signature a GPU node makes
+	// when it asks the broker for its voucher, so that signature can never be
+	// replayed as a commitment ("spml-commitment-v1"), a TLS-fingerprint
+	// endorsement ("spml-node-tls-v1"), or a verdict.
+	SpmlVoucherFetchDomain = "spml-voucher-fetch-v1"
+
+	// HeaderZGNodeSig / HeaderZGNodeTs authenticate a GPU node to the broker on
+	// GET /v1/payout/voucher: an EIP-191 signature by the node's PAYOUT key
+	// over SpmlVoucherFetchDomain|<provider>|<unix seconds>. The recovered
+	// address IS the identity — the broker returns only the voucher that pays
+	// it — so no node roster has to be configured on the broker.
+	HeaderZGNodeSig = "ZG-Node-Sig"
+	HeaderZGNodeTs  = "ZG-Node-Ts"
+
+	// Spml verdict values reported via HeaderZGVerdict. UNVERIFIED means the
+	// request was sampled out of auditing; REJECT, VOID and INVALID_SIG are
+	// acted on at settlement.
+	SpmlVerdictPass       = "PASS"
+	SpmlVerdictReject     = "REJECT"
+	SpmlVerdictUnverified = "UNVERIFIED"
+	// SpmlVerdictVoid is the verifier's signed final verdict for a request
+	// that failed for a reason that is not a threshold judgement: a streamed
+	// request whose commitment failed binding (wrong prompt, output not
+	// matching what was streamed, empty output), or a stream whose GPU call
+	// failed after the signed PENDING header had gone out. It means the
+	// request did not happen as far as money is concerned: the row is deleted
+	// unsettled — the user is not charged and the node is not paid — whatever
+	// spml.rejectGatesSettlement says, because no calibration is involved.
+	SpmlVerdictVoid = "VOID"
+	// SpmlVerdictPending is the verifier's non-blocking response verdict: the
+	// request was sampled for audit and the LDD recompute is still running in
+	// the background. The final verdict is fetched from the verifier's
+	// POST /v1/settlement/check before the request may settle.
+	SpmlVerdictPending = "PENDING"
+	// SpmlVerdictUnknown is returned by the verifier's settlement check for a
+	// request hash it has no record of (e.g. verifier restart; the verdict
+	// store is in-memory). Treated as no-information: fail-open outside strict
+	// mode; in strict mode the request stays parked until it is older than
+	// spml.pendingMaxAgeSeconds and is then voided.
+	SpmlVerdictUnknown = "UNKNOWN"
+	// SpmlVerdictUnverifiedLost is recorded locally (never sent by the
+	// verifier) when a PENDING audit comes back UNKNOWN outside strict mode:
+	// the request settles like an unsampled one, but its fee is NOT paid out
+	// to the node — the spml has no ledger entry for the hash and would
+	// refuse the node's whole invoice for it, wedging the node's payouts.
+	SpmlVerdictUnverifiedLost = "UNVERIFIED_LOST"
+	// SpmlVerdictInvalidSig is recorded locally (never sent by the verifier)
+	// when spml.strictVerdict is on and a response's verdict is missing or
+	// fails signature verification — such requests are always excluded from
+	// settlement (deleted unsettled), whatever spml.rejectGatesSettlement says.
+	SpmlVerdictInvalidSig = "INVALID_SIG"
 )
 
 // KnownCentralizedProviderURLs maps provider identity to their default API base URLs.
@@ -171,6 +303,12 @@ var (
 
 	SkipUntilDuration = 1 * time.Hour
 
+	// SpmlPendingRetryDelay parks a request whose Spml audit is still
+	// PENDING at settlement time. Much shorter than SkipUntilDuration: the
+	// audit backlog usually drains in seconds, so the request should be
+	// re-evaluated on the next settlement cycle, not an hour later.
+	SpmlPendingRetryDelay = 5 * time.Minute
+
 	// EIP-712 constants matching the contract
 	// DOMAIN_TYPEHASH = keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)")
 	DomainTypehash = crypto.Keccak256Hash([]byte("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"))
@@ -227,4 +365,43 @@ func SplitTargetRoute(requestURI string) (route, matchPath string) {
 		matchPath = strings.TrimRight(matchPath, "/")
 	}
 	return route, matchPath
+}
+
+// UnsafeMatchPath reports whether matchPath (from SplitTargetRoute) is spelled in
+// a way the upstream may resolve to a different path than the one we matched.
+// The proxy forwards the raw route, so `/signature;/../chat/completions` matched
+// FreePrefixes here (no session, no billing) while nginx/uvicorn normalized it to
+// /chat/completions upstream — free inference on the provider's upstream key
+// (probed in production 2026-11-05). Dot segments, empty segments, `;` path
+// parameters, percent-encoding (%2e, %2f, %3b, …) and backslashes are all refused
+// rather than normalized: no legitimate route spells itself that way, and a
+// normalization that differs from any one upstream's is the same bypass again.
+func UnsafeMatchPath(matchPath string) bool {
+	if matchPath == "" || matchPath == "/" {
+		return false
+	}
+	return path.Clean(matchPath) != matchPath || strings.ContainsAny(matchPath, ";%\\")
+}
+
+// IsAllowedFreePath reports whether a free-prefix matchPath (as returned by
+// SplitTargetRoute: no query, no trailing slash) has one of the two shapes
+// clients actually call: /attestation/report and /signature/{chatID}. Anything
+// else under FreePrefixes is refused locally instead of being forwarded,
+// unauthenticated and unbilled, to the upstream — a free prefix in front of an
+// upstream that routes by suffix was a free-inference bypass once already
+// (docs/design/e2ee-speech.md, /signature/audio/transcriptions).
+func IsAllowedFreePath(matchPath string) bool {
+	lower := strings.ToLower(matchPath)
+	if lower == "/attestation/report" {
+		return true
+	}
+	chatID, ok := strings.CutPrefix(lower, "/signature/")
+	return ok && chatID != "" && !strings.Contains(chatID, "/")
+}
+
+// MatchesPrefix reports whether matchPath is prefix itself or below it, so
+// "/signature" covers "/signature/{id}" but not "/signaturefoo".
+func MatchesPrefix(matchPath, prefix string) bool {
+	lower := strings.ToLower(matchPath)
+	return lower == prefix || strings.HasPrefix(lower, strings.TrimSuffix(prefix, "/")+"/")
 }

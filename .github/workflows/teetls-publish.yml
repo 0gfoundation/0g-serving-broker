@@ -1,0 +1,216 @@
+name: Publish TeeTLS image
+run-name: "TeeTLS · ${{ inputs.profile }} · main"
+
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: Image and configuration to publish
+        type: choice
+        options: [staging, production]
+        default: staging
+        required: true
+      expected_sha:
+        description: Optional full SHA of the expected main commit
+        type: string
+        required: false
+
+permissions: {}
+
+concurrency:
+  group: teetls-publish-${{ inputs.profile }}
+  cancel-in-progress: false
+
+env:
+  PROFILE: ${{ inputs.profile }}
+
+jobs:
+  # Pin the dispatch commit on main before the build. Carry the immutable
+  # commit, exact Git ref and configuration tree into both downstream jobs.
+  resolve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      image: ${{ steps.source.outputs.image }}
+      sha: ${{ steps.source.outputs.sha }}
+      ref: ${{ steps.source.outputs.ref }}
+      profile_tree: ${{ steps.source.outputs.profile_tree }}
+    steps:
+      - name: Require the trusted workflow
+        run: |
+          [[ "$GITHUB_REPOSITORY" == 0gfoundation/0g-serving-broker && "$GITHUB_REF" == refs/heads/main ]] || {
+            echo "::error::Select main under Use workflow from."
+            exit 1
+          }
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Resolve source and check profile
+        id: source
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ inputs.expected_sha }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          case "$PROFILE" in
+            staging|production) image=ghcr.io/0gfoundation/teetls ;;
+            *) fail "Unknown profile." ;;
+          esac
+          ref=refs/heads/main
+          sha="$GITHUB_SHA"
+          [[ "$sha" =~ ^[0-9a-f]{40}$ && ( -z "$EXPECTED_SHA" || "$EXPECTED_SHA" == "$sha" ) ]] ||
+            fail "Resolved SHA differs from expected_sha."
+          src="api/teetls/deploy/profiles/$PROFILE"
+          for file in line.json pricing.json; do
+            [[ "$(git ls-tree "$sha" -- "$src/$file")" == "100644 blob "* ]] ||
+              fail "Missing regular $src/$file in selected commit. No profile fallback."
+          done
+          tree="$(git rev-parse "$sha:$src")"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+          printf 'sha=%s\nref=%s\nprofile_tree=%s\n' "$sha" "$ref" "$tree" >> "$GITHUB_OUTPUT"
+          printf 'Source: `%s` at `%s`\n\nProfile: `%s` (tree `%s`)\n' "$ref" "$sha" "$PROFILE" "$tree" >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    needs: resolve
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    env:
+      SOURCE_SHA: ${{ needs.resolve.outputs.sha }}
+      SOURCE_REF: ${{ needs.resolve.outputs.ref }}
+      PROFILE_TREE: ${{ needs.resolve.outputs.profile_tree }}
+    outputs:
+      checksum: ${{ steps.pack.outputs.checksum }}
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          persist-credentials: false
+      - name: Stage only the selected profile
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$SOURCE_SHA" ]]
+          src="api/teetls/deploy/profiles/$PROFILE"
+          dst=api/teetls/deploy/production
+          [[ "$(git rev-parse "HEAD:$src")" == "$PROFILE_TREE" ]]
+          test -z "$(find "$src" -type l -print -quit)"
+          mkdir "$dst"
+          cp "$src/line.json" "$src/pricing.json" "$dst/"
+          if [[ -d "$src/plugins" ]]; then
+            mkdir "$dst/plugins"
+            cp "$src"/plugins/*.js "$dst/plugins/"
+          fi
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c
+        with:
+          go-version: '1.25.5'
+          cache: false
+      - name: Test TeeTLS
+        working-directory: api
+        run: |
+          go vet -mod=readonly ./teetls/...
+          go test -mod=readonly -race -count=1 ./teetls/...
+      - name: Build and check the managed configuration
+        working-directory: api
+        run: |
+          docker build --build-arg MANAGED=true --platform linux/amd64 \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$SOURCE_SHA" \
+            --label "ai.0g.teetls.source-ref=$SOURCE_REF" \
+            --label "ai.0g.teetls.profile-tree=$PROFILE_TREE" \
+            --label "ai.0g.teetls.profile=$PROFILE" \
+            -f teetls/deploy/Dockerfile -t "teetls-build:$SOURCE_SHA" .
+          docker run --rm --network none --read-only "teetls-build:$SOURCE_SHA" /usr/local/bin/configure check
+      - name: Export tested image
+        id: pack
+        run: |
+          docker save -o "$RUNNER_TEMP/teetls.tar" "teetls-build:$SOURCE_SHA"
+          echo "checksum=$(sha256sum "$RUNNER_TEMP/teetls.tar" | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        id: upload
+        with:
+          name: teetls-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/teetls.tar
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: [resolve, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      packages: write
+      id-token: write
+      attestations: write
+    env:
+      IMAGE: ${{ needs.resolve.outputs.image }}
+      SOURCE_SHA: ${{ needs.resolve.outputs.sha }}
+      SOURCE_REF: ${{ needs.resolve.outputs.ref }}
+      PROFILE_TREE: ${{ needs.resolve.outputs.profile_tree }}
+    steps:
+      # This job never checks out the selected source or runs the image.
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact_id }}
+          merge-multiple: true
+      - name: Verify archive, architecture and metadata
+        env:
+          CHECKSUM: ${{ needs.build.outputs.checksum }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$CHECKSUM" =~ ^[0-9a-f]{64}$ && "$PROFILE_TREE" =~ ^[0-9a-f]{40}$ ]]
+          printf '%s  teetls.tar\n' "$CHECKSUM" | sha256sum --check --strict
+          docker load --input teetls.tar
+          ref="teetls-build:$SOURCE_SHA"
+          [[ "$(docker image inspect "$ref" -f '{{.Os}}/{{.Architecture}}')" == linux/amd64 ]]
+          [[ "$(docker image inspect "$ref" -f '{{index .Config.Labels "org.opencontainers.image.revision"}}')" == "$SOURCE_SHA" ]]
+          [[ "$(docker image inspect "$ref" -f '{{index .Config.Labels "ai.0g.teetls.source-ref"}}')" == "$SOURCE_REF" ]]
+          [[ "$(docker image inspect "$ref" -f '{{index .Config.Labels "ai.0g.teetls.profile"}}')" == "$PROFILE" ]]
+          [[ "$(docker image inspect "$ref" -f '{{index .Config.Labels "ai.0g.teetls.profile-tree"}}')" == "$PROFILE_TREE" ]]
+      - uses: docker/login-action@4907a6ddec9925e35a0a9e82d7399ccc52663121
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: sigstore/cosign-installer@cad07c2e89fa2edd6e2d7bab4c1aa38e53f76003
+      - name: Push and sign by digest
+        id: push
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="$IMAGE:$PROFILE-main-${SOURCE_SHA:0:12}-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          docker tag "teetls-build:$SOURCE_SHA" "$tag"
+          docker push "$tag" | tee "$RUNNER_TEMP/push.log"
+          digest="$(awk '$2 == "digest:" {print $3}' "$RUNNER_TEMP/push.log")"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          ref="$IMAGE@$digest"
+          annotations=(-a "source=$SOURCE_SHA" -a "source_ref=$SOURCE_REF" -a "profile=$PROFILE" -a "profile_tree=$PROFILE_TREE")
+          cosign sign --yes "${annotations[@]}" "$ref"
+          cosign verify --certificate-identity "https://github.com/$GITHUB_WORKFLOW_REF" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            "${annotations[@]}" "$ref"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      # Native GitHub provenance identifies the workflow on main. The Cosign
+      # annotations above bind the selected source and profile to the same digest.
+      - name: Attest SLSA v1 build provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
+      - name: Summarize published image
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+          TAG: ${{ steps.push.outputs.tag }}
+        run: |
+          printf 'Image: `%s@%s`\n\nTag: `%s`\n\nSource: `%s` at `%s`\n\nWorkflow: `%s`\n\nProfile: `%s` (tree `%s`)\n' \
+            "$IMAGE" "$DIGEST" "$TAG" "$SOURCE_REF" "$SOURCE_SHA" "$GITHUB_WORKFLOW_SHA" "$PROFILE" "$PROFILE_TREE" >> "$GITHUB_STEP_SUMMARY"

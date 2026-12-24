@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"encoding/base64"
 	"encoding/json"
+	stderrors "errors"
 	"fmt"
 	"io"
 	"maps"
@@ -1408,11 +1409,18 @@ func TestSealedSpeechRefusesAnUnbillableUpstreamShape(t *testing.T) {
 	}{
 		{"no usage at all (whisper-1, response_format=json)", `{"text":"hello"}`, true},
 		{"token usage, no seconds (gpt-4o-transcribe)", `{"text":"hello","usage":{"type":"tokens","input_tokens":14,"output_tokens":4,"total_tokens":18}}`, true},
-		// flexFloat64 exists because a whisper backend was observed emitting this;
-		// the profile takes a JSON number only, so it is refused too. Recorded here
-		// rather than worked around: making the protocol accept a quoted number is
-		// the protocol package's call, not the broker's.
-		{"duration as a quoted number", `{"text":"hello","duration":"3.2"}`, true},
+		// A quoted string that is not a JSON number stays refused: the broker
+		// writes the upstream's value as a number (speechNumericQuantityEncoding)
+		// only when the string IS one, so there is no value here it could vouch
+		// for. The quoted NUMBER cases are served, in
+		// TestSealedSpeechSealsAQuotedDurationAsANumber.
+		{"duration as a quoted non-number", `{"text":"hello","duration":"abc"}`, true},
+		{"duration as a quoted infinity", `{"text":"hello","duration":"Inf"}`, true},
+		{"duration as a quoted hex float", `{"text":"hello","duration":"0x1p2"}`, true},
+		{"duration as an empty string", `{"text":"hello","duration":""}`, true},
+		// Rewritten to -1, and then refused by the sealer as negative: the range
+		// check stays in the protocol package.
+		{"duration as a quoted negative", `{"text":"hello","duration":"-1"}`, true},
 		// The three the removed pre-check let through, measured one by one.
 		{"a negative duration", `{"text":"hello","duration":-1}`, true},
 		{"two locators that disagree", `{"text":"hello","duration":3.5,"usage":{"seconds":9.9}}`, true},
@@ -1423,9 +1431,9 @@ func TestSealedSpeechRefusesAnUnbillableUpstreamShape(t *testing.T) {
 		// would be a blanket refusal rather than a shape check.
 		{"numeric usage.seconds", `{"text":"hello","usage":{"type":"duration","seconds":3.2}}`, false},
 		{"numeric top-level duration", `{"text":"hello","duration":3.2}`, false},
-		// A genuine ZERO is a value §7.3 accepts, even though hasBillableUsage
-		// will not bill it — a billing question, not a sealing one.
-		{"a genuine zero duration", `{"text":"hello","duration":0}`, false},
+		// A genuine ZERO is a value §7.3 accepts, but it no longer reaches the
+		// sealer: the broker answers it with 400 audio_too_short first, in
+		// TestEmptyAudioIsRefusedAsAudioTooShort.
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			f := speechFixture(t)
@@ -1479,6 +1487,341 @@ func TestSealedSpeechRefusesAnUnbillableUpstreamShape(t *testing.T) {
 			src, _ := ctx.Get(monitor.CtxKeyFailureSource)
 			if src != monitor.FailureSourceUpstream {
 				t.Errorf("failure source = %v, want %q", src, monitor.FailureSourceUpstream)
+			}
+			// And the status agrees with the attribution. This was a 400, which
+			// everything that classifies by status — the router, the gateway,
+			// dashboards — read as the caller's fault for a valid request whose
+			// upstream response could not be relayed.
+			if rec.Code != http.StatusBadGateway {
+				t.Errorf("status = %d, want %d: the caller's request was valid, the upstream's response is what failed", rec.Code, http.StatusBadGateway)
+			}
+		})
+	}
+}
+
+// The production shape: vLLM's verbose_json types `duration` as a string, so
+// both mainnet whisper providers send it quoted on every verbose_json response
+// (bodies below are verbatim from the staging providers, which run the same
+// build). Sealing refused all of them — 64 requests in ten minutes on mainnet —
+// after the transcription had already run. The broker now writes the value as
+// the JSON number §7.3 requires, and must do so without changing the number:
+// the cleartext the router bills on is compared here as a literal, not a float.
+func TestSealedSpeechSealsAQuotedDurationAsANumber(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		body string
+		// locator and want: where the cleartext quantity must end up, and the
+		// exact literal it must carry there.
+		locator    func(frame map[string]json.RawMessage) json.RawMessage
+		want       string
+		transcript string
+	}{
+		{
+			name:       "vLLM verbose_json",
+			body:       `{"duration":"0.05","language":"en","segments":[{"avg_logprob":-0.968432346979777,"compression_ratio":0.3333333333333333,"end":0.62,"id":0,"no_speech_prob":null,"seek":0,"start":0,"temperature":0,"text":" you","tokens":[291]}],"text":" you","words":null}`,
+			locator:    func(f map[string]json.RawMessage) json.RawMessage { return f["duration"] },
+			want:       "0.05",
+			transcript: " you",
+		},
+		{
+			name: "a quoted usage.seconds",
+			body: `{"text":"hello","usage":{"type":"duration","seconds":"12.5"}}`,
+			locator: func(f map[string]json.RawMessage) json.RawMessage {
+				var u map[string]json.RawMessage
+				_ = json.Unmarshal(f["usage"], &u)
+				return u["seconds"]
+			},
+			want:       "12.5",
+			transcript: "hello",
+		},
+		{
+			// Both locators quoted and agreeing: both rewritten, so the agreement
+			// rule compares two numbers rather than refusing a string.
+			name:       "both locators quoted",
+			body:       `{"text":"hello","duration":" 3.0 ","usage":{"type":"duration","seconds":"3"}}`,
+			locator:    func(f map[string]json.RawMessage) json.RawMessage { return f["duration"] },
+			want:       "3.0",
+			transcript: "hello",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := speechFixture(t)
+			f.c.Service.TargetSeparated = true
+			f.c.reconciliationDB = &mockReconciliationDB{}
+
+			rec := httptest.NewRecorder()
+			gin.SetMode(gin.TestMode)
+			ctx, _ := gin.CreateTestContext(rec)
+			ctx.Request = httptest.NewRequest("POST", "/v1/audio/transcriptions", nil)
+			ctx.Set(CtxKeyE2EESealed, true)
+			ctx.Set(CtxKeyE2EEProfile, wire.ProfileSpeech)
+			ctx.Set(CtxKeyE2EEClientEphPub, f.clientEphPub)
+			ctx.Set(CtxKeyE2EEReqBindHash, f.reqBindHash(t))
+
+			resp := &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(tt.body)),
+			}
+			if err := f.c.handleNonStreamingSpeechToText(ctx, resp, nil, model.Request{IsWhitelisted: true, RequestHash: "req-1"}); err != nil {
+				t.Fatalf("a quoted JSON number must be sealed as a number, got: %v", err)
+			}
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200: %s", rec.Code, rec.Body.Bytes())
+			}
+
+			var frame map[string]json.RawMessage
+			if err := json.Unmarshal(rec.Body.Bytes(), &frame); err != nil {
+				t.Fatalf("what was written is not a JSON object: %v", err)
+			}
+			if _, ok := frame[e2eeBodyMarker]; !ok {
+				t.Fatalf("not sealed: %s", rec.Body.Bytes())
+			}
+			if got := string(tt.locator(frame)); got != tt.want {
+				t.Errorf("cleartext quantity = %s, want the JSON number %s", got, tt.want)
+			}
+			// The conforming client half (§7.3 is enforced on both sides) must open
+			// it, and get the transcript the upstream produced.
+			opened, err := wire.OpenResponseFor(wire.ProfileSpeech, f.clientEphSk, frame)
+			if err != nil {
+				t.Fatalf("a conforming client must be able to open it: %v", err)
+			}
+			var text string
+			if err := json.Unmarshal(opened["text"], &text); err != nil {
+				t.Fatalf("unmarshal the opened transcript: %v", err)
+			}
+			if text != tt.transcript {
+				t.Errorf("opened transcript = %q, want %q", text, tt.transcript)
+			}
+		})
+	}
+}
+
+// Empty audio is refused with 400 audio_too_short, not served.
+//
+// vLLM transcribes a clip with no samples and reports zero seconds for it:
+// `usage.seconds: 0` on json, `"duration": "0.0"` on verbose_json. What it
+// returns as the transcript is a hallucination (" you"), and sealed, the zero
+// reached the router as a quantity it would not bill — 34 of the mainnet 502s.
+// OpenAI refuses audio under 0.1s with 400 audio_too_short; so does the broker
+// now, for a reported zero, on both paths.
+//
+// ZG-Res-Key is emitted on every row (TargetSeparated is off, so even the
+// unsealed path sets it), so its absence afterwards is the refusal dropping it.
+func TestEmptyAudioIsRefusedAsAudioTooShort(t *testing.T) {
+	const (
+		vllmJSON        = `{"text":" you","usage":{"type":"duration","seconds":0}}`
+		vllmVerboseJSON = `{"duration":"0.0","language":"en","segments":[],"text":" you","words":null}`
+		numericDuration = `{"text":" you","duration":0}`
+	)
+	for _, sealed := range []bool{false, true} {
+		for _, whitelisted := range []bool{true, false} {
+			for _, tt := range []struct{ name, body string }{
+				{"vLLM json", vllmJSON},
+				{"vLLM verbose_json", vllmVerboseJSON},
+				{"numeric zero duration", numericDuration},
+			} {
+				name := fmt.Sprintf("sealed=%v/whitelisted=%v/%s", sealed, whitelisted, tt.name)
+				t.Run(name, func(t *testing.T) {
+					f := speechFixture(t)
+					rdb := &mockReconciliationDB{}
+					f.c.reconciliationDB = rdb
+					f.c.serviceCache = cache.New(5*time.Minute, 10*time.Minute)
+					f.c.serviceCache.Set("current_service", model.Service{InputPrice: "1", OutputPrice: "1"}, cache.DefaultExpiration)
+
+					rec := httptest.NewRecorder()
+					gin.SetMode(gin.TestMode)
+					ctx, _ := gin.CreateTestContext(rec)
+					ctx.Request = httptest.NewRequest("POST", "/v1/audio/transcriptions", nil)
+					if sealed {
+						ctx.Set(CtxKeyE2EESealed, true)
+						ctx.Set(CtxKeyE2EEProfile, wire.ProfileSpeech)
+						ctx.Set(CtxKeyE2EEClientEphPub, f.clientEphPub)
+						ctx.Set(CtxKeyE2EEReqBindHash, f.reqBindHash(t))
+					}
+
+					resp := &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(tt.body)),
+					}
+					reqModel := model.Request{IsWhitelisted: whitelisted, RequestHash: "req-1", InputFee: "0"}
+
+					// A non-whitelisted request that reaches billing dereferences the
+					// unset *db.DB. Caught, so the row fails on the assertion that
+					// names it rather than taking the package down.
+					var err error
+					func() {
+						defer func() {
+							if r := recover(); r != nil {
+								t.Fatalf("an empty transcription reached billing: %v", r)
+							}
+						}()
+						err = f.c.handleNonStreamingSpeechToText(ctx, resp, nil, reqModel)
+					}()
+
+					if !stderrors.Is(err, errSpeechAudioTooShort) {
+						t.Fatalf("err = %v, want errSpeechAudioTooShort", err)
+					}
+					if rec.Code != http.StatusBadRequest {
+						t.Fatalf("status = %d, want 400: %s", rec.Code, rec.Body.Bytes())
+					}
+					var got struct {
+						Error struct {
+							Message string `json:"message"`
+							Type    string `json:"type"`
+							Param   string `json:"param"`
+							Code    string `json:"code"`
+						} `json:"error"`
+					}
+					if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+						t.Fatalf("the refusal is not a JSON error object: %v: %s", err, rec.Body.Bytes())
+					}
+					if got.Error.Code != speechAudioTooShortCode || got.Error.Type != "invalid_request_error" || got.Error.Param != "file" || got.Error.Message == "" {
+						t.Errorf("error = %+v, want code %q, type invalid_request_error, param file, a message", got.Error, speechAudioTooShortCode)
+					}
+					// No transcript, sealed or in the clear.
+					var top map[string]json.RawMessage
+					_ = json.Unmarshal(rec.Body.Bytes(), &top)
+					if len(top) != 1 || bytes.Contains(rec.Body.Bytes(), []byte(e2eeBodyMarker)) || bytes.Contains(rec.Body.Bytes(), []byte(`" you"`)) {
+						t.Errorf("the refusal carries more than the error: %s", rec.Body.Bytes())
+					}
+					if key := rec.Header().Get("ZG-Res-Key"); key != "" {
+						t.Errorf("ZG-Res-Key = %q on a refusal: a handle to a signature that will never exist", key)
+					}
+					// The caller's error, not the provider's: an upstream or broker
+					// attribution would count against the provider's health.
+					if src, _ := ctx.Get(monitor.CtxKeyFailureSource); src != monitor.FailureSourceClient {
+						t.Errorf("failure source = %v, want %q", src, monitor.FailureSourceClient)
+					}
+					if ignore, _ := ctx.Get("ignoreError"); ignore != true {
+						t.Errorf("ignoreError = %v, want true: a client error is not a broker error", ignore)
+					}
+					// It hit the upstream, so a whitelisted one is still counted for
+					// reconciliation, as the served path counts a zero-second request.
+					wantRows := 0
+					if whitelisted {
+						wantRows = 1
+					}
+					if len(rdb.calls) != wantRows {
+						t.Fatalf("reconciliation rows = %d, want %d", len(rdb.calls), wantRows)
+					}
+					if whitelisted {
+						row := rdb.calls[0]
+						if row.RequestCount != 1 || row.InputCount != 0 || row.Unit != constant.BillingUnitSeconds {
+							t.Errorf("reconciliation row = %+v, want one request of zero seconds", row)
+						}
+					}
+				})
+			}
+		}
+	}
+}
+
+// Short is not empty: 0.05s of audio is reported as such and served. vLLM's
+// json rounds it UP to one second, so only the exact zero is refused.
+func TestShortAudioIsStillServed(t *testing.T) {
+	for _, body := range []string{
+		`{"duration":"0.05","language":"en","segments":[],"text":" you","words":null}`,
+		`{"text":" you","usage":{"type":"duration","seconds":1}}`,
+	} {
+		t.Run(body, func(t *testing.T) {
+			f := speechFixture(t)
+			f.c.Service.TargetSeparated = true
+			f.c.reconciliationDB = &mockReconciliationDB{}
+
+			rec := httptest.NewRecorder()
+			gin.SetMode(gin.TestMode)
+			ctx, _ := gin.CreateTestContext(rec)
+			ctx.Request = httptest.NewRequest("POST", "/v1/audio/transcriptions", nil)
+			resp := &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(body)),
+			}
+			if err := f.c.handleNonStreamingSpeechToText(ctx, resp, nil, model.Request{IsWhitelisted: true, RequestHash: "req-1"}); err != nil {
+				t.Fatalf("short audio must be served: %v", err)
+			}
+			if rec.Code != http.StatusOK || rec.Body.String() != body {
+				t.Errorf("status %d, body %s: want 200 and the upstream body", rec.Code, rec.Body.Bytes())
+			}
+		})
+	}
+}
+
+// What counts as a report of zero seconds: exact zero at every locator present,
+// and nothing that could be read as audio having been processed.
+func TestSpeechReportsNoAudio(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		body string
+		want bool
+	}{
+		{"vLLM json", `{"text":" you","usage":{"type":"duration","seconds":0}}`, true},
+		{"vLLM verbose_json", `{"duration":"0.0","segments":[],"text":" you","words":null}`, true},
+		{"numeric duration", `{"duration":0}`, true},
+		{"quoted usage.seconds", `{"usage":{"seconds":" 0 "}}`, true},
+		{"both locators zero", `{"duration":0.0,"usage":{"seconds":"0"}}`, true},
+		{"zero token counts beside zero seconds", `{"usage":{"seconds":0,"input_tokens":0,"output_tokens":0,"total_tokens":0}}`, true},
+		{"null usage beside a zero duration", `{"duration":0,"usage":null}`, true},
+
+		{"short audio", `{"duration":"0.05"}`, false},
+		{"rounded-up seconds", `{"usage":{"seconds":1}}`, false},
+		{"a positive locator beside a zero one", `{"duration":0,"usage":{"seconds":3}}`, false},
+		{"a negative duration", `{"duration":-1}`, false},
+		{"tokens counted beside zero seconds", `{"usage":{"seconds":0,"input_tokens":14}}`, false},
+		{"tokens counted beside a zero duration", `{"duration":0,"usage":{"total_tokens":5}}`, false},
+		{"token usage alone", `{"usage":{"type":"tokens","input_tokens":0,"output_tokens":0}}`, false},
+		{"null duration", `{"duration":null}`, false},
+		{"empty-string duration", `{"duration":""}`, false},
+		{"non-numeric duration", `{"duration":"abc"}`, false},
+		{"quoted infinity", `{"duration":"Inf"}`, false},
+		{"a non-number beside a zero", `{"duration":"abc","usage":{"seconds":0}}`, false},
+		{"a null seconds beside a zero duration", `{"duration":0,"usage":{"seconds":null}}`, false},
+		{"a non-object usage", `{"duration":0,"usage":3.5}`, false},
+		{"no locator", `{"text":" you"}`, false},
+		{"not an object", `[0]`, false},
+		{"null", `null`, false},
+		{"not JSON", `0`, false},
+		{"plain text", ` you`, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := speechReportsNoAudio([]byte(tt.body)); got != tt.want {
+				t.Errorf("speechReportsNoAudio(%s) = %v, want %v", tt.body, got, tt.want)
+			}
+		})
+	}
+}
+
+// The rewrite itself: only the two locators, only a JSON number literal, the
+// literal kept verbatim, and everything else left as the upstream sent it.
+func TestSpeechNumericQuantityEncoding(t *testing.T) {
+	for _, tt := range []struct {
+		name, in, want string
+	}{
+		// Nothing to rewrite returns the input byte for byte — not a re-marshal
+		// that happens to be equivalent.
+		{"already numeric", `{"text":"a",  "duration":3.2}`, `{"text":"a",  "duration":3.2}`},
+		{"no locator at all", `{"text":"a"}`, `{"text":"a"}`},
+		{"not an object", `[1,2]`, `[1,2]`},
+		{"not JSON", `hello`, `hello`},
+		{"null usage left for the sealer to refuse", `{"usage":null}`, `{"usage":null}`},
+		{"non-number strings left for the sealer to refuse", `{"duration":"Inf"}`, `{"duration":"Inf"}`},
+		{"a quoted JSON value that is not a number", `{"duration":"true"}`, `{"duration":"true"}`},
+		{"two numbers in one string", `{"duration":"1 2"}`, `{"duration":"1 2"}`},
+		{"other usage keys are not rewritten", `{"usage":{"input_tokens":"7"}}`, `{"usage":{"input_tokens":"7"}}`},
+
+		// The literal is kept, not re-rendered through a float.
+		{"duration", `{"duration":"3.0","text":"a"}`, `{"duration":3.0,"text":"a"}`},
+		{"exponent", `{"duration":"1e3"}`, `{"duration":1e3}`},
+		{"surrounding whitespace", `{"duration":"  0.05\n"}`, `{"duration":0.05}`},
+		{"usage.seconds, siblings kept", `{"usage":{"type":"duration","seconds":"12"}}`, `{"usage":{"seconds":12,"type":"duration"}}`},
+		// Not HTML-escaped: a transcript that says "<b> & </b>" keeps its bytes.
+		{"html in an untouched field", `{"duration":"1","text":"<b> & </b>"}`, `{"duration":1,"text":"<b> & </b>"}`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := string(speechNumericQuantityEncoding([]byte(tt.in))); got != tt.want {
+				t.Errorf("speechNumericQuantityEncoding(%s) = %s, want %s", tt.in, got, tt.want)
 			}
 		})
 	}

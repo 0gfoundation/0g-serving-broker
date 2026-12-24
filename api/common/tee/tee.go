@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ecdsa"
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"os"
 	"strings"
@@ -126,6 +127,14 @@ type TeeService struct {
 	QuoteSig   []byte
 	QuoteV2Sig []byte
 
+	// QuoteState is the report_data v2 quote — report_data = enc_pub ‖ SHA-256(state
+	// document) — with the document itself in its "state_document" member, and
+	// QuoteStateSig the signature over it, computed once like the two above. Empty when
+	// the controller serves no state document (no attestation proxy, or one that predates
+	// it). doc/design/report-data-v2.md.
+	QuoteState    string
+	QuoteStateSig []byte
+
 	// E2EE (0g-pc SPEC §4) enclave encryption key. Derived inside the TEE from a
 	// path distinct from the signer, optionally bound into the quote's report_data
 	// (§4.2, see reportData), and used as the HPKE recipient to unseal sealed
@@ -133,6 +142,14 @@ type TeeService struct {
 	EncPrivateKey pccrypto.PrivateKey
 	EncPublicKey  pccrypto.PublicKey
 	KeyID         []byte // SHA-256(enc_pub)[0:8] (§4.3)
+
+	// E2EEFeatures are the 0g-pc protocol features this process implements,
+	// published as `e2ee_features` in the §4.2 quote reply (GET /quote?legacy=false)
+	// SyncQuote builds. A gateway
+	// reads them from the quote at the provider's on-chain URL to decide what it
+	// may ask of this enclave — e.g. "resp-bind" (0g-pc SPEC §7.6), without which
+	// it must not attach `_bind`. Set before SyncQuote; empty publishes nothing.
+	E2EEFeatures []string
 }
 
 func NewTeeService(clientType ClientType, logger log.Logger) (*TeeService, error) {
@@ -229,13 +246,79 @@ func (s *TeeService) SyncQuote(ctx context.Context, nvQuote bool) error {
 		if err != nil {
 			return errors.Wrap(err, "tdx quote (§4.2)")
 		}
+		// Only on the §4.2 quote, the one a gateway that can use the features reads
+		// (they need the enc key it binds), and before signing so the signature
+		// covers them. The legacy reply stays byte-for-byte what it was for the
+		// clients that predate both; and with the §4.2 quote switched off the
+		// fallback advertises nothing, which is the safe answer.
+		//
+		s.QuoteV2 = s.advertiseE2EEFeatures(s.QuoteV2)
 		if s.QuoteV2Sig, err = s.Sign(crypto.Keccak256([]byte(s.QuoteV2))); err != nil {
 			s.logger.Warnf("§4.2 quote will be served unsigned: %v", err)
 			s.QuoteV2Sig = nil
 		}
 	}
 
+	s.QuoteState, s.QuoteStateSig = "", nil
+	if s.remote != nil {
+		s.syncStateQuote(ctx, client, nvQuote)
+	}
+
 	return nil
+}
+
+// syncStateQuote builds the report_data v2 quote: the state document from the controller,
+// a quote over enc_pub ‖ SHA-256(document), and the document carried in the reply.
+//
+// Best effort. The legacy and §4.2 quotes are what every client reads today; a controller
+// that predates /State, or cannot build the document right now, leaves this one empty and
+// GET /v1/quote?report_data_version=2 answers that it is unavailable rather than serving a
+// different layout under that name.
+//
+// The proxy quotes a v2 report_data only for the document it would build itself and the
+// enc_pub it derives for that document's identity, so a document that moved between the two
+// calls is refused there, and this sync serves no v2 quote. Image and primary-config changes
+// restart this process, so their next sync gets a consistent pair; a change that does not
+// restart it (an engine, a container instance's config — ledger deployments only) leaves the
+// v2 quote absent until the next restart (doc/rtmr3-records.md §8.1).
+func (s *TeeService) syncStateQuote(ctx context.Context, client TappdClient, nvQuote bool) {
+	// Bounded: this quote is best effort, and a controller that cannot answer must not hold
+	// up a boot the other two quotes have already completed.
+	stateCtx, cancel := context.WithTimeout(ctx, remoteSignerTimeout)
+	doc, err := s.remote.StateDocument(stateCtx)
+	cancel()
+	if err != nil {
+		s.logger.Warnf("report_data v2 quote unavailable: %v", err)
+		return
+	}
+	if len(s.EncPublicKey) != reportDataSize/2 {
+		s.logger.Warnf("report_data v2 quote unavailable: enc_pub is %d bytes", len(s.EncPublicKey))
+		return
+	}
+	sum := sha256.Sum256(doc)
+	reportData := append(append([]byte{}, s.EncPublicKey...), sum[:]...)
+
+	quote, err := client.TdxQuote(ctx, reportData, nvQuote)
+	if err != nil {
+		s.logger.Warnf("report_data v2 quote unavailable: %v", err)
+		return
+	}
+	if quote, err = withQuoteMember(quote, "state_document", string(doc)); err != nil {
+		s.logger.Warnf("report_data v2 quote unavailable: %v", err)
+		return
+	}
+	quote = s.advertiseE2EEFeatures(quote)
+	sig, err := s.Sign(crypto.Keccak256([]byte(quote)))
+	if err != nil {
+		s.logger.Warnf("report_data v2 quote will be served unsigned: %v", err)
+		sig = nil
+	}
+	s.QuoteState, s.QuoteStateSig = quote, sig
+}
+
+// GetStateQuote returns the report_data v2 quote and its signature, or "" when there is none.
+func (s *TeeService) GetStateQuote() (string, []byte) {
+	return s.QuoteState, s.QuoteStateSig
 }
 
 // GetQuote returns the cached quote for the requested report_data layout. When
@@ -281,20 +364,36 @@ func bindEncPubEnabled() bool {
 	}
 }
 
-// getEncKey derives the enclave X25519 enc key from the TEE key-derivation
-// service on a path distinct from the signer key (§4.1). The derivation is
-// deterministic in the underlying material, so the key is measurement-tied and
-// stable across restarts on a real backend, and rotates with the measurement.
+// getEncKey returns the enclave X25519 enc key (§4.1).
+//
+// Without the controller (the broker holds dstack's socket itself) the key is generated
+// at random on every start and lives only in this process's memory. It must not come from
+// GetKey: dstack derives keys from the app id and a caller-chosen path only, so any compose
+// later deployed under the same app id — including one that is not the reviewed compose —
+// can call GetKey on the same path and obtain the same key. It could then replay the quote
+// the reviewed deployment published (a quote carries no freshness) and unseal whatever
+// clients seal to that enc_pub. A key that never existed outside the reviewed deployment's
+// memory cannot be recovered that way. The cost is a new enc_pub per restart; clients
+// sealed to the old one get 409 e2ee_key_mismatch before inference and billing, and
+// re-read the quote (0g-pc client/core/keyrefresh.go).
+//
+// With the controller, the key stays the controller-derived one: the controller recomputes
+// enc_pub from the same material to judge the report_data this broker asks it to quote
+// (attestproxy/reportdata.go), and a random key would never match. The mock backend stays
+// deterministic for tests.
 func (s *TeeService) getEncKey(ctx context.Context, client TappdClient) (pccrypto.PrivateKey, pccrypto.PublicKey, error) {
 	var material string
 	var err error
-	if s.remote != nil {
+	switch {
+	case s.remote != nil:
 		// Per running image on this path, so an upgraded image cannot unseal what clients
 		// sealed to its predecessor. The controller derives it on the same suffix this
 		// package uses (EncKeyDerivePathSuffix), and returns the material verbatim.
 		material, err = s.remote.EncKeyMaterial(ctx)
-	} else {
+	case s.clientType == Mock:
 		material, err = client.DeriveKey(ctx, encKeyDerivePath)
+	default:
+		return generateEncKey()
 	}
 	if err != nil {
 		return nil, nil, errors.Wrap(err, "deriving enc key material")
@@ -534,4 +633,53 @@ func verifyChainIsLocal(ctx context.Context, url string) error {
 			url, observed, hardhatChainID)
 	}
 	return nil
+}
+
+// advertiseE2EEFeatures returns quote with s.E2EEFeatures added, or quote
+// unchanged when they cannot be added. That failure is logged, not returned: a
+// gateway that does not see the features keeps sealing as it does today, so a
+// reply without them is a safe degradation, while failing SyncQuote over an
+// advertisement would take the whole inference server down at startup.
+func (s *TeeService) advertiseE2EEFeatures(quote string) string {
+	advertised, err := withE2EEFeatures(quote, s.E2EEFeatures)
+	if err != nil {
+		s.logger.Warnf("§4.2 quote will be served without e2ee_features %v: %v", s.E2EEFeatures, err)
+		return quote
+	}
+	return advertised
+}
+
+// withE2EEFeatures adds `"e2ee_features": features` to a quote reply, a JSON
+// object every TappdClient produces. It splices the member in before the closing
+// brace rather than re-marshaling, so every byte the backend produced — the
+// quote, the event log, the app compose a client hashes — is served exactly as
+// before. No features leaves the reply untouched.
+func withE2EEFeatures(quote string, features []string) (string, error) {
+	if len(features) == 0 {
+		return quote, nil
+	}
+	return withQuoteMember(quote, "e2ee_features", features)
+}
+
+// withQuoteMember splices `"name": value` into a quote reply before its closing brace, for
+// the reason withE2EEFeatures gives: every byte the backend produced stays as it was.
+func withQuoteMember(quote, name string, value interface{}) (string, error) {
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(quote), &obj); err != nil || obj == nil {
+		return "", fmt.Errorf("quote reply is not a JSON object, cannot add %s", name)
+	}
+	if _, ok := obj[name]; ok {
+		return "", fmt.Errorf("quote reply already carries %s", name)
+	}
+	member, err := json.Marshal(value)
+	if err != nil {
+		return "", err
+	}
+	body := strings.TrimRight(quote, " \t\r\n")
+	body = strings.TrimSuffix(body, "}")
+	sep := ","
+	if len(obj) == 0 {
+		sep = ""
+	}
+	return body + sep + `"` + name + `":` + string(member) + "}", nil
 }

@@ -2,13 +2,15 @@ package ctrl
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"net/url"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/0glabs/0g-serving-broker/common/attest"
 	"github.com/0glabs/0g-serving-broker/controller/internal/attestproxy"
+	"github.com/0glabs/0g-serving-broker/controller/internal/docker"
 	"github.com/0glabs/0g-serving-broker/inference/config"
 )
 
@@ -74,7 +76,7 @@ const recordUpstreamSetTimeout = 30 * time.Second
 // was recorded, so the caller decides whether a deployment that cannot describe its own
 // upstreams should start.
 func (c *Ctrl) RecordUpstreamSet(ctx context.Context) error {
-	if !c.config.RecordUpstreamSet {
+	if !c.recordsUpstreamSet() {
 		// Not an error and not a warning. Off is the default and the correct state until
 		// every reader of this deployment's quote can read the record — see the field.
 		return nil
@@ -83,7 +85,21 @@ func (c *Ctrl) RecordUpstreamSet(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, recordUpstreamSetTimeout)
 	defer cancel()
 
-	return c.recordUpstreamSet(ctx, "RecordUpstreamSet", &c.fullConfig.Service)
+	if err := c.adoptBrokerTargetURL(ctx); err != nil {
+		return err
+	}
+
+	if c.hasInProcessInstances() {
+		primary, err := os.ReadFile(c.config.ConfigFile)
+		if err != nil {
+			c.logger.Errorf("[RecordUpstreamSet] Could not read the primary config %s, recording the set as unreadable: %v", c.config.ConfigFile, err)
+			return c.invalidateUpstreamSet(ctx, "RecordUpstreamSet")
+		}
+		members, err := c.inProcessUpstreams(primary, "", nil)
+		return c.recordUpstreamSet(ctx, "RecordUpstreamSet", members, err)
+	}
+	members, err := upstreamsFromConfig(&c.fullConfig.Service)
+	return c.recordUpstreamSet(ctx, "RecordUpstreamSet", members, err)
 }
 
 // RecordUpstreamSetFromContent records the set a config that is about to be written
@@ -139,19 +155,68 @@ func (c *Ctrl) RecordUpstreamSetFromContent(ctx context.Context, content string)
 	// never recorded a set has nothing to correct, and writing anything here would be the
 	// FIRST zg-upstream-set event it ever emitted — which is exactly the hard-fail the
 	// switch exists to keep off.
-	if !c.config.RecordUpstreamSet {
+	if !c.recordsUpstreamSet() {
 		return nil
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, recordUpstreamSetTimeout)
 	defer cancel()
 
+	if c.hasInProcessInstances() {
+		members, err := c.inProcessUpstreams([]byte(content), "", nil)
+		return c.recordUpstreamSet(ctx, "ApplyCoreConfig", members, err)
+	}
 	svc, err := config.ServiceFromYAML([]byte(content))
 	if err != nil {
 		c.logger.Errorf("[ApplyCoreConfig] The new config cannot be read the way the broker reads it, so the set it permits is unknown: %v", err)
 		return c.invalidateUpstreamSet(ctx, "ApplyCoreConfig")
 	}
-	return c.recordUpstreamSet(ctx, "ApplyCoreConfig", svc)
+	members, err := upstreamsFromConfig(svc)
+	return c.recordUpstreamSet(ctx, "ApplyCoreConfig", members, err)
+}
+
+// recordInProcessInstanceUpstreamSet is RecordUpstreamSetFromContent for a change
+// to an in-process instance's config: the set the whole process permits once that
+// instance's file holds content. Same switch, same order (before the write), same
+// fail-closed rules.
+func (c *Ctrl) recordInProcessInstanceUpstreamSet(ctx context.Context, name, content string) error {
+	if !c.recordsUpstreamSet() {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, recordUpstreamSetTimeout)
+	defer cancel()
+
+	tag := "ApplyInstanceConfig " + name
+	primary, err := os.ReadFile(c.config.ConfigFile)
+	if err != nil {
+		c.logger.Errorf("[%s] Could not read the primary config %s, recording the set as unreadable: %v", tag, c.config.ConfigFile, err)
+		return c.invalidateUpstreamSet(ctx, tag)
+	}
+	members, err := c.inProcessUpstreams(primary, name, []byte(content))
+	return c.recordUpstreamSet(ctx, tag, members, err)
+}
+
+// inProcessUpstreams is the set of a process serving in-process instances: every
+// provider's destinations, each member tagged with its provider, from primary as the
+// primary config and the instance files (content replacing name's). A destination
+// several providers use is one member per provider, since each may reach it.
+func (c *Ctrl) inProcessUpstreams(primary []byte, name string, content []byte) ([]attest.Upstream, error) {
+	sources, err := config.InProcessUpstreamSources(c.configDir, primary, name, content)
+	if err != nil {
+		return nil, err
+	}
+	var all []attest.Upstream
+	for _, s := range sources {
+		members, err := upstreamsFromConfig(s.Service)
+		if err != nil {
+			return nil, fmt.Errorf("provider %s: %w", s.Provider, err)
+		}
+		for i := range members {
+			members[i].Provider = s.Provider
+		}
+		all = append(all, members...)
+	}
+	return all, nil
 }
 
 // recordUpstreamSet is the body both entry points share: derive, render, emit, and fall
@@ -161,9 +226,9 @@ func (c *Ctrl) RecordUpstreamSetFromContent(ctx context.Context, content string)
 // switch has been checked, and the context is bounded.
 //
 // tag is the caller's log prefix, so an operator reading the journal can tell a boot
-// record from one a config change wrote.
-func (c *Ctrl) recordUpstreamSet(ctx context.Context, tag string, svc *config.Service) error {
-	members, err := upstreamsFromConfig(svc)
+// record from one a config change wrote. members and err are the caller's derivation
+// of the set; an err records the set as unreadable.
+func (c *Ctrl) recordUpstreamSet(ctx context.Context, tag string, members []attest.Upstream, err error) error {
 	if err != nil {
 		c.logger.Errorf("[%s] Cannot express this config's upstreams as a set, recording it as unreadable: %v", tag, err)
 		return c.invalidateUpstreamSet(ctx, tag)
@@ -204,7 +269,7 @@ func (c *Ctrl) recordUpstreamSet(ctx context.Context, tag string, svc *config.Se
 	}
 	c.logger.Infof("[%s] Recorded %d permitted upstream(s)", tag, len(members))
 
-	return c.bindKeysToUpstreamSet(ctx, tag, hash)
+	return c.bindKeysToUpstreamSet(ctx, tag, hash, payload)
 }
 
 // bindKeysToUpstreamSet makes the signing and encryption keys a function of the set just
@@ -244,33 +309,45 @@ func (c *Ctrl) recordUpstreamSet(ctx context.Context, tag string, svc *config.Se
 // refuses outright for exactly this reason. Here the set is still worth recording, so it
 // is: the record is written and left UNBOUND, loudly, because a set nobody can read is
 // strictly less than a set that is merely unenforced.
-func (c *Ctrl) bindKeysToUpstreamSet(ctx context.Context, tag, hash string) error {
+func (c *Ctrl) bindKeysToUpstreamSet(ctx context.Context, tag, hash, setPayload string) error {
 	if os.Getenv(attestproxy.SocketEnvVar) == "" {
 		c.logger.Warnf("[%s] Recorded the upstream set but bound no key to it: %s is unset, so the broker derives its own keys and a record naming one derived here could never match its quote. The set is recorded and readable; changing it will NOT rotate the signer or reset the on-chain acknowledgement.", tag, attestproxy.SocketEnvVar)
 		return nil
 	}
 
+	// Without a ledger there is no image record to write, so the digest and the derived keys
+	// that record would carry are not needed: binding is storing the hash. That is also why
+	// this cannot wait on the broker container — at boot it may not be running yet.
+	if c.ledger == ledgerNone {
+		c.bindUpstreamSet(hash, setPayload)
+		c.logger.Infof("[%s] Keys bound to the permitted upstream set (no ledger)", tag)
+		return nil
+	}
+
+	// Each failure below is returned, not logged and passed over. Passing over left the set
+	// recorded and the keys unbound, which looks like a bound deployment to anyone reading
+	// the set record while the signer does not depend on it — the fail-open state this
+	// binding exists to close (report-data-v2.md §4.4). At boot the caller stops; on a
+	// config change the change is refused.
 	digest, err := c.RunningBrokerDigest(ctx)
 	if err != nil {
 		// Unbound rather than half-bound. Binding needs the digest as much as the hash, and
 		// storing the hash without being able to write the record would make the broker
 		// derive a key nothing describes.
-		c.logger.Errorf("[%s] Recorded the upstream set but could not resolve the broker's digest, so no key is bound to it: %v", tag, err)
-		return nil
+		return fmt.Errorf("recorded the upstream set but could not resolve the broker's digest, so no key is bound to it: %w", err)
 	}
 
 	id := attestproxy.KeyIdentity{Digest: digest, UpstreamSetHash: hash}
 	signer, encPub, err := c.deriver.ImageKeys(ctx, id)
 	if err != nil {
-		c.logger.Errorf("[%s] Recorded the upstream set but could not derive the keys bound to it, so none is bound: %v", tag, err)
-		return nil
+		return fmt.Errorf("recorded the upstream set but could not derive the keys bound to it, so none is bound: %w", err)
 	}
 
 	// Bound BEFORE the record is written, and the record written before this returns —
 	// which is before main.go starts the proxy and before ApplyCoreConfig restarts the
 	// broker. So there is no moment at which the broker can obtain a key from this value
 	// while the ledger still describes the previous one.
-	c.bindUpstreamSetHash(hash)
+	c.bindUpstreamSet(hash, setPayload)
 
 	payload := c.config.ImageRepo + "@" + digest + " " + signer + " " + encPub
 	if err := c.emitter.EmitEvent(ctx, attest.EventImageUpdate, []byte(payload)); err != nil {
@@ -302,6 +379,16 @@ func (c *Ctrl) invalidateUpstreamSet(ctx context.Context, tag string) error {
 	// Before the emit, because the emit can fail: the ledger would then still name the old
 	// set while this process has stopped standing behind it, and unbound is the honest half
 	// of that. A running broker is unaffected either way, since it cached its keys at start.
+	//
+	// Without a ledger there is no record to supersede with, so nothing would tell a reader
+	// the set is unknown — and the unbound key would serve as if it were fine. Refuse keys
+	// instead, until a readable set is recorded. One step (markUpstreamSetUnreadable clears
+	// the hash too), so no reader sees an unbound hash that is not yet marked.
+	if c.ledger == ledgerNone {
+		c.markUpstreamSetUnreadable()
+		c.logger.Errorf("[%s] The permitted upstream set cannot be stated; serving no key until a readable set is recorded", tag)
+		return nil
+	}
 	c.bindUpstreamSetHash("")
 
 	if err := c.emitter.EmitEvent(ctx, attest.EventUpstreamSet, []byte(upstreamSetInvalidated)); err != nil {
@@ -334,9 +421,10 @@ func (c *Ctrl) invalidateUpstreamSet(ctx context.Context, tag string) error {
 // adding one upstream would report rewrites of the others that never happened, which
 // corrupts the one mechanism built to catch a deceptive rewrite.
 //
-//   - providerIdentity when set. Already required alongside a per-model targetUrl, and
-//     it is the same lowercase-alphanumeric-with-hyphens shape the record's identity
-//     field takes.
+//   - providerIdentity when set. Config warns when a forwarder's per-model targetUrl
+//     lacks one (a decentralized engine usually has none and falls to the host rule
+//     below), and it is the same lowercase-alphanumeric-with-hyphens shape the
+//     record's identity field takes.
 //   - otherwise the URL's hostname. Measured across the 12 LIVE deployments (44 upstream
 //     entries): 5 have no providerIdentity, all 5 target an in-CVM container, and all 5
 //     hostnames (phala-inference-guard, 0gm-sglang, qwavity-sia-vllm, api, vllm) are
@@ -359,100 +447,117 @@ func (c *Ctrl) invalidateUpstreamSet(ctx context.Context, tag string) error {
 // cannot say which is which, so it must not claim it can. Measured zero occurrences —
 // in all 32 deployments providerIdentity is already one-to-one with the upstream URL.
 func upstreamsFromConfig(svc *config.Service) ([]attest.Upstream, error) {
-	type candidate struct {
-		url      string
-		identity string
-	}
-	// Ordered, so the refusal below names whichever URL config listed first rather than
-	// whichever the map iterated to.
-	var order []string
-	byURL := map[string]candidate{}
-
-	add := func(rawURL, identity, where string) error {
-		if rawURL == "" {
-			return nil
-		}
-		prev, seen := byURL[rawURL]
-		if !seen {
-			order = append(order, rawURL)
-			byURL[rawURL] = candidate{url: rawURL, identity: identity}
-			return nil
-		}
-		// One URL reached under two identities is a config that cannot say which provider
-		// serves it, and the record would have to pick one. Refused for the same reason a
-		// duplicate name is: the set would be a claim nobody made.
-		if prev.identity != identity {
-			return fmt.Errorf("%s names %s with providerIdentity %q, but it is already recorded with %q: one destination has one identity", where, rawURL, identity, prev.identity)
-		}
-		return nil
-	}
-
-	if err := add(svc.TargetURL, svc.ProviderIdentity, "service.targetUrl"); err != nil {
-		return nil, err
-	}
-	for i := range svc.ModelPricing {
-		e := &svc.ModelPricing[i]
-		// The entry's identity falling back to the service-level one. This restates
-		// config.Service.effectiveIdentityOf, which is unexported — and it is the real
-		// semantics rather than a defensive default: config only WARNS when an entry sets
-		// targetUrl without providerIdentity ("will use the service-level value for the
-		// other"), so an entry can reach here with an empty one.
-		//
-		// Measured zero occurrences across the 32 mainnet deployments, so this branch is
-		// unexercised in production. Naming it anyway, because the alternative is deriving
-		// the name from the host of a per-model vendor URL, which is a dotted FQDN and
-		// would be refused — turning a config config itself accepts into an unreadable set.
-		identity := e.ProviderIdentity
-		if identity == "" {
-			identity = svc.ProviderIdentity
-		}
-		where := fmt.Sprintf("service.modelPricing[%q]", e.Model)
-		if err := add(e.TargetURL, identity, where); err != nil {
-			return nil, err
-		}
-	}
-
-	members := make([]attest.Upstream, 0, len(order))
-	byName := map[string]string{}
-	for _, u := range order {
-		c := byURL[u]
-		name, err := upstreamName(c.url, c.identity)
-		if err != nil {
-			return nil, err
-		}
-		// Redundant for the OUTCOME, and kept for the message. RenderUpstreamSet parses its
-		// own output, and parseUpstreamSet refuses a name spelled twice — so deleting these
-		// three lines changes nothing a reader sees, and a mutation doing so fails no test.
-		//
-		// What it changes is what an operator is told. This names both URLs and the field
-		// to edit; the reader's refusal says a name appears twice, about a record the
-		// operator never wrote. The condition is a config mistake, so the message is the
-		// whole value.
-		if other, dup := byName[name]; dup {
-			return nil, fmt.Errorf("upstreams %s and %s both derive the name %q: give each a distinct service.providerIdentity or modelPricing[].providerIdentity so the record can name them apart", other, c.url, name)
-		}
-		byName[name] = c.url
-		members = append(members, attest.Upstream{Name: name, URL: c.url, Identity: c.identity})
-	}
-	// Not sorted here. RenderUpstreamSet sorts, and it is the only consumer that looks at
-	// anything but the length — a sort whose sole justification was a caller that logs
-	// both lists was dead weight, and a mutation removing it failed no test.
-	return members, nil
+	return attest.UpstreamsFromCandidates(config.UpstreamCandidates(svc))
 }
 
 // upstreamName derives the record's name for one destination. See upstreamsFromConfig
 // for why it may not depend on the rest of the set.
 func upstreamName(rawURL, identity string) (string, error) {
-	if identity != "" {
-		return identity, nil
+	return attest.UpstreamName(rawURL, identity)
+}
+
+// restoreUpstreamSet records — and binds — the set of the config on disk again, after a
+// change that recorded or bound a new set did not complete.
+//
+// RecordUpstreamSetFromContent runs before the write, so by the time a change aborts it may
+// have (a) appended a set record naming the new destinations and (b) bound the keys to them.
+// Restoring only the config record, as the abort used to, leaves both: the ledger says
+// plaintext goes to the new set while the broker still forwards to the old one, and — since
+// the proxy derives the signing key per request — the broker's responses are signed for a set
+// it does not run. Recording the file on disk again supersedes the record and rebinds.
+//
+// Best effort, like the config record's restore: a failure is logged and the cause stands.
+// With a ledger, a restore whose image record fails leaves the keys unbound (see
+// bindKeysToUpstreamSet), which a verifier refuses against the set record — closed, not
+// open. Without one, an unreadable file serves no key.
+func (c *Ctrl) restoreUpstreamSet(ctx context.Context, tag string) {
+	if !c.recordsUpstreamSet() {
+		return
 	}
-	u, err := url.Parse(rawURL)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), restoreTimeout)
+	defer cancel()
+
+	content, err := os.ReadFile(c.config.ConfigFile)
 	if err != nil {
-		return "", fmt.Errorf("targetUrl %q does not parse, so no name can be derived for it: %w", rawURL, err)
+		c.logger.Errorf("[%s] Could not re-read the config file to restore the upstream set, recording it as unreadable: %v", tag, err)
+		if err := c.invalidateUpstreamSet(ctx, tag); err != nil {
+			c.logger.Errorf("[%s] Recording the upstream set as unreadable failed: %v", tag, err)
+		}
+		return
 	}
-	host := u.Hostname()
-	if !attest.ValidUpstreamName(host) {
-		return "", fmt.Errorf("targetUrl %q has no providerIdentity and its host %q cannot be a record name (lowercase alphanumeric, dashes and underscores, 63 bytes max): set providerIdentity for this upstream", rawURL, host)
+	if err := c.RecordUpstreamSetFromContent(ctx, string(content)); err != nil {
+		c.logger.Errorf("[%s] The upstream set of a config that was not applied could not be superseded: %v", tag, err)
+		return
 	}
-	return host, nil
+	c.logger.Infof("[%s] Upstream set restored to the config on disk", tag)
+}
+
+// adoptBrokerTargetURL makes this process compute the permitted set with the TARGET_URL the
+// broker runs with.
+//
+// TARGET_URL overrides service.targetUrl wherever a config is loaded (config.applyTargetURLEnv),
+// and the override is read from the loading process's own environment. The broker's compose
+// entry sets it; the controller's does not, as a rule. So the controller computed the set from
+// the file's targetUrl while the broker forwarded to TARGET_URL — and the recorded, bound set
+// could leave out the one destination the broker actually uses by default.
+//
+// Done once, at boot, before the first set is computed: every later computation (config
+// changes, restores, in-process instances) loads through the same override and now sees the
+// broker's value. The broker's environment does not change without recreating its container,
+// and the controller's own recreations keep it (mergeEnv).
+func (c *Ctrl) adoptBrokerTargetURL(ctx context.Context) error {
+	// The broker by its exact name: container lookup falls back to a substring match, which
+	// with no broker would read a neighbour's environment (a "…-broker-db") as the broker's.
+	var env map[string]string
+	status, err := c.dockerClient.GetContainerStatus(ctx, containerBroker)
+	if err == nil && (status == nil || status.Name != containerBroker) {
+		err = &docker.ContainerNotFoundError{Name: containerBroker}
+	}
+	if err == nil {
+		env, err = c.dockerClient.GetContainerEnv(ctx, containerBroker, []string{config.TargetURLEnvVar})
+	}
+	var missing *docker.ContainerNotFoundError
+	switch {
+	case errors.As(err, &missing):
+		// No broker container: nothing forwards anything, so there is no destination to
+		// miss — and refusing to start here would leave the deployment with no controller to
+		// recreate it (an image swap interrupted between remove and create). Keep this
+		// process's own view; the next boot with a broker adopts its value.
+		c.logger.Warnf("[RecordUpstreamSet] No broker container to read %s from; computing the set from the controller's own environment", config.TargetURLEnvVar)
+		return nil
+	case err != nil:
+		return fmt.Errorf("reading the broker's %s, which decides one of the destinations the set must name: %w", config.TargetURLEnvVar, err)
+	}
+	// Trimmed as the broker trims it (applyTargetURLEnv), so both sides name one string.
+	brokerValue := strings.TrimSpace(env[config.TargetURLEnvVar])
+	ownValue := os.Getenv(config.TargetURLEnvVar)
+	switch {
+	case brokerValue != "":
+		if err := os.Setenv(config.TargetURLEnvVar, brokerValue); err != nil {
+			return err
+		}
+		if c.fullConfig != nil {
+			c.fullConfig.Service.TargetURL = brokerValue
+		}
+	case ownValue != "":
+		// The broker runs on the file's targetUrl, but this process's startup config was
+		// overridden by its own TARGET_URL: drop it and take the file's value back. (The
+		// in-process path reads the file itself, through the override.)
+		if err := os.Unsetenv(config.TargetURLEnvVar); err != nil {
+			return err
+		}
+		if c.fullConfig == nil {
+			return nil
+		}
+		content, err := os.ReadFile(c.config.ConfigFile)
+		if err != nil {
+			return fmt.Errorf("re-reading %s: %w", c.config.ConfigFile, err)
+		}
+		svc, err := config.ServiceFromYAML(content)
+		if err != nil {
+			return fmt.Errorf("re-reading %s: %w", c.config.ConfigFile, err)
+		}
+		c.fullConfig.Service.TargetURL = svc.TargetURL
+	}
+	return nil
 }

@@ -107,7 +107,7 @@ func (d *DB) ListUsersWithUnsettledFees(opt *model.UserListOptions) ([]model.Use
 			u.user,
 			u.lock_balance,
 			u.last_balance_check_time,
-			COALESCE(SUM(CAST(r.fee AS DECIMAL(65,0))), 0) as calculated_unsettled_fee
+			COALESCE(SUM(CAST(COALESCE(r.settlement_remaining,r.fee) AS DECIMAL(65,0))), 0) as calculated_unsettled_fee
 		FROM user u
 		LEFT JOIN request r ON u.user = r.user_address AND r.processed = false
 		WHERE (u.skip_until IS NULL OR u.skip_until <= ?)
@@ -242,4 +242,3 @@ func (d *DB) ClearExpiredUserSkipUntil() error {
 		Where("skip_until IS NOT NULL AND skip_until <= ?", now).
 		Update("skip_until", nil).Error
 }
-

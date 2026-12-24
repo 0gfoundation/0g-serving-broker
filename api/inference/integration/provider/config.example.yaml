@@ -47,6 +47,7 @@ service:
   #     modality: "text->text"
   #     inputModalities: ["text"]
   #     outputModalities: ["text"]
+  #     # urlInputModalities: ["image"]  # media the upstream also takes as a link (not only a base64 data: URI); list only after a real link request worked on every API format served
   #     instructType: "chatml"  # Instruction format: "none", "alpaca", "chatml", etc.
   #     tokenizer: "llama3"    # Tokenizer identifier: "cl100k_base", "o200k_base", "llama3", etc.
   #   defaultParameters:
@@ -70,6 +71,28 @@ service:
   #   supportedFormats:
   #     - openai
   #     - anthropic
+  #   # Optional, for a model with "thinking" in supportedParameters and no
+  #   # "anthropic" in supportedFormats (MiniMax / Zhipu GLM on the OpenAI
+  #   # surface; load fails otherwise): the thinking.type values the upstream accepts. The
+  #   # broker writes reasoning_effort on as "adaptive" if listed, else "enabled",
+  #   # and off as "disabled" if listed (otherwise it forwards the request as sent).
+  #   # Unset = enabled/disabled. Set it on every modelPricing entry of the model.
+  #   # MiniMax-M3 rejects "enabled", so it needs:
+  #   # thinkingTypes: [adaptive, disabled]
+# Optional: per-modality chat pricing, as multiples ("num" or "num/den", no
+# spaces) of inputPrice / outputPrice. Billed from the upstream's
+# prompt_tokens_details (text/image/video/audio_tokens) and
+# completion_tokens_details.audio_tokens; a response without that split bills
+# flat. input: image / video / audio, each in [1, 100]. output: text_only_input
+# in (0, 1] (output rate when the input had no media) and audio in [1, 100]
+# (audio output; the response's other completion tokens are then free).
+# Cannot be combined with tieredPricing or cacheTokenBilling (divisor > 1).
+# A service.modelPricing entry may set its own modalityPricing.
+# Example: Alibaba qwen3-omni-flash (text 1.8, image/video 3.3, audio 15.8;
+# output 12.7, text-only 6.9, audio 62.6 per 1M tokens):
+# modalityPricing:
+#   input:  {image: "11/6", video: "11/6", audio: "79/9"}
+#   output: {text_only_input: "69/127", audio: "626/127"}
 # Optional: rate limiting and concurrency configuration.
 # concurrencyLimit:
 #   maxGlobalConcurrent: 20    # Max total concurrent requests to backend (default: 20)
@@ -80,6 +103,18 @@ service:
 #   perUserTPMBurst: 10000     # Max burst size for TPM (default: 0)
 #   perUserIPM: 10             # Max images per minute per user (default: 0 = disabled, text-to-image/image-editing)
 #   perUserIPMBurst: 5         # Max burst size for IPM (default: 0)
+# Optional: shed new inference requests with 429 + Retry-After while a self-hosted
+# sglang engine reports itself saturated. The count-based caps above cannot see a
+# KV cache filled by a few long contexts; this reads the engine's own gauges.
+# Chatbot services with a single engine only; sglang needs --enable-metrics.
+# Fails open: a failed scrape or a stale sample sheds nothing.
+# overloadGuard:
+#   enabled: true
+#   metricsUrl: "http://sglang:8000/metrics"
+#   maxQueueRequests: 5      # shed when sglang:num_queue_reqs >= 5 (0 = ignore)
+#   maxTokenUsage: 0.95      # shed when sglang:token_usage >= 0.95 (0 = ignore)
+#   pollInterval: "5s"       # scrape interval; samples older than 3x are ignored (default: 5s)
+#   retryAfter: "30s"        # Retry-After on a shed request (default: 30s)
 # Optional: HTTP client timeouts for broker→provider communication.
 # Tune based on GPU speed and model complexity (e.g., image generation may need longer timeouts).
 # providerHttp:

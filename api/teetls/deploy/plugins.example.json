@@ -1,0 +1,261 @@
+{
+  "NewAPI": "http://new-api:3000",
+  "TaskDirectory": "/var/lib/teetls/tasks",
+  "PluginAccessEnv": "TEETLS_ROUTER_SECRET",
+  "Vendors": {
+    "tokenhub": {
+      "Origin": "https://tokenhub-intl.tencentcloudmaas.com",
+      "TokenEnv": "LINE_TOKENHUB",
+      "PluginTokenEnv": "LINE_TOKENHUB_ROUTER",
+      "PluginModels": [
+        "eleven_v4",
+        "eleven_v4_turbo",
+        "eleven_v3",
+        "eleven_multilingual_v2",
+        "eleven_flash_v2_5",
+        "eleven_flash_v2"
+      ],
+      "AllowConversion": true,
+      "Models": {
+        "vidu-video-q3-turbo": "vidu-video-q3-turbo",
+        "vidu-video-q3-pro": "vidu-video-q3-pro",
+        "vidu-video-q4-preview": "vidu-video-q4-preview",
+        "eleven_v4": "custom-model-ll-v4",
+        "eleven_v4_turbo": "custom-model-ll-v4tb",
+        "eleven_v3": "custom-model-ll-v3",
+        "eleven_multilingual_v2": "custom-model-ll-mlv2",
+        "eleven_flash_v2_5": "custom-model-ll-fv2.5",
+        "eleven_flash_v2": "custom-model-ll-fv2"
+      },
+      "Operations": {
+        "/videos": "/v1/wand/vidu/text-to-video",
+        "/audio/speech": "/v1/wand/tts/sync_tts"
+      },
+      "PluginPaths": {
+        "/audio/speech": "/tokenhub-tts/v1/audio/speech"
+      },
+      "VideoPollPrefix": "/v1/wand/vidu/tasks/",
+      "VideoSubmitPaths": [
+        "/v1/wand/vidu/image-to-video",
+        "/v1/wand/vidu/start-end-to-video",
+        "/v1/wand/vidu/reference-to-video"
+      ],
+      "AssetHosts": [
+        "replace-with-reviewed-cdn.example"
+      ],
+      "VideoFormat": "vidu"
+    },
+    "bailian": {
+      "Origin": "https://replace-with-workspace.example",
+      "TokenEnv": "LINE_BAILIAN",
+      "PluginTokenEnv": "LINE_BAILIAN_ROUTER",
+      "PluginModels": [
+        "qwen-audio-3.1-tts-plus"
+      ],
+      "AllowConversion": true,
+      "Models": {
+        "qwen-audio-3.1-tts-plus": "qwen-audio-3.1-tts-plus",
+        "happyhorse-1.1": "happyhorse-1.1",
+        "happyhorse-1.0": "happyhorse-1.0",
+        "happyhorse-1.0-t2v": "happyhorse-1.0-t2v",
+        "happyhorse-1.1-t2v": "happyhorse-1.1-t2v",
+        "wan3.0-video": "wan3.0-video",
+        "happywan": "happywan"
+      },
+      "Operations": {
+        "/audio/speech": "/api/v1/services/audio/tts/SpeechSynthesizer",
+        "/videos": "/api/v1/services/aigc/video-generation/video-synthesis"
+      },
+      "PluginPaths": {
+        "/audio/speech": "/bailian-tts/v1/audio/speech"
+      },
+      "VideoFormat": "bailian",
+      "VideoPollPrefix": "/api/v1/tasks/",
+      "AssetHosts": [
+        "replace-with-reviewed-cdn.example"
+      ]
+    },
+    "minimax": {
+      "Origin": "https://api.minimax.io",
+      "TokenEnv": "LINE_MINIMAX",
+      "AllowConversion": true,
+      "Models": {
+        "MiniMax-H3": "MiniMax-H3"
+      },
+      "Operations": {
+        "/videos": "/v2/video_generation"
+      },
+      "VideoFormat": "minimax",
+      "VideoPollPrefix": "/v2/query/video_generation/",
+      "AssetHosts": [
+        "replace-with-reviewed-cdn.example"
+      ]
+    },
+    "seedance": {
+      "Origin": "https://ark.ap-southeast.bytepluses.com",
+      "TokenEnv": "LINE_SEEDANCE",
+      "AllowConversion": true,
+      "Models": {
+        "doubao-seedance-2-5-260628": "dreamina-seedance-2-5-260628",
+        "doubao-seedance-2-0-260128": "dreamina-seedance-2-0-260128",
+        "doubao-seedance-2-0-fast-260128": "dreamina-seedance-2-0-fast-260128",
+        "doubao-seedance-2-0-mini-260615": "dreamina-seedance-2-0-mini-260615"
+      },
+      "Operations": {
+        "/videos": "/api/v3/contents/generations/tasks"
+      },
+      "VideoFormat": "seedance",
+      "VideoPollPrefix": "/api/v3/contents/generations/tasks/",
+      "AssetHosts": [
+        "replace-with-reviewed-cdn.example"
+      ]
+    },
+    "tokenhub-minimax": {
+      "Origin": "https://tokenhub-intl.tencentcloudmaas.com",
+      "TokenEnv": "LINE_TOKENHUB_MINIMAX",
+      "AllowConversion": true,
+      "Models": {
+        "minimax-video-h3-highspeed": "minimax-video-h3-highspeed",
+        "minimax-video-h3-lite": "minimax-video-h3-lite"
+      },
+      "Operations": {
+        "/videos": "/v1/wand/minimax-video-v2/generation"
+      },
+      "VideoFormat": "minimax",
+      "VideoPollPrefix": "/v1/wand/minimax-video-v2/tasks/",
+      "AssetHosts": [
+        "replace-with-reviewed-cdn.example"
+      ]
+    },
+    "tokenhub-pixverse": {
+      "Origin": "https://tokenhub-intl.tencentcloudmaas.com",
+      "TokenEnv": "LINE_TOKENHUB_PIXVERSE",
+      "AllowConversion": true,
+      "Models": {
+        "pixverse-video-v6.0-max": "pixverse-video-v6.0-max"
+      },
+      "Operations": {
+        "/videos": "/v1/wand/pixverse/text-to-video"
+      },
+      "VideoFormat": "pixverse",
+      "VideoPollPrefix": "/v1/wand/pixverse/tasks/",
+      "AssetHosts": [
+        "replace-with-reviewed-cdn.example"
+      ],
+      "VideoSubmitPaths": [
+        "/v1/wand/pixverse/image-to-video"
+      ]
+    },
+    "minimax-tts": {
+      "Origin": "https://tokenhub-intl.tencentcloudmaas.com",
+      "TokenEnv": "LINE_MINIMAX_TTS",
+      "PluginTokenEnv": "LINE_MINIMAX_TTS_ROUTER",
+      "AllowConversion": true,
+      "Models": {
+        "minimax-speech-2.8-hd": "minimax-speech-2.8-hd",
+        "minimax-speech-2.8-turbo": "minimax-speech-2.8-turbo",
+        "minimax-speech-2.6-hd": "minimax-speech-2.6-hd",
+        "minimax-speech-2.6-turbo": "minimax-speech-2.6-turbo",
+        "minimax-speech-02-hd": "minimax-speech-02-hd",
+        "minimax-speech-02-turbo": "minimax-speech-02-turbo"
+      },
+      "Operations": {
+        "/audio/speech": "/v1/wand/minimax-tts/sync_tts"
+      },
+      "PluginModels": [
+        "minimax-speech-2.8-hd",
+        "minimax-speech-2.8-turbo",
+        "minimax-speech-2.6-hd",
+        "minimax-speech-2.6-turbo",
+        "minimax-speech-02-hd",
+        "minimax-speech-02-turbo"
+      ]
+    },
+    "openai": {
+      "Origin": "https://api.openai.com/v1",
+      "TokenEnv": "LINE_OPENAI",
+      "PluginTokenEnv": "LINE_OPENAI_ROUTER",
+      "AllowConversion": true,
+      "Models": {
+        "whisper-1": "whisper-1",
+        "gpt-4o-transcribe": "gpt-4o-transcribe",
+        "gpt-4o-mini-transcribe": "gpt-4o-mini-transcribe",
+        "tts-1": "tts-1",
+        "gpt-4o-mini-tts": "gpt-4o-mini-tts",
+        "gpt-image-1": "gpt-image-1",
+        "text-embedding-3-small": "text-embedding-3-small",
+        "gpt-4o": "gpt-4o"
+      },
+      "Operations": {
+        "/audio/transcriptions": "/audio/transcriptions",
+        "/audio/speech": "/audio/speech",
+        "/images/generations": "/images/generations",
+        "/images/edits": "/images/edits",
+        "/embeddings": "/embeddings",
+        "/chat/completions": "/chat/completions",
+        "/responses": "/responses"
+      },
+      "PluginModels": [
+        "tts-1",
+        "gpt-4o-mini-tts",
+        "gpt-4o"
+      ]
+    },
+    "tokenhub-hy-image-v3": {
+      "Origin": "https://tokenhub-intl.tencentcloudmaas.com",
+      "TokenEnv": "LINE_TOKENHUB_HY_IMAGE_V3",
+      "AllowConversion": true,
+      "Models": {
+        "hy-image-v3": "hy-image-v3"
+      },
+      "Operations": {
+        "/images/generations": "/v1/wand/hunyuan-image/v3-generation"
+      },
+      "InlineImage": true,
+      "AssetHosts": [
+        "replace-with-reviewed-cdn.example"
+      ]
+    },
+    "tokenhub-hy-image-v3-5-preview": {
+      "Origin": "https://tokenhub-intl.tencentcloudmaas.com",
+      "TokenEnv": "LINE_TOKENHUB_HY_IMAGE_V3_5_PREVIEW",
+      "AllowConversion": true,
+      "Models": {
+        "hy-image-v3.5-preview": "hy-image-v3.5-preview"
+      },
+      "Operations": {
+        "/images/generations": "/v1/wand/hunyuan-image/v35-generation"
+      },
+      "InlineImage": true,
+      "AssetHosts": [
+        "replace-with-reviewed-cdn.example"
+      ]
+    },
+    "tokenhub-seedream-image-v5-5": {
+      "Origin": "https://tokenhub-intl.tencentcloudmaas.com",
+      "TokenEnv": "LINE_TOKENHUB_SEEDREAM_IMAGE_V5_5",
+      "AllowConversion": true,
+      "Models": {
+        "seedream-image-v5.5": "seedream-image-v5.5"
+      },
+      "Operations": {
+        "/images/generations": "/v1/wand/si-image/generation"
+      },
+      "InlineImage": true,
+      "AssetHosts": [
+        "replace-with-reviewed-cdn.example"
+      ]
+    },
+    "second-editor": {
+      "Origin": "https://replace-with-editor.example/v1",
+      "TokenEnv": "LINE_SECOND_EDITOR",
+      "AllowConversion": true,
+      "Models": {
+        "gpt-image-1": "gpt-image-1"
+      },
+      "Operations": {
+        "/images/edits": "/images/edits"
+      }
+    }
+  }
+}

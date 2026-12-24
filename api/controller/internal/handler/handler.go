@@ -1,22 +1,28 @@
 package handler
 
 import (
+	"context"
 	"errors"
 	"net/http"
+	"strconv"
 
 	"github.com/gin-gonic/gin"
 
 	"github.com/0glabs/0g-serving-broker/controller/internal/ctrl"
+	"github.com/0glabs/0g-serving-broker/inference/config"
 )
 
 // Handler handles HTTP requests for the controller
 type Handler struct {
 	ctrl *ctrl.Ctrl
+	// applyCoreConfig is ctrl.ApplyCoreConfig, held separately so the PUT
+	// /v1/config/core response can be tested without a docker daemon.
+	applyCoreConfig func(context.Context, string) error
 }
 
 // NewHandler creates a new handler
 func NewHandler(c *ctrl.Ctrl) *Handler {
-	return &Handler{ctrl: c}
+	return &Handler{ctrl: c, applyCoreConfig: c.ApplyCoreConfig}
 }
 
 // RegisterRoutes registers all routes on the given router group
@@ -26,6 +32,7 @@ func (h *Handler) RegisterRoutes(v1 *gin.RouterGroup) {
 	{
 		containers.GET("", h.ListContainers)
 		containers.GET("/:name", h.GetContainer)
+		containers.GET("/:name/logs", h.GetContainerLogs)
 		containers.POST("/:name/start", h.StartContainer)
 		containers.POST("/:name/stop", h.StopContainer)
 		containers.POST("/:name/restart", h.RestartContainer)
@@ -35,7 +42,8 @@ func (h *Handler) RegisterRoutes(v1 *gin.RouterGroup) {
 	config := v1.Group("/config")
 	{
 		// Core config (shared by broker and event) - YAML file
-		// PUT updates config AND restarts broker+event
+		// PUT updates config AND restarts broker+event.
+		// ?instance=<name> addresses an extra instance's config instead of the primary's.
 		config.GET("/core", h.GetCoreConfig)
 		config.PUT("/core", h.UpdateCoreConfig)
 
@@ -115,6 +123,34 @@ func (h *Handler) GetContainer(ctx *gin.Context) {
 	ctx.JSON(http.StatusOK, status)
 }
 
+// GetContainerLogs returns the tail of a container's stdout and stderr as text.
+//
+// ?tail=N, default 200, at most 5000: enough to read a crash loop, bounded so a
+// single call cannot pull a whole log volume through the gateway.
+func (h *Handler) GetContainerLogs(ctx *gin.Context) {
+	name := ctx.Param("name")
+	tail := 200
+	if raw := ctx.Query("tail"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 || n > 5000 {
+			ctx.JSON(http.StatusBadRequest, gin.H{"error": "tail must be an integer between 1 and 5000"})
+			return
+		}
+		tail = n
+	}
+
+	logs, err := h.ctrl.GetContainerLogs(ctx, name, tail)
+	if err != nil {
+		if _, ok := err.(*ctrl.InvalidContainerError); ok {
+			ctx.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		ctx.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	ctx.Data(http.StatusOK, "text/plain; charset=utf-8", []byte(logs))
+}
+
 // StartContainer starts a container
 func (h *Handler) StartContainer(ctx *gin.Context) {
 	name := ctx.Param("name")
@@ -186,8 +222,21 @@ func (h *Handler) RestartContainer(ctx *gin.Context) {
 
 // GetCoreConfig returns the core config (shared by broker and event)
 func (h *Handler) GetCoreConfig(ctx *gin.Context) {
-	content, err := h.ctrl.GetCoreConfig()
+	var content string
+	var err error
+	// GetQuery, not Query: a present-but-empty ?instance= (an unset $NAME in a script)
+	// must be refused as an unknown instance, never fall through to the primary.
+	if instance, ok := ctx.GetQuery("instance"); ok {
+		content, err = h.ctrl.GetInstanceConfig(instance)
+	} else {
+		content, err = h.ctrl.GetCoreConfig()
+	}
 	if err != nil {
+		var invalid *ctrl.InvalidInstanceError
+		if errors.As(err, &invalid) {
+			ctx.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
+			return
+		}
 		ctx.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
@@ -209,8 +258,26 @@ func (h *Handler) UpdateCoreConfig(ctx *gin.Context) {
 		return
 	}
 
-	if err := h.ctrl.ApplyCoreConfig(ctx, req.Config); err != nil {
+	var err error
+	// GetQuery for the reason GetCoreConfig gives: an empty ?instance= would otherwise
+	// write another provider's config over the primary's, and it would validate.
+	if instance, ok := ctx.GetQuery("instance"); ok {
+		err = h.ctrl.ApplyInstanceConfig(ctx, instance, req.Config)
+	} else {
+		err = h.applyCoreConfig(ctx, req.Config)
+	}
+	if err != nil {
+		var invalid *ctrl.InvalidInstanceError
+		if errors.As(err, &invalid) {
+			ctx.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
+			return
+		}
 		if _, ok := err.(*ctrl.InvalidConfigError); ok {
+			ctx.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		var unconfirmed *ctrl.UnconfirmedConfigError
+		if errors.As(err, &unconfirmed) {
 			ctx.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}
@@ -222,7 +289,29 @@ func (h *Handler) UpdateCoreConfig(ctx *gin.Context) {
 		return
 	}
 
-	ctx.JSON(http.StatusOK, gin.H{"message": "config updated and containers restarted"})
+	ctx.JSON(http.StatusOK, coreConfigUpdatedBody(req.Config))
+}
+
+// coreConfigUpdatedBody is the success response for a config push. It lists the
+// keys the broker ignores (see config.IgnoredConfigKeys), so a typo — or a key
+// that needs a newer image — is reported to whoever pushed, not only buried in
+// the broker's log. The list is what the broker code compiled into this
+// controller ignores; a broker hot-switched to a newer image may read some of
+// them (ApplyCoreConfig accepts that case only after that image validated the
+// content itself).
+func coreConfigUpdatedBody(content string) gin.H {
+	body := gin.H{"message": "config updated and containers restarted"}
+	// The config already passed ValidateConfigContent inside ApplyCoreConfig, so
+	// a decode error here is not expected; if it happens the push still stood.
+	if ignored, err := config.IgnoredConfigKeys([]byte(content)); err == nil && len(ignored) > 0 {
+		keys := make([]string, len(ignored))
+		for i, k := range ignored {
+			keys[i] = k.String()
+		}
+		body["ignoredKeys"] = keys
+		body["warning"] = "this controller's broker code does not read these keys: a typo, or a setting that only a newer broker image reads (it has no effect on a broker that ignores it)"
+	}
+	return body
 }
 
 // ListAdminWallets returns all admin wallet addresses

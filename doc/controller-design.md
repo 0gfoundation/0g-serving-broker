@@ -180,16 +180,33 @@ The controller can serve those instead, on a second socket, forwarding two read-
 methods and answering three more itself:
 
 ```
-POST /GetQuote       forwarded — the attestation itself
-POST /Info           forwarded — tcb_info, which TdxQuote assembles into its response
+GET|POST /GetQuote   forwarded — the attestation itself, over report_data the proxy allows (below)
+GET|POST /Info       forwarded — tcb_info, which TdxQuote assembles into its response
 POST /Sign           answered here — {hash} → 65 raw signature bytes under the running image's key
 POST /SignerAddress  answered here — the address of that key
 POST /GetEncKey      answered here — the running image's enclave encryption key
 POST /GetKey         NOT forwarded
 ```
 
+`/GetQuote` is not a pass-through for its argument. Whoever picks report_data picks what the
+quote attests, so a caller choosing it could get a genuine quote over its own enc_pub beside
+the real signer. The broker's socket quotes only the legacy and v1 layouts for the keys of the
+current identity; the ingress's socket only report_data whose second half is zero (its
+evidence hash, padded). Anything else is refused with 403, and the request dstack receives is
+rebuilt from the validated bytes (`attestproxy/reportdata.go`). A future broker that asks for
+a new layout therefore needs the controller that allows it deployed first.
+
 `/EmitEvent` is never forwarded, and the set is a fixed allowlist rather than a denylist — a
 denylist is wrong by default the moment dstack adds a method.
+
+The two forwarded methods accept `GET` as well as `POST` for the ingress's sake.
+`dstack-ingress` reads `/Info` (the app id it writes into the `_dstack-app-address` TXT
+record) and `/GetQuote?report_data=…` (the certificate evidence it serves) with a plain
+`curl` on `/var/run/dstack.sock` — nothing else, and no `GetTlsKey`: its certificate comes
+from Let's Encrypt. Mounted the usual way it holds the same socket as everything else and
+can append to RTMR3. The compose instead mounts the `zg-tee` volume into it and symlinks
+`/var/run/dstack.sock` to the proxy socket before its entrypoint runs, so the socket-holder
+set is the controller alone.
 
 `/GetKey` is withheld for a second, independent reason: it derives keys by path, so a broker
 holding it could derive the *previous* image's signing key and keep signing with it after an
@@ -257,6 +274,224 @@ ALLOWED_IPS=127.0.0.1,192.168.1.0/24
 
 Set these in the compose file. §4.4 covers what that does and does not close.
 
+### 3.3 Extra provider instances (`ZG_CONTROLLER_INSTANCES`)
+
+A CVM can carry more than one provider. The chain holds one service per provider
+address and a broker serves one `service.type`, so a second type on the same machine
+is a second broker with its own wallet, config, event service and ingress. It runs the
+same broker image and signs through this controller's attestation proxy — whose key is
+derived from the **primary** broker's image — so it has to move with every upgrade.
+
+Declare each one in the controller's environment, as a compose literal:
+
+```yaml
+- 'ZG_CONTROLLER_INSTANCES=[{"name":"laya","broker":"laya-broker","event":"laya-event","ingress":"laya-ingress","configFile":"/etc/config-laya/config.yaml"}]'
+```
+
+From the controller's environment and never from the config file, for the reason the
+primary names are constants: `PUT /v1/config/core` rewrites that file. Validated at
+startup: names and container names unique and not the primary's, `configFile` a clean
+absolute path the controller mounts (the volume the instance's broker reads). Refused
+together with `controller.recordUpstreamSet`, because that record is derived from the
+primary config alone and would understate the destinations of a second broker.
+
+What each instance gets:
+
+- `POST /v1/images/update` stops its event and broker before the `zg-image-update`
+  record (like the primary's) and carries it onto the new image after the primary
+  broker: broker → health → event → its ingress. Its own broker then rewrites the
+  image fields and pushes its signer on start, so the controller needs no second
+  wallet. An instance that fails is reported after the primary finishes, and left
+  down rather than on the old image.
+- `GET|PUT /v1/config/core?instance=<name>` reads and writes its config file, recorded
+  as `zg-instance-config-update`, restarting only that instance.
+- Container aliases `<name>-broker`, `<name>-event`, `<name>-ingress`. Every
+  instance container must exist under its exact `container_name`: docker's lookup
+  falls back to substring matches, so an instance route or upgrade that finds a
+  different container refuses; one whose container is simply gone reports it
+  (redeploy to restore) without blocking the primary's upgrade.
+- Starting an instance's broker or event — its start/restart routes, or the restart a
+  config change does — requires it to run the primary broker's digest. A recreate
+  that failed before removing the old container leaves it stopped on the old image
+  while the record names the new one; it stays down until the next upgrade.
+
+Things to know before relying on it:
+
+- **Readers first.** A reader older than this change refuses a log containing
+  `zg-instance-config-update` (unknown `zg-` event), so update verifiers before the
+  first `PUT ?instance=` on any CVM.
+- **One trust domain.** All instances share the signing and E2EE keys. A verifier of
+  the primary provider sees `ConfigSHA256` only; an instance's config changes show in
+  `InstanceConfigSHA256`, and one who relies on "no config change" should check both.
+  The same holds for failures: an aborted instance change records `"<name> unknown"`,
+  and until a later change to that instance succeeds, `ResolveRunningState` refuses
+  the whole CVM — the primary provider's verification included.
+- **Outage window.** The instances are upgraded after the primary broker is recreated
+  and before its event and ingress are, so the primary stays unreachable for as long
+  as the instances take (each up to the 2-minute health wait). That order is what
+  keeps a later primary failure from stranding an instance half-upgraded.
+
+#### 3.3a In-process instances (`CONFIG_DIR`)
+
+The alternative to extra containers: the primary broker and event processes serve the
+extra providers themselves. Set `CONFIG_DIR` (a compose literal) on the broker, the
+event service and the controller, each naming its own mount of one directory; every
+`<name>.yaml` in it is one provider instance beside the `CONFIG_FILE` one, with its own
+wallet, on-chain service and database. The compose then has the same services whatever
+number of providers the machine runs, which is what lets one recorded deployment in a
+verifier's baseline cover every such machine.
+
+- **Routing.** One ingress, one port. Each instance's `service.servingUrl` host must be
+  its own domain (no path); the ingress gets them all in `DOMAIN` + `DOMAINS` and keeps a
+  literal `TARGET_ENDPOINT`. The broker picks the instance by `Host`; anything matching
+  none goes to the primary.
+- **Attested overrides.** `DATABASE_DSN` decides every instance's database server, and
+  is **required** once there are extra instances — on the broker and the event service
+  alike, so the two can never open different databases for one instance. An instance's
+  database is the one its `database.dsn` names, else `<primary database>_<name>`; the
+  broker creates and migrates it on start, and the event service waits for it rather
+  than creating it. `TARGET_URL` is the primary's only.
+- **Metrics.** One `/metrics` on the primary (scrapes arrive by the compose service
+  name), mounted when any instance enables monitoring, serving every instance's series.
+- **Controller.** `GET|PUT /v1/config/core?instance=<name>` reads and replaces
+  `<name>.yaml`, recorded as `zg-instance-config-update`. The whole set is validated
+  first — a change that would collide with another instance's host, wallet or database
+  is refused before anything is recorded — and the primary broker and event restart,
+  so every instance restarts with them. The API never creates or removes an instance.
+  A primary config change is validated against the instances too. The validation runs
+  under the change lock, with the `DATABASE_DSN` the **broker container** runs with (read
+  over the docker socket, since the controller's own environment need not carry it), and
+  a controller with `CONFIG_DIR` refuses a change when the broker has none — otherwise
+  the recorded upstream set would leave the broker's instances out. A controller
+  without `CONFIG_DIR` does not inspect the broker, so the reverse mismatch (the broker
+  serving instances the controller does not know of) is the compose's to get right:
+  set `CONFIG_DIR` on all three services or none.
+- **One trust domain.** The instances share the signer and the E2EE key, so a sealed
+  request's `signer_addr` pins it to the CVM, not to a provider; what keeps a request at
+  the provider it is for is the session token, which names its provider. At most one
+  instance may enable LoRA (one adapter directory, one `LORA_ECIES_PRIVATE_KEY`).
+- **Startup.** Config problems across instances (hosts, wallets, databases, chain) stop
+  the process before anything is written on chain; a failure that needs the network — an
+  instance's RPC, price feed or account sync — panics while starting, after earlier
+  instances have synced, and takes every instance down with it.
+- Refused together with `ZG_CONTROLLER_INSTANCES`. Unlike it, combines with
+  `controller.recordUpstreamSet`: the recorded set covers every instance, each member tagged
+  `provider=<address>` (rtmr3-records.md §4.3). Because the instances share one signer, a
+  change to any instance's upstreams rotates it for all of them — every provider address
+  needs its signer acknowledged again. Readers must understand `provider=` first: an older
+  reader refuses such a record and reads the set as unknown.
+- **No in-band upgrade work.** The instances run in the primary's containers, so an
+  image update moves them with nothing more to plan.
+
+**Compose.** Against a single-instance compose, five services change, and none is added.
+The values that differ between machines arrive as environment variables whose *names*
+are fixed (add them to `allowed_envs`), so the service blocks — what a verifier's
+per-service baseline compares — are the same on every machine:
+
+```yaml
+broker-ingress:
+  environment:
+    - DOMAIN=${DOMAIN:?...}             # unchanged: the primary instance's domain
+    - DOMAINS=${EXTRA_DOMAINS:-}        # added: one per extra instance, comma-separated
+    - TARGET_ENDPOINT=http://0g-serving-provider-broker:3080   # unchanged, a literal
+
+broker-config-init:
+  environment:
+    - EXTRA_BROKER_CONFIGS=${EXTRA_BROKER_CONFIGS:-}   # one line per instance: <name>=<base64 config>
+    - EXTRA_PRIVATE_KEYS=${EXTRA_PRIVATE_KEYS:-}       # one line per instance: <name>=<private key>
+  command:
+    - sh
+    - -c
+    - |
+      set -e
+      # ...the existing primary block, unchanged...
+      mkdir -p /config/instances
+      printf '%s\n' "$$EXTRA_BROKER_CONFIGS" | while read -r line; do
+        [ -n "$$line" ] || continue
+        name="$${line%%=*}"
+        b64="$${line#*=}"
+        case "$$name" in
+          ''|*[!a-z0-9-]*|[!a-z]*) echo "EXTRA_BROKER_CONFIGS: bad instance name '$$name'" >&2; exit 1 ;;
+        esac
+        [ -f "/config/instances/$$name.yaml" ] && continue
+        key="$$(printf '%s\n' "$$EXTRA_PRIVATE_KEYS" | sed -n "s/^$$name=//p")"
+        if [ -z "$$key" ]; then echo "EXTRA_PRIVATE_KEYS has no key for instance '$$name'" >&2; exit 1; fi
+        printf '%s' "$$b64" | base64 -d \
+          | sed -e "s#\$${PRIVATE_KEY}#$$key#" \
+                -e "s#\$${COINGECKO_API_KEY}#$$COINGECKO_API_KEY#" \
+          > "/config/instances/$$name.yaml.tmp"
+        mv "/config/instances/$$name.yaml.tmp" "/config/instances/$$name.yaml"
+      done
+
+0g-serving-provider-broker:
+  environment:
+    - CONFIG_DIR=/etc/config/instances   # added
+
+0g-serving-provider-event:
+  environment:
+    - CONFIG_DIR=/etc/config/instances   # added
+    - DATABASE_DSN=root:...@tcp(mysql:3306)/provider?parseTime=true   # added: the broker's literal, verbatim
+
+0g-controller:
+  environment:
+    - CONFIG_DIR=/etc/config/instances   # added: its own mount of the same volume
+```
+
+The event service needs the broker's `DATABASE_DSN` literal: with extra instances it
+refuses to start without one, rather than risk settling an instance from a different
+database than the broker writes it to. Like the primary's config,
+an instance file is written once and then belongs to the controller
+(`PUT /v1/config/core?instance=`); a later boot does not overwrite it from the
+environment, and dropping an instance from `EXTRA_BROKER_CONFIGS` does not remove its
+file — delete it from the volume to stop serving it. A machine serving one provider sets the three variables empty, and the
+processes behave exactly as without `CONFIG_DIR`.
+
+### 3.4 What the controller does with the docker socket
+
+The controller is the only service in a deployment that mounts
+`/var/run/docker.sock`, and a verifier reviewing a manifest has to decide whether to
+accept that. This section is the list to check it against. Every docker operation
+below is reached only through the controller's own API, behind the admin and IP
+whitelists, and on the names stated — never on a name a caller supplies, except where
+the row says so.
+
+| Operation | Containers it touches | Image it can introduce | Recorded in RTMR3 first |
+|---|---|---|---|
+| Pull + recreate (`POST /v1/images/update`) | primary broker and event; each `ZG_CONTROLLER_INSTANCES` broker and event | `controller.imageRepo@sha256:<digest>` only — never a tag, never another repository | yes, `zg-image-update` naming the reference and both keys derived from it |
+| Restart after a config write (`PUT /v1/config/core`) | broker, event, ingress (or one instance's three) | none | yes, `zg-config-update` / `zg-instance-config-update`, and `zg-upstream-set` when recording is on |
+| Start / stop / restart by alias (`POST /v1/containers/:name/{start,stop,restart}`) | `broker`, `event`, `ingress`, `prometheus-init`, `prometheus`, and the `<instance>-*` aliases | none | no — these change no code and no config |
+| Rerun with one env var (`PUT /v1/config/prometheus`) | `prometheus-init`, then restart `prometheus` | none; only `PROMETHEUS_CONFIG` changes | no — monitoring config, not on the plaintext path |
+| Exec, fixed command | broker: `0g-validate-config -` (config passed on stdin); ingress: `nginx -s reload` | none | no — the command is a constant, not caller input |
+| Read (inspect, list, logs, env, image info) | any container | none | no |
+| Create / remove engine (`/v1/engines`) | a new container the request names | an image `controller.engines` allows, digest-pinned | yes, `zg-engine-set` — and **refused unless `ZG_CONTROLLER_ENGINES=on`** |
+
+The docker layer additionally refuses every state change on the controller's own
+container (§3.1a), and resolves names exactly rather than by docker's substring
+fallback wherever acting on a neighbour would be wrong.
+
+**What a verifier can therefore conclude from the manifest alone.** With
+`ZG_CONTROLLER_ENGINES` absent from the controller's `environment`, the set of
+containers is the set the compose lists — nothing here can add one. The only code
+that can change after launch is the broker/event image, every change is recorded
+before it happens, and the record names a reference in one repository by digest, so
+a reader that replays RTMR3 and accepts only released digests bounds what runs. That
+argument holds for **a controller image the reader has also accepted**: a different
+controller could do anything the socket allows, which is why its digest belongs on
+the same release list as the broker's.
+
+**What it cannot conclude.** The socket is still the whole docker API; the bound above
+is this program's behaviour, not a kernel restriction. A docker-API filtering proxy was
+considered and not adopted: its rules are per endpoint (`POST /containers/create`),
+coarser than "only these two containers, only this repository", so the narrowing would
+still live here and the proxy would be one more image to trust.
+
+**`ZG_CONTROLLER_ENGINES`** is read from the controller's environment, not the config
+file, for the reason `ZG_CONTROLLER_INSTANCES` is (§3.3): the config file is rewritten
+through this API and no measurement covers its content, so a switch kept there could
+be turned on by the party it is meant to bound. Only the exact value `on` enables
+engine creation. Removal is never gated on it, since it only shrinks where plaintext
+may go.
+
 ---
 
 ## 4. API Design
@@ -267,6 +502,7 @@ Set these in the compose file. §4.4 covers what that does and does not close.
 | ------ | ----------------------------- | ------------------------- |
 | GET    | `/v1/containers`              | Get status of all managed containers |
 | GET    | `/v1/containers/:name`        | Get status of specific container |
+| GET    | `/v1/containers/:name/logs`   | Tail of stdout+stderr as text (`?tail=N`, default 200, max 5000); read-only, for a CVM with no SSH and public logs off |
 | POST   | `/v1/containers/:name/start`  | Start container           |
 | POST   | `/v1/containers/:name/stop`   | Stop container            |
 | POST   | `/v1/containers/:name/restart`| Restart container         |
@@ -277,6 +513,7 @@ Set these in the compose file. §4.4 covers what that does and does not close.
 | ------ | ------------------------- | ------------------------------ |
 | GET    | `/v1/config/core`         | Get the config file shared by broker and event |
 | PUT    | `/v1/config/core`         | Write that file and restart broker + event |
+| GET/PUT | `/v1/config/core?instance=<name>` | The same, for an extra instance (§3.3) |
 | GET    | `/v1/config/ingress`      | Report the ingress container's environment |
 | GET    | `/v1/config/prometheus`   | Get the Prometheus config (base64) |
 | PUT    | `/v1/config/prometheus`   | Rerun prometheus-init with a new config |
@@ -393,6 +630,9 @@ container created afterwards is outside it, and without a record a destination
 pointing at it classifies as an **external vendor** (`attest.classifyUpstreams`
 matches a URL host against the compose's services and finds nothing). Fail-closed,
 and useless for the one case dynamic engines exist for.
+
+Creation is refused unless the controller's environment sets `ZG_CONTROLLER_ENGINES=on`
+(§3.4), so a deployment whose compose does not opt in cannot gain a container at runtime.
 
 So every create writes `zg-engine-set` into RTMR3 **before** the container exists,
 and every removal writes the correction **after** it is gone. Both orders follow one
@@ -596,6 +836,19 @@ Therefore, restart order should be:
 
 ### 5.1a RTMR3 accounting
 
+> **dstack 0.6 has no ledger for applications.** `EmitEvent` always fails there ("runtime
+> RTMR3 events are system-owned"). A deployment on 0.6 sets the compose literal
+> `ZG_CONTROLLER_LEDGER=none` on the controller: records are then accepted and written
+> nowhere, so every change path below runs unchanged; the upstream set is always recorded
+> and the keys bound to it, whatever `recordUpstreamSet` says (it comes from the unmeasured
+> config file); a set that cannot be stated serves no key at all; and engine changes
+> (`/v1/engines`) are refused, since nothing would record the engine set. What a verifier reads
+> on 0.6 is the state committed in the quote's report_data, not this ledger
+> (`doc/design/report-data-v2.md`). Unset or `rtmr3` is the behaviour described here; any
+> other value refuses to start. On 0.6 without the literal, every recorded change is
+> refused at its emit and — with `recordUpstreamSet` on — the controller does not start;
+> with it off the set is simply unrecorded, which a reader reports as not private.
+
 The controller records the broker's image and the shared config file in **RTMR3
 before changing either**. RTMR3 is append-only hardware state: an event folded into it cannot be
 edited or removed, and it is covered by the signature over any quote taken
@@ -606,6 +859,7 @@ on that process being honest later.
 |---|---|---|
 | `zg-image-update` | `<repo>@sha256:<64hex> <0xsigner> <enc_pub>` — the reference the upgrade runs on, then both keys derived from that image | `POST /v1/images/update` touches any container |
 | `zg-config-update` | `hex(sha256(<config file content>))` | `PUT /v1/config/core` writes the file |
+| `zg-instance-config-update` | `<instance> hex(sha256(<content>))` | `PUT /v1/config/core?instance=<name>` writes that instance's file (§3.3) |
 
 **Not everything is covered.** `PUT /v1/config/ingress` and
 `PUT /v1/config/prometheus` change in-TEE state with no record at all, and

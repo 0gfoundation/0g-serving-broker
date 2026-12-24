@@ -22,8 +22,12 @@ type ModelArchitecture struct {
 	Modality         string   `yaml:"modality,omitempty"`
 	InputModalities  []string `yaml:"inputModalities,omitempty"`
 	OutputModalities []string `yaml:"outputModalities,omitempty"`
-	InstructType     string   `yaml:"instructType,omitempty"`
-	Tokenizer        string   `yaml:"tokenizer,omitempty"`
+	// URLInputModalities: media modalities the upstream also takes by link.
+	URLInputModalities []string `yaml:"urlInputModalities,omitempty"`
+	// MaxInputBytes: largest single media item per modality, decoded bytes.
+	MaxInputBytes map[string]int64 `yaml:"maxInputBytes,omitempty"`
+	InstructType  string           `yaml:"instructType,omitempty"`
+	Tokenizer     string           `yaml:"tokenizer,omitempty"`
 }
 
 // MarshalYAML renders short slice fields in flow style (e.g., ["text"]).
@@ -56,6 +60,21 @@ func (a ModelArchitecture) MarshalYAML() (interface{}, error) {
 	addScalar("modality", a.Modality)
 	addFlowSeq("inputModalities", a.InputModalities)
 	addFlowSeq("outputModalities", a.OutputModalities)
+	addFlowSeq("urlInputModalities", a.URLInputModalities)
+	if len(a.MaxInputBytes) > 0 {
+		m := &yaml.Node{Kind: yaml.MappingNode, Style: yaml.FlowStyle}
+		keys := make([]string, 0, len(a.MaxInputBytes))
+		for k := range a.MaxInputBytes {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			m.Content = append(m.Content,
+				&yaml.Node{Kind: yaml.ScalarNode, Value: k},
+				&yaml.Node{Kind: yaml.ScalarNode, Value: strconv.FormatInt(a.MaxInputBytes[k], 10)})
+		}
+		node.Content = append(node.Content, &yaml.Node{Kind: yaml.ScalarNode, Value: "maxInputBytes"}, m)
+	}
 	addScalar("instructType", a.InstructType)
 	addScalar("tokenizer", a.Tokenizer)
 
@@ -283,6 +302,10 @@ type Config struct {
 		Write1hMultiplierNumerator   int64 `yaml:"write1hMultiplierNumerator,omitempty"`
 		Write1hMultiplierDenominator int64 `yaml:"write1hMultiplierDenominator,omitempty"`
 	} `yaml:"cacheTokenBilling,omitempty"`
+	ModalityPricing *struct {
+		Input  map[string]string `yaml:"input,omitempty"`
+		Output map[string]string `yaml:"output,omitempty"`
+	} `yaml:"modalityPricing,omitempty"`
 	Whitelist struct {
 		Enabled       bool     `yaml:"enabled,omitempty"`
 		UserAddresses []string `yaml:"userAddresses,omitempty"`

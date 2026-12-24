@@ -77,6 +77,56 @@ func (s *ServingContract) Transact(ctx context.Context, retryOpts *RetryOption, 
 	return s.TransactWithValue(ctx, retryOpts, nil, method, params...)
 }
 
+// ResubmitSettlement keeps the Ethereum nonce, value, destination and calldata
+// fixed. If the current submission price has risen, a repriced copy can land
+// instead of the original; the two cannot both consume the same nonce.
+func (s *ServingContract) ResubmitSettlement(ctx context.Context, original *types.Transaction) error {
+	opts, err := s.CreateTransactOptsContext(ctx, nil)
+	if err != nil {
+		return err
+	}
+	from, err := types.Sender(types.LatestSignerForChainID(s.Client.Network.ChainID()), original)
+	if err != nil || from != opts.From || original.To() == nil || *original.To() != s.address {
+		return fmt.Errorf("signed settlement does not belong to this provider and contract")
+	}
+	if original.Type() != types.LegacyTxType {
+		return s.Client.Client.SendTransaction(ctx, original)
+	}
+	price := new(big.Int).Set(opts.GasPrice)
+	if s.maxGasPrice != nil && price.Cmp(s.maxGasPrice) > 0 {
+		price.Set(s.maxGasPrice)
+	}
+	if price.Cmp(original.GasPrice()) < 0 {
+		price.Set(original.GasPrice())
+	}
+	for {
+		candidate := original
+		if price.Cmp(original.GasPrice()) > 0 {
+			repriced := types.NewTransaction(original.Nonce(), *original.To(), original.Value(), original.Gas(), price, original.Data())
+			candidate, err = opts.Signer(from, repriced)
+			if err != nil {
+				return err
+			}
+		}
+		err = s.Client.Client.SendTransaction(ctx, candidate)
+		if err == nil || s.maxGasPrice == nil || price.Cmp(s.maxGasPrice) >= 0 || ctx.Err() != nil {
+			return err
+		}
+		message := strings.ToLower(err.Error())
+		if !strings.Contains(message, "mempool") && !strings.Contains(message, "underpriced") && !strings.Contains(message, "fee too low") {
+			return err
+		}
+		// Round the 10% bump upward, including increments below one wei.
+		price.Add(price, new(big.Int).Div(new(big.Int).Add(price, big.NewInt(9)), big.NewInt(10)))
+		if price.Sign() == 0 {
+			price.SetInt64(1)
+		}
+		if price.Cmp(s.maxGasPrice) > 0 {
+			price.Set(s.maxGasPrice)
+		}
+	}
+}
+
 func (s *ServingContract) TransactWithValue(ctx context.Context, retryOpts *RetryOption, value *big.Int, method string, params ...interface{}) (*types.Transaction, error) {
 	// Set timeout and max non-gas retries from retryOpts if provided.
 	if retryOpts == nil {
@@ -151,11 +201,15 @@ func (c *Contract) CreateTransactOpts() (*bind.TransactOpts, error) {
 }
 
 func (c *Contract) CreateTransactOptsWithValue(value *big.Int) (*bind.TransactOpts, error) {
+	return c.CreateTransactOptsContext(context.Background(), value)
+}
+
+func (c *Contract) CreateTransactOptsContext(ctx context.Context, value *big.Int) (*bind.TransactOpts, error) {
 	wallets, err := c.Client.Network.Wallets()
 	if err != nil {
 		return nil, err
 	}
-	opt, err := c.Client.TransactionOpts(wallets.Default(), c.address, value, nil)
+	opt, err := c.Client.TransactionOptsContext(ctx, wallets.Default(), c.address, value, nil)
 	if err != nil {
 		return nil, err
 	}

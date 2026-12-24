@@ -9,11 +9,12 @@ import (
 	"strconv"
 	"time"
 
+	paramnorm "github.com/0gfoundation/0g-param-normalization"
 	"github.com/gin-gonic/gin"
 
 	"github.com/0glabs/0g-serving-broker/inference/config"
 	constant "github.com/0glabs/0g-serving-broker/inference/const"
-	"github.com/0glabs/0g-serving-broker/inference/internal/ctrl"
+	"github.com/0glabs/0g-serving-broker/inference/internal/modalprice"
 	"github.com/0glabs/0g-serving-broker/inference/internal/pricefeed"
 )
 
@@ -147,6 +148,15 @@ func newModelCacheTokenBilling(cfg config.CacheTokenBillingConfig) *ModelCacheTo
 	return out
 }
 
+// publishedModality is the shape to publish: nil (omitted) when it prices
+// nothing differently from the flat price, e.g. a per-model `{}` override.
+func publishedModality(m *modalprice.Published) *modalprice.Published {
+	if p, err := m.Parse(); err != nil || p.Empty() {
+		return nil
+	}
+	return m
+}
+
 // ModelPricing holds per-token pricing in the smallest unit (wei).
 type ModelPricing struct {
 	Prompt     string `json:"prompt"`
@@ -158,6 +168,10 @@ type ModelPricing struct {
 	VideoUnit         string                  `json:"video_unit,omitempty"`
 	TieredPricing     []ModelPricingTier      `json:"tiered_pricing,omitempty"`
 	CacheTokenBilling *ModelCacheTokenBilling `json:"cache_token_billing,omitempty"`
+	// ModalityPricing is the model's per-modality price shape, exactly as
+	// configured (see internal/modalprice); omitted when it bills flat. The
+	// 0g-router reads it to charge users the fee this broker settles.
+	ModalityPricing *modalprice.Published `json:"modality_pricing,omitempty"`
 	// Variants lists NATIVE (wei) per-resolution/per-bucket prices for a
 	// non-flat billing shape (video-generation today). Omitted when the model
 	// has no per-model billing config with resolution/table variance — see
@@ -548,8 +562,8 @@ func (h *Handler) GetModels(ctx *gin.Context) {
 		isUSD := cfg.IsUSDDenominated()
 
 		// Per-user rate limits are provider-level (same for every served model);
-		// compute once and attach to each. Multi-model serves token-based
-		// modalities (chatbot / speech-to-text), so RPM + TPM apply.
+		// compute once and attach to each. RPM + TPM, which are what the token
+		// modalities (chatbot / speech-to-text / embedding) are limited by.
 		concurrencyLimits := h.modelsCtrl.GetConcurrencyLimitConfig()
 		var sharedLimits *ModelRateLimits
 		if concurrencyLimits.PerUserRPM > 0 || concurrencyLimits.PerUserTPM > 0 {
@@ -562,6 +576,7 @@ func (h *Handler) GetModels(ctx *gin.Context) {
 		// Cache token billing: service-level default, overridable per-model below
 		// (matches billing's per-model resolution in GetBillingPrices).
 		cacheCfg := h.modelsCtrl.GetCacheTokenBillingConfig()
+		modalityCfg := h.modelsCtrl.GetModalityPricingConfig()
 
 		// For USD providers, fetch the rate snapshot once to convert each model's
 		// USD price to wei and to surface the shared price-feed state.
@@ -601,6 +616,10 @@ func (h *Handler) GetModels(ctx *gin.Context) {
 				effCache = *mp.CacheTokenBilling
 			}
 			modelCacheBilling := newModelCacheTokenBilling(effCache)
+			effModality := modalityCfg
+			if mp.ModalityPricing != nil {
+				effModality = mp.ModalityPricing
+			}
 			// Per-model upstream: a multi-upstream provider points each model at its
 			// own targetUrl / identity, so identity (and, for centralized, the serving
 			// domain) is resolved per entry.
@@ -652,7 +671,7 @@ func (h *Handler) GetModels(ctx *gin.Context) {
 				Verifiability:    svc.Verifiability,
 				TeeAttested:      teeAttested,
 				TeeVerifier:      teeVerifier,
-				Pricing:          &ModelPricing{CacheTokenBilling: modelCacheBilling},
+				Pricing:          &ModelPricing{CacheTokenBilling: modelCacheBilling, ModalityPricing: publishedModality(effModality)},
 				ProviderType:     providerType,
 				ProviderIdentity: providerIdentity,
 				ProviderName:     providerName,
@@ -675,7 +694,7 @@ func (h *Handler) GetModels(ctx *gin.Context) {
 				obj.ContextLength = mi.ContextLength
 				obj.MaxCompletionTokens = mi.MaxCompletionTokens
 				obj.Architecture = mi.Architecture
-				obj.SupportedParameters = ctrl.AdvertisedSupportedParameters(mi.SupportedParameters, mi.SupportedFormats)
+				obj.SupportedParameters = paramnorm.AdvertisedSupportedParameters(mi.SupportedParameters, mi.SupportedFormats)
 				obj.SupportedFormats = mi.SupportedFormats
 				obj.DefaultParameters = mi.DefaultParameters
 				obj.ExpirationDate = mi.ExpirationDate
@@ -809,7 +828,7 @@ func (h *Handler) GetModels(ctx *gin.Context) {
 		obj.ContextLength = cfg.ModelInfo.ContextLength
 		obj.MaxCompletionTokens = cfg.ModelInfo.MaxCompletionTokens
 		obj.Architecture = cfg.ModelInfo.Architecture
-		obj.SupportedParameters = ctrl.AdvertisedSupportedParameters(cfg.ModelInfo.SupportedParameters, cfg.ModelInfo.SupportedFormats)
+		obj.SupportedParameters = paramnorm.AdvertisedSupportedParameters(cfg.ModelInfo.SupportedParameters, cfg.ModelInfo.SupportedFormats)
 		obj.SupportedFormats = cfg.ModelInfo.SupportedFormats
 		obj.DefaultParameters = cfg.ModelInfo.DefaultParameters
 		obj.TeeType = cfg.ModelInfo.TeeType
@@ -863,6 +882,7 @@ func (h *Handler) GetModels(ctx *gin.Context) {
 
 	// Populate cache token billing from config
 	obj.Pricing.CacheTokenBilling = newModelCacheTokenBilling(h.modelsCtrl.GetCacheTokenBillingConfig())
+	obj.Pricing.ModalityPricing = publishedModality(h.modelsCtrl.GetModalityPricingConfig())
 
 	// Extract TEE verifier from on-chain additionalInfo JSON
 	obj.TeeVerifier = parseTeeVerifier(svc.AdditionalInfo)

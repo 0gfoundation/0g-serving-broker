@@ -1,0 +1,15 @@
+{
+  "NewAPI": "http://new-api:3000",
+  "TaskDirectory": "/var/lib/teetls/tasks",
+  "Vendors": {
+    "studio": {
+      "Origin": "https://video.example.org/v1",
+      "TokenEnv": "LINE_STUDIO",
+      "AllowConversion": true,
+      "VideoFormat": "openai",
+      "VideoPollPrefix": "/videos/",
+      "Models": {"studio-video": "studio-video"},
+      "Operations": {"/videos": "/videos"}
+    }
+  }
+}

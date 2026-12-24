@@ -1,0 +1,45 @@
+name: teetls-line-lab
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: newapi
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?}
+    networks: [db]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "newapi"]
+      interval: 2s
+      retries: 20
+  new-api:
+    image: calciumion/new-api@sha256:6c63c7ee9cd5bf7880df3984e99dd3ef07992d7a97538cfb2719adf9d87bc3f9
+    environment:
+      SQL_DSN: postgresql://newapi:${DB_PASSWORD:?}@db:5432/newapi
+      SQL_MAX_OPEN_CONNS: "40"
+      SQL_MAX_IDLE_CONNS: "10"
+      SESSION_SECRET: ${SESSION_SECRET:?}
+      CRYPTO_SECRET: ${CRYPTO_SECRET:?}
+      GET_MEDIA_TOKEN: "false"
+      ERROR_LOG_ENABLED: "false"
+    networks: [db, relay]
+    depends_on:
+      db:
+        condition: service_healthy
+  runner:
+    image: python:3.12-alpine
+    command: ["sleep","infinity"]
+    environment:
+      NEWAPI_URL: http://new-api:3000
+      NEWAPI_ROOT_PW: ${ROOT_PASSWORD:?}
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONPATH: /scripts
+    volumes:
+      - ${LINE_BIN:?}:/bin-test:ro
+      - ./:/suite:ro
+      - ../../../../../0g-router/supply-lines/newapi/scripts:/scripts:ro
+      - ../../deploy:/deploy:ro
+    networks:
+      relay:
+        aliases: [egress]
+networks:
+  db: {internal: true}
+  relay: {internal: true}

@@ -139,6 +139,19 @@ func (c *Ctrl) GPUAllocation(ctx context.Context) (map[string][]GPUClaim, error)
 	return out, nil
 }
 
+// EnginesEnvVar must be exactly "on" in the controller's OWN environment for
+// POST /v1/engines to create anything. Unset by default, so a deployment cannot gain a
+// container at runtime unless its compose says so.
+//
+// An environment literal and not a config key, for the reason InstancesEnvVar is: the
+// config file is rewritten through this controller's own API and no measurement covers
+// its content, so a switch kept there could be flipped by the party it is meant to
+// bound. A compose literal is covered by compose_hash, which lets a verifier reading the
+// manifest know that the containers it lists are the only ones this CVM can run.
+//
+// Removal is not gated on it: removing an engine only shrinks where plaintext may go.
+const EnginesEnvVar = "ZG_CONTROLLER_ENGINES"
+
 // CreateEngine records an engine and then creates it, in that order.
 //
 // # The order is the whole design
@@ -176,8 +189,16 @@ func (c *Ctrl) CreateEngine(ctx context.Context, spec EngineSpec) error {
 	// two deployments permitting the same destinations agree on that hash whatever
 	// containers they happen to have created. The engine record is readable, and worth
 	// exactly what it is worth, on a deployment with no proxy at all.
-	if !c.config.RecordUpstreamSet {
+	if !c.enginesEnabled {
+		return refusef("cannot create an engine: %s is not \"on\" in the controller's environment, so this deployment's compose does not permit containers beyond the ones it lists", EnginesEnvVar)
+	}
+	if !c.recordsUpstreamSet() {
 		return refusef("cannot create an engine: controller.recordUpstreamSet is off, so there is nowhere to record the set and the container would serve unrecorded")
+	}
+	// Without a ledger the engine record is written nowhere, and until the state committed in
+	// the quote carries the engine set (report_data v2) nothing would show the container.
+	if c.ledger == ledgerNone {
+		return refusef("cannot create an engine: %s=none, and nothing records the engine set on this CVM yet", LedgerEnvVar)
 	}
 
 	img, err := c.engineImageFor(spec.Image)
@@ -268,8 +289,11 @@ func (c *Ctrl) RemoveEngine(ctx context.Context, name string) ([]string, error) 
 	// controller did not create is refused one layer down anyway. An operator who turned
 	// the switch off with engines running is told that rather than being allowed a removal
 	// the ledger would never reflect.
-	if !c.config.RecordUpstreamSet {
+	if !c.recordsUpstreamSet() {
 		return nil, refusef("cannot remove an engine: controller.recordUpstreamSet is off, so the correction could not be recorded and the ledger would go on naming it")
+	}
+	if c.ledger == ledgerNone {
+		return nil, refusef("cannot remove an engine: %s=none, and nothing records the engine set on this CVM yet", LedgerEnvVar)
 	}
 	if !c.changing.TryLock() {
 		return nil, ErrChangeInProgress
@@ -337,12 +361,18 @@ func (c *Ctrl) engineStillRouted(name string) []string {
 		c.logger.Warnf("[RemoveEngine] Could not read %s, so this removal cannot say which models routed at %q: %v", c.config.ConfigFile, name, err)
 		return nil
 	}
-	svc, err := config.ServiceFromYAML(data)
-	if err != nil {
-		c.logger.Warnf("[RemoveEngine] Could not read the service config, so this removal cannot say which models routed at %q: %v", name, err)
-		return nil
+	var members []attest.Upstream
+	if c.hasInProcessInstances() {
+		// Every instance's routes, since any of them may point at the engine.
+		members, err = c.inProcessUpstreams(data, "", nil)
+	} else {
+		var svc *config.Service
+		if svc, err = config.ServiceFromYAML(data); err != nil {
+			c.logger.Warnf("[RemoveEngine] Could not read the service config, so this removal cannot say which models routed at %q: %v", name, err)
+			return nil
+		}
+		members, err = upstreamsFromConfig(svc)
 	}
-	members, err := upstreamsFromConfig(svc)
 	if err != nil {
 		c.logger.Warnf("[RemoveEngine] Could not collect the config's upstreams, so this removal cannot say which models routed at %q: %v", name, err)
 		return nil
@@ -396,10 +426,20 @@ func (c *Ctrl) ListEngines(ctx context.Context) ([]EngineStatus, error) {
 // may go. It is still preferred to failing, because the caller is mid-change and the
 // alternative is a ledger left describing the state before it.
 func (c *Ctrl) engineSetFromDocker(ctx context.Context) []attest.Engine {
-	containers, err := c.dockerClient.ListContainers(ctx)
+	out, err := c.engineSet(ctx)
 	if err != nil {
 		c.logger.Errorf("[engineSet] Could not list containers, so the recorded set may understate what runs: %v", err)
 		return nil
+	}
+	return out
+}
+
+// engineSet is engineSetFromDocker that reports a failed listing rather than an empty set —
+// for the state document, which must not state "no engines" when it could not look.
+func (c *Ctrl) engineSet(ctx context.Context) ([]attest.Engine, error) {
+	containers, err := c.dockerClient.ListContainers(ctx)
+	if err != nil {
+		return nil, err
 	}
 	var out []attest.Engine
 	for _, cont := range containers {
@@ -420,7 +460,7 @@ func (c *Ctrl) engineSetFromDocker(ctx context.Context) []attest.Engine {
 			Args: strings.Join(cont.Command(), " "),
 		})
 	}
-	return out
+	return out, nil
 }
 
 // engineExists refuses a name that is not, exactly, an engine this controller created.

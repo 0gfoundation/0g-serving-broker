@@ -33,11 +33,23 @@ func (c *Ctrl) PrepareHTTPRequest(ctx *gin.Context, targetURL string, reqBody []
 	// For chatbot requests with body (e.g., /chat/completions), ensure stream_options is set for stream requests
 	// Skip for requests without body (e.g., GET /models)
 	if svcType == "chatbot" && len(reqBody) > 0 {
+		// The request as the client sent it, for the parameter rules dry run
+		// below: the rewrites that follow build new bodies and leave this one
+		// as it is.
+		clientBody := reqBody
 		modifiedBody, err := c.EnsureStreamOptions(reqBody)
 		if err != nil {
 			return nil, errors.Wrap(err, "ensure stream options")
 		}
-		reqBody = modifiedBody
+		reqBody = developerAsSystem(modifiedBody)
+
+		// Strip engine-control fields and refuse internal media links before any
+		// broker rewrite below sets fields of its own (see engine_controls.go).
+		reqBody, err = guardEngineControlsMedia(reqBody, c.Service.IsSelfHosted(), declaredMedia(c.Service.EffectiveModelInfo("")))
+		if err != nil {
+			ctx.Set("ignoreError", true)
+			return nil, err
+		}
 
 		// LoRA request rewriting: rewrite ft-* model to base model + lora_adapter_name.
 		// This must happen BEFORE EnforceConfiguredModel so the model field matches the base model.
@@ -83,7 +95,7 @@ func (c *Ctrl) PrepareHTTPRequest(ctx *gin.Context, targetURL string, reqBody []
 		// resolvedModel is the public/canonical id stamped by the model-handling
 		// branches above (ValidateModelAllowlist for multi-model, the single-model
 		// rewrite path otherwise). It keys per-model config lookups. Read it here so
-		// it is available to TranslateMaxTokens as well as Strip/InjectBodyFields —
+		// it is available to normalizeParams as well as Strip/InjectBodyFields —
 		// the body's "model" field may have been rewritten to the UPSTREAM id by
 		// ValidateModelAllowlist, so per-model lookups must use this, not the body.
 		// Empty for a single-model provider with no rewrite trigger (resolved to the
@@ -101,39 +113,43 @@ func (c *Ctrl) PrepareHTTPRequest(ctx *gin.Context, targetURL string, reqBody []
 			return nil, err
 		}
 
-		// Clamp the output-token cap to the model's advertised maxCompletionTokens
-		// before the rename below, so a request that carried no cap gets one under
-		// max_tokens and the rename then puts it under whichever name this upstream
-		// accepts. Take-the-minimum: a client asking for less than the cap keeps its
-		// own value. No-op unless the service sets enforceMaxCompletionTokens.
-		modifiedBody, err = c.CapMaxOutputTokens(reqBody, resolvedModelStr, resolvedIdentity(ctx))
+		// Parameter handling for the resolved entry, in the shared library's fixed
+		// order (see normalizeParams):
+		//  1. clamp the output-token cap to the row's limit (the model's
+		//     advertised maxCompletionTokens, or the built-in rules' limit on a
+		//     row they name where that is lower), take-the-minimum, injecting one when the
+		//     request carried none. No-op unless the service sets
+		//     enforceMaxCompletionTokens and the model declares a cap spelling;
+		//  2. translate the cap to the field name the target model accepts
+		//     (max_tokens vs max_completion_tokens), detected from its advertised
+		//     supportedParameters — the DeepSeek-on-vLLM case rejects the newer
+		//     max_completion_tokens an OpenAI-compatible client sends. The two
+		//     fields are semantically identical, so billing is unaffected;
+		//  3. re-express the client's portable reasoning_effort as the
+		//     upstream-native thinking control the target model advertises (e.g.
+		//     chat_template_kwargs.enable_thinking);
+		//  4. request profile: drop an optional field whose value the upstream
+		//     engine's schema does not list (e.g. Claude Code's thinking.display
+		//     "updates" on SGLang), so a newer client does not 400 the whole
+		//     request. No-op unless requestProfile is configured; log-only unless
+		//     requestProfileEnforce.
+		// Keyed on resolvedModelStr (the canonical id), NOT the body's "model" —
+		// ValidateModelAllowlist may have rewritten the body to the upstream id,
+		// but per-model supportedParameters are keyed by canonical id.
+		//
+		// First, count only: what the shared library's parameter rules would
+		// do with the request on this row (param_plan_dryrun.go). It reads
+		// the client's body and changes nothing.
+		c.paramPlanDryRun(ctx, clientBody, resolvedModelStr)
+		// Then the handling itself, on the body being forwarded: on a row the
+		// built-in rules name, their drops and translations first (the library's NormalizeWithRules; counted in
+		// param_rules_apply.go; a failure there never fails the request),
+		// then the steps above from the entry's config, the cap being the
+		// lower of the rules' limit and the config's.
+		sealedVal, _ := ctx.Get(CtxKeyE2EESealed)
+		modifiedBody, err = c.normalizeParams(reqBody, resolvedModelStr, resolvedIdentity(ctx), apiFormatForPath(ctx.Request.URL.Path), sealedVal == true)
 		if err != nil {
-			return nil, errors.Wrap(err, "cap max output tokens")
-		}
-		reqBody = modifiedBody
-
-		// Translate the output-token cap to the field name the target model accepts
-		// (max_tokens vs max_completion_tokens), detected from its advertised
-		// supportedParameters — the DeepSeek-on-vLLM case rejects the newer
-		// max_completion_tokens an OpenAI-compatible client sends. No-op unless the
-		// model advertises exactly one of the two and the client sent the other. The
-		// two fields are semantically identical, so billing is unaffected.
-		modifiedBody, err = c.TranslateMaxTokensFor(reqBody, resolvedModelStr, resolvedIdentity(ctx))
-		if err != nil {
-			return nil, errors.Wrap(err, "translate max tokens")
-		}
-		reqBody = modifiedBody
-
-		// Reasoning translation: re-express the client's portable reasoning_effort
-		// as the upstream-native thinking control the target model advertises (e.g.
-		// chat_template_kwargs.enable_thinking). No-op unless the model advertises a
-		// native reasoning param. Keyed on resolvedModelStr (the canonical id), NOT
-		// the body's "model" — ValidateModelAllowlist may have rewritten the body to
-		// the upstream id, but per-model supportedParameters are keyed by canonical
-		// id. See docs/design/reasoning-translation.md.
-		modifiedBody, err = c.TranslateReasoningFor(reqBody, resolvedModelStr, resolvedIdentity(ctx))
-		if err != nil {
-			return nil, errors.Wrap(err, "translate reasoning")
+			return nil, err
 		}
 		reqBody = modifiedBody
 
@@ -161,20 +177,20 @@ func (c *Ctrl) PrepareHTTPRequest(ctx *gin.Context, targetURL string, reqBody []
 		reqBody = modifiedBody
 	}
 
-	// Multi-model speech-to-text / video-generation: resolve the requested model
-	// for per-model billing. Both post multipart/form-data (or sometimes JSON),
-	// so we extract the model without rewriting the body — only record the
-	// resolved model so GetBillingPrices (and, for video, the per-model billing
-	// shape) can price it. Single-model providers keep billing at the configured
-	// on-chain price (resolvedModel unset).
+	// Multi-model speech-to-text / video-generation / embedding: resolve the
+	// requested model for per-model billing and routing. STT and video post
+	// multipart/form-data (or sometimes JSON) and embedding posts JSON; none of
+	// them rewrites the body (config refuses upstreamModel/aliases off the
+	// chatbot path), so only the resolved model is recorded — GetBillingPrices
+	// (and, for video, the per-model billing shape) prices it, and the
+	// per-model targetUrl swap below routes it. Single-model providers keep
+	// billing at the configured on-chain price (resolvedModel unset).
 	//
-	// Embedding and decisions are deliberately NOT in this list: multi-model
-	// pricing for them is rejected outright at config load (validateModelPricing,
-	// model_pricing.go) rather than supported here, so there is no resolution
-	// path to wire — an embedding service always bills at its single configured
-	// on-chain price. Revisit together if multi-model embedding billing is
-	// ever needed; adding one without the other would silently mis-bill.
-	if (svcType == "speech-to-text" || svcType == "video-generation") && c.Service.HasMultiModelPricing() && len(reqBody) > 0 {
+	// Decisions is deliberately NOT in this list: multi-model pricing for it is
+	// rejected outright at config load (validateModelPricing, model_pricing.go),
+	// so there is no resolution path to wire. Adding one without the other
+	// would silently mis-bill.
+	if (svcType == "speech-to-text" || svcType == "video-generation" || svcType == "embedding") && c.Service.HasMultiModelPricing() && len(reqBody) > 0 {
 		userAddr, _ := ctx.Get("userAddress")
 		userAddrStr, _ := userAddr.(string)
 		if err := c.ResolveModelForBilling(ctx, reqBody, ctx.Request.Header.Get("Content-Type"), userAddrStr); err != nil {
@@ -210,7 +226,7 @@ func (c *Ctrl) PrepareHTTPRequest(ctx *gin.Context, targetURL string, reqBody []
 	// model resolution so CtxKeyResolvedModel is set. No-op (base == service target)
 	// for single-upstream providers and any model without an override, so existing
 	// deployments are unaffected. Per-model targetUrl is only accepted by config
-	// validation on the multi-model modalities (chatbot/STT/video); on others
+	// validation on the multi-model modalities (chatbot/STT/embedding); on others
 	// EffectiveTargetURL returns the service target regardless.
 	{
 		resolvedModelVal, _ := ctx.Get(CtxKeyResolvedModel)
@@ -398,6 +414,11 @@ func (c *Ctrl) ProcessHTTPRequest(ctx *gin.Context, svcType string, req *http.Re
 			return err
 		}
 		req.Body = io.NopCloser(bytes.NewBuffer(body))
+	}
+
+	if err := c.providerHooks().beforeUpstream(req, body, reqModel); err != nil {
+		c.handleBrokerError(ctx, err, "refusing to forward the request")
+		return err
 	}
 
 	resp, err := c.httpClient.Do(req)
@@ -672,12 +693,12 @@ func (c *Ctrl) upstreamCertFingerprint(header http.Header, state *tls.Connection
 				// literal or a plaintext URL, for which TLS sends no SNI at all.
 				// Telling this operator to compare *_BASE_URL against upstreamDomain
 				// would send them to edit config that was never wrong.
-				monitor.RecordRoutingProofSkipped(monitor.RoutingProofSkipNoSidecarHost)
+				c.metrics.RecordRoutingProofSkipped(monitor.RoutingProofSkipNoSidecarHost)
 				c.logProofSkip(monitor.RoutingProofSkipNoSidecarHost, "", "targetTLSProxy: sidecar at %s reported a certificate but no %s — its image predates that header, or its *_BASE_URL is an IP literal or plaintext URL (TLS sends no SNI for either); no routing proof for this response",
 					c.Service.TargetURL, teeutil.HeaderUpstreamCertHost)
 				return ""
 			case host != c.Service.UpstreamDomain:
-				monitor.RecordRoutingProofSkipped(monitor.RoutingProofSkipDomainMismatch)
+				c.metrics.RecordRoutingProofSkipped(monitor.RoutingProofSkipDomainMismatch)
 				// Logged once per distinct host: this is drift between two config files,
 				// so it does not self-heal and would otherwise emit at full request rate
 				// — the log-volume failure mode this counter exists to replace.
@@ -688,7 +709,7 @@ func (c *Ctrl) upstreamCertFingerprint(header http.Header, state *tls.Connection
 			}
 			return fp
 		}
-		monitor.RecordRoutingProofSkipped(monitor.RoutingProofSkipNoSidecarReport)
+		c.metrics.RecordRoutingProofSkipped(monitor.RoutingProofSkipNoSidecarReport)
 		// Absent and malformed have different fixes, so they get different messages:
 		// absent means the shim is not reporting at all (wrong image, middleware not
 		// installed, or it never reached the vendor over TLS); malformed means
@@ -709,7 +730,7 @@ func (c *Ctrl) upstreamCertFingerprint(header http.Header, state *tls.Connection
 	if info := teeutil.ExtractTLSInfo(state); info != nil {
 		return info.PeerCertFingerprint
 	}
-	monitor.RecordRoutingProofSkipped(monitor.RoutingProofSkipNoTLS)
+	c.metrics.RecordRoutingProofSkipped(monitor.RoutingProofSkipNoTLS)
 	c.logProofSkip(monitor.RoutingProofSkipNoTLS, "", "centralized provider response arrived without TLS state; no routing proof for this response")
 	return ""
 }
@@ -730,9 +751,9 @@ func isUpstreamLeakHeader(key string) bool {
 		// TEE-signed routing proof.
 		return true
 	case "location":
-		// An upstream redirect Location would name the upstream host. Go's http
-		// client auto-follows redirects so this rarely reaches the response today,
-		// but strip it defensively so a future CheckRedirect change can't leak it.
+		// An upstream redirect Location would name the upstream host. The forwarding
+		// client follows only same-origin redirects (sameOriginRedirectsOnly), so a
+		// cross-origin one reaches this response with its Location — stripped here.
 		return true
 	}
 	return strings.HasPrefix(k, "x-openrouter") ||
@@ -912,10 +933,19 @@ func (c *Ctrl) handleServiceError(ctx *gin.Context, resp *http.Response) {
 	// error text against each model's configured quota. metricModel is the
 	// same bounded value TrackMetrics labels with, so a log line and its
 	// broker_request_failures_total series name the same model.
+	//
+	// Not for a sealed request: an upstream error body can quote the input (a 400 that
+	// echoes the offending field, a context-length error that repeats the prompt), and
+	// for a sealed request that input is what the client sealed so that nobody outside
+	// the enclave — the operator reading these logs included — could read it. Only its
+	// length and a hash reach the log, as on the sealed async path.
 	if !strings.Contains(ctx.Request.RequestURI, "/api/event_logging/batch") {
+		body := truncateForLog([]byte(c.redactUpstreamSecrets(decodedBody)), maxUpstreamErrorBodyLog)
+		if sealed, _ := ctx.Get(CtxKeyE2EESealed); sealed == true {
+			body = "sealed request, upstream error body " + bodyFingerprintForLog([]byte(decodedBody))
+		}
 		c.logger.Errorf("Service returned error response: model=%s, %s, Incoming request: method=%s, path=%s, RemoteAddr=%s,",
-			c.metricModel(ctx),
-			truncateForLog([]byte(c.redactUpstreamSecrets(decodedBody)), maxUpstreamErrorBodyLog),
+			c.metricModel(ctx), body,
 			ctx.Request.Method, ctx.Request.URL.Path, ctx.Request.RemoteAddr)
 	}
 
@@ -932,6 +962,21 @@ func (c *Ctrl) handleServiceError(ctx *gin.Context, resp *http.Response) {
 			outBody = sanitized
 			ctx.Writer.Header().Del("Content-Encoding")
 		}
+	}
+
+	// A redirect reaches here only when it pointed at another origin, which the forwarding
+	// client does not follow (sameOriginRedirectsOnly). Its body is a page saying where it
+	// moved — the upstream's host, which a forwarder exists to hide — and a 3xx with no
+	// Location is nothing a client can act on; callers that count anything under 400 as
+	// success would even take it as one. It is the upstream misbehaving: 502, fixed body.
+	//
+	// Redirect statuses only: a 304 answering a conditional request a client passed through
+	// is not a redirect and goes on as it came.
+	if isRedirectStatus(statusCode) {
+		statusCode = http.StatusBadGateway
+		outBody = []byte(`{"error":{"message":"the upstream redirected the request to another origin, which is not followed","type":"upstream_redirect"}}`)
+		ctx.Writer.Header().Del("Content-Encoding")
+		ctx.Writer.Header().Set("Content-Type", "application/json")
 	}
 
 	ctx.Writer.WriteHeader(statusCode)
@@ -1157,6 +1202,87 @@ func (c *Ctrl) StripBodyFields(body []byte, resolvedModel string) ([]byte, error
 // by several upstreams strips ITS upstream's per-entry fields, not the first
 // entry's. identity=="" is byte-identical to StripBodyFields (single-entry /
 // legacy paths).
+// developerAsSystem renames chat messages with role "developer" to "system".
+//
+// "developer" is OpenAI's name for system instructions, and clients built on
+// the OpenAI SDK send it. The upstreams behind this broker mostly do not know
+// it: the GLM chat template SGLang renders drops the message silently (the
+// model never sees the instructions; prompt_tokens shows it), and Tencent
+// TokenHub drops it on short requests and answers 400 "rejected by an
+// internal MaaS component" on long ones. For upstreams that do know it
+// (OpenAI, Baidu) the two roles mean the same thing, so the rename needs no
+// per-model switch.
+//
+// Runs on the plaintext after E2EE unsealing, so it covers sealed requests;
+// their response signature binds the ciphertext, not this body. Only the role
+// value changes; every other byte of each message is kept as sent. Bodies
+// without a messages array (Responses input, embeddings) and Anthropic
+// /v1/messages (no developer role) pass through unchanged.
+func developerAsSystem(body []byte) []byte {
+	if !bytes.Contains(body, []byte(`"developer"`)) {
+		return body
+	}
+	var top map[string]json.RawMessage
+	if json.Unmarshal(body, &top) != nil {
+		return body
+	}
+	var msgs []map[string]json.RawMessage
+	if json.Unmarshal(top["messages"], &msgs) != nil {
+		return body
+	}
+	changed := false
+	for _, m := range msgs {
+		var role string
+		if json.Unmarshal(m["role"], &role) == nil && role == "developer" {
+			m["role"] = json.RawMessage(`"system"`)
+			changed = true
+		}
+	}
+	if !changed {
+		return body
+	}
+	raw, err := json.Marshal(msgs)
+	if err != nil {
+		return body
+	}
+	top["messages"] = raw
+	out, err := json.Marshal(top)
+	if err != nil {
+		return body
+	}
+	return out
+}
+
+// stripBodyField removes one stripBodyFields entry from bodyMap and reports
+// whether anything was removed. A top-level key spelled exactly like the entry
+// wins, so existing entries keep their meaning; otherwise a dotted entry
+// ("thinking.display") walks nested objects and removes the leaf only, leaving
+// its parent in place. The motivating case: SGLang's Anthropic surface accepts
+// thinking.display only as "summarized"/"omitted" and 400s on the newer values
+// Claude Code sends, while the field changes nothing SGLang generates — dropping
+// the whole "thinking" object instead would turn thinking off.
+func stripBodyField(bodyMap map[string]interface{}, key string) bool {
+	if _, present := bodyMap[key]; present {
+		delete(bodyMap, key)
+		return true
+	}
+	parts := strings.Split(key, ".")
+	m := bodyMap
+	for _, p := range parts[:len(parts)-1] {
+		next, ok := m[p].(map[string]interface{})
+		if !ok {
+			return false
+		}
+		m = next
+	}
+	leaf := parts[len(parts)-1]
+	if _, present := m[leaf]; !present || len(parts) == 1 {
+		return false
+	}
+	delete(m, leaf)
+	return true
+}
+
 func (c *Ctrl) StripBodyFieldsFor(body []byte, resolvedModel, identity string) ([]byte, error) {
 	fields := c.Service.EffectiveStripBodyFieldsFor(resolvedModel, identity)
 	if len(fields) == 0 || len(body) == 0 {
@@ -1184,8 +1310,7 @@ func (c *Ctrl) StripBodyFieldsFor(body []byte, resolvedModel, identity string) (
 	// so no client content leaks; the single line stays greppable per guardrail.
 	var strippedKeys []string
 	for _, k := range fields {
-		if _, present := bodyMap[k]; present {
-			delete(bodyMap, k)
+		if stripBodyField(bodyMap, k) {
 			strippedKeys = append(strippedKeys, k)
 		}
 	}
@@ -1283,7 +1408,7 @@ func (c *Ctrl) EnforceConfiguredModel(body []byte, userAddr string) ([]byte, err
 			// router in particular multiplexes every end user onto one address,
 			// so a block there punishes everyone for one client's bad name.
 			if userAddr != "" && !c.IsWhitelistedUser(userAddr) {
-				rateLimiter := GetRateLimiter()
+				rateLimiter := c.MismatchLimiter()
 				shouldBlock, blockedUntil := rateLimiter.RecordModelMismatch(userAddr, requestModelStr)
 				if shouldBlock {
 					c.logger.Warnf("User will be blocked due to excessive model mismatch: user=%s, model=%s, blocked_until=%s",
@@ -1498,7 +1623,7 @@ func (c *Ctrl) ImageCacheTTL() time.Duration {
 }
 
 // ValidateModelAllowlist checks that the requested model (JSON body) is in the
-// configured allowlist for centralized multi-model providers. Unlike
+// configured allowlist for multi-model providers. Unlike
 // EnforceConfiguredModel which overwrites the model field, this validates and
 // passes through the user's requested model, injecting the default model when
 // the request omits one. Stores the resolved model name in the gin.Context under
@@ -1653,7 +1778,7 @@ func (c *Ctrl) ResolveModelForBilling(ctx *gin.Context, body []byte, contentType
 func (c *Ctrl) recordModelMismatch(userAddr, requestModel string) {
 	c.logger.Warnf("Model allowlist rejected: user=%s, requested=%s", userAddr, requestModel)
 	if userAddr != "" && !c.IsWhitelistedUser(userAddr) {
-		rateLimiter := GetRateLimiter()
+		rateLimiter := c.MismatchLimiter()
 		shouldBlock, blockedUntil := rateLimiter.RecordModelMismatch(userAddr, requestModel)
 		if shouldBlock {
 			c.logger.Warnf("User will be blocked due to excessive invalid model requests: user=%s, model=%s, blocked_until=%s",

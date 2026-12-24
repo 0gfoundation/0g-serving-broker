@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"math/big"
+	"mime"
 	"net/http"
 	"strings"
 
@@ -26,6 +27,7 @@ import (
 	"github.com/0glabs/0g-serving-broker/common/util"
 	"github.com/0glabs/0g-serving-broker/inference/config"
 	constant "github.com/0glabs/0g-serving-broker/inference/const"
+	"github.com/0glabs/0g-serving-broker/inference/internal/modalprice"
 	"github.com/0glabs/0g-serving-broker/inference/model"
 	"github.com/0glabs/0g-serving-broker/inference/monitor"
 )
@@ -126,13 +128,28 @@ type PromptTokensDetails struct {
 	// omitempty: this field is decode-only, so keeping it out of any re-marshalled
 	// usage object leaves the response shape clients see exactly as it was.
 	CacheWriteTokens int `json:"cache_write_tokens,omitempty"`
+	// The prompt's modality split (Qwen omni and other OpenAI-compatible
+	// multimodal upstreams report it). Read only by modality pricing — see
+	// modalityUsage. Decode-only, omitempty for the same reason as above.
+	TextTokens  int `json:"text_tokens,omitempty"`
+	ImageTokens int `json:"image_tokens,omitempty"`
+	VideoTokens int `json:"video_tokens,omitempty"`
+	AudioTokens int `json:"audio_tokens,omitempty"`
+}
+
+// CompletionTokensDetails is the completion's modality split; audio_tokens
+// drives modality pricing's audio-output rate. Decode-only.
+type CompletionTokensDetails struct {
+	TextTokens  int `json:"text_tokens,omitempty"`
+	AudioTokens int `json:"audio_tokens,omitempty"`
 }
 
 type Usage struct {
-	PromptTokens        int                  `json:"prompt_tokens"`
-	CompletionTokens    int                  `json:"completion_tokens"`
-	TotalTokens         int                  `json:"total_tokens"`
-	PromptTokensDetails *PromptTokensDetails `json:"prompt_tokens_details,omitempty"`
+	PromptTokens            int                      `json:"prompt_tokens"`
+	CompletionTokens        int                      `json:"completion_tokens"`
+	TotalTokens             int                      `json:"total_tokens"`
+	PromptTokensDetails     *PromptTokensDetails     `json:"prompt_tokens_details,omitempty"`
+	CompletionTokensDetails *CompletionTokensDetails `json:"completion_tokens_details,omitempty"`
 	// CacheWriteTokens is the number of DEFAULT-tier (5-minute) cache-creation
 	// ("cache write") input tokens: a subset of PromptTokens that the upstream
 	// charged a write premium for. On the Anthropic path toUsage populates it from
@@ -197,6 +214,19 @@ func (c *Ctrl) handleChatbotResponse(ctx *gin.Context, resp *http.Response, acco
 		c.handleBrokerError(ctx, err, "check if stream")
 		return err
 	}
+	// The stream branch is chosen by the CLIENT's `stream: true`, but only the
+	// upstream decides whether it actually answers with SSE. An upstream that
+	// ignores the flag replies with one `application/json` body, and running
+	// that through sanitizeStreamLine drops every line (nothing matches
+	// "data: {...}") — the client got 200 and zero bytes while the raw body was
+	// still read and BILLED. Fall back to the non-stream path so the user gets
+	// what they paid for; it is not SSE, but it is the answer.
+	if isStream && spmlJSONFallback(c.Service.IsSPML(), resp.Header.Get("Content-Type")) {
+		c.logger.Warnf("request %s asked for stream but upstream replied Content-Type %q; forwarding non-streamed",
+			reqModel.RequestHash, resp.Header.Get("Content-Type"))
+		isStream = false
+	}
+
 	if !isStream {
 		return c.handleChargingResponse(ctx, resp, account, outputPrice, reqBody, reqModel)
 	} else {
@@ -204,8 +234,37 @@ func (c *Ctrl) handleChatbotResponse(ctx *gin.Context, resp *http.Response, acco
 	}
 }
 
+// spmlJSONFallback preserves the existing stream behavior for other providers
+// and for upstream responses that do not explicitly advertise JSON.
+func spmlJSONFallback(spml bool, contentType string) bool {
+	if !spml {
+		return false
+	}
+	mt, _, err := mime.ParseMediaType(contentType)
+	return err == nil && mt == "application/json"
+}
+
+// responseIDRewrite is the id the client-facing chat body gets in place of the
+// upstream's (#184), or "" to keep the upstream id.
+//
+// A decentralized TargetSeparated provider keeps it: the remote TEE signs, the
+// broker sets no ZG-Res-Key, and the only handle anyone has on that signature is
+// the upstream's own id — the router falls back to the body id and the broker
+// forwards /signature/{id} upstream. Rewritten, that id names nothing upstream
+// and every response fails verification (Redpill: 404 "receipt id not found").
+// Standard (also TargetSeparated) has no signature to fetch, and a sealed E2EE
+// reply is signed here under chatKey, so both still get the broker-issued id.
+func (c *Ctrl) responseIDRewrite(chatKey string, e2eeSealed bool) string {
+	if c.Service.TargetSeparated && !c.Service.IsForwarder() && !e2eeSealed {
+		return ""
+	}
+	return "chatcmpl-" + chatKey
+}
+
 func (c *Ctrl) handleChargingResponse(ctx *gin.Context, resp *http.Response, account model.User, outputPrice string, reqBody []byte, reqModel model.Request) error {
 	defer resp.Body.Close()
+
+	c.providerHooks().onChargedResponse(resp, reqModel)
 
 	chatKey := uuid.NewString()
 
@@ -243,8 +302,9 @@ func (c *Ctrl) handleChargingResponse(ctx *gin.Context, resp *http.Response, acc
 
 	clientBody = c.rewriteResponseModel(ctx, clientBody)
 	// Strip upstream identity/cost/fingerprint fields and rewrite the upstream id
-	// to a broker-issued one before forwarding (#184).
-	if sanitized, changed := c.sanitizeResponseBody(clientBody, "chatcmpl-"+chatKey); changed {
+	// to a broker-issued one before forwarding (#184) — unless a remote TEE signs
+	// under that id (see responseIDRewrite).
+	if sanitized, changed := c.sanitizeResponseBody(clientBody, c.responseIDRewrite(chatKey, e2eeSealed)); changed {
 		clientBody = sanitized
 	}
 
@@ -317,6 +377,8 @@ func (c *Ctrl) handleChargingResponse(ctx *gin.Context, resp *http.Response, acc
 func (c *Ctrl) handleChargingStreamResponse(ctx *gin.Context, resp *http.Response, account model.User, outputPrice string, reqBody []byte, reqModel model.Request) error {
 	defer resp.Body.Close()
 
+	c.providerHooks().onChargedResponse(resp, reqModel)
+
 	// The stream path sanitizes raw SSE lines and cannot transparently decode a
 	// compressed stream (sanitizeStreamLine works line-by-line). We force
 	// Accept-Encoding: identity upstream, so a compressed SSE response means the
@@ -357,7 +419,7 @@ func (c *Ctrl) handleChargingStreamResponse(ctx *gin.Context, resp *http.Respons
 	var silentReadBytes int64 = 0
 	const maxSilentReadBytes int64 = 10 * 1024 * 1024 // 10MB limit to prevent abuse
 
-	ctx.Stream(func(w io.Writer) bool {
+	step := func(w io.Writer) bool {
 		reader := bufio.NewReader(io.TeeReader(resp.Body, &rawBody))
 
 		for {
@@ -393,7 +455,7 @@ func (c *Ctrl) handleChargingStreamResponse(ctx *gin.Context, resp *http.Respons
 			// upstream identity/cost leak fields (#184). The raw line is captured in
 			// rawBody (via TeeReader) for billing; the sanitized line is accumulated
 			// in clientBody so the signature attests what the client receives.
-			clientLine, forward := c.sanitizeStreamLine(ctx, line, "chatcmpl-"+chatKey)
+			clientLine, forward := c.sanitizeStreamLine(ctx, line, c.responseIDRewrite(chatKey, e2eeSealed))
 			if forward {
 				clientBody.WriteString(clientLine)
 			}
@@ -444,7 +506,16 @@ func (c *Ctrl) handleChargingStreamResponse(ctx *gin.Context, resp *http.Respons
 				}
 			}
 		}
-	})
+	}
+	if c.Service.IsSPML() {
+		// The usage an SPML request is billed and paid out from comes last, so its
+		// stream is read to the end independently of the client connection. step
+		// goes on reading once a write fails.
+		step(ctx.Writer)
+		ctx.Writer.Flush()
+	} else {
+		ctx.Stream(step)
+	}
 
 	// Process billing regardless of stream error
 	// If client disconnected but we continued reading, we have complete data for accurate billing
@@ -738,9 +809,9 @@ func (c *Ctrl) processSingleResponse(ctx context.Context, decodedBody []byte, ou
 			*usage = chunk.Usage
 			metricModel := c.metricModel(ctx)
 			metricUpstream := c.metricUpstream(ctx)
-			monitor.RecordTokens("chatbot", metricModel, metricUpstream, int64(chunk.Usage.PromptTokens), int64(chunk.Usage.CompletionTokens))
-			monitor.RecordWhitelistTokens("chatbot", metricModel, metricUpstream, int64(chunk.Usage.PromptTokens), int64(chunk.Usage.CompletionTokens))
-			monitor.RecordTPSFromContext(ctx, "chatbot", metricModel, metricUpstream, int64(chunk.Usage.CompletionTokens))
+			c.metrics.RecordTokens("chatbot", metricModel, metricUpstream, int64(chunk.Usage.PromptTokens), int64(chunk.Usage.CompletionTokens))
+			c.metrics.RecordWhitelistTokens("chatbot", metricModel, metricUpstream, int64(chunk.Usage.PromptTokens), int64(chunk.Usage.CompletionTokens))
+			c.metrics.RecordTPSFromContext(ctx, "chatbot", metricModel, metricUpstream, int64(chunk.Usage.CompletionTokens))
 		}
 		return nil
 	}
@@ -753,7 +824,7 @@ func (c *Ctrl) processSingleResponse(ctx context.Context, decodedBody []byte, ou
 		if err != nil {
 			return errors.Wrap(err, "get billing prices for single response billing")
 		}
-		return c.updateAccountWithUsage(ctx, chunk.Usage, prices.OutputPrice, requestHash, prices.InputPrice, prices.Tiers, prices.CacheTokenBilling)
+		return c.updateAccountWithUsage(ctx, chunk.Usage, prices.OutputPrice, requestHash, prices.InputPrice, prices.Tiers, prices.CacheTokenBilling, prices.ModalityPricing)
 	}
 
 	return c.updateAccountWithOutput(ctx, *output, outputPrice, requestHash)
@@ -795,8 +866,8 @@ func (c *Ctrl) extractUsageFromLine(line []byte) *Usage {
 }
 
 // finalizeResponseWithUsage updates the account with accurate token counts from LLM
-func (c *Ctrl) finalizeResponseWithUsage(ctx context.Context, usage *Usage, outputPrice string, requestHash string, inputPrice string, tiers []config.PricingTier, cacheBilling config.CacheTokenBillingConfig) error {
-	return c.updateAccountWithUsage(ctx, usage, outputPrice, requestHash, inputPrice, tiers, cacheBilling)
+func (c *Ctrl) finalizeResponseWithUsage(ctx context.Context, usage *Usage, outputPrice string, requestHash string, inputPrice string, tiers []config.PricingTier, cacheBilling config.CacheTokenBillingConfig, modality modalprice.Pricing) error {
+	return c.updateAccountWithUsage(ctx, usage, outputPrice, requestHash, inputPrice, tiers, cacheBilling, modality)
 }
 
 // matchedTier returns the pricing tier selected for the given prompt token count.
@@ -1001,7 +1072,7 @@ func computeInputFee(inputPrice string, usage *Usage, cacheBilling config.CacheT
 // updateAccountWithUsage updates the request with accurate token counts from the LLM response.
 // tiers is the model-specific tier table (from per-model pricing); when empty the
 // service-level tieredPricing applies if enabled.
-func (c *Ctrl) updateAccountWithUsage(ctx context.Context, usage *Usage, outputPrice string, requestHash string, inputPrice string, tiers []config.PricingTier, cacheBilling config.CacheTokenBillingConfig) error {
+func (c *Ctrl) updateAccountWithUsage(ctx context.Context, usage *Usage, outputPrice string, requestHash string, inputPrice string, tiers []config.PricingTier, cacheBilling config.CacheTokenBillingConfig, modality modalprice.Pricing) error {
 	// Resolve the effective tier set: model-specific tiers win; otherwise fall
 	// back to the service-level tieredPricing when enabled.
 	tiers = c.effectiveTiers(tiers)
@@ -1022,6 +1093,18 @@ func (c *Ctrl) updateAccountWithUsage(ctx context.Context, usage *Usage, outputP
 			c.logger.Infof("Tiered pricing: prompt_tokens=%d, inputMultiplier=%d/%d, outputMultiplier=%d/%d, effectiveInputPrice=%s, effectiveOutputPrice=%s",
 				usage.PromptTokens, inNum, inDen, outNum, outDen, inputPrice, outputPrice)
 		}
+	}
+
+	// Per-modality pricing (never combined with tiers or a cache discount —
+	// config validation refuses that) scales the two per-token prices for
+	// this usage's modality split.
+	var err error
+	if !modality.Empty() {
+		if inputPrice, outputPrice, err = modalityPrices(modality, usage, inputPrice, outputPrice); err != nil {
+			return err
+		}
+		c.logger.Infof("Modality pricing: prompt_tokens=%d, completion_tokens=%d, effectiveInputPrice=%s, effectiveOutputPrice=%s",
+			usage.PromptTokens, usage.CompletionTokens, inputPrice, outputPrice)
 	}
 
 	// Calculate actual fees based on LLM-provided token counts. When
@@ -1078,8 +1161,8 @@ func (c *Ctrl) updateAccountWithUsage(ctx context.Context, usage *Usage, outputP
 	// Record token metrics
 	metricModel := c.metricModel(ctx)
 	metricUpstream := c.metricUpstream(ctx)
-	monitor.RecordTokens("chatbot", metricModel, metricUpstream, int64(usage.PromptTokens), int64(usage.CompletionTokens))
-	monitor.RecordTPSFromContext(ctx, "chatbot", metricModel, metricUpstream, int64(usage.CompletionTokens))
+	c.metrics.RecordTokens("chatbot", metricModel, metricUpstream, int64(usage.PromptTokens), int64(usage.CompletionTokens))
+	c.metrics.RecordTPSFromContext(ctx, "chatbot", metricModel, metricUpstream, int64(usage.CompletionTokens))
 
 	// Update TPM limiter with actual token consumption
 	if ginCtx, ok := ctx.(*gin.Context); ok {
@@ -1127,8 +1210,8 @@ func (c *Ctrl) updateAccountWithOutput(ctx context.Context, output string, outpu
 	// Record token metrics (estimated output tokens only, no input token data in fallback path)
 	metricModel := c.metricModel(ctx)
 	metricUpstream := c.metricUpstream(ctx)
-	monitor.RecordTokens("chatbot", metricModel, metricUpstream, 0, outputCount)
-	monitor.RecordTPSFromContext(ctx, "chatbot", metricModel, metricUpstream, outputCount)
+	c.metrics.RecordTokens("chatbot", metricModel, metricUpstream, 0, outputCount)
+	c.metrics.RecordTPSFromContext(ctx, "chatbot", metricModel, metricUpstream, outputCount)
 
 	// Update TPM limiter with estimated token consumption (fallback path)
 	if ginCtx, ok := ctx.(*gin.Context); ok {
@@ -1262,9 +1345,9 @@ func (c *Ctrl) finalizeChatStream(ctx context.Context, output string, usage *Usa
 		if usage != nil {
 			metricModel := c.metricModel(ctx)
 			metricUpstream := c.metricUpstream(ctx)
-			monitor.RecordTokens("chatbot", metricModel, metricUpstream, int64(usage.PromptTokens), int64(usage.CompletionTokens))
-			monitor.RecordWhitelistTokens("chatbot", metricModel, metricUpstream, int64(usage.PromptTokens), int64(usage.CompletionTokens))
-			monitor.RecordTPSFromContext(ctx, "chatbot", metricModel, metricUpstream, int64(usage.CompletionTokens))
+			c.metrics.RecordTokens("chatbot", metricModel, metricUpstream, int64(usage.PromptTokens), int64(usage.CompletionTokens))
+			c.metrics.RecordWhitelistTokens("chatbot", metricModel, metricUpstream, int64(usage.PromptTokens), int64(usage.CompletionTokens))
+			c.metrics.RecordTPSFromContext(ctx, "chatbot", metricModel, metricUpstream, int64(usage.CompletionTokens))
 		}
 		return nil
 	}
@@ -1274,7 +1357,7 @@ func (c *Ctrl) finalizeChatStream(ctx context.Context, output string, usage *Usa
 		if err != nil {
 			return errors.Wrap(err, "get billing prices for stream response billing")
 		}
-		if err := c.finalizeResponseWithUsage(ctx, usage, prices.OutputPrice, requestHash, prices.InputPrice, prices.Tiers, prices.CacheTokenBilling); err != nil {
+		if err := c.finalizeResponseWithUsage(ctx, usage, prices.OutputPrice, requestHash, prices.InputPrice, prices.Tiers, prices.CacheTokenBilling, prices.ModalityPricing); err != nil {
 			c.logger.Errorf("stream billing failed for request %s: %v", requestHash, err)
 			return err
 		}

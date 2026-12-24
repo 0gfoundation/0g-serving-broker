@@ -43,9 +43,13 @@ func (e *EthereumClient) TransactionCallMessage(
 	value *big.Int,
 	data []byte,
 ) (*ethereum.CallMsg, error) {
+	return e.transactionCallMessage(context.Background(), from, to, value, data)
+}
+
+func (e *EthereumClient) transactionCallMessage(ctx context.Context, from BlockchainWallet, to common.Address, value *big.Int, data []byte) (*ethereum.CallMsg, error) {
 	var gasPrice *big.Int
 	var err error
-	gasPrice, err = e.Client.SuggestGasPrice(context.Background())
+	gasPrice, err = e.Client.SuggestGasPrice(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -80,11 +84,15 @@ func (e *EthereumClient) TransactionOpts(
 	value *big.Int,
 	data []byte,
 ) (*bind.TransactOpts, error) {
-	callMsg, err := e.TransactionCallMessage(from, to, value, data)
+	return e.TransactionOptsContext(context.Background(), from, to, value, data)
+}
+
+func (e *EthereumClient) TransactionOptsContext(ctx context.Context, from BlockchainWallet, to common.Address, value *big.Int, data []byte) (*bind.TransactOpts, error) {
+	callMsg, err := e.transactionCallMessage(ctx, from, to, value, data)
 	if err != nil {
 		return nil, err
 	}
-	nonce, err := e.Client.PendingNonceAt(context.Background(), common.HexToAddress(from.Address()))
+	nonce, err := e.Client.PendingNonceAt(ctx, common.HexToAddress(from.Address()))
 	if err != nil {
 		return nil, err
 	}
@@ -105,7 +113,7 @@ func (e *EthereumClient) TransactionOpts(
 	opts.Value = value
 	opts.GasPrice = callMsg.GasPrice
 	opts.GasLimit = callMsg.Gas
-	opts.Context = context.Background()
+	opts.Context = ctx
 
 	return opts, nil
 }

@@ -3,12 +3,38 @@
 package db
 
 import (
+	"strconv"
 	"testing"
 	"time"
 
 	constant "github.com/0glabs/0g-serving-broker/inference/const"
 	"github.com/0glabs/0g-serving-broker/inference/model"
 )
+
+func TestSettlementRollupsBeyondMySQLParameterLimit(t *testing.T) {
+	d := setupTestDB(t)
+	migrateUsageTables(t, d)
+	now := time.Now()
+	// 11,000 different models overflow both the six- and twelve-parameter
+	// upserts if either accidentally goes back to one unbounded statement.
+	requests := make([]*model.Request, 11000)
+	for i := range requests {
+		id := strconv.Itoa(i)
+		requests[i] = &model.Request{Model: model.Model{CreatedAt: &now}, UserAddress: "user", Nonce: id, RequestHash: id, ModelName: id, InputCount: 1}
+	}
+	if err := d.db.CreateInBatches(requests, 250).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := d.AccumulateAndDeleteRequests(requests, AccumulateOptions{RecordPerWallet: true}); err != nil {
+		t.Fatal(err)
+	}
+	for table, want := range map[string]int64{"hourly_usage_stat": 11000, "user_daily_stat": 11000, "request": 0} {
+		var n int64
+		if err := d.db.Table(table).Count(&n).Error; err != nil || n != want {
+			t.Fatalf("%s count=%d want=%d err=%v", table, n, want, err)
+		}
+	}
+}
 
 func fetchHourly(t *testing.T, d *DB) map[string]model.HourlyUsageStat {
 	t.Helper()

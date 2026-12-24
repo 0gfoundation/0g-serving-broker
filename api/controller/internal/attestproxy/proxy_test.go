@@ -2,6 +2,7 @@ package attestproxy
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"io"
 	"net"
@@ -37,8 +38,18 @@ func fakeDstack(t *testing.T, dir string, reached *[]string) string {
 		t.Fatalf("listening on the fake dstack socket: %v", err)
 	}
 	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		*reached = append(*reached, r.URL.Path)
-		_, _ = w.Write([]byte(`{"served":"` + r.URL.Path + `"}`))
+		// The proxy's own derivations, made to work out which report_data it may quote
+		// (reportdata.go). Answered and not recorded: reached lists what was FORWARDED,
+		// and a client can never get /GetKey forwarded (TestGetKeyIsNotForwarded checks
+		// that against a fake that records it).
+		if r.URL.Path == "/GetKey" {
+			serveFakeKey(w, r)
+			return
+		}
+		// RequestURI, not Path: the ingress passes report_data as a query string, and a
+		// proxy that dropped it would hand back a quote over the wrong bytes.
+		*reached = append(*reached, r.URL.RequestURI())
+		_, _ = w.Write([]byte(`{"served":"` + r.URL.RequestURI() + `"}`))
 	})}
 	go func() { _ = srv.Serve(listener) }()
 	t.Cleanup(func() { _ = srv.Close() })
@@ -46,15 +57,26 @@ func fakeDstack(t *testing.T, dir string, reached *[]string) string {
 	return path
 }
 
-// start runs a proxy and returns a client that dials it.
+// start runs the broker's proxy and returns a client that dials it.
 func start(t *testing.T, reached *[]string) *http.Client {
+	t.Helper()
+	return startWith(t, reached, false)
+}
+
+// startWith runs either proxy: the broker's, or the ingress's read-only one.
+func startWith(t *testing.T, reached *[]string, readOnly bool) *http.Client {
 	t.Helper()
 
 	dir := t.TempDir()
 	dstackPath := fakeDstack(t, dir, reached)
 	listenPath := filepath.Join(dir, "tee.sock")
 
-	p := New(listenPath, dstackPath, func(context.Context) (KeyIdentity, error) { return KeyIdentity{Digest: testDigest}, nil }, testLogger(t))
+	var p *Proxy
+	if readOnly {
+		p = NewReadOnly(listenPath, dstackPath, testLogger(t))
+	} else {
+		p = New(listenPath, dstackPath, func(context.Context) (KeyIdentity, error) { return KeyIdentity{Digest: testDigest}, nil }, testLogger(t))
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	served := make(chan error, 1)
 	go func() { served <- p.Serve(ctx) }()
@@ -90,7 +112,12 @@ func start(t *testing.T, reached *[]string) *http.Client {
 
 func post(t *testing.T, c *http.Client, method, path string) (int, string) {
 	t.Helper()
-	req, err := http.NewRequest(method, "http://dstack"+path, strings.NewReader(`{}`))
+	return send(t, c, method, path, `{}`)
+}
+
+func send(t *testing.T, c *http.Client, method, path, reqBody string) (int, string) {
+	t.Helper()
+	req, err := http.NewRequest(method, "http://dstack"+path, strings.NewReader(reqBody))
 	if err != nil {
 		t.Fatalf("building the request: %v", err)
 	}
@@ -118,10 +145,12 @@ func TestOnlyReadOnlyMethodsReachDstack(t *testing.T) {
 	var reached []string
 	c := start(t, &reached)
 
-	for _, path := range []string{"/GetQuote", "/Info"} {
-		if code, body := post(t, c, http.MethodPost, path); code != http.StatusOK {
-			t.Errorf("POST %s = %d %q, want 200", path, code, body)
-		}
+	_, v1 := brokerReportData(t)
+	if code, body := send(t, c, http.MethodPost, "/GetQuote", quoteBody(v1)); code != http.StatusOK {
+		t.Errorf("POST /GetQuote = %d %q, want 200", code, body)
+	}
+	if code, body := post(t, c, http.MethodPost, "/Info"); code != http.StatusOK {
+		t.Errorf("POST /Info = %d %q, want 200", code, body)
 	}
 	if len(reached) != 2 {
 		t.Errorf("dstack saw %v, want both forwarded", reached)
@@ -148,14 +177,75 @@ func TestOnlyReadOnlyMethodsReachDstack(t *testing.T) {
 	}
 }
 
-// dstack's RPC is POST-only, so another verb is not a call this proxy is for. Checked
-// because a handler keyed on the path alone would forward a GET that some future dstack
-// version answers.
-func TestNonPostIsRefused(t *testing.T) {
+// The ingress asks for the same two methods with curl's default verb and the report
+// data in the query string, so GET is forwarded too — with the query intact, since a quote
+// over the wrong report_data is an evidence file that verifies nothing. The allowlist still
+// applies: GET /EmitEvent is as refused as POST.
+func TestIngressStyleGetIsForwarded(t *testing.T) {
 	var reached []string
 	c := start(t, &reached)
 
-	for _, method := range []string{http.MethodGet, http.MethodPut, http.MethodDelete, http.MethodPatch} {
+	legacy, _ := brokerReportData(t)
+	for _, path := range []string{"/Info", "/GetQuote?report_data=" + hex.EncodeToString(legacy)} {
+		if code, body := post(t, c, http.MethodGet, path); code != http.StatusOK || body != `{"served":"`+path+`"}` {
+			t.Errorf("GET %s = %d %q, want 200 with the request forwarded verbatim", path, code, body)
+		}
+	}
+	if len(reached) != 2 {
+		t.Errorf("dstack saw %v, want both forwarded", reached)
+	}
+
+	before := len(reached)
+	for _, path := range []string{"/EmitEvent", "/GetKey", "/GetTlsKey", "/Sign", "/SignerAddress", "/GetEncKey"} {
+		if code, _ := post(t, c, http.MethodGet, path); code != http.StatusNotFound {
+			t.Errorf("GET %s = %d, want 404", path, code)
+		}
+	}
+	if len(reached) != before {
+		t.Errorf("dstack saw %v after the refused GETs, want none of them through", reached[before:])
+	}
+}
+
+// The ingress's socket forwards the same two methods and answers nothing itself: /Sign
+// under the running image's key is what the broker's socket adds, and an ingress holding
+// that could mint response proofs — which is not better than being able to write the
+// ledger. Both are checked here, since a read-only proxy that answered /Sign anyway would
+// pass every forwarding test.
+func TestReadOnlySocketForwardsButNeverSigns(t *testing.T) {
+	var reached []string
+	c := startWith(t, &reached, true)
+
+	evidence := hex.EncodeToString(ingressReportData())
+	for _, path := range []string{"/Info", "/GetQuote?report_data=" + evidence} {
+		if code, _ := post(t, c, http.MethodGet, path); code != http.StatusOK {
+			t.Errorf("read-only GET %s = %d, want 200", path, code)
+		}
+	}
+	if code, _ := send(t, c, http.MethodPost, "/GetQuote", quoteBody(ingressReportData())); code != http.StatusOK {
+		t.Errorf("read-only POST /GetQuote = %d, want 200", code)
+	}
+	if len(reached) != 3 {
+		t.Errorf("dstack saw %v, want the three forwarded", reached)
+	}
+
+	before := len(reached)
+	for _, path := range []string{pathSign, pathSignerAddress, pathGetEncKey, "/EmitEvent", "/GetKey"} {
+		if code, _ := post(t, c, http.MethodPost, path); code != http.StatusNotFound {
+			t.Errorf("read-only POST %s = %d, want 404", path, code)
+		}
+	}
+	if len(reached) != before {
+		t.Errorf("dstack saw %v after the refused calls, want none of them through", reached[before:])
+	}
+}
+
+// Beyond GET and POST no verb is a call this proxy is for. Checked because a handler keyed
+// on the path alone would forward whatever some future dstack version answers on them.
+func TestOtherVerbsAreRefused(t *testing.T) {
+	var reached []string
+	c := start(t, &reached)
+
+	for _, method := range []string{http.MethodPut, http.MethodDelete, http.MethodPatch, http.MethodHead} {
 		if code, _ := post(t, c, method, "/GetQuote"); code != http.StatusNotFound {
 			t.Errorf("%s /GetQuote = %d, want 404", method, code)
 		}
@@ -172,7 +262,8 @@ func TestResponseIsPassedThrough(t *testing.T) {
 	var reached []string
 	c := start(t, &reached)
 
-	code, body := post(t, c, http.MethodPost, "/GetQuote")
+	_, v1 := brokerReportData(t)
+	code, body := send(t, c, http.MethodPost, "/GetQuote", quoteBody(v1))
 	if code != http.StatusOK || body != `{"served":"/GetQuote"}` {
 		t.Errorf("POST /GetQuote = %d %q, want dstack's own body", code, body)
 	}

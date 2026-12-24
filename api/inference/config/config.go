@@ -2,20 +2,27 @@ package config
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"math/big"
 	"net"
 	"net/url"
 	"os"
+	"reflect"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	paramnorm "github.com/0gfoundation/0g-param-normalization"
+
+	"github.com/0glabs/0g-serving-broker/common/attest"
 	"github.com/0glabs/0g-serving-broker/common/config"
 	constant "github.com/0glabs/0g-serving-broker/inference/const"
+	"github.com/0glabs/0g-serving-broker/inference/internal/modalprice"
 	"gopkg.in/yaml.v2"
 )
 
@@ -93,6 +100,67 @@ func validateInEnclaveTarget(targetURL string) error {
 	// "localhost" needs no exemption: it has no dot, so it never reaches here.
 	if strings.Contains(host, ".") {
 		return fmt.Errorf("invalid config: service.targetTLSProxy requires an in-CVM target, but targetUrl '%s' names a public DNS host — use the sidecar's compose service name (e.g. http://0g-minimax-video-translator:8090) so the target cannot resolve off this machine", targetURL)
+	}
+	return nil
+}
+
+// validateDecentralizedModelTarget checks a decentralized multi-model provider's
+// targetUrl (service-level and per-model): plaintext http:// to a bare label, meant to be an engine's compose
+// service name (only the shape is checked — see validateModelPricing). Stricter than validateInEnclaveTarget
+// on purpose: an IP literal is refused because a private address is not
+// necessarily inside the CVM (the host, a LAN neighbour), and because the
+// controller names an identity-less upstream after its host, which must then be
+// a valid record name (attest.ValidUpstreamName) or the whole recorded set is
+// unreadable. See validateModelPricing for why the model may not leave the CVM.
+func validateDecentralizedModelTarget(targetURL string) error {
+	u, err := url.Parse(targetURL)
+	if err != nil {
+		// url.Parse's error quotes the input; do not repeat it, it may hold a password.
+		return fmt.Errorf("targetUrl does not parse as a URL (e.g. http://embed-sglang:8000/v1)")
+	}
+	// First, before any message echoes the URL: the recorder refuses credentials
+	// too, but its message quotes the URL whole, password included, into the crash log.
+	if u.User != nil {
+		return fmt.Errorf("%q must not carry credentials", u.Redacted())
+	}
+	if strings.ToLower(u.Scheme) != "http" || u.Hostname() == "" {
+		return fmt.Errorf("%q must be a plaintext http:// URL to an engine container in this CVM's compose (e.g. http://embed-sglang:8000/v1)", targetURL)
+	}
+	if !attest.ValidUpstreamName(u.Hostname()) {
+		return fmt.Errorf("%q must name its engine by compose service name (lowercase alphanumeric, '-' or '_', no dots or IP literals, e.g. http://embed-sglang:8000/v1): a decentralized provider serves every model from engines in its own CVM", targetURL)
+	}
+	return nil
+}
+
+var (
+	// exporterName is a /metrics/<name> path segment.
+	exporterName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
+	hexAddress   = regexp.MustCompile(`^0x[0-9a-fA-F]{40}$`)
+)
+
+// validateMonitor checks the metrics-reader address and the exporter table.
+// Exporter URLs get the decentralized-engine shape check: plaintext http:// to a
+// bare compose service name, so /metrics/<name> can only ever reach a container
+// in this CVM's compose (and that compose is in the measurement).
+func validateMonitor(cfg *Config) error {
+	m := cfg.Monitor
+	if m.MetricsReader != "" && !hexAddress.MatchString(m.MetricsReader) {
+		return fmt.Errorf("invalid config: monitor.metricsReader %q is not an address", m.MetricsReader)
+	}
+	for name, u := range m.Exporters {
+		if !exporterName.MatchString(name) {
+			return fmt.Errorf("invalid config: monitor.exporters key %q must be lowercase alphanumeric or '-'", name)
+		}
+		if err := validateDecentralizedModelTarget(u); err != nil {
+			return fmt.Errorf("invalid config: monitor.exporters.%s: %w", name, err)
+		}
+		// Only a metrics page: never let this point at an engine's API.
+		if p, err := url.Parse(u); err != nil || p.Path != "/metrics" || p.RawQuery != "" || p.Fragment != "" {
+			return fmt.Errorf("invalid config: monitor.exporters.%s must be http://<service>:<port>/metrics, got %q", name, u)
+		}
+	}
+	if (len(m.Exporters) > 0 || m.GPUMetrics) && !m.Enable {
+		return fmt.Errorf("invalid config: monitor.exporters / monitor.gpuMetrics need monitor.enable")
 	}
 	return nil
 }
@@ -180,12 +248,28 @@ func tokenBilledSTTCanonicalName(svc *Service) string {
 
 // ModelArchitecture describes the model's input/output modalities.
 type ModelArchitecture struct {
-	Modality         string   `yaml:"modality" json:"modality"`                    // Required. e.g., "text->text", "text+image->text"
-	InputModalities  []string `yaml:"inputModalities" json:"input_modalities"`     // Required. e.g., ["text"], ["text", "image"]
-	OutputModalities []string `yaml:"outputModalities" json:"output_modalities"`   // Required. e.g., ["text"]
-	InstructType     string   `yaml:"instructType" json:"instruct_type,omitempty"` // Optional. e.g., "none", "alpaca", "chatml"
-	Tokenizer        string   `yaml:"tokenizer" json:"tokenizer,omitempty"`        // Optional. Tokenizer identifier, e.g., "cl100k_base", "o200k_base", "llama3"
+	Modality         string   `yaml:"modality" json:"modality"`                  // Required. e.g., "text->text", "text+image->text"
+	InputModalities  []string `yaml:"inputModalities" json:"input_modalities"`   // Required. e.g., ["text"], ["text", "image"]
+	OutputModalities []string `yaml:"outputModalities" json:"output_modalities"` // Required. e.g., ["text"]
+	// URLInputModalities is optional: the media input modalities (image, video)
+	// the upstream also accepts as a link it downloads itself, not only inline
+	// as a base64 data: URI. Inline is assumed for every input modality; list a
+	// modality here only after a real request with a link worked on every API
+	// format this service serves. The router routes link requests only to
+	// services declaring it. Each entry must also be in InputModalities.
+	URLInputModalities []string `yaml:"urlInputModalities" json:"url_input_modalities,omitempty"`
+	// MaxInputBytes is optional: per media input modality (image, video), the
+	// largest single item, in decoded bytes, the upstream takes. The router
+	// sends a request carrying a larger inline item elsewhere, or refuses it,
+	// instead of letting the upstream answer an opaque 400. Declare only a
+	// measured limit; each key must also be in InputModalities.
+	MaxInputBytes map[string]int64 `yaml:"maxInputBytes" json:"max_input_bytes,omitempty"`
+	InstructType  string           `yaml:"instructType" json:"instruct_type,omitempty"` // Optional. e.g., "none", "alpaca", "chatml"
+	Tokenizer     string           `yaml:"tokenizer" json:"tokenizer,omitempty"`        // Optional. Tokenizer identifier, e.g., "cl100k_base", "o200k_base", "llama3"
 }
+
+// urlInputModalities are the input modalities a link can carry.
+var urlInputModalities = map[string]bool{"image": true, "video": true}
 
 // Validate checks that all required ModelArchitecture fields are set.
 func (a *ModelArchitecture) Validate() error {
@@ -198,6 +282,25 @@ func (a *ModelArchitecture) Validate() error {
 	if len(a.OutputModalities) == 0 {
 		return fmt.Errorf("service.modelInfo.architecture.outputModalities is required")
 	}
+	for m, n := range a.MaxInputBytes {
+		if !urlInputModalities[m] {
+			return fmt.Errorf("service.modelInfo.architecture.maxInputBytes: %q is not image or video", m)
+		}
+		if !slices.Contains(a.InputModalities, m) {
+			return fmt.Errorf("service.modelInfo.architecture.maxInputBytes: %q is not in inputModalities", m)
+		}
+		if n <= 0 {
+			return fmt.Errorf("service.modelInfo.architecture.maxInputBytes.%s: must be a positive byte count", m)
+		}
+	}
+	for _, m := range a.URLInputModalities {
+		if !urlInputModalities[m] {
+			return fmt.Errorf("service.modelInfo.architecture.urlInputModalities: %q is not image or video", m)
+		}
+		if !slices.Contains(a.InputModalities, m) {
+			return fmt.Errorf("service.modelInfo.architecture.urlInputModalities: %q is not in inputModalities", m)
+		}
+	}
 	return nil
 }
 
@@ -207,16 +310,47 @@ func (a *ModelArchitecture) Validate() error {
 // shape. The request path enforces these against the resolved model (see
 // ctrl.enforceRequestFormat) so a client can't hit a surface whose usage the
 // upstream doesn't report (which would silently misbill).
+//
+// These names, and the reasoning vocabulary below, are defined once in the
+// shared parameter library (github.com/0gfoundation/0g-param-normalization),
+// which does the request-path translation; config validation keys off the
+// same values.
 const (
-	APIFormatOpenAI    = "openai"
-	APIFormatAnthropic = "anthropic"
+	APIFormatOpenAI    = paramnorm.APIFormatOpenAI
+	APIFormatAnthropic = paramnorm.APIFormatAnthropic
 )
 
 // ParamChatTemplateKwargs is the supportedParameters entry naming the container
 // vLLM/SGLang models accept for chat-template variables. Both the request-path
-// translation (ctrl.nativeParamChatTemplateKwargs) and ModelInfo.Validate key off
+// translation (the shared library) and ModelInfo.Validate key off
 // it, so it lives here as the single source of truth.
-const ParamChatTemplateKwargs = "chat_template_kwargs"
+const ParamChatTemplateKwargs = paramnorm.ParamChatTemplateKwargs
+
+// ParamThinking is the supportedParameters entry naming the OpenAI-surface
+// `thinking` object (MiniMax, Zhipu GLM): {"type": <ThinkingType…>}. Like
+// ParamChatTemplateKwargs it is shared by the request-path translation
+// (the shared library) and ModelInfo.Validate.
+const ParamThinking = paramnorm.ParamThinking
+
+// The values a `thinking` object's "type" may take on the OpenAI surface. Which
+// of them an upstream accepts differs per model, even within one vendor — see
+// ModelInfo.ThinkingTypes.
+const (
+	ThinkingTypeEnabled  = paramnorm.ThinkingTypeEnabled
+	ThinkingTypeAdaptive = paramnorm.ThinkingTypeAdaptive
+	ThinkingTypeDisabled = paramnorm.ThinkingTypeDisabled
+)
+
+// thinkingTypeValues lists the ThinkingType constants, for validation messages.
+var thinkingTypeValues = []string{ThinkingTypeEnabled, ThinkingTypeAdaptive, ThinkingTypeDisabled}
+
+// NormalizeThinkingType returns the canonical spelling of a thinking.type value
+// (trimmed, lower-cased) and whether it is one the broker knows. The request
+// path writes the canonical spelling, so a "Adaptive" in config still reaches
+// the upstream as "adaptive".
+func NormalizeThinkingType(t string) (string, bool) {
+	return paramnorm.NormalizeThinkingType(t)
+}
 
 // ReasoningEffortLadder is the reasoning_effort ladder in increasing depth, as
 // accepted by vLLM's ChatCompletionRequest. "none" is deliberately absent: it
@@ -225,27 +359,20 @@ const ParamChatTemplateKwargs = "chat_template_kwargs"
 // level. Order is significant — ReasoningEffortRank returns an index into it, and
 // the request path resolves a client's request to the deepest declared level that
 // does not exceed it.
-var ReasoningEffortLadder = []string{"minimal", "low", "medium", "high", "xhigh", "max"}
+var ReasoningEffortLadder = paramnorm.ReasoningEffortLadder
 
 // ReasoningEffortRank returns level's position in ReasoningEffortLadder, and
 // whether it is a known level. Matching is case-insensitive and
 // whitespace-trimmed, mirroring how the request path normalizes an inbound
 // reasoning_effort.
 func ReasoningEffortRank(level string) (int, bool) {
-	normalized := strings.ToLower(strings.TrimSpace(level))
-	for i, l := range ReasoningEffortLadder {
-		if l == normalized {
-			return i, true
-		}
-	}
-	return 0, false
+	return paramnorm.ReasoningEffortRank(level)
 }
 
 // IsReasoningEffortLevel reports whether level names a depth on the
 // reasoning_effort ladder.
 func IsReasoningEffortLevel(level string) bool {
-	_, ok := ReasoningEffortRank(level)
-	return ok
+	return paramnorm.IsReasoningEffortLevel(level)
 }
 
 // ModelInfo holds optional metadata for the /v1/models endpoint.
@@ -277,7 +404,42 @@ type ModelInfo struct {
 	// validates its input rejects an unknown value with a Jinja error surfaced as
 	// HTTP 400 — which is why the broker writes nothing here unless a model opts
 	// in. See docs/design/reasoning-translation.md.
+	//
+	// On a row the library's built-in parameter rules name and whose rules
+	// mark some levels supported (glm-5.3, glm-5.3-flash), a request whose
+	// level the rules have a verdict on is written with the rules' supported
+	// levels; this list then only says that the engine takes a graded level
+	// at all, and must be non-empty for that (K26;
+	// docs/design/param-rules-apply.md). A level no rule covers is resolved
+	// against this list, as before. Keep it within what the
+	// template accepts and the rules within it too: a level the rules write is
+	// not checked against this list at load.
 	ReasoningEffortLevels []string `yaml:"reasoningEffortLevels"`
+
+	// ThinkingTypes lists the thinking.type values this model's OpenAI-surface
+	// `thinking` object accepts, e.g. ["adaptive", "disabled"] for MiniMax-M3.
+	// Optional, and only meaningful alongside "thinking" in supportedParameters on
+	// a model that does not declare the anthropic surface (there `thinking` is
+	// Anthropic's own budgeted control and never a translation target). Unset
+	// keeps the pair the broker has always written: "enabled" for on, "disabled"
+	// for off.
+	//
+	// When set, a client's reasoning_effort is re-expressed as:
+	//   - on:  "adaptive" when declared, otherwise "enabled";
+	//   - off: "disabled" when declared. A model that declares no "disabled"
+	//     cannot turn thinking off, so the request is forwarded as the client
+	//     sent it and the upstream answers it.
+	//
+	// The accepted set differs per model even within one vendor: MiniMax-M3 takes
+	// adaptive/disabled and rejects "enabled" with HTTP 400, MiniMax-M3.1-Flash
+	// takes adaptive/enabled and rejects "disabled", MiniMax-M2.x takes all three.
+	//
+	// It is read only when "thinking" is the model's translation target, i.e. the
+	// first native thinking control listed in supportedParameters (see
+	// ctrl.paramRow). On a model served by several upstreams, set
+	// it on each entry's modelInfo: a per-model modelInfo replaces the
+	// service-level one wholesale. See docs/design/reasoning-translation.md.
+	ThinkingTypes []string `yaml:"thinkingTypes"`
 
 	// VideoSizeRatios maps output resolution (e.g., "1280x720") to a cost multiplier.
 	// Used for video generation billing: fee = seconds × sizeRatio × outputPrice.
@@ -336,6 +498,36 @@ func (m *ModelInfo) Validate(serviceType string) error {
 		}
 		if !slices.Contains(m.SupportedParameters, ParamChatTemplateKwargs) {
 			return fmt.Errorf("service.modelInfo.reasoningEffortLevels requires %q in supportedParameters (it names values for the nested chat_template_kwargs.reasoning_effort key)", ParamChatTemplateKwargs)
+		}
+	}
+	// thinkingTypes is optional, but a mistake in it would look like a fix while
+	// changing nothing: the request path writes only the known values, so a
+	// misspelt one is silently ignored (the request keeps "enabled" or goes out
+	// untranslated), and a declaration it can never read (no "thinking", or the
+	// anthropic surface) is inert. Fail all of these at load time. Ordering is not
+	// checked: a native control listed before "thinking" is translated into
+	// instead (see the field's doc).
+	if len(m.ThinkingTypes) > 0 {
+		canTurnOn := false
+		for _, t := range m.ThinkingTypes {
+			n, ok := NormalizeThinkingType(t)
+			if !ok {
+				return fmt.Errorf("service.modelInfo.thinkingTypes contains unknown type %q (allowed: %s)", t, strings.Join(thinkingTypeValues, ", "))
+			}
+			if n != ThinkingTypeDisabled {
+				canTurnOn = true
+			}
+		}
+		if !canTurnOn {
+			return fmt.Errorf("service.modelInfo.thinkingTypes must include %q or %q: the broker needs a value that turns thinking on", ThinkingTypeAdaptive, ThinkingTypeEnabled)
+		}
+		if !slices.Contains(m.SupportedParameters, ParamThinking) {
+			return fmt.Errorf("service.modelInfo.thinkingTypes requires %q in supportedParameters (it names values for that object's type)", ParamThinking)
+		}
+		for _, f := range m.SupportedFormats {
+			if strings.EqualFold(strings.TrimSpace(f), APIFormatAnthropic) {
+				return fmt.Errorf("service.modelInfo.thinkingTypes has no effect on a model declaring the %q surface: its %q is Anthropic's budgeted control, which the broker does not translate", APIFormatAnthropic, ParamThinking)
+			}
 		}
 	}
 	// Parse the optional expiration once at load time so the request path never
@@ -590,11 +782,12 @@ type Service struct {
 	// field must be left empty. See validate.
 	OutputPriceUSDPerSecond string `yaml:"outputPriceUSDPerSecond"`
 
-	// ModelPricing defines per-model pricing for centralized providers that serve multiple models.
+	// ModelPricing defines per-model pricing for a provider that serves multiple models.
 	// When configured, the broker validates requested models against this allowlist
 	// and bills at model-specific rates instead of the single on-chain price.
 	// On-chain registration uses max(model prices) as InputPrice/OutputPrice.
-	// Only used when ProviderType is "centralized".
+	// Any providerType; a decentralized provider's per-model targetUrl must stay
+	// inside its CVM (see validateModelPricing).
 	ModelPricing []ModelPricingEntry `yaml:"modelPricing"`
 
 	// modelPricingMap is a derived lookup map built during config validation.
@@ -638,7 +831,7 @@ type Service struct {
 	// Only applied for the chatbot service type; rejected for others at load.
 	InjectBodyFields map[string]interface{} `yaml:"injectBodyFields"`
 
-	// StripBodyFields, when set, are top-level keys REMOVED from the JSON request
+	// StripBodyFields, when set, are keys REMOVED from the JSON request
 	// body before it is forwarded to a chatbot targetUrl. It is the surgical
 	// counterpart of injectBodyFields: a denylist of client-supplied params the
 	// upstream does not accept. The motivating case is OpenRouter returning 404 for
@@ -665,6 +858,10 @@ type Service struct {
 	// output cap can uncap generation and inflate the output-token bill the user
 	// pays. List only params that actually cause upstream rejection.
 	//
+	// An entry may be a dotted path to a nested key ("thinking.display"): only
+	// that leaf is removed and its parent object stays. A top-level key spelled
+	// exactly like the entry takes precedence, so plain entries are unaffected.
+	//
 	// Matching is case-sensitive and exact: an entry must equal the JSON key the
 	// client sends byte-for-byte ("logprobs", not "Logprobs"). A typo loads fine
 	// but silently never matches; confirm via the per-request "stripped … field(s)"
@@ -681,8 +878,28 @@ type Service struct {
 	// others at load.
 	StripBodyFields []string `yaml:"stripBodyFields"`
 
-	// EnforceMaxCompletionTokens makes the advertised modelInfo.maxCompletionTokens
-	// binding instead of decorative.
+	// RequestProfile names the upstream engine whose request schema chat requests
+	// are normalized against before forwarding (only "sglang" today; see
+	// request_profile.go in the shared library for the rules). A newer client — Claude Code sending
+	// thinking.display "updates", say — can carry a value the engine's schema
+	// does not list yet, and the engine then 400s the whole request. The profile
+	// drops such a field when the upstream's default is a valid reading of the
+	// request without it, the way OpenRouter providers "ignore unknown
+	// parameters"; structural fields are never touched. Unlike stripBodyFields it
+	// acts on values, not names, so a field is removed only when its value is one
+	// the engine rejects. A per-model requestProfile overrides this one. Empty
+	// means off. Only supported for the chatbot service type.
+	RequestProfile string `yaml:"requestProfile"`
+
+	// RequestProfileEnforce makes requestProfile drop what it finds. While false
+	// the broker only logs what it would drop ("request profile ... would drop"),
+	// so a profile can be watched on live traffic before it changes any request.
+	RequestProfileEnforce bool `yaml:"requestProfileEnforce"`
+
+	// EnforceMaxCompletionTokens makes the output cap binding instead of
+	// decorative. The cap is the advertised modelInfo.maxCompletionTokens, or
+	// on a row the built-in parameter rules name the rules' limit where that
+	// is lower (see below); "advertised maximum" in what follows means that.
 	//
 	// Today that number is published in /v1/models and enforced by nobody: the
 	// broker does not read it, and an OpenAI-compatible engine given no
@@ -699,6 +916,19 @@ type Service struct {
 	// injectBodyFields cannot express this. It is server-config-wins by
 	// definition, so it would rewrite that client's 512 to the cap and charge
 	// them for output they did not ask for.
+	//
+	// On a row the library's built-in parameter rules name (the public 0G
+	// rows; docs/design/param-rules-apply.md), the cap is the smaller of the
+	// rules' limit for the row on that surface and maxCompletionTokens: the
+	// rules say the most the row can output, and lowering maxCompletionTokens
+	// (to relieve KV pressure, say) takes effect and is what /v1/models
+	// advertises. Raising it above the rules' limit does not raise the cap, so
+	// /v1/models then advertises more than is enforced: raise the rules' too.
+	// When the two differ the broker says so once per model and surface, on
+	// the first request there while enforceMaxCompletionTokens is on (with it
+	// off nothing is capped and nothing is said). A model with no
+	// modelInfo (no declared max_tokens spelling) gets no cap, from the rules
+	// either. Elsewhere, as below.
 	//
 	// No-op unless the resolved model declares a positive maxCompletionTokens.
 	// Off by default: turning it on changes what reaches the upstream, and a
@@ -745,6 +975,23 @@ func (s *Service) IsCentralized() bool {
 // or upstream domain published). See constant.ProviderTypeStandard.
 func (s *Service) IsStandard() bool {
 	return s.ProviderType == constant.ProviderTypeStandard
+}
+
+// IsSPML returns true for the verifiable-inference provider: LDD-verified
+// serving with pool-funded GPU payouts. See constant.ProviderTypeSPML.
+func (s *Service) IsSPML() bool {
+	return s.ProviderType == constant.ProviderTypeSPML
+}
+
+// IsSelfHosted returns true when the model runs beside the broker rather than
+// behind someone else's API — decentralized and spml.
+//
+// This exists so that "not a forwarder" stops being written as an implicit else
+// branch. Every such branch was correct only because decentralized happened to
+// be the default; spell the predicate out and adding a fifth type stays a
+// local change instead of an audit of every conditional.
+func (s *Service) IsSelfHosted() bool {
+	return !s.IsForwarder()
 }
 
 // IsForwarder returns true for provider types that proxy to an external upstream
@@ -923,6 +1170,29 @@ func validateCacheTokenBilling(prefix string, c *CacheTokenBillingConfig) error 
 	return nil
 }
 
+// validateModalityPricing refuses a modality price shape the router would not
+// accept (modalprice.Parse), and one combined with tiered pricing or a cache
+// discount (divisor > 1): the shared fee rule (modalprice.Factors) is defined
+// only for a flat base price, so the router bills such an endpoint flat while
+// the broker would settle the blended fee. tiered and cache are what applies
+// to the same service or model.
+func validateModalityPricing(prefix string, m *modalprice.Published, tiered bool, cache CacheTokenBillingConfig) error {
+	p, err := m.Parse()
+	if err != nil {
+		return fmt.Errorf("invalid config: %s: %w", prefix, err)
+	}
+	if p.Empty() {
+		return nil
+	}
+	if tiered {
+		return fmt.Errorf("invalid config: %s cannot be combined with tiered pricing on the same service or model", prefix)
+	}
+	if cache.Enabled && cache.Divisor > 1 {
+		return fmt.Errorf("invalid config: %s cannot be combined with cacheTokenBilling (divisor %d) on the same service or model", prefix, cache.Divisor)
+	}
+	return nil
+}
+
 // validateWriteMultiplier enforces the >= 1x premium rule shared by both
 // cache-write tiers. field is the yaml key stem ("writeMultiplier" or
 // "write1hMultiplier") used in error messages. A fully-zero fraction is "unset"
@@ -1077,6 +1347,81 @@ type LoRAConfig struct {
 	EciesPrivateKey        string `yaml:"-"`                      // Override ECIES private key for adapter decryption (2-CVM setup). Set via env var LORA_ECIES_PRIVATE_KEY.
 }
 
+// SpmlAttestation configures the Phase-2 attestation loop. See the Spml
+// struct's Attestation field for semantics.
+type SpmlAttestation struct {
+	Enabled bool `yaml:"enabled"`
+	// AppID / Registry / RpcURL locate the app on the TappRegistry.
+	AppID    string `yaml:"appId"`
+	Registry string `yaml:"registry"`
+	RpcURL   string `yaml:"rpcUrl"`
+	// RequireTcb is the allowed tcb_status set (e.g. ["UpToDate"]). Widen it
+	// deliberately, listing each accepted advisory state.
+	RequireTcb []string `yaml:"requireTcb"`
+	// AllowAdvisories lists the Intel advisory IDs (e.g. INTEL-SA-01439) an
+	// attested record may carry and still pass the clean gate. Empty means
+	// none: any advisory blocks. Pair with a widened RequireTcb — OutOfDate
+	// always comes with advisories.
+	AllowAdvisories []string `yaml:"allowAdvisories"`
+	// MaxAgeSeconds: how long the last successful verification stays valid
+	// (default 3600). Interval: re-check period (default 10m).
+	MaxAgeSeconds int           `yaml:"maxAgeSeconds"`
+	Interval      time.Duration `yaml:"interval"`
+	// OnFail: "block-settlement" (default — gate settlement + invoicing;
+	// inference keeps flowing, verdicts already carry the async settlement
+	// gate) or "warn-only" (log, gate nothing).
+	OnFail string `yaml:"onFail"`
+	// Source is kept only so an existing `source: "tappscan"` still parses,
+	// and so a config still naming the removed "tapp-cli" source is rejected
+	// loudly rather than silently getting a different check than it asked for.
+	Source string `yaml:"source"`
+	// Tappscan locates the scan service. PubkeyPin is
+	// sha256 of its TLS SPKI — the same key the shared AS serves, since
+	// both run on the same tapp; tls_key_source=local, so it changes when
+	// that host restarts. MaxAgeSeconds bounds how old the record's own
+	// checked_at may be (default 6h; tappscan re-checks roughly hourly).
+	Tappscan struct {
+		URL           string `yaml:"url"`
+		PubkeyPin     string `yaml:"pubkeyPin"`
+		MaxAgeSeconds int    `yaml:"maxAgeSeconds"`
+	} `yaml:"tappscan"`
+	// Expected is what the record must say about the spml's boot chain:
+	// Image is the reference-values path tappscan reports as matched (e.g.
+	// gcp/uki/v0.7.0/dev.json); Uki optionally pins the measurement itself.
+	Expected struct {
+		Image string `yaml:"image"`
+		Uki   string `yaml:"uki"`
+	} `yaml:"expected"`
+}
+
+// MaxAge of the tappscan record's own checked_at (default 6h).
+func (a SpmlAttestation) TappscanMaxAge() time.Duration {
+	if a.Tappscan.MaxAgeSeconds <= 0 {
+		return 6 * time.Hour
+	}
+	return time.Duration(a.Tappscan.MaxAgeSeconds) * time.Second
+}
+
+func (a SpmlAttestation) MaxAge() time.Duration {
+	if a.MaxAgeSeconds <= 0 {
+		return time.Hour
+	}
+	return time.Duration(a.MaxAgeSeconds) * time.Second
+}
+
+func (a SpmlAttestation) IntervalOrDefault() time.Duration {
+	if a.Interval <= 0 {
+		return 10 * time.Minute
+	}
+	// A bare integer in YAML (interval: 600) decodes as nanoseconds, and the
+	// loop then polls tappscan without pause. Nobody means a sub-millisecond
+	// interval, so read it as seconds.
+	if a.Interval < time.Millisecond {
+		return a.Interval * time.Second
+	}
+	return a.Interval
+}
+
 type Config struct {
 	AllowOrigins    []string `yaml:"allowOrigins"`
 	ContractAddress string   `yaml:"contractAddress"`
@@ -1118,6 +1463,118 @@ type Config struct {
 		// Set to "0" to disable per-user filtering.
 		MinSettlementFee string `yaml:"minSettlementFee"`
 	} `yaml:"settlement"`
+	// Spml configures the Immaculate/LDD verifiable-inference integration,
+	// which runs when providerType is "spml". The broker records the
+	// verifier's ZG-Verdict per request and gates settlement on the verdicts,
+	// request by request — never the whole batch: a VOID or (strict mode)
+	// INVALID_SIG request is deleted unsettled, a PENDING one waits for its
+	// audit, and a REJECT is withheld only with rejectGatesSettlement on.
+	// Outside strict mode a missing verdict is treated as settleable
+	// (fail-open).
+	// There is no `enabled` flag here. Whether this integration runs is
+	// service.providerType == "spml" and nothing else: one switch, and the
+	// combination that cannot work (an external upstream whose logits we
+	// would have to FP32-recompute) becomes unrepresentable rather than
+	// merely rejected. A config still carrying the old key loads: the key
+	// is ignored and reported like any other unknown one (decodeConfig,
+	// IgnoredConfigKeys).
+	Spml struct {
+		// VerifierURL is the Spml verifier's base URL (e.g.
+		// "http://verifier:8200"). When set, settlement first asks the
+		// verifier (POST /v1/settlement/check) for the batch's final
+		// verdicts — the response headers only carry PENDING/UNVERIFIED in
+		// the verifier's non-blocking mode, so this query is what resolves
+		// asynchronous audits. Empty = decide on header-recorded verdicts
+		// only (legacy synchronous verifier).
+		VerifierURL string `yaml:"verifierUrl"`
+		// SettlementCheckWaitMs is how long the verifier may hold the
+		// settlement check waiting for still-running audits to finish
+		// before answering (bounded verifier-side). 0 = answer immediately;
+		// pending requests are then retried on a later settlement cycle.
+		SettlementCheckWaitMs int `yaml:"settlementCheckWaitMs"`
+		// VerifierAddress is the verifier's secp256k1 signing address (20-byte
+		// hex Ethereum address). When set, a ZG-Verdict is only acted on if its
+		// ZG-Verdict-Sig recovers to this address over the verdict + this
+		// request's hash — the verdict is a settlement input, so it must be
+		// authenticated, not just read off a plaintext header. Empty = legacy
+		// trust-the-header mode.
+		VerifierAddress string `yaml:"verifierAddress"`
+		// StrictVerdict (requires VerifierAddress): treat a missing or
+		// badly-signed verdict as INVALID_SIG and exclude the request from
+		// settlement, so stripping the header can't launder a REJECT. Off by
+		// default (fail-open Tier-1: unauthenticated verdicts are ignored but
+		// the request still settles).
+		StrictVerdict bool `yaml:"strictVerdict"`
+		// RejectGatesSettlement decides whether a REJECT verdict actually
+		// withholds money, or is only recorded and surfaced.
+		//
+		// Off by default, deliberately. A REJECT is a threshold judgement, and
+		// the LDD thresholds are not calibrated: 0.15/0.04 are grid points
+		// from the paper's calibration SEARCH SPACE, not results of running
+		// the ceremony, and the two expert thresholds have no published
+		// provenance at all. ldd.py says as much in its own comment ("never
+		// gate penalties on uncalibrated thresholds"), and an honest node has
+		// already been observed false-REJECTing at tail_frac=0.0417 (1 token
+		// in 24) against a 0.04 budget. Until the ceremony is run against
+		// benign traffic, a false positive must not void a request the user
+		// did receive. It still costs the node: while this is off a REJECT'd
+		// request settles — the user is charged for it — but its fee is not
+		// paid out to the node and stays in the pool (db.PayableFee; the
+		// spml refuses to vouch for a REJECT hash). On, the request is
+		// deleted unsettled instead: the user is not charged either.
+		//
+		// This does NOT cover INVALID_SIG or VOID: a signature failure and a
+		// request that did not happen are not threshold judgements, so they
+		// withhold settlement regardless.
+		RejectGatesSettlement bool `yaml:"rejectGatesSettlement"`
+		// PendingMaxAgeSeconds bounds how long strictVerdict keeps a request
+		// parked that the verifier has no audit record of (its settlement
+		// check answers UNKNOWN: a restart, or its bounded verdict store
+		// evicted the entry). Strict mode will not settle such a request
+		// unaudited, and the record never comes back, so without a bound the
+		// fee counts against the user's balance forever. Once the request row
+		// is older than this (by its created_at) it is voided: deleted
+		// unsettled, the user not charged, nobody paid. A request whose audit
+		// is still running (the check answers PENDING) is never aged out.
+		// Default 86400 (24h); 0 disables the age-out. For this purpose it has
+		// no effect without strictVerdict, where an UNKNOWN settles as
+		// UNVERIFIED_LOST.
+		//
+		// With payout on it also bounds, in either mode, how long a payable
+		// request with no node attribution is parked waiting for a settlement
+		// check to name its node; past it the request settles unattributed
+		// (user charged, fee stays in the pool).
+		PendingMaxAgeSeconds int `yaml:"pendingMaxAgeSeconds"`
+		// VerifierKeyPin authenticates the TLS connection to the verifier
+		// (docs/spml-design.md §5 (TLS layer)): 0x-hex sha256 of the
+		// verifier endpoint's SubjectPublicKeyInfo, whose authoritative
+		// source is `tapp-cli verify-app`. When set, every TLS connection
+		// the shared provider client makes checks the presented leaf
+		// certificate against this pin INSTEAD of CA+hostname validation —
+		// the key is attested via the tapp KMS derivation, not a CA. Empty =
+		// default CA validation; plain http URLs are unaffected either way.
+		VerifierKeyPin string `yaml:"verifierKeyPin"`
+		// Payout drives the SPML voucher flow (docs/spml-design §4 C): after
+		// each successful settlement the broker accumulates every settled
+		// request's fee onto its serving node's cumulative and invoices the
+		// verifier (POST /v1/payout/invoice), which validates against its own
+		// ledger and signs PayoutVouchers the GPUs redeem on-chain.
+		Payout struct {
+			Enabled bool `yaml:"enabled"`
+			// VerifierCutBps is the spml's cut in basis points of each
+			// settled amount (also enforced on-chain via the cut cap).
+			VerifierCutBps int64 `yaml:"verifierCutBps"`
+		} `yaml:"payout"`
+		// Attestation (docs/spml-design.md §7 (attestation gate)): periodically
+		// re-attest the verifier from tappscan's record for the app,
+		// cross-checking its signer against the TappRegistry and its TLS key
+		// against the verifier's live port (the `tapp-cli verify-app` exec
+		// this used to be is gone, and the broker image needs no tapp-cli).
+		// While the latest verified snapshot is fresh, its attested TLS key
+		// replaces VerifierKeyPin as the TLS pin; when it is not, settlement
+		// and invoicing are gated per OnFail.
+		Attestation SpmlAttestation `yaml:"attestation"`
+	} `yaml:"spml"`
 	RevenueTransfer struct {
 		TargetAddress string        `yaml:"targetAddress"`
 		ReserveAmount string        `yaml:"reserveAmount"`
@@ -1134,6 +1591,18 @@ type Config struct {
 	Monitor  struct {
 		Enable       bool   `yaml:"enable"`
 		EventAddress string `yaml:"eventAddress"`
+		// MetricsReader is the one address whose signed token may read /metrics
+		// and /metrics/<exporter> (see monitor.VerifyMetricsToken). Empty means
+		// nobody can: metrics are never served unauthenticated.
+		MetricsReader string `yaml:"metricsReader"`
+		// Exporters maps a name to an in-CVM exporter URL, served at
+		// /metrics/<name> (e.g. engine: http://sglang:8000/metrics). Only these
+		// URLs are ever fetched; a request cannot choose one.
+		Exporters map[string]string `yaml:"exporters"`
+		// GPUMetrics adds the GPUs' utilisation/power/memory to /metrics under
+		// the DCGM metric names. Turn it on in ONE broker per CVM (the GPUs are
+		// shared), or every series is counted once per broker.
+		GPUMetrics bool `yaml:"gpuMetrics"`
 	} `yaml:"monitor"`
 	ZK struct {
 		// URL is the ZK service endpoint.
@@ -1156,8 +1625,15 @@ type Config struct {
 	VideoPoll           VideoPollConfig         `yaml:"videoPoll"`
 	ProviderHttp        ProviderHttpConfig      `yaml:"providerHttp"`
 	ConcurrencyLimit    ConcurrencyLimitConfig  `yaml:"concurrencyLimit"`
+	OverloadGuard       OverloadGuardConfig     `yaml:"overloadGuard"`
 	UserUsageStats      UserUsageStatsConfig    `yaml:"userUsageStats"`
 	Reconciliation      ReconciliationConfig    `yaml:"reconciliation"`
+	// ModalityPricing prices image / video / audio input tokens, audio output
+	// tokens and the output of a text-only request as multiples of the chat
+	// prompt / completion price (see internal/modalprice, the contract shared
+	// with the 0g-router). nil bills every token flat. A modelPricing entry's
+	// own modalityPricing overrides it.
+	ModalityPricing *modalprice.Published `yaml:"modalityPricing,omitempty"`
 	// AllowTokenBilledSpeechToText opens the billing path for token-billed
 	// speech-to-text models (gpt-4o-transcribe, gpt-4o-mini-transcribe).
 	// Defaults to false.
@@ -1346,6 +1822,44 @@ type ProviderHttpConfig struct {
 	ResponseHeaderTimeout time.Duration `yaml:"responseHeaderTimeout"`
 	// Deprecated: use ResponseHeaderTimeout. Removed after config.DeprecationRemovalDate.
 	ResponseHeaderTimeoutMinutes int `yaml:"responseHeaderTimeoutMinutes,omitempty"`
+}
+
+// OverloadGuardConfig sheds new inference requests with 429 + Retry-After while
+// the model engine behind the broker reports itself saturated (see
+// internal/overload). Off by default. It is meant for a single self-hosted
+// sglang engine started with --enable-metrics, whose Prometheus endpoint
+// publishes sglang:num_queue_reqs and sglang:token_usage; a scrape missing
+// either is treated as failed. One metricsUrl describes one engine, so it is
+// refused at load for anything but a chatbot service whose models all forward
+// to service.targetUrl.
+//
+// The count-based gates (concurrencyLimit, and any request-counting proxy in
+// front of the engine such as phala-inference-guard) cannot see this state: a handful of long contexts can fill the KV
+// cache while the request count stays low, and every new request then queues
+// for minutes before failing on a timeout. This gate reads the engine's own
+// gauges and turns that wait into an immediate, explicit rejection.
+//
+// It fails open: when a scrape fails, or the last sample is older than three
+// poll intervals, nothing is shed.
+type OverloadGuardConfig struct {
+	Enabled bool `yaml:"enabled"`
+	// MetricsURL is the engine's Prometheus text endpoint, e.g.
+	// http://sglang:8000/metrics.
+	MetricsURL string `yaml:"metricsUrl"`
+	// MaxQueueRequests sheds once this many requests are waiting in the engine's
+	// queue (sglang:num_queue_reqs >= value). 0 disables this condition.
+	MaxQueueRequests int `yaml:"maxQueueRequests"`
+	// MaxTokenUsage sheds once the KV cache is at least this fraction full
+	// (sglang:token_usage >= value), within [0, 1]; 0 disables this condition.
+	MaxTokenUsage float64 `yaml:"maxTokenUsage"`
+	// PollInterval is how often the endpoint is scraped (at least 1s); it also
+	// bounds each scrape and, times three, how old a sample may be before it is
+	// ignored. Write it with a unit ("5s"): a bare integer decodes as nanoseconds.
+	PollInterval time.Duration `yaml:"pollInterval"`
+	// RetryAfter is sent as the Retry-After header on a shed request, 1s-60s:
+	// the OpenAI and Anthropic SDKs ignore a Retry-After above 60s and fall back
+	// to their own, much shorter, backoff.
+	RetryAfter time.Duration `yaml:"retryAfter"`
 }
 
 type LogPathsConfig struct {
@@ -1637,6 +2151,123 @@ var IngressAllowedEnvKeys = []string{
 // non-negative decimal.  Duplicates the minimal subset of
 // pricefeed.ParseUSDPerMillion needed at config-load time; kept in-package
 // to avoid a config → pricefeed import cycle (factory.go imports config).
+// validateSPMLService asserts, in one place, everything SPML needs in order to
+// mean what it claims.
+//
+// These preconditions exist today too — they just live in a runbook as
+// deployment-order folklore ("bring the signing broker up FIRST or the spml
+// 401s you"), and getting one wrong surfaces at 3am as a 502 rather than at
+// startup as a sentence. Two of them do worse than fail: they silently answer a
+// weaker question than the operator believes they asked. Those are the reason
+// this function exists.
+//
+// Nothing here is new policy. Every rule is a comment already written somewhere
+// in this file, promoted to something the process refuses to start without.
+//
+// One rule is absent on purpose: there is no check that spml is "enabled",
+// because there is no such flag. The provider type is the switch, so
+// "verification on, against an upstream we cannot recompute" is not a
+// configuration you can express and then have rejected — it is one you cannot
+// write down.
+var (
+	spmlAddressRe = regexp.MustCompile(`^(0[xX])?[0-9a-fA-F]{40}$`) // what common.IsHexAddress accepts
+	spmlPinRe     = regexp.MustCompile(`^(0x)?[0-9a-fA-F]{64}$`)
+)
+
+func validateSPMLService(cfg *Config) error {
+	if !cfg.Service.IsSPML() {
+		return nil
+	}
+
+	// Defensive: spml is decentralized's specialization, so this is true by
+	// construction. Asserted anyway — if a later edit makes spml a forwarder,
+	// the failure should be this sentence and not a mystery verdict.
+	if cfg.Service.IsForwarder() {
+		return fmt.Errorf("invalid config: providerType 'spml' cannot be a forwarder")
+	}
+	if cfg.Service.ModelType == "" {
+		return fmt.Errorf("invalid config: providerType 'spml' requires service.model — the verifier loads exactly one FP32 reference model and a mismatch silently changes every verdict")
+	}
+	if cfg.Spml.VerifierURL == "" {
+		return fmt.Errorf("invalid config: providerType 'spml' requires spml.verifierUrl — without it settlement decides on header-recorded verdicts alone and never resolves the asynchronous audits")
+	}
+	if cfg.Spml.VerifierAddress == "" {
+		return fmt.Errorf("invalid config: providerType 'spml' requires spml.verifierAddress — a verdict is a settlement input, so it has to be authenticated rather than read off a plaintext header")
+	}
+
+	// The verifier's certificate is KMS-derived and self-signed, so CA
+	// validation can never succeed on it. Over https the choice is a pin or
+	// nothing; "nothing" is an encrypted channel to an unauthenticated peer.
+	if strings.HasPrefix(strings.ToLower(cfg.Spml.VerifierURL), "https://") &&
+		cfg.Spml.VerifierKeyPin == "" && !cfg.Spml.Attestation.Enabled {
+		return fmt.Errorf("invalid config: providerType 'spml' with an https spml.verifierUrl requires spml.verifierKeyPin, or spml.attestation.enabled to supply the pin — the verifier's cert is KMS-derived and self-signed, so CA validation cannot authenticate it and an unpinned connection is encrypted but anonymous")
+	}
+
+	at := cfg.Spml.Attestation
+	if at.Enabled && at.Source != "" && at.Source != "tappscan" {
+		return fmt.Errorf("invalid config: spml.attestation.source must be 'tappscan' (the tapp-cli source is gone: its boot-chain answer came from a policy on a shared attestation service that anyone can overwrite, and one was, after which it failed a healthy CVM), got %q", at.Source)
+	}
+	if at.Enabled {
+		// The tappscan source has its own two anchors (chain signer, live
+		// TLS key); what it cannot do without is knowing where tappscan is,
+		// which key it serves, and which reference file the spml must match.
+		if at.AppID == "" || at.Registry == "" || at.RpcURL == "" {
+			return fmt.Errorf("invalid config: spml.attestation.source=tappscan needs appId, registry and rpcUrl — the record's signer is checked against TappRegistry.getNodeList, which is the check tappscan cannot fake")
+		}
+		if at.Tappscan.URL == "" || at.Tappscan.PubkeyPin == "" {
+			return fmt.Errorf("invalid config: spml.attestation.source=tappscan needs tappscan.url and tappscan.pubkeyPin — unpinned, anyone on the path can hand back a passing record")
+		}
+		if at.Expected.Image == "" {
+			return fmt.Errorf("invalid config: spml.attestation.source=tappscan needs expected.image (the reference-values path the spml's boot chain must match, e.g. gcp/uki/v0.7.0/dev.json)")
+		}
+	}
+	// Format errors that would otherwise pass here and panic in the boot path
+	// (ctrl.newSPMLSetup), where the controller's validation never sees them.
+	if !spmlAddressRe.MatchString(cfg.Spml.VerifierAddress) {
+		return fmt.Errorf("invalid config: spml.verifierAddress must be a 20-byte hex Ethereum address, got %q", cfg.Spml.VerifierAddress)
+	}
+	if p := cfg.Spml.VerifierKeyPin; p != "" && !spmlPinRe.MatchString(p) {
+		return fmt.Errorf("invalid config: spml.verifierKeyPin must be 32 bytes of hex (sha256 of the verifier's SPKI), got %q", p)
+	}
+	if at.Enabled {
+		if at.OnFail != "" && at.OnFail != "block-settlement" && at.OnFail != "warn-only" {
+			return fmt.Errorf("invalid config: spml.attestation.onFail must be block-settlement or warn-only, got %q", at.OnFail)
+		}
+		if !spmlPinRe.MatchString(at.Tappscan.PubkeyPin) {
+			return fmt.Errorf("invalid config: spml.attestation.tappscan.pubkeyPin must be 32 bytes of hex (sha256 of tappscan's SPKI), got %q", at.Tappscan.PubkeyPin)
+		}
+		if u, err := url.Parse(at.Tappscan.URL); err != nil || u.Scheme != "https" || u.Host == "" {
+			return fmt.Errorf("invalid config: spml.attestation.tappscan.url %q must be an https URL", at.Tappscan.URL)
+		}
+		if u, err := url.Parse(cfg.Spml.VerifierURL); err != nil || u.Host == "" {
+			return fmt.Errorf("invalid config: spml.verifierUrl %q has no host for the attestation's live TLS probe", cfg.Spml.VerifierURL)
+		}
+	}
+	if s := cfg.Spml.PendingMaxAgeSeconds; s < 0 {
+		return fmt.Errorf("invalid config: spml.pendingMaxAgeSeconds=%d must be 0 (never void a parked request) or a positive number of seconds", s)
+	}
+	if bps := cfg.Spml.Payout.VerifierCutBps; bps < 0 || bps > 10000 {
+		return fmt.Errorf("invalid config: spml.payout.verifierCutBps=%d must be within 0..10000 — above that the node share goes negative and the spml refuses every invoice", bps)
+	}
+	// The spml recomputes every invoiced fee as tokens x on-chain price, so with
+	// payout on the broker has to bill exactly that: one flat native price. The
+	// denomination is upper-cased only after this runs, hence EqualFold.
+	if cfg.Spml.Payout.Enabled {
+		if strings.EqualFold(cfg.Service.PriceDenomination, constant.PriceDenominationUSD) {
+			return fmt.Errorf("invalid config: service.priceDenomination %q is not supported with spml.payout.enabled — the spml checks each invoiced fee against the on-chain price, not the live USD rate", cfg.Service.PriceDenomination)
+		}
+		if cfg.TieredPricing.Enabled {
+			return fmt.Errorf("invalid config: tieredPricing is not supported with spml.payout.enabled — the spml checks each invoiced fee against the flat on-chain price")
+		}
+	}
+	// SPML serves one model against one FP32 reference; per-model pricing
+	// describes a multi-model upstream, which this is not.
+	if len(cfg.Service.ModelPricing) > 0 {
+		return fmt.Errorf("invalid config: service.modelPricing is not supported under providerType 'spml' — the verifier holds a single FP32 reference model, so this provider serves exactly one model")
+	}
+	return nil
+}
+
 func validateUSDPriceString(field, value string) error {
 	trimmed := strings.TrimSpace(value)
 	if trimmed == "" {
@@ -1816,6 +2447,31 @@ func normalizeInjectBodyFields(fieldPath string, fields map[string]interface{}) 
 	return normalized, nil
 }
 
+// RequestProfileSGLang selects the SGLang request profile (see Service.RequestProfile).
+const RequestProfileSGLang = paramnorm.RequestProfileSGLang
+
+func validateRequestProfile(fieldPath, profile, serviceType string) error {
+	if serviceType != constant.ServiceTypeChatbot {
+		return fmt.Errorf("invalid config: %s is only supported for service type '%s', got '%s'", fieldPath, constant.ServiceTypeChatbot, serviceType)
+	}
+	if profile != RequestProfileSGLang {
+		return fmt.Errorf("invalid config: %s %q is not a known request profile (known: %s)", fieldPath, profile, RequestProfileSGLang)
+	}
+	return nil
+}
+
+// RequestProfileFor returns the request profile for a request resolved to model
+// via identity: the model entry's own requestProfile when set, else the
+// service-level one. "" means no profile.
+func (s *Service) RequestProfileFor(model, identity string) string {
+	if model != "" {
+		if e := s.GetModelPricingFor(model, identity); e != nil && e.RequestProfile != "" {
+			return e.RequestProfile
+		}
+	}
+	return s.RequestProfile
+}
+
 // normalizeStripBodyFields trims and de-duplicates a stripBodyFields list and
 // rejects broker-critical keys, reusing the same protected denylist as
 // injectBodyFields — stripping model/messages/stream/stream_options/
@@ -1832,7 +2488,11 @@ func normalizeStripBodyFields(fieldPath string, fields []string) ([]string, erro
 		if k == "" {
 			continue
 		}
-		if _, protected := protectedInjectBodyFields[k]; protected {
+		// A dotted entry reaches inside its first segment, so it is protected
+		// when that segment is ("stream_options.include_usage" would break usage
+		// billing just like "stream_options").
+		top, _, _ := strings.Cut(k, ".")
+		if _, protected := protectedInjectBodyFields[top]; protected {
 			return nil, fmt.Errorf("invalid config: %s must not strip broker-critical field %q (protected: model, messages, stream, stream_options, lora_adapter_name)", fieldPath, k)
 		}
 		if _, dup := seen[k]; dup {
@@ -1844,7 +2504,7 @@ func normalizeStripBodyFields(fieldPath string, fields []string) ([]string, erro
 	return normalized, nil
 }
 
-// EffectiveStripBodyFields returns the top-level body keys to strip for a request
+// EffectiveStripBodyFields returns the body keys to strip for a request
 // resolved to the given model: the UNION of the service-level stripBodyFields and
 // the resolved model's per-entry stripBodyFields. Unlike injectBodyFields (which
 // deep-merges so a per-model leaf overrides the service value), stripping is
@@ -2087,6 +2747,49 @@ func normalizeYAMLValue(v interface{}) interface{} {
 	}
 }
 
+// validateOverloadGuard refuses to boot on a guard that is enabled but could
+// never shed (no condition set) or could not be polled, rather than leaving an
+// operator believing the box is protected.
+func validateOverloadGuard(g *OverloadGuardConfig, svc *Service) error {
+	if !g.Enabled {
+		return nil
+	}
+	if svc.Type != constant.ServiceTypeChatbot {
+		return fmt.Errorf("invalid config: overloadGuard is only supported for service type '%s', got '%s'", constant.ServiceTypeChatbot, svc.Type)
+	}
+	// One metricsUrl describes one engine. A model forwarded elsewhere would be
+	// shed on another engine's saturation, and its own would go unseen.
+	for _, e := range svc.ModelPricing {
+		// Trailing-slash insensitive, as EffectiveAdditionalSecret compares the
+		// same two fields.
+		if e.TargetURL != "" && strings.TrimRight(e.TargetURL, "/") != strings.TrimRight(svc.TargetURL, "/") {
+			return fmt.Errorf("invalid config: overloadGuard watches a single engine, but modelPricing entry %q forwards to its own targetUrl", e.Model)
+		}
+	}
+	if g.MetricsURL == "" {
+		return fmt.Errorf("invalid config: overloadGuard.metricsUrl is required when overloadGuard.enabled is true")
+	}
+	if u, err := url.Parse(g.MetricsURL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("invalid config: overloadGuard.metricsUrl %q must be an absolute http(s) URL", g.MetricsURL)
+	}
+	if g.MaxQueueRequests < 0 {
+		return fmt.Errorf("invalid config: overloadGuard.maxQueueRequests (%d) must not be negative", g.MaxQueueRequests)
+	}
+	if g.MaxTokenUsage < 0 || g.MaxTokenUsage > 1 {
+		return fmt.Errorf("invalid config: overloadGuard.maxTokenUsage (%v) must be within [0, 1]", g.MaxTokenUsage)
+	}
+	if g.MaxQueueRequests == 0 && g.MaxTokenUsage == 0 {
+		return fmt.Errorf("invalid config: overloadGuard is enabled but neither maxQueueRequests nor maxTokenUsage is set, so it would never shed")
+	}
+	if g.PollInterval < time.Second {
+		return fmt.Errorf("invalid config: overloadGuard.pollInterval (%v) must be at least 1s (write it with a unit, e.g. \"5s\")", g.PollInterval)
+	}
+	if g.RetryAfter < time.Second || g.RetryAfter > time.Minute {
+		return fmt.Errorf("invalid config: overloadGuard.retryAfter (%v) must be between 1s and 60s: SDK clients ignore a longer Retry-After and retry sooner", g.RetryAfter)
+	}
+	return nil
+}
+
 // validatePriceFeedConfig validates (and normalizes with defaults) the price-feed
 // configuration. Only invoked when service.priceDenomination == "USD".
 func validatePriceFeedConfig(pf *PriceFeedConfig) error {
@@ -2183,7 +2886,7 @@ func migrateDeprecated(cfg *Config, raw map[string]interface{}) error {
 	// Interval / RevenueTransfer.Interval kept their yaml keys but flipped
 	// from int (implicit seconds) to time.Duration. When the raw yaml value
 	// is a number, migrate it to seconds; otherwise the new-style string
-	// value already parsed by UnmarshalStrict is correct.
+	// value already parsed by decodeConfig is correct.
 	config.MigrateIntegerSecondsDuration(raw, &cfg.Interval.AutoSettleBufferTime, time.Second, "interval", "autoSettleBufferTime")
 	config.MigrateIntegerSecondsDuration(raw, &cfg.Interval.ForceSettlementProcessor, time.Second, "interval", "forceSettlementProcessor")
 	config.MigrateIntegerSecondsDuration(raw, &cfg.Interval.SettlementProcessor, time.Second, "interval", "settlementProcessor")
@@ -2282,6 +2985,10 @@ func migrateDeprecated(cfg *Config, raw map[string]interface{}) error {
 // place a user can read it from an attested source. See loadConfig for why it wins.
 const targetURLEnvVar = "TARGET_URL"
 
+// TargetURLEnvVar is targetURLEnvVar, for the controller: it computes the permitted upstream
+// set and has to apply the same override the broker does, from the broker's own value.
+const TargetURLEnvVar = targetURLEnvVar
+
 // applyTargetURLEnv is the TARGET_URL precedence, extracted so loadConfig and
 // ServiceFromYAML apply the same one.
 //
@@ -2312,22 +3019,23 @@ func applyTargetURLEnv(cfg *Config) {
 //
 // # Why this is faithful for Service, and only for Service
 //
-// The loader's pipeline is UnmarshalStrict, then migrateDeprecated, then the
+// The loader's pipeline is decodeConfig, then migrateDeprecated, then the
 // TARGET_URL and DATABASE_DSN precedences. Of those, migrateDeprecated touches
 // Interval, RevenueTransfer, LoRA, Async, ProviderHttp, Database, Event, ZK and
 // Network — and no Service field; GetConfig's defaults likewise set none. So for
-// Service, strict-unmarshalling into a zero Config and applying the same TARGET_URL
+// Service, decoding into a zero Config and applying the same TARGET_URL
 // precedence is what the loader does, not an approximation of it.
 //
 // That is why this returns *Service rather than *Config. A *Config from here would be
 // missing every default and every migration, and a caller reaching for another section
 // would get a value the running process does not have.
 //
-// Strict, like the loader: a key the broker will refuse must be refused here too, or
-// the controller would derive a set from content the broker cannot even parse.
+// Decoded exactly as the loader decodes (decodeConfig): content the broker refuses is
+// refused here too, and a key the broker would ignore is ignored here too, or the
+// controller would derive a set from content the broker reads differently.
 func ServiceFromYAML(data []byte) (*Service, error) {
 	var cfg Config
-	if err := yaml.UnmarshalStrict(data, &cfg); err != nil {
+	if _, err := decodeConfig(data, &cfg); err != nil {
 		return nil, fmt.Errorf("parsing config content: %w", err)
 	}
 	applyTargetURLEnv(&cfg)
@@ -2339,11 +3047,16 @@ func ServiceFromYAML(data []byte) (*Service, error) {
 // bodies are written, so a verifier has to be able to read it from an attested source.
 const databaseDSNEnvVar = "DATABASE_DSN"
 
-func loadConfig(cfg *Config) error {
-	configPath := "/etc/config/config.yaml"
+// MainConfigPath is the main config file the process loads: CONFIG_FILE, or the default.
+func MainConfigPath() string {
 	if envPath := os.Getenv("CONFIG_FILE"); envPath != "" {
-		configPath = envPath
+		return envPath
 	}
+	return "/etc/config/config.yaml"
+}
+
+func loadConfig(cfg *Config) error {
+	configPath := MainConfigPath()
 
 	// Always set ConfigFile so Controller knows the path
 	cfg.Controller.ConfigFile = configPath
@@ -2356,36 +3069,169 @@ func loadConfig(cfg *Config) error {
 		return nil
 	}
 
+	// The overlay (overlay.go) is merged before anything reads the content, so every
+	// check below judges the config the process will actually run. A refused overlay is
+	// fatal rather than skipped: running without it would silently revert a price or a
+	// limit the operator set.
+	overlay, err := readOverlay()
+	if err != nil {
+		return err
+	}
+	if overlay != nil {
+		merged, keys, err := ApplyOverlay(data, overlay)
+		if err != nil {
+			return err
+		}
+		if len(keys) > 0 {
+			log.Printf("[CONFIG-OVERLAY] %s sets %s", os.Getenv(OverlayFileEnvVar), strings.Join(keys, ", "))
+		}
+		data = merged
+	}
+
 	// Two-phase parse: the raw map lets migration logic detect which keys
 	// the user actually wrote (vs. which came from struct defaults). See
 	// migrateDeprecated.
 	raw := config.RawYAMLKeys(data)
 
-	if err := yaml.UnmarshalStrict(data, cfg); err != nil {
+	ignored, err := decodeConfig(data, cfg)
+	if err != nil {
 		return err
+	}
+	for _, k := range ignored {
+		log.Printf("[CONFIG-IGNORED] unknown key %s: this broker version does not read it, so the setting has no effect (a typo, or a key for a newer broker)", k)
 	}
 
 	return applyAndValidate(cfg, raw)
 }
 
-// applyAndValidate is everything loadConfig does after the bytes are parsed: the
-// deprecation migration, the environment overrides, every default, and every validation
-// rule.
-//
-// It exists as its own function for one reason: PUT /v1/config/core has to be able to
-// refuse a config the broker could not load. Measured on a live deployment — a config
-// with service.modelPricing and no providerType passed the endpoint's YAML-syntax check,
-// so the change was recorded in RTMR3, the signing key rotated, the file was written and
-// the broker was restarted into a crash loop, and the endpoint answered 200. The ledger,
-// the key and the on-chain acknowledgement were then describing three different states.
-//
-// Hand-picking a subset of the rules for the controller to check would drift from what
-// the broker enforces, so both callers run this.
-func applyAndValidate(cfg *Config, raw map[string]interface{}) error {
-	if err := migrateDeprecated(cfg, raw); err != nil {
-		return err
-	}
+// unknownFieldRe matches the one kind of yaml.v2 strict-mode error decodeConfig
+// tolerates: a key with no field behind it.
+var unknownFieldRe = regexp.MustCompile(`^line (\d+): field (.+) not found in type (.+)$`)
 
+// decodeConfig unmarshals config content, ignoring keys this broker version has
+// no field for and returning them, while still refusing every other problem
+// strict decoding catches (a wrong type, a duplicate known key, malformed YAML).
+// An unknown key is ignored however many times it appears.
+//
+// Why not strict: the controller validates a pushed config with the broker code
+// compiled into ITS image, and after a reboot the broker runs the image pinned in
+// the compose file — both can be older than the config. Strict decoding turned
+// every new config key into a hard failure there: the controller refused the
+// push, and a broker that fell back to an older image refused to start, so adding
+// a key meant a full CVM redeploy first. Ignoring the key instead means an older
+// binary simply lacks the feature, and a newer one (hot-switched by digest, or
+// the next redeploy) picks it up.
+//
+// The cost is that a misspelled key is ignored rather than refused. It is not
+// silent: loadConfig logs every ignored key, and the controller returns them in
+// its PUT /v1/config/core response. Keys under the controller section are the
+// exception and are still refused (see controllerSectionTypes).
+func decodeConfig(data []byte, out interface{}) (ignored []IgnoredKey, err error) {
+	err = yaml.UnmarshalStrict(data, out)
+	if err == nil {
+		return nil, nil
+	}
+	var te *yaml.TypeError
+	if !errors.As(err, &te) {
+		return nil, err
+	}
+	var rest []string
+	for _, msg := range te.Errors {
+		if m := unknownFieldRe.FindStringSubmatch(msg); m != nil {
+			if controllerSectionTypes[m[3]] {
+				rest = append(rest, msg+" (the controller section is still decoded strictly: only a redeploy updates the controller, so an unknown key there can only be a typo, and some of its settings fail open when dropped)")
+				continue
+			}
+			line, _ := strconv.Atoi(m[1])
+			ignored = append(ignored, IgnoredKey{Key: m[2], In: m[3], Line: line})
+			continue
+		}
+		rest = append(rest, msg)
+	}
+	if len(rest) > 0 {
+		return nil, &yaml.TypeError{Errors: rest}
+	}
+	// Only unknown keys were wrong. yaml.v2 records type errors and keeps decoding
+	// (errors that abort decoding are never a TypeError), so out already holds every
+	// known field.
+	return ignored, nil
+}
+
+// controllerSectionTypes are the Go types of the mappings under the controller
+// section, where decodeConfig keeps refusing unknown keys. Tolerating them there buys
+// nothing — the controller is only ever updated by a redeploy, never ahead of its
+// config — and costs something, because several of its settings fail open when a
+// typo drops them (an empty allowedIPs admits every address; a dropped
+// recordUpstreamSet stops recording the upstream set).
+//
+// Only types that appear nowhere else: yaml.v2 names the Go type in its error, not
+// the path, so a type shared with another section (LoggerConfig is both
+// controller.logger and the top-level logger) would make that section strict too.
+var controllerSectionTypes = func() map[string]bool {
+	under := structTypesUnder(reflect.TypeOf(ControllerConfig{}))
+	elsewhere := map[string]bool{}
+	top := reflect.TypeOf(Config{})
+	for i := 0; i < top.NumField(); i++ {
+		if top.Field(i).Name == "Controller" {
+			continue
+		}
+		for t := range structTypesUnder(top.Field(i).Type) {
+			elsewhere[t] = true
+		}
+	}
+	for t := range elsewhere {
+		delete(under, t)
+	}
+	return under
+}()
+
+// structTypesUnder returns the String() of t and of every struct type reachable
+// from its fields, through pointers, slices, arrays and maps — the names yaml.v2
+// puts in "field X not found in type T".
+func structTypesUnder(t reflect.Type) map[string]bool {
+	seen := map[string]bool{}
+	var walk func(reflect.Type)
+	walk = func(t reflect.Type) {
+		for t.Kind() == reflect.Ptr || t.Kind() == reflect.Slice || t.Kind() == reflect.Array || t.Kind() == reflect.Map {
+			t = t.Elem()
+		}
+		if t.Kind() != reflect.Struct || seen[t.String()] {
+			return
+		}
+		seen[t.String()] = true
+		for i := 0; i < t.NumField(); i++ {
+			walk(t.Field(i).Type)
+		}
+	}
+	walk(t)
+	return seen
+}
+
+// IgnoredKey is a config key this broker version has no field for.
+type IgnoredKey struct {
+	Key string // the key as written
+	// In is the Go type of the mapping the key sits in. It identifies where the key
+	// is (two sections may each carry an unknown "foo"); it is not meant for display,
+	// since an anonymous section struct prints as its whole literal.
+	In   string
+	Line int
+}
+
+// String is the display form, e.g. "futureFeature" (line 12).
+func (k IgnoredKey) String() string {
+	return fmt.Sprintf("%q (line %d)", k.Key, k.Line)
+}
+
+// IgnoredConfigKeys lists the keys in content that this broker version would
+// ignore. It returns the decode error for content that would not load at all.
+// Used by the controller to report ignored keys back to whoever pushed the config.
+func IgnoredConfigKeys(data []byte) ([]IgnoredKey, error) {
+	return decodeConfig(data, defaultConfig())
+}
+
+// applyPrimaryEnvOverrides applies the compose-file overrides that name the
+// primary instance's upstream and database.
+func applyPrimaryEnvOverrides(cfg *Config) error {
 	// TARGET_URL takes precedence over the file, so that the deployment can put this
 	// value where a verifier can read it.
 	//
@@ -2435,6 +3281,70 @@ func applyAndValidate(cfg *Config, raw map[string]interface{}) error {
 		// the attested one; migrateDeprecated runs before this and prefers DSN, but a
 		// stale Provider left behind reads like a second answer.
 		cfg.Database.Provider = ""
+	}
+
+	applySecretEnv(cfg)
+	return nil
+}
+
+// Secrets read straight from the environment, so a deployment can put the whole config
+// file in the compose as a literal (measured by compose_hash) and keep only these two
+// values in the encrypted env.
+//
+// Before this the secrets reached the file by textual substitution: an init container
+// decoded BROKER_CONFIG and ran sed over ${PRIVATE_KEY} placeholders. The substituted
+// value is not measured, and a value carrying a newline (sed turns \n in the replacement
+// into one) can add any key to the file — a frozen targetUrl included. Assigned to one
+// field here, a value is only ever that field. New names, so a deployment that already
+// passes PRIVATE_KEY to the broker for some other reason is not silently changed.
+const (
+	providerPrivateKeyEnvVar = "ZG_PROVIDER_PRIVATE_KEY"
+	coinGeckoAPIKeyEnvVar    = "ZG_COINGECKO_API_KEY"
+)
+
+func applySecretEnv(cfg *Config) {
+	if v := strings.TrimSpace(os.Getenv(providerPrivateKeyEnvVar)); v != "" {
+		if len(cfg.Network.PrivateKeys) > 0 {
+			log.Printf("[CONFIG] %s takes precedence over network.privateKeys from the config file", providerPrivateKeyEnvVar)
+		}
+		cfg.Network.PrivateKeys = []string{v}
+	}
+	if v := strings.TrimSpace(os.Getenv(coinGeckoAPIKeyEnvVar)); v != "" {
+		if cfg.PriceFeed.CoinGeckoAPIKey != "" {
+			log.Printf("[CONFIG] %s takes precedence over priceFeed.coinGeckoApiKey from the config file", coinGeckoAPIKeyEnvVar)
+		}
+		cfg.PriceFeed.CoinGeckoAPIKey = v
+	}
+}
+
+// applyAndValidate is everything loadConfig does after the bytes are parsed: the
+// deprecation migration, the environment overrides, every default, and every validation
+// rule.
+//
+// It exists as its own function for one reason: PUT /v1/config/core has to be able to
+// refuse a config the broker could not load. Measured on a live deployment — a config
+// with service.modelPricing and no providerType passed the endpoint's YAML-syntax check,
+// so the change was recorded in RTMR3, the signing key rotated, the file was written and
+// the broker was restarted into a crash loop, and the endpoint answered 200. The ledger,
+// the key and the on-chain acknowledgement were then describing three different states.
+//
+// Hand-picking a subset of the rules for the controller to check would drift from what
+// the broker enforces, so both callers run this.
+func applyAndValidate(cfg *Config, raw map[string]interface{}) error {
+	return applyAndValidateWith(cfg, raw, applyPrimaryEnvOverrides)
+}
+
+// applyAndValidateWith is applyAndValidate with the environment overrides
+// supplied by the caller: the primary instance's are applyPrimaryEnvOverrides,
+// an extra instance's are in LoadInstanceConfig. They run after the deprecation
+// migration and before validation, which is where the primary's always ran.
+func applyAndValidateWith(cfg *Config, raw map[string]interface{}, overrides func(*Config) error) error {
+	if err := migrateDeprecated(cfg, raw); err != nil {
+		return err
+	}
+
+	if err := overrides(cfg); err != nil {
+		return err
 	}
 
 	if cfg.Service.ModelInfo != nil {
@@ -2541,6 +3451,10 @@ func applyAndValidate(cfg *Config, raw map[string]interface{}) error {
 		return fmt.Errorf("invalid config: videoPoll.cleanupInterval (%v) must be positive", cfg.VideoPoll.CleanupInterval)
 	}
 
+	if err := validateOverloadGuard(&cfg.OverloadGuard, &cfg.Service); err != nil {
+		return err
+	}
+
 	// Token-billed STT startup gate. Until #530 lands a per-row billing-unit
 	// discriminator, deploying a known token-billed STT model without
 	// explicit operator opt-in would silently mix seconds (whisper) and
@@ -2564,8 +3478,12 @@ func applyAndValidate(cfg *Config, raw map[string]interface{}) error {
 	}
 	if cfg.Service.ProviderType != constant.ProviderTypeDecentralized &&
 		cfg.Service.ProviderType != constant.ProviderTypeCentralized &&
-		cfg.Service.ProviderType != constant.ProviderTypeStandard {
-		return fmt.Errorf("invalid config: service.providerType must be '%s', '%s', or '%s', got '%s'", constant.ProviderTypeDecentralized, constant.ProviderTypeCentralized, constant.ProviderTypeStandard, cfg.Service.ProviderType)
+		cfg.Service.ProviderType != constant.ProviderTypeStandard &&
+		cfg.Service.ProviderType != constant.ProviderTypeSPML {
+		return fmt.Errorf("invalid config: service.providerType must be '%s', '%s', '%s', or '%s', got '%s'", constant.ProviderTypeDecentralized, constant.ProviderTypeCentralized, constant.ProviderTypeStandard, constant.ProviderTypeSPML, cfg.Service.ProviderType)
+	}
+	if err := validateSPMLService(cfg); err != nil {
+		return err
 	}
 	if cfg.Service.ProviderType == constant.ProviderTypeCentralized {
 		if cfg.Service.ProviderIdentity == "" {
@@ -2649,6 +3567,9 @@ func applyAndValidate(cfg *Config, raw map[string]interface{}) error {
 	if cfg.Service.TargetTLSProxy && cfg.Service.ProviderType != constant.ProviderTypeCentralized {
 		return fmt.Errorf("invalid config: service.targetTLSProxy is only supported when providerType is '%s' (it feeds the centralized routing proof), got '%s'", constant.ProviderTypeCentralized, cfg.Service.ProviderType)
 	}
+	if err := validateMonitor(cfg); err != nil {
+		return err
+	}
 	if cfg.Service.TargetTLSProxy {
 		if err := validateInEnclaveTarget(cfg.Service.TargetURL); err != nil {
 			return err
@@ -2712,8 +3633,14 @@ func applyAndValidate(cfg *Config, raw map[string]interface{}) error {
 		cfg.Service.StripBodyFields = normalized
 	}
 
+	if cfg.Service.RequestProfile != "" {
+		if err := validateRequestProfile("service.requestProfile", cfg.Service.RequestProfile, cfg.Service.Type); err != nil {
+			return err
+		}
+	}
+
 	// The output-token clamp runs on the chatbot forward path only (see
-	// ctrl.CapMaxOutputTokens), so setting it on another modality would silently
+	// ctrl.normalizeParams), so setting it on another modality would silently
 	// do nothing. Reject it at load for the same reason the two above are
 	// rejected.
 	if cfg.Service.EnforceMaxCompletionTokens {
@@ -2849,7 +3776,7 @@ func applyAndValidate(cfg *Config, raw map[string]interface{}) error {
 			}
 			cfg.Service.OutputPriceUSDPerMillionTokens = normalized
 			cfg.Service.InputPriceUSDPerMillionTokens = "0"
-		} else if isEmbeddingType {
+		} else if isEmbeddingType && !multiModelUSD {
 			// USD embedding service: inputPriceUSDPerMillionTokens is mandatory;
 			// outputPriceUSDPerMillionTokens must stay empty (there is nothing to
 			// price on the output side) and is normalized to "0" below, the same
@@ -2923,10 +3850,29 @@ func applyAndValidate(cfg *Config, raw map[string]interface{}) error {
 		return err
 	}
 
+	if err := validateModalityPricing("modalityPricing", cfg.ModalityPricing, cfg.TieredPricing.Enabled, cfg.CacheTokenBilling); err != nil {
+		return err
+	}
+
 	// Validate per-model pricing, build the lookup map, and set the on-chain
 	// ceiling — see model_pricing.go.
 	if err := validateModelPricing(cfg); err != nil {
 		return err
+	}
+
+	// The single-model half of the rule validateModelPricing applies per model
+	// (0g-router#728). A decentralized provider without targetSeparated signs every
+	// reply as its own TEE's output, so its engine has to be inside this CVM — and
+	// targetUrl can come from the config file, which compose_hash does not measure
+	// and PUT /v1/config/core rewrites whole. Left unchecked, the admin key alone
+	// could point the broker at an external API and keep every attestation artifact
+	// unchanged. spml is excluded on purpose: its engine is an external GPU node by
+	// design and its replies are vouched for by assay verdicts, not by this TEE.
+	if cfg.Service.ProviderType == constant.ProviderTypeDecentralized && !cfg.Service.TargetSeparated &&
+		len(cfg.Service.ModelPricing) == 0 && cfg.Service.TargetURL != "" {
+		if err := validateDecentralizedModelTarget(cfg.Service.TargetURL); err != nil {
+			return fmt.Errorf("invalid config: service.targetUrl on a decentralized provider without targetSeparated: %w — if the model runs outside this CVM, declare targetSeparated (a remote TEE signs) or providerType 'centralized'/'standard'", err)
+		}
 	}
 
 	// Per-wallet usage stats defaults. Only meaningful when the feature is
@@ -2970,10 +3916,13 @@ func applyAndValidate(cfg *Config, raw map[string]interface{}) error {
 //
 // The candidate is validated on a throwaway Config: nothing here touches the singleton
 // the running process is using.
+//
+// Keys this version does not know are ignored, exactly as loadConfig ignores them
+// (see decodeConfig); IgnoredConfigKeys lists them.
 func ValidateConfigContent(data []byte) error {
 	cfg := defaultConfig()
 	raw := config.RawYAMLKeys(data)
-	if err := yaml.UnmarshalStrict(data, cfg); err != nil {
+	if _, err := decodeConfig(data, cfg); err != nil {
 		return err
 	}
 	return applyAndValidate(cfg, raw)
@@ -2986,6 +3935,14 @@ func ValidateConfigContent(data []byte) error {
 // configs the broker accepts, and one that started from different defaults would
 // accept configs the broker refuses — which is the whole failure this exists to stop.
 func defaultConfig() *Config {
+	cfg := defaultConfigBase()
+	// Set here rather than in the literal below: Spml is an anonymous struct,
+	// and a literal would have to repeat its whole type.
+	cfg.Spml.PendingMaxAgeSeconds = 86400
+	return cfg
+}
+
+func defaultConfigBase() *Config {
 	return &Config{
 		AllowOrigins:    []string{"*"},
 		ContractAddress: "0x47340d900bdFec2BD393c626E12ea0656F938d84",
@@ -3029,8 +3986,11 @@ func defaultConfig() *Config {
 			Interval:      time.Hour,
 		},
 		Monitor: struct {
-			Enable       bool   `yaml:"enable"`
-			EventAddress string `yaml:"eventAddress"`
+			Enable        bool              `yaml:"enable"`
+			EventAddress  string            `yaml:"eventAddress"`
+			MetricsReader string            `yaml:"metricsReader"`
+			Exporters     map[string]string `yaml:"exporters"`
+			GPUMetrics    bool              `yaml:"gpuMetrics"`
 		}{
 			Enable:       false,
 			EventAddress: "0g-serving-provider-event:3081",
@@ -3126,6 +4086,10 @@ func defaultConfig() *Config {
 		ProviderHttp: ProviderHttpConfig{
 			TotalTimeout:          15 * time.Minute,
 			ResponseHeaderTimeout: 15 * time.Minute,
+		},
+		OverloadGuard: OverloadGuardConfig{
+			PollInterval: 5 * time.Second,
+			RetryAfter:   30 * time.Second,
 		},
 	}
 }

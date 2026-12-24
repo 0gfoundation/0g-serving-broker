@@ -109,6 +109,11 @@ const (
 	// the non-streaming call site was simply wrong for it, and being wrong here is
 	// silent (identical wire format, plausible frames, content in the clear).
 	CtxKeyE2EEProfile = "e2eeProfile"
+	// CtxKeyE2EERespBind holds the response-binding value ([]byte, 0g-pc SPEC
+	// §7.6) the sealed request carried as `_bind`, taken out of it at unseal time.
+	// Present only when the client asked for a bound response; the response path
+	// then MUST seal in mode_psk keyed by it, since the client opens nothing else.
+	CtxKeyE2EERespBind = "e2eeRespBind"
 )
 
 // e2eeResponseUnboundFields are declared in every sealed response's
@@ -299,12 +304,19 @@ func isSealedJSON(reqBody []byte) bool {
 //
 // A reason string rather than a verdict enum, so a new refusal cannot be added
 // without a message, and no caller can fall through a switch into serving one.
-func (c *Ctrl) RefuseAsync(contentType string, reqBody []byte) string {
+//
+// The one exception is async TEXT-TO-IMAGE, which has a profile of its own
+// (async-image, SPEC §7.5): the request is opened in the enclave at submit and
+// the result sealed once at completion, so the store holds only ciphertext.
+// It is admitted here and opened by UnsealAsyncRequest, which refuses it if
+// this broker is not a text-to-image provider. Edits stay refused: their
+// endpoint is multipart and has no JSON-ified profile.
+func (c *Ctrl) RefuseAsync(svcType, contentType string, reqBody []byte) string {
 	switch {
 	case multipartNamesE2EEPart(contentType, reqBody):
 		return fmt.Sprintf("e2ee: this multipart request declares a part named %q. A sealed request is sent as JSON, and no multipart endpoint can serve one", e2eeBodyMarker)
-	case isSealedJSON(reqBody):
-		return "e2ee: a sealed request cannot be served on the async endpoints, which enqueue the body and serve the result from a store in plaintext. Send it to the synchronous endpoint instead"
+	case isSealedJSON(reqBody) && svcType != constant.ServiceTypeTextToImage:
+		return "e2ee: a sealed request can only be served on the async endpoint for image generation (/v1/async/images/generations). Send this one to the synchronous endpoint instead"
 	}
 	return ""
 }
@@ -393,27 +405,9 @@ func (c *Ctrl) MaybeUnsealRequest(ctx *gin.Context, targetPath string, reqBody [
 	}
 
 	// Confirmed sealed from here on: fail-closed on any error.
-	if len(c.teeService.EncPrivateKey) == 0 {
-		return nil, fmt.Errorf("received a sealed request but the enclave enc key is not available")
-	}
-	e2ee, err := env.E2EE()
+	e2ee, err := c.checkSealedEnvelope(env)
 	if err != nil {
-		return nil, fmt.Errorf("sealed request has a malformed %q envelope: %w", e2eeBodyMarker, err)
-	}
-
-	// Select the enc key by key_id (SPEC §6). The broker holds a single current
-	// enc key; a mismatch means the client sealed to a rotated/foreign key we
-	// cannot open, so reject with a clear error rather than a raw HPKE failure.
-	if err := c.verifyEncKeyID(e2ee.KeyID); err != nil {
 		return nil, err
-	}
-
-	// Enforce provider pinning (SPEC §5/§6): the enclave rejects a request pinned
-	// to a different provider. The pin is the provider's TEE signer address
-	// (renamed provider_id → signer_addr upstream in 0g-pc-e2ee #17; same value).
-	// OpenRequest deliberately does not check this — the broker knows its own identity.
-	if !strings.EqualFold(e2ee.SignerAddr, c.teeService.Address.Hex()) {
-		return nil, fmt.Errorf("sealed request signer_addr %q does not match this enclave", e2ee.SignerAddr)
 	}
 
 	// Everything the receiver is responsible for now runs inside
@@ -445,45 +439,27 @@ func (c *Ctrl) MaybeUnsealRequest(ctx *gin.Context, targetPath string, reqBody [
 	if profile == wire.ProfileSpeech && !isJSONIfiedRoute(targetPath) {
 		return nil, fmt.Errorf("a sealed %s request is only accepted on %s, not %q (SPEC §5.3)", profile, speechTranscriptionRoute, ctx.Request.URL.Path)
 	}
-
-	// Extract the client's response ephemeral key before opening, so the response
-	// path can seal even though the field lives in the (now consumed) envelope.
-	// Validate its length here, BEFORE the request is forwarded upstream: an
-	// invalid key only breaks response sealing, which happens after inference has
-	// already run — so a malformed key would otherwise buy free (unbilled) compute
-	// and fail closed only at seal time. Reject it fail-closed pre-inference.
-	clientEphPub, err := base64.RawURLEncoding.DecodeString(e2ee.ClientEphPub)
-	if err != nil {
-		return nil, fmt.Errorf("sealed request has invalid client_eph_pub: %w", err)
+	// Same for embedding: opened on any other route (/attestation/report,
+	// /signature/{id}), the plaintext `input` would land in a body whose response
+	// is never sealed. #734's per-profile route set should replace both checks.
+	if profile == wire.ProfileEmbedding && targetPath != embeddingRoute {
+		return nil, fmt.Errorf("a sealed %s request is only accepted on %s, not %q (SPEC §7.4)", profile, embeddingRoute, ctx.Request.URL.Path)
 	}
-	if len(clientEphPub) != clientEphPubLen {
-		return nil, fmt.Errorf("sealed request client_eph_pub must be %d bytes (X25519), got %d", clientEphPubLen, len(clientEphPub))
-	}
-	// Length alone is not enough: a 32-byte value can still be a low-order/invalid
-	// X25519 point that only fails at response-seal time (post-inference), which
-	// would buy free unbilled compute. Probe HPKE setup now — fail closed here,
-	// before forwarding upstream. The probe sealer is discarded; the response path
-	// creates its own.
-	if _, err := wire.NewResponseSealer(pccrypto.PublicKey(clientEphPub)); err != nil {
-		return nil, fmt.Errorf("sealed request client_eph_pub is not a usable X25519 key: %w", err)
+	// And decisions, for the same reason (SPEC §7.7).
+	if profile == wire.ProfileDecisions && targetPath != decisionsRoute {
+		return nil, fmt.Errorf("a sealed %s request is only accepted on %s, not %q (SPEC §7.7)", profile, decisionsRoute, ctx.Request.URL.Path)
 	}
 
-	// §8 request binding: hash the on-wire aad‖ciphertext of the sealed request
-	// NOW, while we still hold the envelope. The proxy replaces reqBody with the
-	// reconstructed plaintext before forwarding upstream, so the response-signing
-	// path (which runs post-inference) can no longer see these bytes. Stash the
-	// 32-byte binding so signChatE2EE can combine it with the response hash.
-	reqBindHash, err := proof.FrameBindingHash(env)
+	reconstructed, clientEphPub, reqBindHash, err := c.openSealedEnvelope(profile, env, e2ee)
 	if err != nil {
-		return nil, fmt.Errorf("compute e2ee request binding: %w", err)
+		return nil, err
 	}
-
-	// Open (verifies v/kem_id, recomputes AAD, HPKE-Open fail-closed, checks
-	// decrypted keys == sealed_fields with no cleartext collision, and reconstructs
-	// the original request = cleartext ∪ decrypted). SPEC §6.
-	reconstructed, err := wire.OpenRequestFor(profile, c.teeService.EncPrivateKey, env)
+	// The response binding (SPEC §7.6): `_bind` is protocol metadata, not a model
+	// parameter, so it comes out before the request is re-encoded or materialized
+	// for the upstream, and the response is sealed with it.
+	respBind, reconstructed, err := wire.TakeResponseBind(profile, reconstructed)
 	if err != nil {
-		return nil, fmt.Errorf("unseal request: %w", err)
+		return nil, fmt.Errorf("take the response binding: %w", err)
 	}
 
 	plaintext, err := json.Marshal(reconstructed)
@@ -515,10 +491,92 @@ func (c *Ctrl) MaybeUnsealRequest(ctx *gin.Context, targetPath string, reqBody [
 
 	ctx.Set(CtxKeyE2EESealed, true)
 	ctx.Set(CtxKeyE2EEProfile, profile)
-	ctx.Set(CtxKeyE2EEClientEphPub, pccrypto.PublicKey(clientEphPub))
+	ctx.Set(CtxKeyE2EEClientEphPub, clientEphPub)
 	ctx.Set(CtxKeyE2EEReqBindHash, reqBindHash)
-	c.logger.Debugf("E2EE: unsealed request (sealed_fields=%v, key_id=%s)", e2ee.SealedFields, e2ee.KeyID)
+	if respBind != nil {
+		ctx.Set(CtxKeyE2EERespBind, respBind)
+	}
+	c.logger.Debugf("E2EE: unsealed request (sealed_fields=%v, key_id=%s, bound=%t)", e2ee.SealedFields, e2ee.KeyID, respBind != nil)
 	return forward, nil
+}
+
+// checkSealedEnvelope runs the receiver checks that need no profile, on a body
+// already confirmed to be an envelope: the enclave has an enc key, the `_e2ee`
+// object parses, it selects this enclave's current key, and it is pinned to this
+// enclave. Shared by the synchronous proxy (MaybeUnsealRequest) and the async
+// submit (UnsealAsyncRequest), so the two cannot disagree about what an
+// openable envelope is. A key_id mismatch wraps ErrE2EEKeyMismatch (→ 409).
+func (c *Ctrl) checkSealedEnvelope(env wire.Request) (wire.E2EE, error) {
+	if len(c.teeService.EncPrivateKey) == 0 {
+		return wire.E2EE{}, fmt.Errorf("received a sealed request but the enclave enc key is not available")
+	}
+	e2ee, err := env.E2EE()
+	if err != nil {
+		return wire.E2EE{}, fmt.Errorf("sealed request has a malformed %q envelope: %w", e2eeBodyMarker, err)
+	}
+
+	// Select the enc key by key_id (SPEC §6). The broker holds a single current
+	// enc key; a mismatch means the client sealed to a rotated/foreign key we
+	// cannot open, so reject with a clear error rather than a raw HPKE failure.
+	if err := c.verifyEncKeyID(e2ee.KeyID); err != nil {
+		return wire.E2EE{}, err
+	}
+
+	// Enforce provider pinning (SPEC §5/§6): the enclave rejects a request pinned
+	// to a different provider. The pin is the provider's TEE signer address
+	// (renamed provider_id → signer_addr upstream in 0g-pc-e2ee #17; same value).
+	// OpenRequest deliberately does not check this — the broker knows its own identity.
+	if !strings.EqualFold(e2ee.SignerAddr, c.teeService.Address.Hex()) {
+		return wire.E2EE{}, fmt.Errorf("sealed request signer_addr %q does not match this enclave", e2ee.SignerAddr)
+	}
+	return e2ee, nil
+}
+
+// openSealedEnvelope opens an envelope that passed checkSealedEnvelope under
+// profile, returning the reconstructed request, the client's response key, and
+// the §8 request binding hash. Shared by the sync and async entry points.
+func (c *Ctrl) openSealedEnvelope(profile wire.Profile, env wire.Request, e2ee wire.E2EE) (wire.Request, pccrypto.PublicKey, [32]byte, error) {
+	var reqBindHash [32]byte
+	// Extract the client's response ephemeral key before opening, so the response
+	// path can seal even though the field lives in the (now consumed) envelope.
+	// Validate its length here, BEFORE the request is forwarded upstream: an
+	// invalid key only breaks response sealing, which happens after inference has
+	// already run — so a malformed key would otherwise buy free (unbilled) compute
+	// and fail closed only at seal time. Reject it fail-closed pre-inference.
+	clientEphPub, err := base64.RawURLEncoding.DecodeString(e2ee.ClientEphPub)
+	if err != nil {
+		return nil, nil, reqBindHash, fmt.Errorf("sealed request has invalid client_eph_pub: %w", err)
+	}
+	if len(clientEphPub) != clientEphPubLen {
+		return nil, nil, reqBindHash, fmt.Errorf("sealed request client_eph_pub must be %d bytes (X25519), got %d", clientEphPubLen, len(clientEphPub))
+	}
+	// Length alone is not enough: a 32-byte value can still be a low-order/invalid
+	// X25519 point that only fails at response-seal time (post-inference), which
+	// would buy free unbilled compute. Probe HPKE setup now — fail closed here,
+	// before forwarding upstream. The probe sealer is discarded; the response path
+	// creates its own.
+	if _, err := wire.NewResponseSealer(pccrypto.PublicKey(clientEphPub)); err != nil {
+		return nil, nil, reqBindHash, fmt.Errorf("sealed request client_eph_pub is not a usable X25519 key: %w", err)
+	}
+
+	// §8 request binding: hash the on-wire aad‖ciphertext of the sealed request
+	// NOW, while we still hold the envelope. The proxy replaces reqBody with the
+	// reconstructed plaintext before forwarding upstream, so the response-signing
+	// path (which runs post-inference) can no longer see these bytes. Stash the
+	// 32-byte binding so signChatE2EE can combine it with the response hash.
+	reqBindHash, err = proof.FrameBindingHash(env)
+	if err != nil {
+		return nil, nil, reqBindHash, fmt.Errorf("compute e2ee request binding: %w", err)
+	}
+
+	// Open (verifies v/kem_id, recomputes AAD, HPKE-Open fail-closed, checks
+	// decrypted keys == sealed_fields with no cleartext collision, and reconstructs
+	// the original request = cleartext ∪ decrypted). SPEC §6.
+	reconstructed, err := wire.OpenRequestFor(profile, c.teeService.EncPrivateKey, env)
+	if err != nil {
+		return nil, nil, reqBindHash, fmt.Errorf("unseal request: %w", err)
+	}
+	return reconstructed, pccrypto.PublicKey(clientEphPub), reqBindHash, nil
 }
 
 // profileForRequest maps the endpoint this broker serves — service type AND the
@@ -577,6 +635,13 @@ func profileForRequest(svcType, surface string) (p wire.Profile, sealable bool) 
 		// the envelope or the crypto is multipart-aware — see
 		// materializeSpeechRequest.
 		return wire.ProfileSpeech, true
+	case constant.ServiceTypeEmbedding:
+		// SPEC §7.4. Resolution here is route-blind, like every arm; the route is
+		// scoped to /embeddings in MaybeUnsealRequest, next to speech's check.
+		return wire.ProfileEmbedding, true
+	case constant.ServiceTypeDecisions:
+		// SPEC §7.7. Scoped to /decisions in MaybeUnsealRequest, as embedding is.
+		return wire.ProfileDecisions, true
 	default:
 		return "", false
 	}
@@ -623,6 +688,29 @@ func e2eeReqBindHash(ctx *gin.Context) ([32]byte, bool) {
 	}
 	h, ok := v.([32]byte)
 	return h, ok
+}
+
+// e2eeRespBind returns the response-binding value the sealed request carried
+// (SPEC §7.6), or nil when it carried none.
+func e2eeRespBind(ctx *gin.Context) []byte {
+	v, ok := ctx.Get(CtxKeyE2EERespBind)
+	if !ok {
+		return nil
+	}
+	b, _ := v.([]byte)
+	return b
+}
+
+// newE2EEResponseSealer sets up the response context for a sealed request: in
+// mode_psk keyed by the request's binding when it carried one (SPEC §7.6), in
+// base mode otherwise. Every response sealer goes through here, so no path can
+// answer a bound request in base mode — which the client would refuse anyway,
+// but only after the upstream call was paid for.
+func newE2EEResponseSealer(ctx *gin.Context, profile wire.Profile, ephPub pccrypto.PublicKey) (*wire.ResponseSealer, error) {
+	if bind := e2eeRespBind(ctx); bind != nil {
+		return wire.NewBoundResponseSealerFor(profile, ephPub, bind, e2eeResponseUnboundFields...)
+	}
+	return wire.NewResponseSealerFor(profile, ephPub, e2eeResponseUnboundFields...)
 }
 
 // e2eeProfile returns the wire profile the request was opened under, stashed at
@@ -683,7 +771,11 @@ func (c *Ctrl) maybeSealNonStreamResponse(ctx *gin.Context, body []byte) (out []
 	}
 	// Declare model + x_0g_trace unbound so the router may rewrite/inject them
 	// downstream (SPEC §5.2).
-	frame, err := wire.SealResponseFor(profile, ephPub, resp, sealedFields, e2eeResponseUnboundFields...)
+	rs, err := newE2EEResponseSealer(ctx, profile, ephPub)
+	if err != nil {
+		return nil, true, respBindHash, fmt.Errorf("seal response: %w", err)
+	}
+	frame, err := rs.SealFrame(resp, sealedFields, true)
 	if err != nil {
 		return nil, true, respBindHash, fmt.Errorf("seal response: %w", err)
 	}
@@ -752,7 +844,7 @@ func (c *Ctrl) newResponseFrameSealer(ctx *gin.Context) (*responseFrameSealer, e
 	// Declare model + x_0g_trace unbound on every frame so the router may
 	// rewrite/inject them into the sealed stream downstream (SPEC §5.2). The whole
 	// stream shares one context, so the unbound set is fixed once here.
-	s, err := wire.NewResponseSealerFor(profile, ephPub, e2eeResponseUnboundFields...)
+	s, err := newE2EEResponseSealer(ctx, profile, ephPub)
 	if err != nil {
 		return nil, fmt.Errorf("set up response sealer: %w", err)
 	}
@@ -1417,6 +1509,10 @@ func (rs *responseFrameSealer) signedText() (text string, ok bool, err error) {
 //     mark final a frame containing an empty answer, while the router bills the
 //     output tokens the same response reported. Nothing would report a problem:
 //     exactly the silent failure this profile's rules exist to remove.
+//
+// Embedding has NO entry either, although its sealed field is also an array
+// named `data`. A response without the vectors is a broken upstream, and a
+// placeholder would sign and bill (§7.4 `usage.prompt_tokens`) an empty answer.
 //
 // So a frame whose shape declares a field it does not carry fails closed here,
 // with the sealer's own "sealed field not present in frame".

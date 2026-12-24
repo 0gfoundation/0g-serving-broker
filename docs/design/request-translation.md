@@ -10,9 +10,16 @@ model's advertised `supportedParameters`, not a per-model table: the broker only
 translates a field when the resolved model advertises the corresponding upstream
 parameter. If it advertises nothing translatable, the body passes through untouched.
 
+The rules live in the shared library `github.com/0gfoundation/0g-param-normalization`
+(`paramnorm.Normalize`), which the router also uses, so they are defined once. The
+broker's part (`inference/internal/ctrl/param_normalize.go`) is resolving which
+model entry a request targets and mapping the service's switches
+(`enforceMaxCompletionTokens`, `requestProfile`, `requestProfileEnforce`) onto the
+library's.
+
 ## Supported translations
 
-### 1. Output token cap — `TranslateMaxTokens`
+### 1. Output token cap
 
 Same value, different field name. `max_tokens` (original) and `max_completion_tokens`
 (its replacement) mean the same thing, but some upstreams accept only one.
@@ -22,16 +29,23 @@ Same value, different field name. `max_tokens` (original) and `max_completion_to
 | `"max_completion_tokens": 256` | `"max_tokens": 256` | `max_tokens` only (e.g. DeepSeek-on-vLLM) |
 | `"max_tokens": 256` | `"max_completion_tokens": 256` | `max_completion_tokens` only |
 
-Details: `inference/internal/ctrl/max_tokens.go`.
+Details: `max_tokens.go` in the shared library.
 
-### 2. Reasoning / thinking control — `TranslateReasoning`
+### 2. Reasoning / thinking control
 
 The OpenAI input is `reasoning_effort`. It is normalized to a binary on/off intent:
-`none` / `minimal` → **off**; any other non-empty value (`low` / `medium` / `high`)
-→ **on**. That intent is then written in the upstream's dialect. On
+`none` → **off**; any other non-empty value (`minimal` / `low` / `medium` /
+`high` / ...) → **on**. `minimal` is the lowest level of thinking, as OpenAI
+and OpenRouter define it: the shallowest declared level where the model
+declares levels; on a model with only an on/off switch it is written as
+**off**, nearer the lowest level than the default depth (on beside another
+switch that is not off, or where off cannot be written; library v0.4.1; the
+exceptions are listed in [param-rules-apply.md](param-rules-apply.md)). That intent is then written in the upstream's dialect. On
 `chat_template_kwargs` the graded depth additionally survives when the model
 declares the levels its chat template accepts (`reasoningEffortLevels`) — see
-[reasoning-translation.md](reasoning-translation.md#graded-depth-on-chat_template_kwargs):
+[reasoning-translation.md](reasoning-translation.md#graded-depth-on-chat_template_kwargs).
+On the `thinking` object the type values come from the model's `thinkingTypes` —
+see [reasoning-translation.md](reasoning-translation.md#per-model-thinking-types):
 
 | OpenAI schema (client sends) | Third-party schema (broker writes) | Upstream dialect (advertised param) |
 |------------------------------|-------------------------------------|-------------------------------------|
@@ -39,8 +53,9 @@ declares the levels its chat template accepts (`reasoningEffortLevels`) — see
 | `"reasoning_effort": "none"` | `"chat_template_kwargs": {"enable_thinking": false}` | Qwen3 / GLM on vLLM (`chat_template_kwargs`) |
 | `"reasoning_effort": "low"` | `"chat_template_kwargs": {"enable_thinking": true, "reasoning_effort": "low"}` | as above **and** `reasoningEffortLevels` declared (graded depth) |
 | `"reasoning_effort": "high"` | `"enable_thinking": true` | DashScope / Aliyun (top-level `enable_thinking`) |
-| `"reasoning_effort": "high"` | `"thinking": {"type": "enabled"}` | MiniMax / Zhipu GLM (`thinking`, OpenAI surface) |
-| `"reasoning_effort": "none"` | `"thinking": {"type": "disabled"}` | MiniMax / Zhipu GLM (`thinking`, OpenAI surface) |
+| `"reasoning_effort": "high"` | `"thinking": {"type": "enabled"}` | MiniMax / Zhipu GLM (`thinking`, OpenAI surface), no `thinkingTypes` declared |
+| `"reasoning_effort": "none"` | `"thinking": {"type": "disabled"}` | as above, or `thinkingTypes` declaring `disabled` |
+| `"reasoning_effort": "high"` | `"thinking": {"type": "adaptive"}` | `thinking` with `thinkingTypes` declaring `adaptive` (MiniMax-M3) |
 | `"reasoning_effort": "high"` | `"reasoning": {"enabled": true}` | OpenRouter (`reasoning`) |
 | `"reasoning_effort": "none"` | `"reasoning": {"enabled": false}` | OpenRouter (`reasoning`) |
 
@@ -53,6 +68,43 @@ compute, unlike the type-only `thinking` above — see
 [reasoning-translation.md](reasoning-translation.md) for the full rule.
 
 Full design: [reasoning-translation.md](reasoning-translation.md).
+
+### 3. Values the engine does not list yet — request profiles
+
+Clients move faster than self-hosted engines. Claude Code started sending
+`thinking.display: "updates"` / `"highlights"`; SGLang v0.5.18's Anthropic schema
+lists only `summarized` / `omitted` and 400s the whole request, although it only
+logs on `display`. Unknown field *names* are not the problem — SGLang's request models
+ignore extra keys — closed enums are.
+
+`service.requestProfile` (or a model entry's `requestProfile`, which overrides it) names
+the engine, and `request_profile.go` in the shared library holds that engine's
+accepted values per API surface. A field with a rule is dropped when its value is a
+string outside the accepted set, so the upstream's default applies — the per-engine
+half of OpenRouter's "providers ignore unknown parameters". Only fields whose absence
+is a valid reading of the request get a rule:
+
+| Profile | Surface | Field | Accepted |
+|---|---|---|---|
+| `sglang` | anthropic | `thinking.display` | `summarized`, `omitted` |
+| `sglang` | anthropic | `output_config.effort` | `minimal` … `max` |
+| `sglang` | openai | `reasoning_effort` (strings only) | `none` … `max` |
+
+Structural fields (roles, content-block types such as Claude Code's `tool_addition`,
+`thinking.type`, `tool_choice`) get no rule: dropping them would change the answer, so
+the engine's own 400 stands — Claude Code already strips and retries on the
+`tool_addition` one.
+
+`service.requestProfileEnforce: false` (the default) only logs
+`request profile "<p>" would drop [...]`, so a profile can be watched on live traffic
+before it changes a request. **Rollout precondition:** a broker built before b3263dcc (lenient config,
+2026-09-26) decodes config strictly and panics on these keys — and so does the
+controller, which loads the same file with the same code. On a CVM whose compose pins
+such an image, an image hot-swap plus a config push works only until the next reboot,
+when broker, event and controller all fail to start and the controller API with them.
+Redeploy the compose with a post-b3263dcc image first, and remove the keys before ever
+rolling the image back past that commit. When the deployed SGLang version moves, re-check the sets
+against its `entrypoints/{anthropic,openai}/protocol.py`.
 
 ## Shared rules
 
@@ -74,7 +126,8 @@ All translations above follow the same contract:
 Because the broker *accepts* `reasoning_effort` via translation, it should also
 *advertise* it — otherwise an OpenAI-schema client can't discover the portable knob and
 is pushed toward the leaky upstream-native field. This is automatic:
-`AdvertisedSupportedParameters(params, formats)` (in `reasoning.go`) augments the
+`paramnorm.AdvertisedSupportedParameters(params, formats)` (the shared library's
+`reasoning.go`) augments the
 `supported_parameters` served by `GET /v1/models` — when a model advertises a native
 thinking toggle (`chat_template_kwargs` / `enable_thinking` / `thinking` / `reasoning`)
 but not `reasoning_effort`, the handler appends `reasoning_effort`.
@@ -90,13 +143,16 @@ config and no augmentation is needed.
 
 ## Where it runs
 
-Both translations run inside `PrepareHTTPRequest`
+The translations run inside `PrepareHTTPRequest`
 (`inference/internal/ctrl/proxy.go`), after model validation has stamped the resolved
 model id, and before the operator strip/inject steps. Full chatbot rewrite order:
 
 ```
 EnsureStreamOptions → RewriteLoRARequest → ValidateModelAllowlist / EnforceConfiguredModel
-  → enforceRequestFormat → TranslateMaxTokens → TranslateReasoning
+  → enforceRequestFormat
+  → normalizeParams (paramnorm.NormalizeWithRules: on a row the built-in rules
+      name, their drops and translations first (param-rules-apply.md);
+      then output cap (there, the lower of the rules' limit and the config's) → max_tokens rename → reasoning → request profile)
   → StripBodyFields → InjectBodyFields → forward upstream
 ```
 

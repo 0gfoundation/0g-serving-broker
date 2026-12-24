@@ -201,3 +201,88 @@ func TestProxyE2EESpeechRouteScopingUsesTheDispatcherPath(t *testing.T) {
 		})
 	}
 }
+
+// The embedding profile's route scoping, through the real dispatcher: what the
+// guard compares against is the path the proxy computes, so a free route with the
+// endpoint name appended must still read as off-route.
+func TestProxyE2EEEmbeddingRouteScopingUsesTheDispatcherPath(t *testing.T) {
+	input, _ := json.Marshal([]string{"patient chart 4471"})
+	model, _ := json.Marshal("qwen3.7-text-embedding")
+
+	for _, tt := range []struct {
+		path      string
+		offRoute  bool
+		whyItsRun string
+	}{
+		{constant.ServicePrefix + "/embeddings", false, "the endpoint itself"},
+		{constant.ServicePrefix + "/v1/embeddings", false, "the /v1 spelling the SDKs send"},
+		{constant.ServicePrefix + "/signature/embeddings", true, "a free route with the endpoint appended"},
+		{constant.ServicePrefix + "/attestation/report", true, "the attestation route"},
+	} {
+		t.Run(tt.whyItsRun, func(t *testing.T) {
+			e := newE2EEProxyEnv(t)
+			e.p.serviceType = constant.ServiceTypeEmbedding
+			e.p.ctrl.Service = config.Service{Type: constant.ServiceTypeEmbedding}
+
+			req := wire.Request{"model": model, "input": input}
+			sealed, err := wire.SealRequestFor(wire.ProfileEmbedding, e.encPub, req,
+				nil, e.signerHex, e.clientEphPub)
+			if err != nil {
+				t.Fatalf("SealRequestFor(embedding): %v", err)
+			}
+			body, _ := json.Marshal(sealed)
+
+			w := e.doPath(t, tt.path, body)
+			// The off-route message is the discriminator, not the status: an
+			// on-route request also fails here (serviceTarget is a dead host).
+			const offRoute = "is only accepted on"
+			if got := strings.Contains(w.Body.String(), offRoute); got != tt.offRoute {
+				t.Errorf("refused as off-route = %v, want %v (status %d)\n%s",
+					got, tt.offRoute, w.Code, w.Body.String())
+			}
+			if strings.Contains(w.Body.String(), "patient chart 4471") {
+				t.Errorf("the decrypted input reached the response on %s", tt.path)
+			}
+		})
+	}
+}
+
+// A decentralized TargetSeparated provider forwards /signature/ upstream, where
+// the remote TEE signs. A sealed reply is signed HERE instead, under the chatKey
+// returned as ZG-Res-Key, so that lookup must be answered from the broker cache:
+// forwarded, the upstream knows no such id and the client fails the request.
+func TestSignatureRouteServesBrokerSignedChatKeyOnSeparatedProvider(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, tt := range []struct {
+		name     string
+		svc      config.Service
+		seeded   bool
+		wantHere bool
+	}{
+		{"separated, broker-signed (sealed) chatKey", config.Service{ProviderType: "decentralized", TargetSeparated: true}, true, true},
+		{"separated, upstream id goes upstream", config.Service{ProviderType: "decentralized", TargetSeparated: true}, false, false},
+		{"same network, cache is authoritative", config.Service{ProviderType: "decentralized"}, false, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c := &ctrl.Ctrl{Service: tt.svc}
+			c.SetLoggerForTest(noopLogger{})
+			c.SeedChatSignatureForTest("other", ctrl.ChatSignature{Text: "x"})
+			if tt.seeded {
+				c.SeedChatSignatureForTest("3f1c2e", ctrl.ChatSignature{Text: "zg-sig-v1/e2ee-ct:a:b"})
+			}
+			p := &Proxy{ctrl: c, logger: noopLogger{}}
+
+			w := httptest.NewRecorder()
+			ctx, _ := gin.CreateTestContext(w)
+			ctx.Request = httptest.NewRequest(http.MethodGet, constant.ServicePrefix+"/signature/3f1c2e", nil)
+			ctx.Params = gin.Params{{Key: "any", Value: "/signature/3f1c2e"}}
+
+			if got := p.handleSignatureRoute(ctx, "/signature/3f1c2e"); got != tt.wantHere {
+				t.Fatalf("handled here = %v, want %v", got, tt.wantHere)
+			}
+			if tt.seeded && (w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "e2ee-ct")) {
+				t.Fatalf("got %d %s, want the cached §8 signature", w.Code, w.Body.String())
+			}
+		})
+	}
+}
