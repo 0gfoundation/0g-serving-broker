@@ -153,6 +153,7 @@ func signedText(t *testing.T, h *Line, id string) (string, string) {
 	t.Helper()
 	w := invoke(h, "/v1/signature/"+id, "", lineSecret, "")
 	require.Equal(t, 200, w.Code)
+	require.NotContains(t, w.Body.String(), "tls_cert_fingerprint")
 	type sig struct{ Text, Signature string }
 	var data struct {
 		sig
@@ -191,7 +192,7 @@ func TestStandaloneLine(t *testing.T) {
 	w := invoke(h, path, req, lineSecret, "alpha")
 	require.Equal(t, 200, w.Code)
 	text, _ := signedText(t, h, w.Header().Get("ZG-Res-Key"))
-	require.Equal(t, tee.FormatRoutingProofText(digest([]byte(req)), digest(w.Body.Bytes()), "centralized", "alpha", lab.fp["alpha"]), text)
+	require.Equal(t, digest([]byte(req))+":"+digest(w.Body.Bytes())+":centralized:alpha", text)
 }
 func TestSealedLine(t *testing.T) {
 	h, lab := setupLine(t, false)
@@ -244,7 +245,7 @@ func testSealRoundtrip(t *testing.T, h *Line, lab *lab, model, vendor string) {
 		must(t, err)
 		require.Equal(t, want, text)
 		a := strings.Split(text, ":")
-		require.Equal(t, tee.FormatRoutingProofText(a[1], a[2], "centralized", vendor, lab.fp[vendor]), route)
+		require.Equal(t, a[1]+":"+a[2]+":centralized:"+vendor, route)
 	}
 }
 func TestStandaloneAsyncImage(t *testing.T) {
@@ -344,7 +345,7 @@ func TestLineNewAPI(t *testing.T) {
 				require.Contains(t, logs.Body.String(), rid)
 			}
 			text, _ := signedText(t, h, w.Header().Get("ZG-Res-Key"))
-			require.Contains(t, text, ":"+name+":"+lab.fp[name])
+			require.True(t, strings.HasSuffix(text, ":centralized:"+name))
 			if managed && !stream {
 				require.Equal(t, 200, control(h, "DELETE", drainToken).Code)
 			}
@@ -359,7 +360,7 @@ func TestLineNewAPI(t *testing.T) {
 		w := invoke(h, "/v1/chat/completions", req, lineSecret, "")
 		require.Equal(t, 200, w.Code)
 		text, _ := signedText(t, h, w.Header().Get("ZG-Res-Key"))
-		require.Equal(t, tee.FormatRoutingProofText(digest([]byte(req)), digest(w.Body.Bytes()), "centralized", "alpha", lab.fp["alpha"]), text)
+		require.Equal(t, digest([]byte(req))+":"+digest(w.Body.Bytes())+":centralized:alpha", text)
 	}
 	if managed {
 		t.Run("reject unsupported tool cache control", func(t *testing.T) { testRejectToolCacheControl(t, h, lab, "gpt-4o@alpha") })
@@ -372,7 +373,7 @@ func TestLineNewAPI(t *testing.T) {
 		require.Equal(t, 260, bytes.Count(w.Body.Bytes(), bytes.Repeat([]byte("a"), 4096)))
 		require.True(t, strings.Contains(w.Body.String(), "[DONE]"))
 		text, _ := signedText(t, h, w.Header().Get("ZG-Res-Key"))
-		require.Equal(t, tee.FormatRoutingProofText(digest([]byte(req)), digest(w.Body.Bytes()), "centralized", "alpha", lab.fp["alpha"]), text)
+		require.Equal(t, digest([]byte(req))+":"+digest(w.Body.Bytes())+":centralized:alpha", text)
 	}
 	testLineMedia(t, h)
 	testSealRoundtrip(t, h, lab, "gpt-4o@beta", "beta")
@@ -392,7 +393,7 @@ func TestLineNewAPI(t *testing.T) {
 	status := invoke(h, "/v1/videos/"+id, "", lineSecret, "")
 	require.Equal(t, "completed", strFrom(t, status, "status"))
 	text, _ := signedText(t, h, key)
-	require.Equal(t, tee.FormatRoutingProofText(digest([]byte(req)), digest(status.Body.Bytes()), "centralized", "alpha", lab.fp["alpha"]), text)
+	require.Equal(t, digest([]byte(req))+":"+digest(status.Body.Bytes())+":centralized:alpha", text)
 	task := invoke(h, "/api/task?p=1&page_size=20&task_id="+id, "", strings.Repeat("r", 32), "")
 	require.Equal(t, 200, task.Code)
 	require.Contains(t, task.Body.String(), id)
@@ -405,7 +406,7 @@ func TestLineNewAPI(t *testing.T) {
 }
 
 func TestSealedAsyncLine(t *testing.T) {
-	h, lab := setupLineFixture(t, false, true)
+	h, _ := setupLineFixture(t, false, true)
 	priv, pub, err := pc.GenerateRecipientKey()
 	must(t, err)
 	msg := wire.Request{"model": json.RawMessage(`"gpt-image-1"`), "prompt": json.RawMessage(`"blue square"`), "n": json.RawMessage("1"), "response_format": json.RawMessage(`"b64_json"`)}
@@ -434,7 +435,7 @@ func TestSealedAsyncLine(t *testing.T) {
 	want, err := proof.SignedTextE2EE(sealed, frame)
 	must(t, err)
 	require.Equal(t, want, text)
-	require.Contains(t, route, lab.fp["alpha"])
+	require.True(t, strings.HasSuffix(route, ":centralized:alpha"))
 }
 
 func TestLineConfig(t *testing.T) {
@@ -528,7 +529,7 @@ func testLineMedia(t *testing.T, h *Line) {
 			}
 			require.Equal(t, 200, w.Code)
 			text, _ := signedText(t, h, w.Header().Get("ZG-Res-Key"))
-			require.True(t, strings.HasPrefix(text, digest(raw)+":"+digest(w.Body.Bytes())+":centralized:alpha:"))
+			require.Equal(t, digest(raw)+":"+digest(w.Body.Bytes())+":centralized:alpha", text)
 		})
 	}
 }
@@ -923,7 +924,7 @@ func TestDeliveredImagesRejectsIncompleteOutput(t *testing.T) {
 }
 
 func TestLineSealedDecisions(t *testing.T) {
-	h, lab := setupLine(t, false)
+	h, _ := setupLine(t, false)
 	priv, pub, err := pc.GenerateRecipientKey()
 	must(t, err)
 	var msg wire.Request
@@ -939,7 +940,7 @@ func TestLineSealedDecisions(t *testing.T) {
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	b := w.Body.Bytes()
 	text, route := signedText(t, h, w.Header().Get("ZG-Res-Key"))
-	require.Contains(t, route, lab.fp["alpha"])
+	require.True(t, strings.HasSuffix(route, ":centralized:alpha"))
 	var frame wire.Response
 	must(t, json.Unmarshal(b, &frame))
 	want, err := proof.SignedTextE2EE(sealed, frame)
@@ -1043,7 +1044,7 @@ func testConvertedHistory(t *testing.T, h *Line, lab *lab) {
 		require.Contains(t, w.Body.String(), `{\"ok\":true}`)
 		require.Equal(t, stream, strings.Contains(w.Body.String(), "[DONE]"))
 		text, _ := signedText(t, h, w.Header().Get("ZG-Res-Key"))
-		require.Equal(t, tee.FormatRoutingProofText(digest([]byte(req)), digest(w.Body.Bytes()), "centralized", "alpha", lab.fp["alpha"]), text)
+		require.Equal(t, digest([]byte(req))+":"+digest(w.Body.Bytes())+":centralized:alpha", text)
 	}
 }
 
@@ -1069,7 +1070,7 @@ func TestConvertedChatProofBoundary(t *testing.T) {
 				require.Equal(t, 200, w.Code)
 				require.Contains(t, w.Body.String(), "[DONE]")
 				text, _ := signedText(t, h, id)
-				require.Equal(t, tee.FormatRoutingProofText(digest([]byte(req)), digest(w.Body.Bytes()), "centralized", "alpha", lab.fp["alpha2"]), text)
+				require.Equal(t, digest([]byte(req))+":"+digest(w.Body.Bytes())+":centralized:alpha", text)
 				return
 			}
 			if !tc.stream {
@@ -1177,5 +1178,5 @@ func TestSyncVendorUsesPublicIdentity(t *testing.T) {
 	require.Equal(t, http.StatusOK, w.Code)
 	require.Equal(t, int32(1), lab.hits["alpha"].Load())
 	_, route := signedText(t, h, w.Header().Get("ZG-Res-Key"))
-	require.Contains(t, route, ":centralized:shared:"+lab.fp["alpha"])
+	require.True(t, strings.HasSuffix(route, ":centralized:shared"))
 }

@@ -41,9 +41,9 @@
 | POST `/v1/images/generations`、`/v1/images/edits` | 同步图像请求。密封图片仅支持生成 |
 | POST `/v1/decisions` | 支持密封 state 和 questions。需有实际提供该操作的 New API 渠道或插件和上游 |
 | GET `/v1/quote?legacy=false`、`/v1/e2ee/pubkey` | 只读身份信息。独立验证 Quote 签名、DCAP、部署身份、度量值和公钥绑定。历史兼容参数 legacy 缺省为 true |
-| GET `/v1/signature/{key}` | 凭 ZG-Res-Key 匿名查询。普通响应为五段路由证明，密封响应校验主签名和 routing_proof，两者必须绑定相同的密文摘要 |
+| GET `/v1/signature/{key}` | 凭 ZG-Res-Key 匿名查询。普通响应为四段路由证明 `requestHash:responseHash:centralized:vendor`，密封响应校验主签名和 routing_proof，两者必须绑定相同的密文摘要 |
 
-普通证据在内存中一次性领取，默认 4096 个槽，完成后保留 30 秒。已发布的普通签名默认缓存 20 分钟。证书指纹只能证明受信程序连接的直接 HTTPS 服务。配置中转站时不能推断其后端真实模型。
+普通证据在内存中一次性领取，默认 4096 个槽，完成后保留 30 秒。已发布的普通签名默认缓存 20 分钟。证书指纹仅用于 CVM 内部检查，不对外签发。它只能证明受信程序连接的直接 HTTPS 服务。配置中转站时不能推断其后端真实模型。
 
 ## 保留的异步实现（仅供回归测试）
 
@@ -84,7 +84,7 @@
 
 ### Gateway 只读查询
 
-证明查询不要求令牌。持有 ZG-Res-Key 的任何人都能在缓存有效期内读取签名、摘要、厂商身份及证书指纹，请避免在公开日志中记录查询 URL。
+证明查询不要求令牌。持有 ZG-Res-Key 的任何人都能在缓存有效期内读取签名、摘要、厂商身份，请避免在公开日志中记录查询 URL。
 
 Router 的 server 和 worker 使用相同的 TeeTLS 线路名和 HTTPS 地址，聊天、图片生成、语音转写、向量和 Decisions 可在路由预览中声明密封能力。同步图片密封要求 b64_json，按实际交付的图片数填充 usage.output_images，并保留其他用量字段。Gateway 还需要独立配置 `ZG_GATEWAY_TEETLS_LINES_FILE`。切换配置时等 worker 刷新模型后再放量。
 

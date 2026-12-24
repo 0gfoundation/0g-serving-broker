@@ -23,7 +23,7 @@ var errStaleKey = errors.New("recipient key rotated")
 var errInvalidFrame = errors.New("invalid encrypted exchange")
 
 func makeProof(t *tee.TeeService, req, res, vendor, fp, sealed string) ([]byte, error) {
-	fp, ok := tee.NormalizeCertFingerprint(fp)
+	_, ok := tee.NormalizeCertFingerprint(fp)
 	if !ok {
 		return nil, errors.New("invalid fingerprint")
 	}
@@ -44,13 +44,17 @@ func makeProof(t *tee.TeeService, req, res, vendor, fp, sealed string) ([]byte, 
 		}
 		req, res = fields[1], fields[2]
 	}
-	route, err := sign(tee.FormatRoutingProofText(req, res, "centralized", vendor, fp))
+	// TLS evidence stays inside the CVM. Bind the public vendor to both
+	// hashes without coupling the external proof to certificate rotation.
+	if vendor == "" || strings.ContainsAny(vendor, ": \t\r\n") {
+		return nil, errors.New("invalid proof vendor")
+	}
+	route, err := sign(req + ":" + res + ":centralized:" + vendor)
 	if err != nil {
 		return nil, err
 	}
 	route["provider_identity"] = vendor
 	route["provider_type"] = "centralized"
-	route["tls_cert_fingerprint"] = fp
 	if sealed == "" {
 		return json.Marshal(route)
 	}

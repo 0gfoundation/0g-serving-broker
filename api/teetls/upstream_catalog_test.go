@@ -127,7 +127,7 @@ func TestChatShellHostBinding(t *testing.T) {
 			if expected == "alpha.test" {
 				require.Equal(t, 200, w.Code)
 				text, _ := signedText(t, h, w.Header().Get("ZG-Res-Key"))
-				require.Contains(t, text, ":vendor:"+lab.fp["alpha"])
+				require.Equal(t, digest([]byte(raw))+":"+digest(w.Body.Bytes())+":centralized:vendor", text)
 			} else {
 				require.Equal(t, 502, w.Code)
 				require.Empty(t, w.Header().Get("ZG-Res-Key"))
