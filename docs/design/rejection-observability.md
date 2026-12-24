@@ -22,6 +22,8 @@ POST /chat/completions
   ├─ engine saturation (overloadGuard) → reject (backend_overloaded)
   │     POST only, same pre-session position; reads the engine's own
   │     queue / KV gauges instead of counting requests
+  ├─ tool service, caller outside the whitelist
+  │                                → reject (not_whitelisted), 403 tool_caller_not_allowed
   ├─ per-user RPM limit            → reject (rate_limit)
   ├─ per-user TPM limit            → reject (tpm_limit)
   ├─ per-user IPM limit            → reject (ipm_limit)
@@ -59,6 +61,7 @@ broker_requests_rejected_total{reason="concurrency"}        # per-user concurren
 broker_requests_rejected_total{reason="global_concurrency"} # broker-wide maxGlobalConcurrent cap
 broker_requests_rejected_total{reason="backend_overloaded"} # overloadGuard: engine queue / KV saturated
 broker_requests_rejected_total{reason="tool_concurrency"}   # tool service: maxFileParseConcurrent cap (429 tool_busy)
+broker_requests_rejected_total{reason="not_whitelisted"}    # tool service: caller outside the whitelist (403 tool_caller_not_allowed)
 broker_requests_rejected_total{reason="model_expired"}      # model past its retirement date
 broker_requests_rejected_total{reason="model_mismatch"}
 broker_requests_rejected_total{reason="insufficient_balance"}

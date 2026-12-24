@@ -3993,9 +3993,23 @@ func TestDefaultConfig_FileParseCap(t *testing.T) {
 	}
 }
 
-// The shipped example must load as it is.
+// The shipped example loads once the router's address is filled in, and not
+// before: a tool service refuses every caller outside the whitelist.
 func TestLoadConfig_ToolExampleLoads(t *testing.T) {
-	t.Setenv("CONFIG_FILE", "../integration/provider/config.tool.example.yaml")
+	const example = "../integration/provider/config.tool.example.yaml"
+	t.Setenv("CONFIG_FILE", example)
+	if err := loadConfig(&Config{}); err == nil || !strings.Contains(err.Error(), "requires whitelist.enabled") {
+		t.Fatalf("the example with its placeholder: %v, want the whitelist error", err)
+	}
+	raw, err := os.ReadFile(example)
+	if err != nil {
+		t.Fatal(err)
+	}
+	filled := strings.Replace(string(raw), "<Router Wallet Address>", "0xb9148f92dd302167D6396784BCfFFa52385029D8", 1)
+	if filled == string(raw) {
+		t.Fatal("the example has no router address placeholder")
+	}
+	t.Setenv("CONFIG_FILE", writeTestConfig(t, filled))
 	cfg := &Config{}
 	if err := loadConfig(cfg); err != nil {
 		t.Fatalf("load the example: %v", err)
@@ -4032,6 +4046,7 @@ func TestLoadConfig_ToolService(t *testing.T) {
 	const feed = "priceFeed:\n  sources: [\"coingecko\"]\n"
 	for _, tt := range []struct {
 		name, model, target, extra string
+		whitelist                  string // "" = the router's address
 		wantErr                    string // "" = loads
 	}{
 		{name: "zero price", extra: "  inputPrice: \"0\"\n  outputPrice: \"0\"\n"},
@@ -4056,6 +4071,11 @@ func TestLoadConfig_ToolService(t *testing.T) {
 		{name: "several tools, own identity", extra: "  modelPricing:\n    - {model: web-search, providerIdentity: exa}\n", wantErr: "may set only"},
 		{name: "several tools, twice the same", extra: "  modelPricing:\n    - model: web-search\n    - model: web-search\n", wantErr: "duplicate model"},
 		{name: "several tools, service.model missing", extra: "  modelPricing:\n    - model: web-fetch\n", wantErr: "must be one of the service.modelPricing entries"},
+		{name: "no whitelist", whitelist: "-", wantErr: "requires whitelist.enabled"},
+		{name: "whitelist disabled", whitelist: "whitelist:\n  enabled: false\n  userAddresses: [\"0xb9148f92dd302167D6396784BCfFFa52385029D8\"]\n", wantErr: "requires whitelist.enabled"},
+		{name: "whitelist empty", whitelist: "whitelist:\n  enabled: true\n  userAddresses: []\n", wantErr: "requires whitelist.enabled"},
+		{name: "whitelist without an address", whitelist: "whitelist:\n  enabled: true\n  userAddresses: [\"0xnotanaddress\", \"\", \"0xb9148f92dd302167D6396784BCfFFa52385029D\", \"00b9148f92dd302167D6396784BCfFFa52385029D8\", \"0xb9148f92dd302167D6396784BCfFFa52385029Dg\", \"0xb9148f92dd302167D6396784BCfFFa52385029D8aa\", \" 0xb9148f92dd302167D6396784BCfFFa52385029D8\"]\n", wantErr: "requires whitelist.enabled"},
+		{name: "whitelist with one address among typos", whitelist: "whitelist:\n  enabled: true\n  userAddresses: [\"0xnotanaddress\", \"0XB9148F92DD302167D6396784BCFFFA52385029D8\"]\n"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			model, target := "web-search", "http://tool-server:8080"
@@ -4065,7 +4085,15 @@ func TestLoadConfig_ToolService(t *testing.T) {
 			if tt.target != "" {
 				target = tt.target
 			}
-			t.Setenv("CONFIG_FILE", writeTestConfig(t, `
+			whitelist := "whitelist:\n  enabled: true\n  userAddresses: [\"0xb9148f92dd302167D6396784BCfFFa52385029D8\"]\n"
+			switch tt.whitelist {
+			case "":
+			case "-":
+				whitelist = ""
+			default:
+				whitelist = tt.whitelist
+			}
+			t.Setenv("CONFIG_FILE", writeTestConfig(t, whitelist+`
 service:
   servingUrl: "http://example.com"
   targetUrl: "`+target+`"

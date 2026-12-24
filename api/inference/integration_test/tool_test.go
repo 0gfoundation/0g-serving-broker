@@ -484,49 +484,67 @@ func TestTool_UnsealedRequestIsRefused(t *testing.T) {
 	te.wantNoTrace(t)
 }
 
-// An account outside the whitelist passes the ordinary account checks and is served
-// at price 0.
+// An account outside the whitelist is refused 403 tool_caller_not_allowed even
+// when funded and acknowledged: a tool is priced 0, so the broker serves only the
+// router. Nothing reaches the tool server, no row is written and nothing is counted.
 func TestTool_NonWhitelistedAccount(t *testing.T) {
-	for _, units := range []string{"1", "0"} {
-		t.Run("funded and acknowledged, units "+units, func(t *testing.T) {
-			te := setupToolEnv(t, false)
-			te.reply = func(w http.ResponseWriter) { _, _ = io.WriteString(w, te.result("web-search", units)) }
+	for _, tt := range []struct {
+		name    string
+		account *contract.Account // nil = funded and acknowledged
+	}{
+		{name: "funded and acknowledged"},
+		{name: "not acknowledged", account: &contract.Account{}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			te := setupToolsEnv(t, false, "web-search", "web-fetch", "file-parse")
+			if tt.account != nil {
+				te.ctrl.SeedContractAccountCache(te.userAddr, tt.account)
+			}
 			beforeReq, beforeUnits := hourlyUnits(t, te.testEnv)
-			w := postSealed(t, te.testEnv, "/v1/proxy/tools/run", te.seal(t))
-			if w.Code != http.StatusOK {
-				t.Fatalf("status %d: %s", w.Code, w.Body)
+			before := rejectedTotal(t, te.testEnv, monitor.RejectionNotWhitelisted)
+			for tool, input := range toolInputs {
+				w := postSealed(t, te.testEnv, "/v1/proxy/tools/run", te.sealTool(t, tool, fmt.Sprintf(input, te.marker)))
+				te.wantError(t, w, http.StatusForbidden, "tool_caller_not_allowed")
+				if got := w.Header().Get(monitor.FailureSourceHeader); got != monitor.FailureSourceClient {
+					t.Errorf("%s: %s = %q, want %q", tool, monitor.FailureSourceHeader, got, monitor.FailureSourceClient)
+				}
 			}
-
-			// Counted at once, as units and not as tokens; no row waits for settlement.
+			if len(te.calls) != 0 {
+				t.Errorf("the tool server was called %d times", len(te.calls))
+			}
+			if got := rejectedTotal(t, te.testEnv, monitor.RejectionNotWhitelisted) - before; got != float64(len(toolInputs)) {
+				t.Errorf("recorded %v not_whitelisted rejections, want %d", got, len(toolInputs))
+			}
 			afterReq, afterUnits := hourlyUnits(t, te.testEnv)
-			if afterReq-beforeReq != 1 || fmt.Sprint(afterUnits-beforeUnits) != units {
-				t.Errorf("recorded %d requests, %d units, want 1 and %s", afterReq-beforeReq, afterUnits-beforeUnits, units)
+			if afterReq != beforeReq || afterUnits != beforeUnits {
+				t.Errorf("counted %d requests, %d units", afterReq-beforeReq, afterUnits-beforeUnits)
 			}
-			conn, err := sql.Open("mysql", sharedDSN)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer conn.Close()
-			if left := queryStrings(t, conn, "SELECT request_hash FROM request WHERE user_address = '"+te.userAddr+"'"); len(left) != 0 {
-				t.Errorf("%d request rows left", len(left))
-			}
-			got := queryStrings(t, conn, "SELECT request_count, input_tokens, output_tokens FROM user_daily_stat WHERE user_address = '"+te.userAddr+"'")
-			if strings.Join(got, ",") != "1,0,0" {
-				t.Errorf("user_daily_stat = %v, want 1 request and no tokens", got)
+			if rows := filterUserRequests(t, te.testEnv); len(rows) != 0 {
+				t.Errorf("request rows written: %+v", rows)
 			}
 			te.wantNoTrace(t)
 		})
 	}
+}
 
-	t.Run("not acknowledged", func(t *testing.T) {
-		te := setupToolEnv(t, false)
-		te.ctrl.SeedContractAccountCache(te.userAddr, &contract.Account{})
+// The whitelist gate runs before the per-user rate limit: a caller outside it is
+// refused 403 every time, never 429.
+func TestTool_NonWhitelistedRefusedBeforePerUserGates(t *testing.T) {
+	te := setupToolsEnvWith(t, false, func(cfg *config.Config) {
+		cfg.ConcurrencyLimit.PerUserRPM = 1
+		cfg.ConcurrencyLimit.PerUserBurst = 1
+	}, "web-search")
+	before := rejectedTotal(t, te.testEnv, monitor.RejectionRateLimit)
+	for i := 0; i < 3; i++ {
 		w := postSealed(t, te.testEnv, "/v1/proxy/tools/run", te.seal(t))
-		if w.Code < 400 || len(te.calls) != 0 {
-			t.Errorf("status %d, %d tool calls, want a refusal", w.Code, len(te.calls))
-		}
-		te.wantNoTrace(t)
-	})
+		te.wantError(t, w, http.StatusForbidden, "tool_caller_not_allowed")
+	}
+	if got := rejectedTotal(t, te.testEnv, monitor.RejectionRateLimit) - before; got != 0 {
+		t.Errorf("recorded %v rate_limit rejections, want 0", got)
+	}
+	if len(te.calls) != 0 {
+		t.Errorf("the tool server was called %d times", len(te.calls))
+	}
 }
 
 var toolInputs = map[string]string{
@@ -552,9 +570,9 @@ func TestTool_SeveralToolsOnOneBroker(t *testing.T) {
 		{"file-parse", "file-parse", "201", 502},
 		{"file-parse", "web-fetch", "1", 502},
 	} {
-		for _, whitelisted := range []bool{true, false} {
-			t.Run(fmt.Sprintf("%s answered by %s, %s units, whitelisted %t", tt.tool, tt.replyTool, tt.units, whitelisted), func(t *testing.T) {
-				te := setupToolsEnv(t, whitelisted, "web-search", "web-fetch", "file-parse")
+		{
+			t.Run(fmt.Sprintf("%s answered by %s, %s units", tt.tool, tt.replyTool, tt.units), func(t *testing.T) {
+				te := setupToolsEnv(t, true, "web-search", "web-fetch", "file-parse")
 				te.reply = func(w http.ResponseWriter) { _, _ = io.WriteString(w, te.result(tt.replyTool, tt.units)) }
 				before := map[string][2]int64{}
 				for tool := range toolInputs {

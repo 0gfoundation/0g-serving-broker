@@ -88,8 +88,9 @@ monitor:
   enable: true
   # metricsReader: <Metrics Reader Address>
 
-# The router's wallet. An account that is not listed is served too, at price 0, once it
-# has acknowledged this provider and holds the minimum locked balance.
+# The router's wallet. Required: a tool service serves only the accounts listed here,
+# and refuses any other with 403 tool_caller_not_allowed (a tool is priced 0 on chain,
+# because the router charges for it).
 whitelist:
   enabled: true
   userAddresses:

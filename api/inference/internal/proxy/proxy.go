@@ -939,6 +939,14 @@ func (p *Proxy) proxyHTTPRequest(ctx *gin.Context) {
 	// Check if user is whitelisted (checked early to skip per-user concurrency limit)
 	isWhitelisted := p.ctrl.IsWhitelistedUser(userAddress)
 
+	// A tool costs the provider a search or a parse and is priced 0 on chain: the
+	// router charges for it. Anyone else would be served for free.
+	if svcType == constant.ServiceTypeTool && !isWhitelisted {
+		p.reject(ctx, monitor.RejectionNotWhitelisted, userAddress)
+		p.ctrl.RefuseNonWhitelistedTool(ctx)
+		return
+	}
+
 	// Apply per-user rate limit and concurrency limit for non-whitelisted users.
 	// Whitelisted users (internal services, monitoring) are exempt to avoid
 	// blocking critical operations, but still subject to the global limit.

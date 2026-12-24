@@ -227,7 +227,8 @@ const CtxKeyFailureSource = "failureSource"
 // Rejection reason label values for RequestRejectedTotal. These are the only
 // strings ever passed to RecordRejection, keeping the metric's cardinality
 // bounded. Group: admission gates (rate/tpm/ipm/concurrency/global_concurrency/backend_overloaded/model_mismatch/model_expired),
-// billing gates (insufficient_balance/not_acknowledged/account_not_exist), and
+// billing gates (insufficient_balance/not_acknowledged/account_not_exist), the
+// tool service's caller gate (not_whitelisted), and
 // the upstream_error catch-all for validation failures whose specific cause
 // isn't classified. Every constant here has a live emit site — a reason is not
 // declared until it is actually recorded, so the metric's label set never
@@ -258,6 +259,10 @@ const (
 	// RejectionToolConcurrency is the file-parse cap of a tool service
 	// (maxFileParseConcurrent): too many files are being parsed at once.
 	RejectionToolConcurrency = "tool_concurrency"
+
+	// RejectionNotWhitelisted is a call to a tool service from an account outside
+	// the whitelist: the router charges for tools, so the broker serves only it.
+	RejectionNotWhitelisted = "not_whitelisted"
 )
 
 // CtxKeyRejectionReason is the gin context key under which a request handler

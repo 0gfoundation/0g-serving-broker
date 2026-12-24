@@ -55,6 +55,10 @@ var (
 	// provider that answers unknown_tool (contract 3.1).
 	errToolNameInvalid    = toolError{http.StatusBadRequest, "The tool field must name a tool.", "invalid_request_error", "invalid_tool_input"}
 	errToolRequestTimeout = toolError{http.StatusRequestTimeout, "The request body did not arrive in time.", "invalid_request_error", "request_timeout"}
+	// errToolCallerNotAllowed answers an account outside the whitelist: a tool is
+	// priced 0 on chain because the router charges for it, so the broker serves
+	// only the router (contract 8).
+	errToolCallerNotAllowed = toolError{http.StatusForbidden, "This account may not call this tool service.", "permission_error", "tool_caller_not_allowed"}
 
 	// toolServerErrors are the errors a tool server may report. Only the code is taken
 	// from its body, and only if it is one of these: an unknown code is text the
@@ -95,6 +99,12 @@ func IsSealedToolRequest(ctx *gin.Context) bool {
 // RefuseUnsealedTool answers a request that reached a tool service in the clear.
 func (c *Ctrl) RefuseUnsealedTool(ctx *gin.Context) {
 	writeToolError(ctx, errToolEncryptionRequired, monitor.FailureSourceClient)
+}
+
+// RefuseNonWhitelistedTool answers 403 tool_caller_not_allowed, the caller's fault,
+// to an account outside the whitelist.
+func (c *Ctrl) RefuseNonWhitelistedTool(ctx *gin.Context) {
+	writeToolError(ctx, errToolCallerNotAllowed, monitor.FailureSourceClient)
 }
 
 // RefuseBusyTool answers 429 tool_busy, as a tool server short of capacity does, and

@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -174,6 +175,16 @@ func validateToolService(svc *Service) error {
 		}
 	}
 	return nil
+}
+
+// isWhitelistAddress reports whether addr is an address ctrl.New takes into the
+// whitelist: 0x and 40 hex digits.
+func isWhitelistAddress(addr string) bool {
+	if len(addr) != 42 || !strings.EqualFold(addr[:2], "0x") {
+		return false
+	}
+	_, err := hex.DecodeString(addr[2:])
+	return err == nil
 }
 
 // ServesTool reports whether a tool service offers the named tool: one of its
@@ -3705,6 +3716,12 @@ func applyAndValidateWith(cfg *Config, raw map[string]interface{}, overrides fun
 	if cfg.Service.Type == constant.ServiceTypeTool {
 		if err := validateToolService(&cfg.Service); err != nil {
 			return err
+		}
+		// The broker serves a tool only to the whitelist (the router), so without
+		// one it would refuse every call. ctrl.New skips an entry that is not an
+		// address, so an entry only counts here if it is one.
+		if !cfg.Whitelist.Enabled || !slices.ContainsFunc(cfg.Whitelist.UserAddresses, isWhitelistAddress) {
+			return fmt.Errorf("invalid config: service type '%s' requires whitelist.enabled with the router's address in whitelist.userAddresses (a tool service serves only whitelisted callers)", constant.ServiceTypeTool)
 		}
 	}
 	multiModelUSD := len(cfg.Service.ModelPricing) > 0

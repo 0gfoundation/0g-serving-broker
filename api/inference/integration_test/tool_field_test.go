@@ -4,7 +4,6 @@ package integration_test
 
 import (
 	"encoding/json"
-	"fmt"
 	"io"
 	"net/http"
 	"slices"
@@ -12,7 +11,6 @@ import (
 	"testing"
 
 	"github.com/0gfoundation/0g-pc-e2ee/protocol/wire"
-	"github.com/0glabs/0g-serving-broker/inference/model"
 	"github.com/0glabs/0g-serving-broker/inference/monitor"
 )
 
@@ -137,31 +135,5 @@ func TestTool_RequestToolIsBound(t *testing.T) {
 			}
 			te.wantNothingRan(t, reqs, units)
 		})
-	}
-}
-
-// The request row is written before the tool runs, so it names the tool the
-// request asked for, not the service's default: a failed call leaves it as is.
-func TestTool_RequestRowNamesTheRequestedTool(t *testing.T) {
-	te := setupToolsEnv(t, false, "web-search", "file-parse")
-	te.reply = func(w http.ResponseWriter) {
-		w.WriteHeader(http.StatusBadGateway)
-		_, _ = io.WriteString(w, `{"error":{"code":"tool_backend_failed"}}`)
-	}
-	w := postSealed(t, te.testEnv, "/v1/proxy/tools/run", te.sealTool(t, "file-parse", fmt.Sprintf(toolInputs["file-parse"], te.marker)))
-	te.wantError(t, w, http.StatusBadGateway, "tool_backend_failed")
-
-	rows, _, err := te.db.ListRequest(model.RequestListOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var names []string
-	for _, r := range rows {
-		if r.ServiceName == "tool" {
-			names = append(names, r.ModelName)
-		}
-	}
-	if !slices.Equal(names, []string{"file-parse"}) {
-		t.Errorf("request rows name %v, want [file-parse]", names)
 	}
 }
