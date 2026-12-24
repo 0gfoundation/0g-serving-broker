@@ -106,6 +106,7 @@ func startInstance(ctx context.Context, name string, config *cfg.Config, teeServ
 	var metrics *monitor.Metrics
 	if config.Monitor.Enable {
 		metrics = monitor.NewMetrics(config.Service.ServingURL, contract.ProviderAddress, prometheus.DefaultRegisterer)
+		db.OnRequestsPruned = monitor.NewPruneObserver(config.Service.ServingURL, contract.ProviderAddress, prometheus.DefaultRegisterer)
 		metrics.StartDAUUpdater(monitorCtx, db.CountUniqueUsersLast24h, 1*time.Minute, logger)
 		metrics.StartAllTimeStatsUpdater(monitorCtx, func() (monitor.TotalStatsResult, error) {
 			s, err := db.GetCombinedTotalStats()

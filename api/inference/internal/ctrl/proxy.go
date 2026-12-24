@@ -30,15 +30,19 @@ import (
 )
 
 func (c *Ctrl) PrepareHTTPRequest(ctx *gin.Context, targetURL string, reqBody []byte, svcType string) (*http.Request, error) {
-	// For chatbot requests with body (e.g., /chat/completions), ensure stream_options is set for stream requests
-	// Skip for requests without body (e.g., GET /models)
-	if svcType == "chatbot" && len(reqBody) > 0 {
+	var chatFormat string
+	if svcType == "chatbot" {
+		_, path := constant.SplitTargetRoute(ctx.Request.RequestURI)
+		chatFormat = chatRouteFormat(path)
+	}
+	if svcType == "chatbot" && (len(reqBody) > 0 || (chatFormat != "" && ctx.Request.Method == http.MethodPost)) {
 		// The request as the client sent it, for the parameter rules dry run
 		// below: the rewrites that follow build new bodies and leave this one
 		// as it is.
 		clientBody := reqBody
-		modifiedBody, err := c.EnsureStreamOptions(reqBody)
+		modifiedBody, err := c.EnsureStreamOptions(reqBody, chatFormat)
 		if err != nil {
+			ctx.Set("ignoreError", true)
 			return nil, errors.Wrap(err, "ensure stream options")
 		}
 		reqBody = developerAsSystem(modifiedBody)
@@ -1043,64 +1047,164 @@ func isClientError(body string) bool {
 	return false
 }
 
-// EnsureStreamOptions ensures that stream requests include stream_options with include_usage: true
-// This is required for some LLM services to return usage information in streaming responses
-func (c *Ctrl) EnsureStreamOptions(body []byte) ([]byte, error) {
-	// Return original body if empty (e.g., GET requests)
-	if len(body) == 0 {
-		return body, nil
+// The JSON decoder calls UnmarshalJSON for each occurrence, including escaped
+// spellings and case variants, before a map would collapse them into one key.
+type chatField json.RawMessage
+
+func (f *chatField) UnmarshalJSON(data []byte) error {
+	if *f != nil {
+		return errors.NewBadRequest("duplicate chat control field")
 	}
+	return (*json.RawMessage)(f).UnmarshalJSON(data)
+}
 
-	var bodyMap map[string]interface{}
-
-	err := json.Unmarshal(body, &bodyMap)
-	if err != nil {
-		// Return original body for non-JSON requests
-		return body, nil
+func chatRouteFormat(path string) string {
+	switch path {
+	case "/chat/completions":
+		return config.APIFormatOpenAI
+	case "/messages", "/v1/messages":
+		return config.APIFormatAnthropic
 	}
+	return ""
+}
 
-	// Check if this is a stream request
-	stream, hasStream := bodyMap["stream"]
-	if !hasStream {
-		return body, nil
-	}
-
-	streamBool, ok := stream.(bool)
-	if !ok || !streamBool {
-		return body, nil
-	}
-
-	// Check if stream_options already exists
-	streamOptions, hasStreamOptions := bodyMap["stream_options"]
-	if hasStreamOptions {
-		// Check if include_usage is already set
-		if opts, ok := streamOptions.(map[string]interface{}); ok {
-			if _, hasIncludeUsage := opts["include_usage"]; hasIncludeUsage {
-				// Already configured, return original body
-				return body, nil
-			}
-			// stream_options exists but include_usage is not set, add it
-			opts["include_usage"] = true
-		} else {
-			// stream_options exists but is not a map, replace it
-			bodyMap["stream_options"] = map[string]interface{}{
-				"include_usage": true,
+func checkChatFields(body []byte, keys map[string]any) error {
+	// Maps match exact keys, while JSON struct fields also match folded names.
+	for key := range keys {
+		for _, name := range []string{"model", "stream", "stream_options"} {
+			if key != name && strings.EqualFold(key, name) {
+				return errors.NewBadRequest("expected lowercase chat control %s", name)
 			}
 		}
-	} else {
-		// stream_options doesn't exist, add it
-		bodyMap["stream_options"] = map[string]interface{}{
-			"include_usage": true,
+	}
+	opts, _ := keys["stream_options"].(map[string]any)
+	for key := range opts {
+		if key != "include_usage" && strings.EqualFold(key, "include_usage") {
+			return errors.NewBadRequest("expected lowercase chat control include_usage")
 		}
 	}
 
-	// Marshal back to JSON
-	modifiedBody, err := json.Marshal(bodyMap)
-	if err != nil {
-		return body, errors.Wrap(err, "failed to marshal modified JSON body")
+	// A literal key can occur in a nested object too. Only skip the second
+	// decode when there cannot be a repeat, including Unicode escapes.
+	if !bytes.Contains(body, []byte(`\u`)) && bytes.Count(body, []byte(`"model"`)) < 2 &&
+		bytes.Count(body, []byte(`"stream"`)) < 2 && bytes.Count(body, []byte(`"stream_options"`)) < 2 &&
+		bytes.Count(body, []byte(`"include_usage"`)) < 2 {
+		return nil
 	}
+	var fields struct {
+		Model, Stream chatField
+		Options       chatField `json:"stream_options"`
+	}
+	if err := json.Unmarshal(body, &fields); err != nil {
+		return errors.NewBadRequest("invalid or repeated chat controls")
+	}
+	if len(fields.Options) > 0 && fields.Options[0] == '{' {
+		var opts struct {
+			Usage chatField `json:"include_usage"`
+		}
+		if err := json.Unmarshal(fields.Options, &opts); err != nil {
+			return errors.NewBadRequest("repeated include_usage")
+		}
+	}
+	return nil
+}
 
-	return modifiedBody, nil
+// usageValue locates the already validated, unique stream_options.include_usage.
+// A single literal occurrence with no escaped names needs no search through
+// messages or tool schemas. Otherwise walk only the two enclosing objects.
+func usageValue(body []byte) (int, int, bool) {
+	const key = `"include_usage"`
+	offset := 0
+	if !bytes.Contains(body, []byte(`\u`)) && bytes.Count(body, []byte(key)) == 1 {
+		_, tail, _ := bytes.Cut(body, []byte(key))
+		_, tail, _ = bytes.Cut(tail, []byte(":"))
+		offset = len(body) - len(tail)
+	}
+	dec := json.NewDecoder(bytes.NewReader(body[offset:]))
+	var value json.RawMessage
+	if offset == 0 {
+		for _, name := range []string{"stream_options", "include_usage"} {
+			if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+				return 0, 0, false
+			}
+			for {
+				tok, err := dec.Token()
+				if err != nil || tok == json.Delim('}') {
+					return 0, 0, false
+				}
+				if tok == name {
+					break
+				}
+				if dec.Decode(&value) != nil {
+					return 0, 0, false
+				}
+			}
+		}
+	}
+	if dec.Decode(&value) != nil {
+		return 0, 0, false
+	}
+	end := offset + int(dec.InputOffset())
+	return end - len(value), end, true
+}
+
+func enableUsage(body []byte) ([]byte, error) {
+	start, end, ok := usageValue(body)
+	if !ok {
+		return nil, errors.NewBadRequest("invalid stream options")
+	}
+	out := make([]byte, 0, len(body)-(end-start)+4)
+	out = append(out, body[:start]...)
+	out = append(out, "true"...)
+	out = append(out, body[end:]...)
+	var check struct {
+		Stream  bool `json:"stream"`
+		Options struct {
+			Usage bool `json:"include_usage"`
+		} `json:"stream_options"`
+	}
+	if json.Unmarshal(out, &check) != nil || !check.Stream || !check.Options.Usage {
+		return nil, errors.NewBadRequest("invalid stream options")
+	}
+	return out, nil
+}
+
+// EnsureStreamOptions retains the original bytes whenever usage is already enabled.
+func (c *Ctrl) EnsureStreamOptions(body []byte, format string) ([]byte, error) {
+	var fields map[string]any
+	if err := json.Unmarshal(body, &fields); err != nil {
+		if format == "" {
+			return body, nil
+		}
+		return nil, errors.NewBadRequest("invalid chat request")
+	}
+	stream, ok := fields["stream"].(bool)
+	if format != "" {
+		if err := checkChatFields(body, fields); err != nil {
+			return nil, err
+		}
+		if !ok && fields["stream"] != nil {
+			return nil, errors.NewBadRequest("stream must be a boolean")
+		}
+	}
+	if !stream {
+		return body, nil
+	}
+	opts, _ := fields["stream_options"].(map[string]any)
+	value, exists := opts["include_usage"]
+	if value == true || (exists && format != config.APIFormatOpenAI) {
+		return body, nil
+	}
+	if exists {
+		return enableUsage(body)
+	}
+	// Keep the existing serialization for omitted options and other routes.
+	if opts == nil {
+		opts = make(map[string]any)
+		fields["stream_options"] = opts
+	}
+	opts["include_usage"] = true
+	return json.Marshal(fields)
 }
 
 // InjectBodyFields merges the effective injectBodyFields for resolvedModel into

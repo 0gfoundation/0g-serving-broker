@@ -366,7 +366,7 @@ func (c *Ctrl) handleChargingResponse(ctx *gin.Context, resp *http.Response, acc
 
 	// Always process billing regardless of client connection state; billing uses
 	// the raw respBody. The signature was already cached above, before the flush.
-	if err := c.decodeAndProcess(ctx, respBody, resp.Header.Get("Content-Encoding"), account, outputPrice, false, reqModel); err != nil {
+	if err := c.decodeAndProcess(ctx, respBody, resp.Header.Get("Content-Encoding"), nil, outputPrice, false, reqModel); err != nil {
 		c.logger.Errorf("decode and process failed: %v", err)
 		return err
 	}
@@ -376,6 +376,8 @@ func (c *Ctrl) handleChargingResponse(ctx *gin.Context, resp *http.Response, acc
 
 func (c *Ctrl) handleChargingStreamResponse(ctx *gin.Context, resp *http.Response, account model.User, outputPrice string, reqBody []byte, reqModel model.Request) error {
 	defer resp.Body.Close()
+	observation := chatObservation{whitelisted: reqModel.IsWhitelisted}
+	defer c.observeChat(ctx, &observation)
 
 	c.providerHooks().onChargedResponse(resp, reqModel)
 
@@ -446,6 +448,7 @@ func (c *Ctrl) handleChargingStreamResponse(ctx *gin.Context, resp *http.Respons
 					}
 					return false
 				}
+				observation.interrupted = true
 				c.handleBrokerError(ctx, err, "read from body")
 				streamErr = err
 				return false
@@ -514,9 +517,10 @@ func (c *Ctrl) handleChargingStreamResponse(ctx *gin.Context, resp *http.Respons
 		step(ctx.Writer)
 		ctx.Writer.Flush()
 	} else {
-		ctx.Stream(step)
+		observation.disconnected = ctx.Stream(step)
 	}
 
+	observation.disconnected = observation.disconnected || clientDisconnected
 	// Process billing regardless of stream error
 	// If client disconnected but we continued reading, we have complete data for accurate billing
 	// If there was a read error from backend, we still bill for what we received
@@ -556,7 +560,7 @@ func (c *Ctrl) handleChargingStreamResponse(ctx *gin.Context, resp *http.Respons
 			c.logger.Errorf("sign streaming response: %v", signErr)
 		}
 
-		if err := c.decodeAndProcess(ctx, rawBody.Bytes(), resp.Header.Get("Content-Encoding"), account, outputPrice, true, reqModel); err != nil {
+		if err := c.decodeAndProcess(ctx, rawBody.Bytes(), resp.Header.Get("Content-Encoding"), &observation, outputPrice, true, reqModel); err != nil {
 			c.logger.Errorf("Failed to process response for billing: %v", err)
 			// If we had a stream error, return it; otherwise return the decode error
 			if streamErr != nil {
@@ -580,7 +584,8 @@ func (c *Ctrl) handleChargingStreamResponse(ctx *gin.Context, resp *http.Respons
 
 	return nil
 }
-func (c *Ctrl) decodeAndProcess(ctx context.Context, data []byte, encodingType string, account model.User, outputPrice string, isStream bool, reqModel model.Request) error {
+
+func (c *Ctrl) decodeAndProcess(ctx context.Context, data []byte, encodingType string, observation *chatObservation, outputPrice string, isStream bool, reqModel model.Request) error {
 	// Decode the raw data
 	decodeReader := initializeReader(bytes.NewReader(data), encodingType)
 	decodedBody, err := io.ReadAll(decodeReader)
@@ -604,6 +609,8 @@ func (c *Ctrl) decodeAndProcess(ctx context.Context, data []byte, encodingType s
 			}
 		}
 	} else {
+		observation.body = decodedBody
+		defer func() { observation.output, observation.usage = output, usage }()
 		// Parse and decode data line by line for streams
 		lines := bytes.Split(decodedBody, []byte("\n"))
 
@@ -625,6 +632,7 @@ func (c *Ctrl) decodeAndProcess(ctx context.Context, data []byte, encodingType s
 				return err
 			}
 		}
+		observation.processed = true
 	}
 
 	// Whitelisted traffic bypasses billing/settlement (so it never enters the hourly

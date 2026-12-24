@@ -2,6 +2,7 @@ package db
 
 import (
 	"database/sql"
+	"log"
 	"math/big"
 	"time"
 
@@ -259,9 +260,16 @@ func (d *DB) PruneRequest(pruneThreshold time.Duration) error {
 			model.VideoPollStatusPending,
 			model.VideoPollStatusPolling,
 		})
-	return d.db.Where("input_count = 0 AND output_count = 0 AND created_at <= ?", cutoffTime).
+	result := d.db.Where("input_count = 0 AND output_count = 0 AND created_at <= ?", cutoffTime).
 		Where("request_hash NOT IN (?)", activeVideoPollRequests).
-		Delete(&model.Request{}).Error
+		Delete(&model.Request{})
+	if result.Error == nil && result.RowsAffected > 0 {
+		log.Printf("Pruned %d requests with zero input and output counts", result.RowsAffected)
+		if d.OnRequestsPruned != nil {
+			d.OnRequestsPruned(result.RowsAffected)
+		}
+	}
+	return result.Error
 }
 
 // CalculateUnsettledFee calculates unsettled fee using SUM aggregation for optimal performance
