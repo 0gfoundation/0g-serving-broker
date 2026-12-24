@@ -5,7 +5,6 @@ services:
     command: ["/usr/local/bin/shell"]
     environment:
       PORT: "3080"
-      TEETLS_PROOF_TOKEN: ${TEETLS_PROOF_TOKEN:-}
       TEETLS_LINE_TOKEN: ${TEETLS_LINE_TOKEN:?}
       NEWAPI_LINE_TOKEN: ${NEWAPI_LINE_TOKEN:?}
       TEETLS_READ_TOKEN: ${TEETLS_READ_TOKEN:?}

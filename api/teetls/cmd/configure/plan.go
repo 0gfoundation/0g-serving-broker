@@ -87,7 +87,7 @@ var pluginName = regexp.MustCompile("^[a-z0-9][a-z0-9-]{0,63}$")
 
 func buildPlan(cfg *teetls.Config, models map[string]modelPlan) (*plan, error) {
 	l := cfg.Line
-	if l == nil || l.AccessEnv != "TEETLS_LINE_TOKEN" || l.ProofEnv != "TEETLS_PROOF_TOKEN" || l.ReadEnv != "TEETLS_READ_TOKEN" || l.TokenEnv != "NEWAPI_LINE_TOKEN" || l.AdminEnv != "NEWAPI_READ_TOKEN" || l.Group != "teetls" || cfg.NewAPI != "http://new-api:3000" || cfg.Listen != ":8080" {
+	if l == nil || l.AccessEnv != "TEETLS_LINE_TOKEN" || l.ReadEnv != "TEETLS_READ_TOKEN" || l.TokenEnv != "NEWAPI_LINE_TOKEN" || l.AdminEnv != "NEWAPI_READ_TOKEN" || l.Group != "teetls" || cfg.NewAPI != "http://new-api:3000" || cfg.Listen != ":8080" {
 		return nil, errors.New("unexpected managed line layout")
 	}
 	p := &plan{Channels: map[string]channel{}, Metadata: map[string]modelMetadata{}, Speech: map[string]float64{}, Plugins: map[string]bool{},

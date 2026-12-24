@@ -83,7 +83,7 @@ func TestChatPolicyRefusesInvalidGrants(t *testing.T) {
 		{`"enabled":true`, `"enabled":false,"Enabled":true`}, {"schema_version\":2", "schema_version\":1"},
 		{"staging", "production"}, {"active", "candidate"}, {"one", "two"}, {"https://a", "http://a"},
 		{"/v1", "/../secret"}, {"bearer", "invalid"}, {"https://a", "https://b"},
-		{"TEETLS_UPSTREAM_ONE_KEY", "TEETLS_PROOF_TOKEN"}, {"TEETLS_UPSTREAM_ONE_KEY", "TEETLS_UPSTREAM_TWO_KEY"},
+		{"TEETLS_UPSTREAM_ONE_KEY", "TEETLS_READ_TOKEN"}, {"TEETLS_UPSTREAM_ONE_KEY", "TEETLS_UPSTREAM_TWO_KEY"},
 		{"/chat/completions", "/videos"}, {"openai-chat", "other"}, {`"identity":"a"`, `"identity":"b"`},
 		{`"auth_type"`, `"key":"never-log-this","auth_type"`}, {`"auth_type"`, `"models":{},"auth_type"`},
 	} {

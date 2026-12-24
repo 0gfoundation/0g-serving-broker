@@ -77,7 +77,7 @@ func TestRenderChatPolicy(t *testing.T) {
 	require.NoError(t, err)
 	var manifest struct{ Secrets []string }
 	require.NoError(t, yaml.Unmarshal(b, &manifest))
-	require.ElementsMatch(t, []string{UpstreamsEnv, keys[0], keys[1], "TEETLS_LINE_TOKEN", "TEETLS_READ_TOKEN", "TEETLS_PROOF_TOKEN"}, manifest.Secrets)
+	require.ElementsMatch(t, []string{UpstreamsEnv, keys[0], keys[1], "TEETLS_LINE_TOKEN", "TEETLS_READ_TOKEN"}, manifest.Secrets)
 	for _, key := range append(keys, UpstreamsEnv) {
 		var consumers []string
 		for name, svc := range doc.Services {

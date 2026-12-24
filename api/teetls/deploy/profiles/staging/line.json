@@ -1,7 +1,6 @@
 {
   "NewAPI": "http://new-api:3000",
   "Line": {
-    "ProofEnv": "TEETLS_PROOF_TOKEN",
     "AccessEnv": "TEETLS_LINE_TOKEN",
     "TokenEnv": "NEWAPI_LINE_TOKEN",
     "ReadEnv": "TEETLS_READ_TOKEN",

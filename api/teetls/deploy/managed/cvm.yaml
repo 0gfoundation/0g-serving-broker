@@ -9,5 +9,4 @@ compose: docker-compose.yml
 secrets:
   - TEETLS_LINE_TOKEN
   - TEETLS_READ_TOKEN
-  - TEETLS_PROOF_TOKEN
   - TEETLS_UPSTREAMS
