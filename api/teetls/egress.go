@@ -14,6 +14,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/0glabs/0g-serving-broker/common/tee"
@@ -21,6 +22,7 @@ import (
 )
 
 type Egress struct {
+	routes       atomic.Pointer[activeRoutes]
 	upstreamKeys map[string]string
 	downloadKeys map[string]string
 	tasks        videoTasks
@@ -46,7 +48,11 @@ func noRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastRe
 func (e *Egress) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	vendor, path, ok := strings.Cut(strings.TrimPrefix(r.URL.Path, "/"), "/")
 	id := r.Header.Get(evidence.Header)
-	route, exists := e.config.Vendors[vendor]
+	route, exists := e.activeVendor(vendor)
+	if !exists && e.config.ChatModels != nil {
+		http.Error(w, "vendor route unavailable", http.StatusServiceUnavailable)
+		return
+	}
 	if ok && exists && (r.Method == http.MethodGet || r.Method == http.MethodHead) && r.URL.RawPath == "" {
 		e.fetchVideo(w, r, vendor, route, "/"+path, false)
 		return
@@ -254,6 +260,11 @@ func (e *Egress) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (e *Egress) Run(ctx context.Context) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if err := e.startRegistry(ctx); err != nil {
+		return err
+	}
 	if err := e.loadAuth(); err != nil {
 		return err
 	}

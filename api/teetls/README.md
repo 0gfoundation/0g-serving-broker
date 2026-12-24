@@ -1,5 +1,7 @@
 # TeeTLS · 独立 Supply Line
 
+受管 Egress 启动前必须在镜像内的 line.json 配置 `VendorRegistry` 并授权所有启用的厂商地址。见[厂商白名单合约、部署和本地测试](contracts/README.md)。
+
 本分支从 Broker 主干提取 TeeTLS，提供一个 Base URL。Shell 直接初始化 Phala dstack、TEE 签名和 HPKE，按模型别名和请求路径分发。没有 Provider 钱包、InferenceServing 注册、链上 ACK、用户余额、Broker MySQL、Event 或 Controller 的启动依赖。Shell 的入口程序不提供模拟 TEE 开关。本地测试使用独立的测试二进制。
 
 ```text

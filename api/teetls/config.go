@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/0glabs/0g-serving-broker/teetls/internal/allowlist"
 	"github.com/0glabs/0g-serving-broker/teetls/internal/evidence"
 )
 
@@ -21,6 +22,8 @@ const ConfigEnv = "ZG_TEETLS_CONFIG"
 
 type Config struct {
 	projection          evidence.Catalog
+	grants              map[string]allowlist.Vendor
+	VendorRegistry      *allowlist.Config `json:",omitempty"`
 	UpstreamEnvironment string
 	ChatModels          map[string]map[string]string
 	UniqueIdentities    []string `json:",omitempty"`

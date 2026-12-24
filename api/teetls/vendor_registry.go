@@ -1,0 +1,99 @@
+package teetls
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"time"
+
+	"github.com/0glabs/0g-serving-broker/teetls/internal/allowlist"
+)
+
+// Only the refresh goroutine writes snapshots. The original configuration
+// stays immutable so an approved route can be restored without reloading keys.
+type activeRoutes struct {
+	vendors map[string]Vendor
+	expires time.Time
+}
+
+func (e *Egress) activeVendor(channel string) (Vendor, bool) {
+	if e.config.ChatModels == nil {
+		v, ok := e.config.Vendors[channel]
+		return v, ok
+	}
+	routes := e.routes.Load()
+	if routes == nil || !time.Now().Before(routes.expires) {
+		return Vendor{}, false
+	}
+	v, ok := routes.vendors[channel]
+	return v, ok
+}
+
+func (e *Egress) startRegistry(ctx context.Context) error {
+	// Static configurations cannot consume TEETLS_UPSTREAMS.
+	if e.config.ChatModels == nil {
+		return nil
+	}
+	cfg := e.config.VendorRegistry
+	if cfg == nil || e.config.grants == nil {
+		return errors.New("missing measured TeeTLS vendor registry or upstream grants")
+	}
+	reader, err := allowlist.New(*cfg, e.config.grants)
+	if err != nil {
+		return err
+	}
+	return e.watchRegistry(ctx, reader.Read, cfg.Interval())
+}
+
+type readRegistry func(context.Context, uint64) (allowlist.Snapshot, error)
+
+func (e *Egress) watchRegistry(ctx context.Context, read readRegistry, interval time.Duration) error {
+	var height uint64
+	refresh := func(initial bool) error {
+		s, err := read(ctx, height)
+		if err != nil {
+			return err
+		}
+		if !s.Expires.After(time.Now()) {
+			return errors.New("expired vendor registry snapshot")
+		}
+		if initial {
+			for channel := range e.config.grants {
+				if !s.Allowed[channel] {
+					return fmt.Errorf("vendor registry denied enabled channel %s", channel)
+				}
+			}
+		}
+		next := &activeRoutes{expires: s.Expires, vendors: map[string]Vendor{}}
+		for channel, v := range e.config.Vendors {
+			if s.Allowed[channel] {
+				next.vendors[channel] = v
+			}
+		}
+		height = s.Height
+		e.routes.Store(next)
+		return nil
+	}
+	if err := refresh(true); err != nil {
+		return err
+	}
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if err := refresh(false); err != nil {
+					e.routes.Store(nil)
+					if ctx.Err() == nil {
+						log.Printf("TeeTLS vendor routes suspended: %v", err)
+					}
+				}
+			}
+		}
+	}()
+	return nil
+}

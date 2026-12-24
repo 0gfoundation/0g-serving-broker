@@ -9,6 +9,7 @@ import (
 	"path"
 	"strings"
 
+	"github.com/0glabs/0g-serving-broker/teetls/internal/allowlist"
 	"github.com/0glabs/0g-serving-broker/teetls/internal/evidence"
 )
 
@@ -140,7 +141,7 @@ const (
 func (cfg *Config) resolveChatModels(role configRole) error {
 	_, injected := os.LookupEnv(UpstreamsEnv)
 	if cfg.ChatModels == nil && cfg.UpstreamEnvironment == "" && len(cfg.UniqueIdentities) == 0 {
-		if role != offlineCheck && injected {
+		if cfg.VendorRegistry != nil || (role != offlineCheck && injected) {
 			return errors.New("cannot combine upstream policy with static vendors")
 		}
 		return nil
@@ -169,6 +170,11 @@ func (cfg *Config) resolveChatModels(role configRole) error {
 		grants, err = chatGrants(os.Getenv(UpstreamsEnv), cfg.UpstreamEnvironment, unique)
 		if err != nil {
 			return err
+		}
+		// Include enabled grants without a local model in the startup check.
+		cfg.grants = make(map[string]allowlist.Vendor, len(grants))
+		for channel, grant := range grants {
+			cfg.grants[channel] = allowlist.Vendor{Identity: grant.identity, Origin: grant.origin}
 		}
 	case consumer:
 		if injected {

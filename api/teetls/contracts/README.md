@@ -1,0 +1,62 @@
+# TeeTLS 厂商白名单
+
+每个环境部署独立的 TeeTLSVendorRegistry。合约公开保存 identity、origin 和 enabled。授权键为 `keccak256(abi.encode(identity, origin))`。同一身份可添加多个地址，每个地址独立启停。相同身份和地址的所有渠道共享一条授权。渠道名、模型、价格、认证信息和密钥不参与授权。链上历史永久公开，禁止在地址中包含任何凭证。
+
+## 本地验证
+
+需要 Foundry（forge、cast、anvil）、Solidity 0.8.30、Python 3 和 Broker 使用的 Go 工具链。进入 api/teetls/contracts 后运行以下命令。
+
+```sh
+./script/test-local.sh
+```
+
+脚本执行 Solidity 单测和模糊测试，在回环地址启动独立 Anvil，使用部署脚本创建合约并授权两个测试地址。Go 测试通过本地 HTTPS 访问 Anvil，执行启动、禁用、重新授权和实际 Egress 路由检查。出口使用测试传输层拦截，不访问厂商。退出时停止本地链。运行所有 TeeTLS 回归测试可在 api 下执行 `go test -race ./teetls/...`。
+
+## 部署
+
+使用目标链的可信 RPC 和已配置的 Foundry 加密账户。设置 RPC_URL、DEPLOYER_ACCOUNT、EXPECTED_CHAIN_ID、PUBLISHER 和 GUARDIAN。后两项为非零地址，建议分开，正式发布权限由多签管理。部署者不会自动拥有管理权。脚本拒绝错误的 Chain ID。
+
+```sh
+# 先模拟。确认链、部署者、管理地址和费用后再添加 --broadcast 执行。
+forge script script/Deploy.s.sol:Deploy --rpc-url "$RPC_URL" --account "$DEPLOYER_ACCOUNT"
+```
+
+从广播结果取得合约地址并设置 REGISTRY。核对部署和管理权限。
+
+```sh
+cast code "$REGISTRY" --rpc-url "$RPC_URL"
+cast call "$REGISTRY" 'publisher()(address)' --rpc-url "$RPC_URL"
+cast call "$REGISTRY" 'guardian()(address)' --rpc-url "$RPC_URL"
+cast call "$REGISTRY" 'getAllVendors()((string,string,bool)[])' --rpc-url "$RPC_URL"
+cast call "$REGISTRY" 'getEnabledVendors()((string,string,bool)[])' --rpc-url "$RPC_URL"
+```
+
+新部署的合约列表为空。Publisher 逐条执行 addVendor，新增即启用。identity 取 Ops 的公开身份，origin 取确切 HTTPS 地址及基础路径（例如 https://a.example/v1），大小写和路径逐字匹配。不要使用 base_url、渠道名或完整推理 URL 代替它们。
+
+```sh
+# 单签示例。多签通过钱包提交相同的方法和参数。
+cast send "$REGISTRY" 'addVendor(string,string)' "$IDENTITY" "$ORIGIN" --rpc-url "$RPC_URL" --account "$PUBLISHER_ACCOUNT"
+cast call "$REGISTRY" 'isAllowed(string,string)(bool)' "$IDENTITY" "$ORIGIN" --block finalized --rpc-url "$RPC_URL"
+```
+
+Publisher 或 Guardian 可执行 disableVendor(string,string)，只有 Publisher 可以执行 enableVendor(string,string)。修改地址时先添加新地址并等待最终确认，再切换配置，最后禁用旧地址。禁用保留历史条目。转移角色时由 Publisher 调用 proposePublisher 或 proposeGuardian，候选地址执行对应的 acceptPublisher 或 acceptGuardian。传入零地址可取消提名。
+
+## 接入受管 Egress
+
+在镜像内的 line.json 顶层增加 VendorRegistry。以下为格式示意，请换成已部署的地址和该环境的可信 RPC，禁止使用环境变量覆盖。RPC 需要支持 finalized 和按区块号读取合约。
+
+```json
+{
+  "VendorRegistry": {
+    "ChainID": 16602,
+    "Address": "<deployed-registry-address>",
+    "RPCs": ["https://evmrpc-testnet.0g.ai"],
+    "RefreshSeconds": 60
+  }
+}
+```
+
+- 启用 ChatModels 的实例必须配置该项。Egress 在监听端口和证据 socket 之前批量校验 TEETLS_UPSTREAMS 中全部启用项，包括没有本地模型的渠道。缺少配置、读取失败或任一启用项没有授权都会阻止启动。旧式静态 Vendors 配置不能同时接收 TEETLS_UPSTREAMS。
+- 刷新间隔可设为 1 到 240 秒，省略或 0 时默认 60 秒。每次在同一 finalized 区块批量检查，最多配置 4 个 HTTPS RPC，按顺序尝试，每个超时 5 秒。明确的拒绝不会触发换节点重试。信任所配置的 RPC，不在 CVM 内验证区块共识。
+- 只有被注入、启用、有本地模型且通过授权的路由才能使用。正常撤销生效需等待交易最终确认和下次刷新，不终止已接收的请求。全部节点读取失败时暂停所有受管路由，区块时间超过 5 分钟的快照也失效。成功刷新后自动恢复。Egress 拒绝不可用路由时返回 HTTP 503。Shell 和 New API 的模型目录仍由启动配置决定，撤销不会自动下架模型。
+- 重新部署前，先在链上核对所有启用项。白名单合约本身不会修改任何 CVM 配置或授予 PC Trust Compose 审批。
