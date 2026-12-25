@@ -41,8 +41,26 @@ type lineRoute struct {
 	vendor string
 	ops    []string
 }
+
+// A request keeps its Shell and catalog together, including during an edit.
+// The signer, proof cache, drain counters and New API line token live on Line.
+type lineSnapshot struct {
+	shell   *Shell
+	catalog map[string]lineRoute
+}
+
+func (l *Line) snapshot() lineSnapshot {
+	if l.operator != nil {
+		if live := l.operator.live.Load(); live != nil {
+			return *live
+		}
+	}
+	return lineSnapshot{l.shell, l.catalog}
+}
+
 type Line struct {
-	drain drainState
+	operator *runtimeAdmin
+	drain    drainState
 	*pluginHandler
 	ctx            context.Context
 	catalog        map[string]lineRoute
@@ -131,6 +149,12 @@ func buildLine(ctx context.Context, c *Config, t *tee.TeeService) (*Line, error)
 	if err := l.initDrain(); err != nil {
 		return nil, err
 	}
+	if c.operator != nil {
+		if !distinctTokens(secret, os.Getenv(a.TokenEnv), read, admin, l.drain.key, c.operator.token) {
+			return nil, errors.New("runtime requires independent admin token")
+		}
+		l.operator = c.operator
+	}
 	for vendor := range c.Vendors {
 		l.tokenVendor = vendor
 		break
@@ -167,8 +191,17 @@ func authorized(r *http.Request, key string) bool {
 func (l *Line) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	path := r.URL.Path
+	management := l.operator != nil && (path == "/internal/config" || strings.HasPrefix(path, "/internal/vendors/") || strings.HasPrefix(path, "/internal/models/"))
 	if r.URL.RawPath != "" || !validPath(path) || len(r.Header.Values("Content-Type")) > 1 {
-		w.WriteHeader(400)
+		if management {
+			rejectEdit(w, 400, "invalid_request")
+		} else {
+			w.WriteHeader(400)
+		}
+		return
+	}
+	if management {
+		l.manage(w, r)
 		return
 	}
 	if path == "/internal/drain-status" || path == "/internal/drain" {
@@ -206,18 +239,6 @@ func (l *Line) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			b64 := base64.RawURLEncoding
 			lineJSON(w, map[string]any{"v": wire.Version, "kem_id": wire.KEMID, "enc_pub": b64.EncodeToString(l.signer.EncPublicKey), "key_id": b64.EncodeToString(l.signer.KeyID), "signer_address": l.signer.Address.Hex()})
 			return
-		case "/api/pricing":
-			l.meta(w, r)
-			return
-		case "/api/log/", "/api/task":
-			if !authorized(r, l.readKey) {
-				w.WriteHeader(401)
-				return
-			}
-			l.track(&l.drain.reads, 1)
-			defer l.track(&l.drain.reads, -1)
-			l.meta(w, r)
-			return
 		}
 		if id, ok := strings.CutPrefix(path, "/v1/signature/"); ok {
 			if id == "" || strings.Contains(id, "/") {
@@ -230,6 +251,22 @@ func (l *Line) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			l.track(&l.drain.reads, 1)
 			defer l.track(&l.drain.reads, -1)
 			l.serveProof(w, id)
+			return
+		}
+	}
+	if r.Method == http.MethodGet {
+		switch path {
+		case "/api/pricing":
+			l.meta(w, r)
+			return
+		case "/api/log/", "/api/task":
+			if !authorized(r, l.readKey) {
+				w.WriteHeader(401)
+				return
+			}
+			l.track(&l.drain.reads, 1)
+			defer l.track(&l.drain.reads, -1)
+			l.meta(w, r)
 			return
 		}
 	}
@@ -317,7 +354,8 @@ func (l *Line) submit(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	cfg := l.shell.config
+	snapshot := l.snapshot()
+	cfg := snapshot.shell.config
 	raw, err := readBounded(r.Body, cfg.MaxBodyBytes)
 	if err != nil {
 		w.WriteHeader(413)
@@ -367,11 +405,15 @@ func (l *Line) submit(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(400)
 		return
 	}
-	route, ok := l.catalog[model]
+	route, ok := snapshot.catalog[model]
 	v := cfg.Vendors[route.vendor]
 	identity := v.publicIdentity(route.vendor)
 	if !ok || !slices.Contains(route.ops, op) || !matchesUpstream(r.Header, identity) {
 		w.WriteHeader(403)
+		return
+	}
+	if cfg.operator != nil && !cfg.operator.authorized()[route.vendor] {
+		lineFailure(w, 503, "vendor_unavailable", "", false)
 		return
 	}
 	// The policy names a public vendor, not an internal channel.
@@ -416,7 +458,7 @@ func (l *Line) submit(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 	var fp string
-	resp, err := l.shell.Forward(req, route.vendor, model, func(s string) { fp = s })
+	resp, err := snapshot.shell.Forward(req, route.vendor, model, func(s string) { fp = s })
 	if err != nil {
 		status := 502
 		if e, ok := err.(interface{ Status() int }); ok && (e.Status() == 400 || e.Status() == 503) {

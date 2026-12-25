@@ -70,7 +70,7 @@ func TestRouterProof(t *testing.T) {
 	must(t, err)
 	var sig struct{ Text, Signature string }
 	must(t, json.Unmarshal(data, &sig))
-	parts := []string{digest([]byte(raw)), digest(w.Body.Bytes()), "centralized", "alpha", l.fp["alpha"]}
+	parts := []string{digest([]byte(raw)), digest(w.Body.Bytes()), "centralized", "alpha"}
 	if strings.Join(parts, ":") != sig.Text {
 		t.Fatal(sig.Text)
 	}

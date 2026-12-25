@@ -14,6 +14,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/0glabs/0g-serving-broker/common/tee"
@@ -21,12 +22,15 @@ import (
 )
 
 type Egress struct {
-	upstreamKeys map[string]string
-	downloadKeys map[string]string
-	tasks        videoTasks
-	config       *Config
-	store        *evidence.Store
-	client       *http.Client
+	runtime        *destinations
+	registryHeight atomic.Uint64
+	routes         atomic.Pointer[activeRoutes]
+	upstreamKeys   map[string]string
+	downloadKeys   map[string]string
+	tasks          videoTasks
+	config         *Config
+	store          *evidence.Store
+	client         *http.Client
 }
 
 func NewEgress(cfg *Config) *Egress {
@@ -46,12 +50,20 @@ func noRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastRe
 func (e *Egress) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	vendor, path, ok := strings.Cut(strings.TrimPrefix(r.URL.Path, "/"), "/")
 	id := r.Header.Get(evidence.Header)
-	route, exists := e.config.Vendors[vendor]
+	var route Vendor
+	var exists bool
+	if e.runtime == nil {
+		route, exists = e.activeVendor(vendor)
+	}
+	if e.runtime == nil && !exists && e.config.ChatModels != nil {
+		http.Error(w, "vendor route unavailable", http.StatusServiceUnavailable)
+		return
+	}
 	if ok && exists && (r.Method == http.MethodGet || r.Method == http.MethodHead) && r.URL.RawPath == "" {
 		e.fetchVideo(w, r, vendor, route, "/"+path, false)
 		return
 	}
-	if !ok || !exists || !attemptPattern.MatchString(id) || len(r.Header.Values(evidence.Header)) != 1 ||
+	if !ok || (!exists && e.runtime == nil) || !attemptPattern.MatchString(id) || len(r.Header.Values(evidence.Header)) != 1 ||
 		r.URL.RawPath != "" || r.Method != http.MethodPost {
 		http.Error(w, "unrecognized egress request", 400)
 		return
@@ -67,6 +79,22 @@ func (e *Egress) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			e.store.Cancel(id)
 		}
 	}()
+	credential := e.upstreamKeys[vendor]
+	if e.runtime != nil {
+		dest, admitted := e.runtime.lookup(vendor, exp.Revision)
+		if !admitted {
+			http.Error(w, "vendor route unavailable", 503)
+			return
+		}
+		route = dest.vendor
+		if exp.Operation != chatOperation || !validChatMapping(exp.Model, route.identity, exp.WireModel) {
+			http.Error(w, "unexpected reservation", 403)
+			return
+		}
+	} else if exp.Revision != e.config.revision {
+		http.Error(w, "stale runtime", 503)
+		return
+	}
 	// Refuse mismatched deployments before the vendor can charge for a task.
 	if exp.Operation == "/videos" && exp.VideoReadySeconds > e.config.VideoReadySeconds {
 		http.Error(w, "video receipt retention too short", 503)
@@ -81,7 +109,7 @@ func (e *Egress) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if exp.Operation == "/videos" && slices.Contains(route.VideoSubmitPaths, "/"+path) {
 		pathOK = true
 	}
-	if !pathOK || route.Models[exp.Model] == "" || (e.config.ChatModels != nil && route.Models[exp.Model] != exp.WireModel) {
+	if !pathOK || e.runtime == nil && (route.Models[exp.Model] == "" || (e.config.ChatModels != nil && route.Models[exp.Model] != exp.WireModel)) {
 		http.Error(w, "unexpected route", 403)
 		return
 	}
@@ -124,7 +152,17 @@ func (e *Egress) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Never forward client-selected routing parameters, including adaptor URL suffixes.
 	copySelected(request.Header, r.Header, "Content-Type", "Accept", "Authorization", "X-Api-Key", "Anthropic-Version", "Anthropic-Beta", "X-DashScope-SSE", "X-DashScope-Async", "OpenAI-Organization", "OpenAI-Project")
 	request.Header.Set("Accept-Encoding", "identity")
-	if e.authorizeVendor(request, vendor) != nil {
+	// A request body can span a revocation or rotation. Take one final
+	// credential snapshot for both the outgoing request and its reply guard.
+	if e.runtime != nil {
+		dest, admitted := e.runtime.lookup(vendor, exp.Revision)
+		if !admitted {
+			http.Error(w, "vendor route unavailable", 503)
+			return
+		}
+		credential = dest.key
+	}
+	if authorizeDestination(request, route, credential) != nil {
 		http.Error(w, "vendor credential unavailable", 502)
 		return
 	}
@@ -145,19 +183,20 @@ func (e *Egress) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	var guard *streamGuard
 	guardChat := route.Auth != nil && route.Operations[exp.Operation] == "/chat/completions"
+	key := replyGuard(credential)
 	if guardChat {
-		if e.guardChat(resp) != nil {
+		if key.guardChat(resp) != nil {
 			http.Error(w, errUnsafeReply.Error(), http.StatusBadGateway)
 			return
 		}
 		if isStream(resp.Header.Get("Content-Type")) {
-			guard = &streamGuard{e: e, partial: make(map[deltaField]string)}
+			guard = &streamGuard{key: key, partial: make(map[deltaField]string)}
 		}
 	}
 	var inspected []byte
 	if guardChat && resp.StatusCode/100 == 2 && !isStream(resp.Header.Get("Content-Type")) {
 		inspected, err = readBounded(resp.Body, e.config.MaxBodyBytes)
-		if err != nil || !e.safeJSON(inspected) {
+		if err != nil || !key.safeJSON(inspected) {
 			http.Error(w, errUnsafeReply.Error(), 502)
 			return
 		}
@@ -254,8 +293,17 @@ func (e *Egress) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (e *Egress) Run(ctx context.Context) error {
-	if err := e.loadAuth(); err != nil {
-		return err
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	// Shell schedules registry checks when runtime management is enabled.
+	runtimeEnabled := os.Getenv("TEETLS_RUNTIME") == "1"
+	if !runtimeEnabled {
+		if err := e.startRegistry(ctx); err != nil {
+			return err
+		}
+		if err := e.loadAuth(); err != nil {
+			return err
+		}
 	}
 	if err := e.loadDownloadKeys("/run/secrets"); err != nil {
 		return err
@@ -287,6 +335,12 @@ func (e *Egress) Run(ctx context.Context) error {
 	defer upstream.Close()
 	api := &http.Server{Handler: e, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: e.config.timeout(), WriteTimeout: e.config.timeout(), IdleTimeout: time.Minute}
 	mux := http.NewServeMux()
+	if runtimeEnabled {
+		if e.config.ChatModels == nil {
+			return errors.New("runtime requires managed chat")
+		}
+		e.runtimeMux(ctx, mux)
+	}
 	mux.HandleFunc("GET /content/{vendor}/{id}", e.videoContent)
 	mux.HandleFunc("POST /image/{id}", e.takeImage)
 	mux.HandleFunc("GET /video/pending", e.pendingVideo)
@@ -296,6 +350,9 @@ func (e *Egress) Run(ctx context.Context) error {
 	}
 	mux.Handle("/", e.store.Handler())
 	control := &http.Server{Handler: mux, ReadTimeout: 3 * time.Second, WriteTimeout: e.config.timeout(), IdleTimeout: time.Minute}
+	if runtimeEnabled {
+		control.WriteTimeout = e.config.controlTimeout()
+	}
 	defer api.Close()
 	defer control.Close()
 	done := make(chan error, 2)

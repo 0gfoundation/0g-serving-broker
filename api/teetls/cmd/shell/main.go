@@ -30,9 +30,6 @@ func run() error {
 		if err := credentials.Load(dir, "TEETLS_JOBS_KEY"); err != nil {
 			return err
 		}
-		if err := credentials.Load("/tokens", "NEWAPI_LINE_TOKEN", "NEWAPI_READ_TOKEN"); err != nil {
-			return err
-		}
 	}
 	cfg, err := teetls.Load(os.Getenv(teetls.ConfigEnv))
 	if err != nil {
@@ -40,6 +37,14 @@ func run() error {
 	}
 	if cfg.Line == nil {
 		return errors.New("standalone Shell requires Line configuration")
+	}
+	if err := teetls.BootRuntime(cfg); err != nil {
+		return err
+	}
+	if os.Getenv("TEETLS_INTERNAL_DIR") != "" {
+		if err := credentials.Load("/tokens", "NEWAPI_LINE_TOKEN", "NEWAPI_READ_TOKEN"); err != nil {
+			return err
+		}
 	}
 	logger, err := applog.GetLogger(&config.LoggerConfig{Level: "info", Format: applog.JSONLogFormat})
 	if err != nil {
@@ -62,6 +67,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	go h.WatchRuntime(ctx, cancel)
 	port := os.Getenv("PORT")
 	if port == "" {
 		port = "3080"

@@ -114,6 +114,8 @@ func TestChatShellHostBinding(t *testing.T) {
 			egressCfg := *lab.cfg
 			egressCfg.ChatModels = map[string]map[string]string{"alpha": {"gpt-4o": "gpt-4o"}}
 			lab.e.config = &egressCfg
+			// This fixture constructs Egress directly without Run's initial registry read.
+			lab.e.routes.Store(&activeRoutes{vendors: egressCfg.Vendors})
 			shellCfg := *lab.cfg
 			shellCfg.ChatModels = egressCfg.ChatModels
 			v := shellCfg.Vendors["alpha"]
@@ -127,7 +129,7 @@ func TestChatShellHostBinding(t *testing.T) {
 			if expected == "alpha.test" {
 				require.Equal(t, 200, w.Code)
 				text, _ := signedText(t, h, w.Header().Get("ZG-Res-Key"))
-				require.Contains(t, text, ":vendor:"+lab.fp["alpha"])
+				require.Equal(t, digest([]byte(raw))+":"+digest(w.Body.Bytes())+":centralized:vendor", text)
 			} else {
 				require.Equal(t, 502, w.Code)
 				require.Empty(t, w.Header().Get("ZG-Res-Key"))

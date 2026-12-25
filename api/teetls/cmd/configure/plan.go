@@ -61,6 +61,7 @@ func capabilityTags(caps []string, endpoints map[string]string) (string, error) 
 }
 
 type plan struct {
+	adding   string // Non-empty only for a runtime addition scoped to one channel and alias.
 	Channels map[string]channel
 	Metadata map[string]modelMetadata
 	Options  map[string]object
@@ -69,9 +70,10 @@ type plan struct {
 }
 
 type channel struct {
+	ID      int    `json:"id,omitempty"`
 	Name    string `json:"name"`
 	Type    int    `json:"type"`
-	Status  int    `json:"status"`
+	Status  int    `json:"status,omitempty"`
 	Group   string `json:"group"`
 	Models  string `json:"models"`
 	URL     string `json:"base_url"`
@@ -106,8 +108,8 @@ func buildPlan(cfg *teetls.Config, models map[string]modelPlan) (*plan, error) {
 			if !ok || strings.ContainsAny(model, ",*") || strings.TrimSpace(model) != model {
 				return nil, fmt.Errorf("missing tariff or invalid model %s", model)
 			}
-			if cfg.ChatModels != nil && (m.Ratio == nil || m.Completion == nil || m.Plugin != "") {
-				return nil, fmt.Errorf("expected token pricing without plugins for %s", model)
+			if cfg.ChatModels != nil && (m.Ratio == nil || m.Completion == nil || !teetls.ValidChatPrice(*m.Ratio, *m.Completion) || m.Plugin != "") {
+				return nil, fmt.Errorf("expected token pricing with nonzero Router input and output prices and no plugins for %s", model)
 			}
 			if m.Plugin != "" {
 				if !pluginName.MatchString(m.Plugin) {

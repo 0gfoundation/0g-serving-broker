@@ -3,11 +3,11 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/cookiejar"
-	"os"
 	"strconv"
 	"time"
 )
@@ -16,7 +16,10 @@ type object = map[string]any
 type adminClient struct {
 	http              *http.Client
 	base, token, user string
+	expiresAt         int64
 }
+
+var errUnauthorized = errors.New("New API session unauthorized")
 
 func newAdmin(base string) *adminClient {
 	jar, _ := cookiejar.New(nil)
@@ -49,6 +52,10 @@ func (a *adminClient) call(method, path string, body, out any, proof ...string) 
 		return fmt.Errorf("New API unavailable for %s %s", method, path)
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusUnauthorized {
+		a.expiresAt = 0
+		return errUnauthorized
+	}
 	var result struct {
 		Success bool
 		Data    json.RawMessage
@@ -78,20 +85,37 @@ func (a *adminClient) login(password string) error {
 			return err
 		}
 	}
-	var data struct {
-		Access string `json:"access_token"`
-		User   struct{ ID int }
+	return a.authenticate("user/login", object{"username": "root", "password": password})
+}
+
+// Refresh before a catalog transaction. The cookie jar keeps the rotating
+// refresh cookie in memory. Never replay a possibly committed mutation.
+func (a *adminClient) ensureSession(password string) error {
+	if a.token != "" {
+		if time.Now().Add(2*time.Minute).Unix() < a.expiresAt {
+			return nil
+		}
+		if err := a.authenticate("user/auth/refresh", object{}); !errors.Is(err, errUnauthorized) {
+			return err
+		}
+		a.token = ""
 	}
-	if err := a.call("POST", "user/login", object{"username": "root", "password": password}, &data); err != nil {
+	return a.login(password)
+}
+
+func (a *adminClient) authenticate(path string, body object) error {
+	var data struct {
+		Access    string `json:"access_token"`
+		ExpiresAt int64  `json:"access_expires_at"`
+		User      struct{ ID int }
+	}
+	if err := a.call("POST", path, body, &data); err != nil {
 		return err
 	}
 	if data.Access == "" || data.User.ID <= 0 {
 		return fmt.Errorf("missing admin session")
 	}
 	a.user = strconv.Itoa(data.User.ID)
-	a.token = data.Access
-	if err := os.Setenv("NEWAPI_ADMIN_USER", a.user); err != nil {
-		return err
-	}
-	return os.Setenv("NEWAPI_ADMIN_TOKEN", a.token)
+	a.token, a.expiresAt = data.Access, data.ExpiresAt
+	return nil
 }

@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http"
 	"strings"
 )
 
@@ -62,7 +61,7 @@ func speechUpdates(values []option, ratios map[string]float64) ([]option, error)
 	return updates, nil
 }
 
-func configureSpeech(values []option, raw string) error {
+func (a *adminClient) configureSpeech(values []option, raw string) error {
 	if raw == "" {
 		return nil
 	}
@@ -80,11 +79,11 @@ func configureSpeech(values []option, raw string) error {
 		return err
 	}
 	for _, update := range updates {
-		if _, err = requestOptions(http.MethodPut, update); err != nil {
+		if err = a.setOption(update); err != nil {
 			return fmt.Errorf("set %s: %w", update.Key, err)
 		}
 	}
-	fresh, err := options(http.MethodGet)
+	fresh, err := a.options()
 	if err != nil {
 		return err
 	}

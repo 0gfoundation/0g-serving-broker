@@ -14,31 +14,39 @@ import (
 	"strings"
 	"time"
 
+	"github.com/0glabs/0g-serving-broker/teetls/internal/allowlist"
 	"github.com/0glabs/0g-serving-broker/teetls/internal/evidence"
 )
 
 const ConfigEnv = "ZG_TEETLS_CONFIG"
 
 type Config struct {
+	operator      *runtimeAdmin
+	runtimeGrants map[string]chatGrant
+	revision      string
+
 	projection          evidence.Catalog
+	grants              map[string]allowlist.Vendor
+	VendorRegistry      *allowlist.Config `json:",omitempty"`
 	UpstreamEnvironment string
 	ChatModels          map[string]map[string]string
 	UniqueIdentities    []string `json:",omitempty"`
 
-	Line              *LineConfig
-	TaskDirectory     string
-	PluginAccessEnv   string
-	NewAPI            string
-	Socket            string
-	Listen            string
-	MaxAttempts       int
-	MaxVideoTasks     int
-	MaxCachedProofs   int
-	TimeoutSeconds    int
-	ReadySeconds      int
-	VideoReadySeconds int
-	MaxBodyBytes      int64
-	Vendors           map[string]Vendor
+	Line                  *LineConfig
+	TaskDirectory         string
+	PluginAccessEnv       string
+	NewAPI                string
+	Socket                string
+	Listen                string
+	MaxAttempts           int
+	MaxVideoTasks         int
+	MaxCachedProofs       int
+	TimeoutSeconds        int
+	ControlTimeoutSeconds int `json:",omitempty"`
+	ReadySeconds          int
+	VideoReadySeconds     int
+	MaxBodyBytes          int64
+	Vendors               map[string]Vendor
 }
 
 type Vendor struct {
@@ -105,6 +113,9 @@ func loadConfig(path string, role configRole) (*Config, error) {
 		if err := validateSyncLine(cfg); err != nil {
 			return nil, err
 		}
+	}
+	if cfg.ControlTimeoutSeconds != 0 && (cfg.ControlTimeoutSeconds < 25 || cfg.ControlTimeoutSeconds > 3600) {
+		return nil, errors.New("ControlTimeoutSeconds must cover all registry retries (25 to 3600 seconds)")
 	}
 	if cfg.MaxVideoTasks < 0 || cfg.MaxVideoTasks > 100000 || cfg.MaxCachedProofs < 1 || cfg.MaxCachedProofs > 1000000 || cfg.MaxAttempts < 1 || cfg.MaxAttempts > 100000 || cfg.TimeoutSeconds < 1 || cfg.TimeoutSeconds > 86400 ||
 		cfg.ReadySeconds < 1 || cfg.ReadySeconds > 3600 || cfg.MaxBodyBytes < 1 || cfg.MaxBodyBytes > 1<<30 ||
@@ -191,6 +202,14 @@ func validOrigin(raw string, origin *url.URL, err error) bool {
 
 func validPath(p string) bool {
 	return strings.HasPrefix(p, "/") && !strings.ContainsAny(p, "?#%\\") && !strings.Contains(p, "..") && !strings.Contains(p, "//")
+}
+
+// Runtime control has its own budget, independent of vendor inference.
+func (c *Config) controlTimeout() time.Duration {
+	if c.ControlTimeoutSeconds == 0 {
+		return 150 * time.Second
+	}
+	return time.Duration(c.ControlTimeoutSeconds) * time.Second
 }
 
 func (c *Config) timeout() time.Duration { return time.Duration(c.TimeoutSeconds) * time.Second }

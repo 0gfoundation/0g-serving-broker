@@ -40,6 +40,7 @@ func TestCredentialGuardReply(t *testing.T) {
 	l.cfg.Vendors["alpha"] = v
 	t.Setenv(v.Auth.KeyEnv, key)
 	require.NoError(t, l.e.loadAuth())
+	l.e.upstreamKeys["beta"] = "application/json"
 	base := l.e.client.Transport
 	var logs bytes.Buffer
 	defer log.SetOutput(log.Writer())
@@ -143,13 +144,12 @@ func TestCredentialGuardStream(t *testing.T) {
 		"partial":     content("vendor-"),
 	} {
 		t.Run(name, func(t *testing.T) {
-			e := &Egress{upstreamKeys: map[string]string{"alpha": key, "beta": "secret-beta"}}
 			wire := safe + body + end
 			var completed, cancelled bool
 			b := &verifiedBody{
 				ReadCloser: io.NopCloser(iotest.OneByteReader(strings.NewReader(wire))),
 				stream:     streamDigest{operation: "/chat/completions"},
-				guard:      &streamGuard{e: e, partial: make(map[deltaField]string)},
+				guard:      &streamGuard{key: key, partial: make(map[deltaField]string)},
 				finish: func(hash string) error {
 					completed = true
 					require.Equal(t, digest([]byte(wire)), hash)
@@ -158,7 +158,7 @@ func TestCredentialGuardStream(t *testing.T) {
 				cancel: func() { cancelled = true },
 			}
 			got, err := io.ReadAll(b)
-			if name == "clean" || name == "partial" {
+			if name == "clean" || name == "partial" || name == "other" {
 				require.NoError(t, err)
 				require.Equal(t, wire, string(got))
 				require.True(t, completed)
@@ -186,7 +186,7 @@ func TestCredentialGuardWindow(t *testing.T) {
 	newBody := func(raw string) *verifiedBody {
 		return &verifiedBody{
 			ReadCloser: io.NopCloser(strings.NewReader(raw)), stream: streamDigest{operation: chatOperation, chat: true},
-			guard:  &streamGuard{e: &Egress{upstreamKeys: map[string]string{"a": "xyz", "b": key}}, partial: make(map[deltaField]string)},
+			guard:  &streamGuard{key: key, partial: make(map[deltaField]string)},
 			finish: func(sum string) error { require.Equal(t, digest([]byte(raw)), sum); return nil }, cancel: func() {},
 		}
 	}
@@ -245,7 +245,7 @@ func TestCredentialGuardParallelTools(t *testing.T) {
 			b := verifiedBody{
 				ReadCloser: io.NopCloser(iotest.OneByteReader(strings.NewReader(wire))),
 				stream:     streamDigest{operation: chatOperation, chat: true},
-				guard:      &streamGuard{e: &Egress{upstreamKeys: map[string]string{"alpha": key}}, partial: make(map[deltaField]string)},
+				guard:      &streamGuard{key: key, partial: make(map[deltaField]string)},
 				finish:     func(string) error { completed = true; return nil }, cancel: func() { cancelled = true },
 			}
 			got, err := io.ReadAll(&b)
@@ -260,4 +260,36 @@ func TestCredentialGuardParallelTools(t *testing.T) {
 			require.Equal(t, !tc.reject, completed)
 		}
 	}
+}
+
+func TestRuntimeRotationGuardsWithTheKeyActuallySent(t *testing.T) {
+	l := newLab(t, false)
+	t.Setenv("TEETLS_RUNTIME_TEST", "1")
+	e := l.e
+	const old = "runtime-vendor-alpha"
+	u := credentialUpdate{Channel: "alpha", Vendor: RuntimeVendor{"alpha", "https://alpha.test", "bearer", true}, Key: old}
+	e.runtime = &destinations{session: "boot", entries: map[string]destination{}}
+	require.True(t, e.runtime.set(u))
+	transport := e.client.Transport
+	e.client.Transport = guardTransport(func(r *http.Request) (*http.Response, error) {
+		require.Equal(t, "Bearer "+old, r.Header.Get("Authorization"))
+		resp, err := transport.RoundTrip(r)
+		require.NoError(t, err)
+		resp.Body.Close()
+		u.Key = "replacement-vendor-alpha"
+		require.True(t, e.runtime.set(u))
+		resp.Body = io.NopCloser(strings.NewReader(`{"choices":[{"message":{"content":"` + old + `"}}]}`))
+		return resp, nil
+	})
+	id := strings.Repeat("1", 32)
+	require.NoError(t, e.store.Reserve(id, evidence.Expectation{Revision: "boot", Vendor: "alpha", Model: "gpt-4o@alpha", WireModel: "gpt-4o", Operation: chatOperation}))
+	req := httptest.NewRequest("POST", "/alpha/v1/chat/completions", strings.NewReader(`{"model":"gpt-4o","messages":[{"role":"user","content":"hello"}]}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(evidence.Header, id)
+	w := httptest.NewRecorder()
+	e.ServeHTTP(w, req)
+	require.Equal(t, 502, w.Code)
+	require.Equal(t, "vendor response rejected\n", w.Body.String())
+	require.NotContains(t, w.Body.String(), old)
+	require.EqualValues(t, 1, l.hits["alpha"].Load())
 }
