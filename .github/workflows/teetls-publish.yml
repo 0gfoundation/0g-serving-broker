@@ -1,5 +1,5 @@
 name: Publish TeeTLS image
-run-name: "TeeTLS · ${{ inputs.profile }} · ${{ inputs.source_ref }}"
+run-name: "TeeTLS · ${{ inputs.profile }} · main"
 
 on:
   workflow_dispatch:
@@ -7,16 +7,11 @@ on:
       profile:
         description: Image and configuration to publish
         type: choice
-        options: [staging-preview, staging, production]
-        default: staging-preview
-        required: true
-      source_ref:
-        description: "Preview: repository branch. Staging/production: main or refs/tags/vX.Y.Z"
-        type: string
-        default: main
+        options: [staging, production]
+        default: staging
         required: true
       expected_sha:
-        description: Optional full commit SHA to guard against a branch or tag moving
+        description: Optional full SHA of the expected main commit
         type: string
         required: false
 
@@ -30,7 +25,7 @@ env:
   PROFILE: ${{ inputs.profile }}
 
 jobs:
-  # Resolve from main before any selected source code runs. Carry the immutable
+  # Pin the dispatch commit on main before the build. Carry the immutable
   # commit, exact Git ref and configuration tree into both downstream jobs.
   resolve:
     runs-on: ubuntu-latest
@@ -41,7 +36,6 @@ jobs:
       image: ${{ steps.source.outputs.image }}
       sha: ${{ steps.source.outputs.sha }}
       ref: ${{ steps.source.outputs.ref }}
-      slug: ${{ steps.source.outputs.slug }}
       profile_tree: ${{ steps.source.outputs.profile_tree }}
     steps:
       - name: Require the trusted workflow
@@ -58,37 +52,16 @@ jobs:
         id: source
         shell: bash
         env:
-          REQUESTED: ${{ inputs.source_ref }}
           EXPECTED_SHA: ${{ inputs.expected_sha }}
         run: |
           set -euo pipefail
           fail() { echo "::error::$1"; exit 1; }
           case "$PROFILE" in
-            staging-preview) image=ghcr.io/0gfoundation/teetls-preview ;;
             staging|production) image=ghcr.io/0gfoundation/teetls ;;
             *) fail "Unknown profile." ;;
           esac
-          if [[ "$REQUESTED" == main ]]; then
-            ref=refs/heads/main
-            sha="$GITHUB_SHA"
-            slug=main
-          elif [[ "$PROFILE" == staging-preview ]]; then
-            [[ "$REQUESTED" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ && "$REQUESTED" != refs/* && "$REQUESTED" != HEAD ]] ||
-              fail "Enter a branch name in this repository."
-            ref="refs/heads/$REQUESTED"
-            git check-ref-format "$ref" || fail "Invalid branch name."
-            sha="$(git show-ref --verify --hash "refs/remotes/origin/$REQUESTED")" || fail "Unknown branch."
-            slug="branch-${REQUESTED//\//-}"
-            slug="${slug:0:48}"
-          else
-            [[ "$REQUESTED" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
-              fail "Formal releases require main or refs/tags/vX.Y.Z."
-            ref="$REQUESTED"
-            sha="$(git rev-parse --verify "$ref^{commit}")" || fail "Unknown release tag."
-            git merge-base --is-ancestor "$sha" "$GITHUB_SHA" || fail "Release is outside main history."
-            slug="tag-${ref##*/}"
-            [[ ${#slug} -le 48 ]] || fail "Release tag too long."
-          fi
+          ref=refs/heads/main
+          sha="$GITHUB_SHA"
           [[ "$sha" =~ ^[0-9a-f]{40}$ && ( -z "$EXPECTED_SHA" || "$EXPECTED_SHA" == "$sha" ) ]] ||
             fail "Resolved SHA differs from expected_sha."
           src="api/teetls/deploy/profiles/$PROFILE"
@@ -98,7 +71,7 @@ jobs:
           done
           tree="$(git rev-parse "$sha:$src")"
           echo "image=$image" >> "$GITHUB_OUTPUT"
-          printf 'sha=%s\nref=%s\nslug=%s\nprofile_tree=%s\n' "$sha" "$ref" "$slug" "$tree" >> "$GITHUB_OUTPUT"
+          printf 'sha=%s\nref=%s\nprofile_tree=%s\n' "$sha" "$ref" "$tree" >> "$GITHUB_OUTPUT"
           printf 'Source: `%s` at `%s`\n\nProfile: `%s` (tree `%s`)\n' "$ref" "$sha" "$PROFILE" "$tree" >> "$GITHUB_STEP_SUMMARY"
 
   build:
@@ -179,7 +152,6 @@ jobs:
       IMAGE: ${{ needs.resolve.outputs.image }}
       SOURCE_SHA: ${{ needs.resolve.outputs.sha }}
       SOURCE_REF: ${{ needs.resolve.outputs.ref }}
-      SLUG: ${{ needs.resolve.outputs.slug }}
       PROFILE_TREE: ${{ needs.resolve.outputs.profile_tree }}
     steps:
       # This job never checks out the selected source or runs the image.
@@ -213,7 +185,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          tag="$IMAGE:$PROFILE-$SLUG-${SOURCE_SHA:0:12}-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          tag="$IMAGE:$PROFILE-main-${SOURCE_SHA:0:12}-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           docker tag "teetls-build:$SOURCE_SHA" "$tag"
           docker push "$tag" | tee "$RUNNER_TEMP/push.log"
           digest="$(awk '$2 == "digest:" {print $3}' "$RUNNER_TEMP/push.log")"

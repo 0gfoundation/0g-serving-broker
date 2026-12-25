@@ -1,0 +1,256 @@
+package teetls
+
+import (
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/url"
+	"slices"
+	"strings"
+)
+
+var endpointOps = map[string]string{
+	"openai": "/chat/completions", "anthropic": "/messages", "openai-response": "/responses",
+	"image-edit": "/images/edits", "image-generation": "/images/generations", "openai-video": "/videos",
+	"audio-speech": "/audio/speech", "audio-transcription": "/audio/transcriptions", "embedding": "/embeddings", "decisions": "/decisions",
+}
+
+func (l *Line) meta(w http.ResponseWriter, r *http.Request) {
+	cfg := l.shell.config
+	path := r.URL.Path
+	token := l.shell.tokens[l.tokenVendor]
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		w.WriteHeader(400)
+		return
+	}
+	if cfg.ChatModels != nil && len(l.catalog) == 0 {
+		switch path {
+		case "/v1/models":
+			lineJSON(w, map[string]any{"object": "list", "data": []string{}})
+			return
+		case "/api/pricing":
+			lineJSON(w, map[string]any{"success": true, "group_ratio": map[string]int{cfg.Line.Group: 1}, "data": []string{}, "supported_endpoint": fields{}})
+			return
+		}
+	}
+	name := ""
+	switch path {
+	case "/api/usage/token/", "/api/log/":
+		name, err = l.tokenName(r, l.tokenVendor)
+		if err != nil {
+			w.WriteHeader(502)
+			return
+		}
+		if path == "/api/usage/token/" {
+			lineJSON(w, map[string]any{"code": true, "data": map[string]string{"name": name}})
+			return
+		}
+		if !validLogQuery(q, name) {
+			w.WriteHeader(400)
+			return
+		}
+		q.Set("token_name", name)
+		token = l.admin
+	case "/api/task":
+		job, ok := l.jobs.get(q.Get("task_id"))
+		if !ok || !job.Video || len(q) != 3 || q.Get("p") != "1" || q.Get("page_size") != "20" || len(q["task_id"])+len(q["p"])+len(q["page_size"]) != 3 {
+			w.WriteHeader(404)
+			return
+		}
+		token = l.admin
+	case "/api/pricing":
+		token = ""
+		q = nil
+	case "/v1/models":
+		q = nil
+	default:
+		w.WriteHeader(404)
+		return
+	}
+	req, err := http.NewRequestWithContext(r.Context(), "GET", cfg.NewAPI+path, nil)
+	if err != nil {
+		w.WriteHeader(502)
+		return
+	}
+	req.URL.RawQuery = q.Encode()
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := l.shell.client.Do(req)
+	if err != nil {
+		w.WriteHeader(502)
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		w.WriteHeader(502)
+		return
+	}
+	data, err := readBounded(resp.Body, 8<<20)
+	if err != nil {
+		w.WriteHeader(502)
+		return
+	}
+	result, err := l.filter(path, data, name, q)
+	if err != nil {
+		w.WriteHeader(502)
+		return
+	}
+	lineJSON(w, result)
+}
+
+type fields map[string]json.RawMessage
+
+func only(obj fields, keys string) fields {
+	dst := fields{}
+	for _, k := range strings.Fields(keys) {
+		if raw, ok := obj[k]; ok {
+			dst[k] = raw
+		}
+	}
+	return dst
+}
+func str(raw json.RawMessage) string { var s string; _ = json.Unmarshal(raw, &s); return s }
+
+func (l *Line) filter(path string, raw []byte, name string, q url.Values) (any, error) {
+	bad := errors.New("invalid New API metadata")
+	var obj fields
+	if json.Unmarshal(raw, &obj) != nil {
+		return nil, bad
+	}
+	if path == "/api/log/" || path == "/api/task" {
+		var page struct {
+			Total int      `json:"total"`
+			Items []fields `json:"items"`
+		}
+		if string(obj["success"]) != "true" || json.Unmarshal(obj["data"], &page) != nil {
+			return nil, bad
+		}
+		for i, item := range page.Items {
+			if path == "/api/task" {
+				if str(item["task_id"]) != q.Get("task_id") {
+					return nil, bad
+				}
+				row := only(item, "task_id status quota finish_time")
+				if str(item["fail_reason"]) != "" {
+					row["fail_reason"] = json.RawMessage(`"video_task_failed"`)
+				}
+				page.Items[i] = row
+			} else {
+				if str(item["token_name"]) != name || q.Get("request_id") != "" && q.Get("request_id") != str(item["request_id"]) {
+					return nil, bad
+				}
+				row := only(item, "request_id quota model_name created_at channel channel_name prompt_tokens completion_tokens token_name")
+				var extra fields
+				if json.Unmarshal([]byte(str(item["other"])), &extra) == nil {
+					filtered, _ := json.Marshal(only(extra, "cache_tokens cache_creation_tokens ws is_task matched_tier model_price group_ratio"))
+					row["other"], _ = json.Marshal(string(filtered))
+				}
+				page.Items[i] = row
+			}
+		}
+		return map[string]any{"success": true, "data": page}, nil
+	}
+	var rows []fields
+	if json.Unmarshal(obj["data"], &rows) != nil || rows == nil {
+		return nil, bad
+	}
+	out := make([]fields, 0, len(rows))
+	if path == "/v1/models" {
+		for _, row := range rows {
+			if _, ok := l.catalog[str(row["id"])]; ok {
+				out = append(out, only(row, "id object created"))
+			}
+		}
+		return map[string]any{"object": "list", "data": out}, nil
+	}
+	group := l.shell.config.Line.Group
+	var ratios map[string]float64
+	var endpoints map[string]fields
+	if string(obj["success"]) != "true" || json.Unmarshal(obj["group_ratio"], &ratios) != nil || ratios[group] <= 0 {
+		return nil, bad
+	}
+	if obj["supported_endpoint"] != nil && json.Unmarshal(obj["supported_endpoint"], &endpoints) != nil {
+		return nil, bad
+	}
+	visible := map[string]fields{}
+	for _, item := range rows {
+		route, ok := l.catalog[str(item["model_name"])]
+		if !ok {
+			continue
+		}
+		var groups, types []string
+		if json.Unmarshal(item["enable_groups"], &groups) != nil || json.Unmarshal(item["supported_endpoint_types"], &types) != nil {
+			return nil, bad
+		}
+		if !slices.Contains(groups, group) && !slices.Contains(groups, "all") {
+			continue
+		}
+		var allowed []string
+		for _, kind := range types {
+			op := endpointOps[kind]
+			endpoint := endpoints[kind]
+			plugin := l.shell.config.Vendors[route.vendor].PluginPaths["/audio/speech"]
+			// Router dispatches speech to the advertised path. A named
+			// endpoint alone cannot authorize a different plugin prefix.
+			path, method := str(endpoint["path"]), str(endpoint["method"])
+			// Ignore stale New API metadata that maps a synchronous name
+			// to an asynchronous endpoint, including custom speech aliases.
+			if l.jobs == nil && (jobPath(op) || jobPath(path)) {
+				continue
+			}
+			if op == "/audio/speech" || strings.HasSuffix(path, "/v1/audio/speech") {
+				if method != "" && !strings.EqualFold(method, http.MethodPost) {
+					continue
+				}
+				if path != "" && path != "/v1/audio/speech" {
+					if path != plugin || !strings.EqualFold(method, http.MethodPost) {
+						continue
+					}
+					op = "/audio/speech"
+				} else if op != "/audio/speech" {
+					continue
+				}
+			}
+			if op == "" || !slices.Contains(route.ops, op) {
+				continue
+			}
+			allowed = append(allowed, kind)
+			if endpoint != nil {
+				visible[kind] = only(endpoint, "path method")
+			}
+		}
+		if len(allowed) == 0 {
+			continue
+		}
+		row := only(item, "model_name description tags quota_type model_price model_ratio completion_ratio billing_mode")
+		row["enable_groups"], _ = json.Marshal([]string{group})
+		row["supported_endpoint_types"], _ = json.Marshal(allowed)
+		if l.jobs != nil && slices.Contains(allowed, "image-generation") {
+			row["async_images"] = json.RawMessage("true")
+		}
+		out = append(out, row)
+	}
+	return map[string]any{"success": true, "group_ratio": map[string]float64{group: ratios[group]}, "data": out, "supported_endpoint": visible}, nil
+}
+
+// ModelEndpoints translates a validated route into New API model metadata.
+func ModelEndpoints(v Vendor, model string) (map[string]string, error) {
+	ops := v.Capabilities[model]
+	if len(ops) == 0 && len(v.Operations) == 1 {
+		for op := range v.Operations {
+			ops = []string{op}
+		}
+	}
+	out := map[string]string{}
+	for key, op := range endpointOps {
+		if slices.Contains(ops, op) {
+			out[key] = "/v1" + op
+		}
+	}
+	if len(out) == 0 || len(out) != len(ops) {
+		return nil, errors.New("invalid model endpoints")
+	}
+	return out, nil
+}

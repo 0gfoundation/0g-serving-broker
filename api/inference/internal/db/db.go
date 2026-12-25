@@ -9,6 +9,9 @@ import (
 
 type DB struct {
 	db *gorm.DB
+
+	// OnRequestsPruned is set at startup when the instance exports metrics.
+	OnRequestsPruned func(int64)
 }
 
 // NewTestDB wraps an existing gorm.DB for testing.

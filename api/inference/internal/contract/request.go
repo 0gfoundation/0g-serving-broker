@@ -22,6 +22,20 @@ type TEESettlementData struct {
 	Signature    []byte
 }
 
+// ErrTxReverted marks a settlement tx that was mined but reverted (out of
+// gas, any revert): nothing moved on chain, so the caller must treat every
+// user in the batch as unsettled. A reverted receipt carries no logs, and
+// "no failure event" must never be read as success.
+var ErrTxReverted = errors.New("settlement transaction reverted")
+
+// receiptError is nil for a successful receipt and wraps ErrTxReverted otherwise.
+func receiptError(receipt *types.Receipt) error {
+	if receipt.Status == types.ReceiptStatusSuccessful {
+		return nil
+	}
+	return errors.Wrapf(ErrTxReverted, "tx %s status %d in block %d", receipt.TxHash.Hex(), receipt.Status, receipt.BlockNumber)
+}
+
 // SettlementResult represents the on-chain result for a single user settlement
 type SettlementResult struct {
 	User            common.Address
@@ -75,8 +89,8 @@ func (c *ProviderContract) SettleFeesWithTEE(ctx context.Context, settlements []
 			tx.Hash().Hex(), receipt.BlockNumber.Uint64())
 	}
 
-	if receipt.Status != types.ReceiptStatusSuccessful {
-		return tx.Hash(), nil, fmt.Errorf("settlement transaction reverted: %s", tx.Hash())
+	if err := receiptError(receipt); err != nil {
+		return tx.Hash(), nil, err
 	}
 	// Parse TEESettlementResult events from logs to determine per-user results
 	var results []SettlementResult

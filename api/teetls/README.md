@@ -1,0 +1,94 @@
+# TeeTLS · 独立 Supply Line
+
+本分支从 Broker 主干提取 TeeTLS，提供一个 Base URL。Shell 直接初始化 Phala dstack、TEE 签名和 HPKE，按模型别名和请求路径分发。没有 Provider 钱包、InferenceServing 注册、链上 ACK、用户余额、Broker MySQL、Event 或 Controller 的启动依赖。Shell 的入口程序不提供模拟 TEE 开关。本地测试使用独立的测试二进制。
+
+```text
+可信调用方 → Shell :3080 → 原版 New API → Egress :8080 → HTTPS 厂商
+                │               │            │
+                ├── dstack       PostgreSQL   │
+                └── 证据 socket ──────────────┘
+```
+
+蓝绿发布时，Shell 支持查询在途请求、暂停新推理和恢复接流。详见[排空接口及停机检查](deploy/managed/README.md#蓝绿发布和排空)。
+
+## 当前发布范围
+
+只开放同步请求和流式响应。切换 CVM 前停止向旧实例分配新请求，等现有连接结束、证明获取和计费对账完成，再下线旧实例。新版本不接管旧实例上的历史任务。
+
+- 配置检查与 Shell 启动均拒绝视频路由、异步图片端点、视频适配参数和任务目录。不要配置 `Line.JobsDirectory`、`Line.MaxJobs`、`TaskDirectory` 或 `MaxVideoTasks`。没有运行时开关。
+- 目录不发布视频端点或 `async_images`。直接访问 `/v1/videos`、`/v1/async/*` 及其查询下载接口返回 404。同步请求不允许开启 `async` 或 Responses 的 `background`。图片渲染参数 `background` 保持可用。
+- 受管部署的 bootstrap 仍保留原有卷和密钥布局。正式 Shell 不启动任务引擎。测试二进制单独覆盖保留的异步实现。
+
+## 单一入口与信任边界
+
+- [line.go](line.go) 只接受配置的模型和操作组合。与 Standard 一样使用 `Authorization: Bearer <线路令牌>` 和 JSON 或 multipart 中的 `model`。两个上游同名时示例为 `glm-5.2@aliyun` 和 `glm-5.2@zhipu`。允许唯一的裸模型名。存在 `X-0G-Upstream` 时必须匹配，不能用它覆盖路由。服务类型由 URL 路径决定。
+- New API 按原始别名选渠道并映射真实模型，Egress 核对实际渠道、路径、模型、证书和尝试 ID。每个别名只配置一个渠道。配置程序将 RetryTimes 置零并回读；该选项本身不验证渠道映射。
+- 允许转换的 Chat Completions 路由信任同一 CVM 中的 New API 处理消息、工具和响应。Shell 与 Egress 分别检查请求和响应结构、流式结束标记，不再比较转换前后的消息、工具和 choices 摘要。对外请求和响应签名仍然有效，但无法据此发现转换时字段丢失或内容被替换。禁止转换的路由仍逐字节核对请求和响应摘要。
+- New API rc.45 转换 Chat Completions 时会丢弃工具定义上的 `cache_control`。因此 `/v1/chat/completions` 明文和密封请求只要包含 `tools[].cache_control`（包括 `null`），Shell 就会在转发前返回 HTTP 400 和 `unsupported_tool_cache_control`。此检查不适用于消息内容块、函数参数定义或 `/v1/messages`。
+- Egress 按字段检测流式响应中的厂商密钥。若某个字段末尾疑似密钥前缀，最多再等待最长密钥长度的解码后增量字节，原始暂存数据上限为 1 MiB。其他字段交错输出时，可能先放行部分前缀。即使超过等待窗口，后续同字段拼出完整密钥时仍会拦截该帧并中止流。
+- Egress 到厂商使用 HTTP/1.1 长连接，禁止自动回放推理请求体。断连时上游可能已经处理请求，调用方不能据此判断是否已计费。
+- 同步密封请求（含流式）必须在密文中携带 `_teetls_route` 对象，`vendor` 为 Gateway 选定的公开厂商身份。Shell 解密后移除该字段，在调用 New API 前检查身份。缺失、格式错误或只在明文中提供时返回 400，厂商不匹配时返回 403。相同公开身份下的不同渠道不作区分。启用前需配套升级 Gateway，普通非密封请求不受影响。
+- 线路密钥只给可信调用系统。**同一令牌代表一个租户**，可使用这一线路的模型。用户级鉴权、任务归属、余额、扣费与重试由接入方负责。不要将线路密钥分发给终端用户。独立测试使用合成数据。
+- Router 为 teetls 和 teetls- 开头的线路分配 0x00000001 前缀，Gateway 默认不加载 TeeTLS 信任策略。两端都显式配置后，Gateway 才会选择匹配的密封线路，验证 Quote、响应签名和路由证明。多厂商密封线路使用 `模型@厂商` 别名，避免缺失厂商标识。
+
+| 接口 | 凭据与处理 |
+| --- | --- |
+| GET `/v1/models`、`/api/usage/token/` | 线路令牌，返回允许的模型和线路计量名称 |
+| GET `/api/pricing` | 兼容 Standard 的匿名读取，过滤厂商、分组和端点。不要在价格描述或标签里放秘密 |
+| GET `/api/log/` | 独立只读入口令牌，限定本线路的消费日志查询 |
+| POST `/v1/chat/completions`、`/v1/messages`、`/v1/responses` | 支持普通和 SSE。密封协议覆盖 Chat 与 Messages |
+| POST `/v1/embeddings`、`/v1/audio/transcriptions`、`/v1/audio/speech` | 向量、转写、语音合成。支持密封向量和协议定义的 JSON 转写请求。非标准语音端点需要在 New API 的 supported_endpoint 中声明 POST 方法，路径与本地 PluginPaths 精确一致才会发布 |
+| POST `/v1/images/generations`、`/v1/images/edits` | 同步图像请求。密封图片仅支持生成 |
+| POST `/v1/decisions` | 支持密封 state 和 questions。需有实际提供该操作的 New API 渠道或插件和上游 |
+| GET `/v1/quote?legacy=false`、`/v1/e2ee/pubkey` | 只读身份信息。独立验证 Quote 签名、DCAP、部署身份、度量值和公钥绑定。历史兼容参数 legacy 缺省为 true |
+| GET `/v1/signature/{key}` | 凭 ZG-Res-Key 匿名查询。普通响应为五段路由证明，密封响应校验主签名和 routing_proof，两者必须绑定相同的密文摘要 |
+
+普通证据在内存中一次性领取，默认 4096 个槽，完成后保留 30 秒。已发布的普通签名默认缓存 20 分钟。证书指纹只能证明受信程序连接的直接 HTTPS 服务。配置中转站时不能推断其后端真实模型。
+
+## 保留的异步实现（仅供回归测试）
+
+以下任务生命周期仅适用于原异步实现，当前发布版本不会创建或恢复这些任务。
+
+[任务管理](line_jobs.go) 通过独立的 AES-GCM 加密目录保存任务。Shell 和 Egress 单副本运行，不能多进程共享同一写入目录。按 24 小时任务量设置 MaxJobs 和 MaxVideoTasks，另外按返回图片尺寸规划磁盘。普通请求无需这些文件。
+
+- 视频由 New API 查询厂商状态，Shell 后台读取 New API 的状态。Egress 只保留成功终态证据，Shell 将终态 JSON 和签名原子落盘后 ACK。创建和终态使用同一签名查询键。以完成状态返回的签名为准，证明覆盖终态 JSON，不覆盖 MP4。下载通过私有 socket，支持受限 CDN 或同源 Bearer 下载。启用 Auth 时同源下载复用该厂商的出口凭证。未配置 Auth 时后者需要 Egress 只读挂载 `/run/secrets/teetls-video-{vendor}`。服务可转发 Range，实际返回 200 或 206 取决于厂商。
+- 异步图片在 Shell 内受限并发，接收后先写入进行中状态。完成后保存结果和证明。进程中断时未完成的图片任务在启动后标记失败，不自动重发付费请求。普通异步图片的响应摘要取轮询结果中 data 的原始 JSON 字节。
+- 收到厂商成功回包之前、登记任务或落盘失败时，可能已经发生上游消费。通过 X-Oneapi-Request-Id 和专用只读接口核账。任务过期后回收文件，常规签名缓存不跨重启。变更签名者、线路凭据、渠道地址或任务密钥之前先排空任务，保留原密钥用于恢复。
+
+### 故障恢复与对账
+
+视频和异步图片各有 8 个工作槽。视频终态证据默认保留 1 小时，可通过 VideoReadySeconds 调整。若终态证据已不可恢复，轮询返回 failed 和 video_proof_unavailable，禁止下载或使用创建签名代替终态签名。ACK 成功后同步更新本地加密文件。
+
+图片落盘失败时，原工作槽保留结果并以退避方式重试写入，直到写入成功、任务过期或进程退出。查询返回 503 和 checkpoint_pending。仅重试查询，不重新提交图片。若进程在此期间退出，未持久化的结果和请求 ID 可能丢失。
+
+## 同步请求错误处理
+
+同步请求的上游错误以脱敏 JSON 和状态码返回。若 New API 提供有效的 X-Oneapi-Request-Id，验证失败时也保留它。upstream_response_received 表示是否已收到 New API 的响应，无法据此判断厂商是否扣款。对账后再决定是否重试。
+
+## 独立部署顺序
+
+1. 参考 [line.example.json](deploy/line.example.json) 和 [line.channels.toml](deploy/line.channels.toml) 对齐 New API 分组、别名、模型映射、厂商路径及证据头。一个厂商有多种操作时，逐模型列出 Capabilities。旧版 routes.example.json、plugins.example.json、channels.media.toml 等保留用于旧协议适配器回归，不能直接作为独立入口配置。
+   New API 可能将媒体模型默认发布为 `openai`。必须给模型配置与真实服务一致的 endpoints，例如 `{"audio-speech":"/v1/audio/speech"}`、`{"image-generation":"/v1/images/generations"}`。接入 Router 时，图片生成和编辑要分成两个模型名，例如 `studio-image@alpha` 和 `studio-image-edit@alpha`，各自配置价格、Capabilities、模型映射和端点。编辑模型只声明 `{"image-edit":"/v1/images/edits"}`。同一个别名同时声明两项时 Router 只导入编辑行。价格接口只发布 New API 与本地 Capabilities 的交集。同步后逐项核对 `/v1/models` 和 `/api/pricing`，勿以调用成功推断模型能被 Router 导入。
+2. 发布流水线将该环境审核后的路由文件单独放到 `api/teetls/deploy/production/line.json`，从 api 目录执行 `docker build -f teetls/deploy/Dockerfile -t teetls-line .`。该目录由 Git 忽略。可用 `--build-arg ROUTES=teetls/deploy/production/<文件名>.json` 指定同目录文件。缺文件则构建失败。示例、联测目录和测试源码排除在构建上下文之外。只填写密钥变量名，秘密通过各环境的密钥管理系统注入。固定镜像摘要并记录最终部署清单和插件清单。
+3. [compose.line.yaml](deploy/compose.line.yaml) 为独立栈。先启动 newapi-db 和 new-api，在内部网络完成 New API 初始化，配置令牌、单一分组、渠道、插件和价格，再启动 configure、egress、shell。首次启动前准备 PostgreSQL 密码、会话与加密密钥、配置管理员凭据、线路与只读凭据。配置接口与数据库均不发布宿主端口。将独立 HTTPS 入口接到 frontend 网络的 shell:3080，验证 New API 无法直接访问厂商，只有 Egress 可出站。
+4. Shell 读取 TEETLS_LINE_TOKEN 和 TEETLS_READ_TOKEN（不同的随机值，各至少 32 字节），内部使用独立的 NEWAPI_LINE_TOKEN 和最小权限的 NEWAPI_READ_TOKEN。configure 单独使用 NEWAPI_ADMIN_USER 和 NEWAPI_ADMIN_TOKEN。语音按字符计量可配置 NEWAPI_TTS_RATIOS，具体费率根据实际报价设定。
+5. 独立 Staging 先验证身份，再检查模型目录、价格、鉴权和错误厂商拒绝。随后用小额请求测试明文、密封、流式、媒体、重启和对账。核验实际打包配置和运行时差异后再决定是否接入 Router。不要用待验服务自己返回的度量值作为白名单。
+
+## provider-ops 非链服务部署
+
+新建 Staging CVM 使用[受管部署说明](deploy/managed/README.md)，包括 Owner 变量映射、自动初始化、镜像发布和密钥轮换。原有手动初始化流程不变。
+
+## 本地验证
+
+在 api/teetls 执行 `go test -race -count=1 -mod=readonly ./...` 和 `go vet -mod=readonly ./...`。入口测试在 [line_test.go](line_test.go)，对照协议测试在 [legacy_routes_test.go](legacy_routes_test.go)，后者不会编入运行程序。独立 Docker 联测见 [tests/local](tests/local/README.md)。
+
+### Gateway 只读查询
+
+证明查询不要求令牌。持有 ZG-Res-Key 的任何人都能在缓存有效期内读取签名、摘要、厂商身份及证书指纹，请避免在公开日志中记录查询 URL。
+
+Router 的 server 和 worker 使用相同的 TeeTLS 线路名和 HTTPS 地址，聊天、图片生成、语音转写、向量和 Decisions 可在路由预览中声明密封能力。同步图片密封要求 b64_json，按实际交付的图片数填充 usage.output_images，并保留其他用量字段。Gateway 还需要独立配置 `ZG_GATEWAY_TEETLS_LINES_FILE`。切换配置时等 worker 刷新模型后再放量。
+
+### 加密线路的模型准入
+
+- 每个专用模型别名只发布一种端点。Embedding 用 `embedding`，Decisions 用 `decisions`，均按输入 token 收费。Decisions 的输出倍率必须为零。渠道需要匹配实际协议和使用量字段。
+- 语音转写用 `audio-transcription`。目前导入 New API 按次收费的模型，Router 发布 `input_unit=request`，一笔成功调用按一次结算。不要将每秒单价填为按次价格。

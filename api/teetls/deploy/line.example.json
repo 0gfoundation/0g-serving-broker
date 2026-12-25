@@ -1,0 +1,28 @@
+{
+  "NewAPI": "http://new-api:3000",
+  "Line": {
+    "AccessEnv": "TEETLS_LINE_TOKEN",
+    "TokenEnv": "NEWAPI_LINE_TOKEN",
+    "ReadEnv": "TEETLS_READ_TOKEN",
+    "AdminEnv": "NEWAPI_READ_TOKEN",
+    "Group": "teetls"
+  },
+  "Vendors": {
+    "aliyun": {
+      "Origin": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+      "AllowConversion": true,
+      "Models": {"glm-5.2@aliyun": "glm-5.2", "text-embedding-v4@aliyun": "text-embedding-v4"},
+      "Operations": {"/chat/completions": "/chat/completions", "/embeddings": "/embeddings"},
+      "Capabilities": {
+        "glm-5.2@aliyun": ["/chat/completions"],
+        "text-embedding-v4@aliyun": ["/embeddings"]
+      }
+    },
+    "zhipu": {
+      "Origin": "https://open.bigmodel.cn/api/paas/v4",
+      "AllowConversion": true,
+      "Models": {"glm-5.2@zhipu": "glm-5.2"},
+      "Operations": {"/chat/completions": "/chat/completions"}
+    }
+  }
+}

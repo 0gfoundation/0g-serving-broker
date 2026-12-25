@@ -33,6 +33,9 @@ Deliberately not changeable: every upstream and model-identity field (`targetUrl
 2026-11-05 attack), `priceFeed` (source URLs and an API key), `revenueTransfer` (where
 earnings go).
 
+A provider with `spml.payout.enabled` bills at its flat on-chain price, so an overlay that
+sets `priceDenomination: USD` or enables `tieredPricing` there is refused.
+
 Maps merge key by key; any other value replaces the main config's. `PUT` replaces the
 whole overlay: send everything that should stay changed, not just the delta. An empty body
 (or `{}`) clears it.
