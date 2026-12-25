@@ -52,6 +52,8 @@ func TestRuntimeNewAPI(t *testing.T) {
 		t.Skip("isolated relay required")
 	}
 	var deny, offline atomic.Bool
+	var height atomic.Uint64
+	height.Store(1)
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if offline.Load() {
 			w.WriteHeader(503)
@@ -68,7 +70,7 @@ func TestRuntimeNewAPI(t *testing.T) {
 		case "eth_chainId":
 			result = "0x1"
 		case "eth_getBlockByNumber":
-			result = map[string]string{"number": "0x1", "timestamp": fmt.Sprintf("0x%x", time.Now().Unix())}
+			result = map[string]string{"number": fmt.Sprintf("0x%x", height.Load()), "timestamp": fmt.Sprintf("0x%x", time.Now().Add(-time.Hour).Unix())}
 		case "eth_call":
 			var call map[string]string
 			json.Unmarshal(in.Params[0], &call)
@@ -170,15 +172,22 @@ func TestRuntimeNewAPI(t *testing.T) {
 	require.True(t, lab.e.runtime.Load().echoed("runtime-vendor-beta"))
 	// Reject commit after a real New API channel replacement. Both mappings
 	// and the previous independent price must survive.
+	before := lab.e.runtime.Load()
 	relay := h.operator.call
 	h.operator.call = func(socket, op string, in, out any) error {
 		if op == "runtime/commit" {
-			return fmt.Errorf("stale snapshot")
+			// Simulate the live watcher advancing after prepare. Let the
+			// real Egress socket reject the stale candidate.
+			before.registryHeight.Store(height.Add(1))
+			err := relay(socket, op, in, out)
+			require.ErrorContains(t, err, "409")
+			return err
 		}
 		return relay(socket, op, in, out)
 	}
 	edit("PUT", "models/gpt-4o@beta", strings.Replace(strings.Replace(model, "gpt-4o", "other", 1), `"ratio":2`, `"ratio":3`, 1), 503)
 	h.operator.call = relay
+	require.Same(t, before, lab.e.runtime.Load())
 	require.False(t, h.operator.catalogDirty)
 	id := chat("gpt-4o@beta", false)
 	checkBill(id, 48)
@@ -248,4 +257,63 @@ func TestRuntimeNewAPI(t *testing.T) {
 	w = invoke(h, "/api/pricing", "", "", "")
 	require.NotContains(t, w.Body.String(), "gpt-4o@beta")
 	require.Contains(t, w.Body.String(), "gpt-4o@alpha")
+}
+
+func TestRuntimeIndependentReadsDuringUpdate(t *testing.T) {
+	h, _ := setupLineFixture(t, false, false)
+	h.readKey = runtimeSecret
+	h.proofs["ready"] = cachedProof{body: []byte("{}"), expires: time.Now().Add(time.Minute), pending: true}
+	a := &runtimeAdmin{}
+	h.operator = a
+	// A stream holds a read lock while a catalog writer is queued.
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	go func() { a.mu.Lock(); a.mu.Unlock() }()
+	require.Eventually(t, func() bool {
+		if !a.mu.TryRLock() {
+			return true
+		}
+		a.mu.RUnlock()
+		return false
+	}, time.Second, time.Millisecond)
+	for _, path := range []string{"/v1/signature/ready", "/v1/quote?legacy=false", "/v1/e2ee/pubkey", "/internal/drain-status"} {
+		result := make(chan int, 1)
+		go func() { result <- runtimeRequest(h, "GET", path, "", runtimeSecret, "").Code }()
+		select {
+		case code := <-result:
+			require.Equal(t, 200, code, path)
+		case <-time.After(time.Second):
+			t.Fatalf("%s blocked by route edit", path)
+		}
+	}
+	require.False(t, h.proofs["ready"].pending)
+}
+
+func TestRuntimeCommitHeightFloor(t *testing.T) {
+	base := &Egress{}
+	generation := func(version string) *routeGeneration {
+		e := &Egress{config: &Config{}}
+		e.registryHeight.Store(41)
+		e.routes.Store(&activeRoutes{height: 41})
+		return &routeGeneration{handler: e, config: RuntimeConfig{Version: version}, cancel: func() {}}
+	}
+	live, next := generation("live"), generation("next")
+	base.runtime.Store(live.handler)
+	control := routeControl{base: base, live: live, pending: next}
+	mux := http.NewServeMux()
+	control.register(t.Context(), mux)
+	commit := func() int {
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, httptest.NewRequest("POST", "/runtime/commit", strings.NewReader(`{"Config":{"version":"next"}}`)))
+		return w.Code
+	}
+	// The live watcher advanced after prepare, before commit.
+	live.handler.registryHeight.Store(42)
+	live.handler.routes.Store(&activeRoutes{height: 42})
+	require.Equal(t, 409, commit())
+	require.Same(t, live.handler, base.runtime.Load())
+	next.handler.registryHeight.Store(42)
+	next.handler.routes.Store(&activeRoutes{height: 42})
+	require.Equal(t, 204, commit())
+	require.Same(t, next.handler, base.runtime.Load())
 }

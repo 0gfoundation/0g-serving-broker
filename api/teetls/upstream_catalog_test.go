@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -116,7 +115,7 @@ func TestChatShellHostBinding(t *testing.T) {
 			egressCfg.ChatModels = map[string]map[string]string{"alpha": {"gpt-4o": "gpt-4o"}}
 			lab.e.config = &egressCfg
 			// This fixture constructs Egress directly without Run's initial registry read.
-			lab.e.routes.Store(&activeRoutes{vendors: egressCfg.Vendors, expires: time.Now().Add(time.Minute)})
+			lab.e.routes.Store(&activeRoutes{vendors: egressCfg.Vendors})
 			shellCfg := *lab.cfg
 			shellCfg.ChatModels = egressCfg.ChatModels
 			v := shellCfg.Vendors["alpha"]

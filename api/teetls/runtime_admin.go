@@ -50,13 +50,14 @@ func socketCall(socket, path string, body, out any) error {
 }
 
 type runtimeAdmin struct {
-	mu           sync.RWMutex
-	token        string
-	current      RuntimeConfig
-	call         controlCall
-	edits        sync.Mutex // Serialize admin requests separately from in-flight inference.
-	catalogDirty bool       // A failed relay write may have removed an existing channel.
-	unconfirmed  map[string]RuntimePrice
+	mu                 sync.RWMutex
+	token              string
+	current            RuntimeConfig
+	call               controlCall
+	edits              sync.Mutex // Serialize admin requests separately from in-flight inference.
+	catalogDirty       bool       // A failed relay write may have removed an existing channel.
+	unconfirmed        map[string]RuntimePrice
+	unverifiedBaseline map[string]bool // Baseline has never passed public price verification.
 }
 
 // RelayUpdate contains no credentials. Only a newly provisioned alias needs initial prices.
@@ -110,8 +111,10 @@ func (a *runtimeAdmin) stage(socket string, u routeUpdate, op string) error {
 		}
 		if op == "reset" && !confirmed {
 			a.unconfirmed = make(map[string]RuntimePrice, len(u.Config.Models))
+			a.unverifiedBaseline = make(map[string]bool, len(u.Config.Models))
 			for name, m := range u.Config.Models {
 				a.unconfirmed[name] = m.Pricing
+				a.unverifiedBaseline[name] = true
 			}
 			log.Print("TeeTLS baseline prices unconfirmed, retry via model PUT")
 		}
@@ -147,7 +150,7 @@ func (a *runtimeAdmin) reprice(w http.ResponseWriter, next RuntimeConfig, alias 
 		old := a.current.Models[alias].Pricing
 		one := RuntimeConfig{Models: map[string]RuntimeModel{alias: m}, Vendors: map[string]RuntimeVendor{m.Channel: next.Vendors[m.Channel]}}
 		err := a.call(configureSocket, "price", one, nil)
-		log.Printf("TeeTLS price model=%q last_confirmed=%g/%g requested=%g/%g confirmed=%t version=%s", alias, old.Ratio, *old.Completion, m.Pricing.Ratio, *m.Pricing.Completion, err == nil, next.Version)
+		log.Printf("TeeTLS price model=%q previous_configured=%g/%g previous_verified=%t requested=%g/%g confirmed=%t version=%s", alias, old.Ratio, *old.Completion, !a.unverifiedBaseline[alias], m.Pricing.Ratio, *m.Pricing.Completion, err == nil, next.Version)
 		if err != nil {
 			if a.unconfirmed == nil {
 				a.unconfirmed = make(map[string]RuntimePrice)
@@ -161,6 +164,7 @@ func (a *runtimeAdmin) reprice(w http.ResponseWriter, next RuntimeConfig, alias 
 			return
 		}
 		delete(a.unconfirmed, alias)
+		delete(a.unverifiedBaseline, alias)
 		a.current = next
 	}
 	w.Header().Set("ETag", `"`+a.current.Version+`"`)
@@ -231,8 +235,9 @@ func (l *Line) manage(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("ETag", `"`+a.current.Version+`"`)
 		lineJSON(w, struct {
 			RuntimeConfig
-			Unconfirmed map[string]RuntimePrice `json:"unconfirmed_prices,omitempty"`
-		}{a.current, a.unconfirmed})
+			Unconfirmed        map[string]RuntimePrice `json:"unconfirmed_prices,omitempty"`
+			UnverifiedBaseline map[string]bool         `json:"unverified_baseline,omitempty"`
+		}{a.current, a.unconfirmed, a.unverifiedBaseline})
 		return
 	}
 	if r.Method != "PUT" && r.Method != "DELETE" {
@@ -396,6 +401,7 @@ func (l *Line) manage(w http.ResponseWriter, r *http.Request) {
 	}
 	if _, exists := next.Models[alias]; !dry && !exists {
 		delete(a.unconfirmed, alias)
+		delete(a.unverifiedBaseline, alias)
 	}
 	if !dry {
 		l.catalog = catalog

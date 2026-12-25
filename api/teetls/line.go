@@ -183,8 +183,6 @@ func (l *Line) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			l.manage(w, r)
 			return
 		}
-		a.mu.RLock()
-		defer a.mu.RUnlock()
 	}
 	if path == "/internal/drain-status" || path == "/internal/drain" {
 		l.drainControl(w, r)
@@ -221,18 +219,6 @@ func (l *Line) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			b64 := base64.RawURLEncoding
 			lineJSON(w, map[string]any{"v": wire.Version, "kem_id": wire.KEMID, "enc_pub": b64.EncodeToString(l.signer.EncPublicKey), "key_id": b64.EncodeToString(l.signer.KeyID), "signer_address": l.signer.Address.Hex()})
 			return
-		case "/api/pricing":
-			l.meta(w, r)
-			return
-		case "/api/log/", "/api/task":
-			if !authorized(r, l.readKey) {
-				w.WriteHeader(401)
-				return
-			}
-			l.track(&l.drain.reads, 1)
-			defer l.track(&l.drain.reads, -1)
-			l.meta(w, r)
-			return
 		}
 		if id, ok := strings.CutPrefix(path, "/v1/signature/"); ok {
 			if id == "" || strings.Contains(id, "/") {
@@ -245,6 +231,28 @@ func (l *Line) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			l.track(&l.drain.reads, 1)
 			defer l.track(&l.drain.reads, -1)
 			l.serveProof(w, id)
+			return
+		}
+	}
+	// Proofs, attestation, key discovery and drain state are independent of
+	// the mutable catalog. Never queue them behind a pending route update.
+	if a := l.operator; a != nil {
+		a.mu.RLock()
+		defer a.mu.RUnlock()
+	}
+	if r.Method == http.MethodGet {
+		switch path {
+		case "/api/pricing":
+			l.meta(w, r)
+			return
+		case "/api/log/", "/api/task":
+			if !authorized(r, l.readKey) {
+				w.WriteHeader(401)
+				return
+			}
+			l.track(&l.drain.reads, 1)
+			defer l.track(&l.drain.reads, -1)
+			l.meta(w, r)
 			return
 		}
 	}

@@ -29,7 +29,6 @@ type Vendor struct{ Identity, Origin string }
 
 type Snapshot struct {
 	Height  uint64
-	Expires time.Time
 	Allowed map[string]bool
 }
 
@@ -41,7 +40,8 @@ type Reader struct {
 	client   *http.Client
 }
 
-const maxAge = 5 * time.Minute
+// ErrBehind means a correct-chain RPC has not caught up to the last observed height.
+var ErrBehind = errors.New("finalized height behind current registry")
 
 func (c Config) Interval() time.Duration {
 	if c.RefreshSeconds == 0 {
@@ -93,6 +93,7 @@ func New(c Config, vendors map[string]Vendor) (*Reader, error) {
 // entirely empty allowlist, is a complete answer.
 func (r *Reader) Read(ctx context.Context, floor uint64) (Snapshot, error) {
 	var last error
+	var behind bool
 	for _, endpoint := range r.cfg.RPCs {
 		deadline, cancel := context.WithTimeout(ctx, 5*time.Second)
 		s, err := r.read(deadline, endpoint, floor)
@@ -100,10 +101,14 @@ func (r *Reader) Read(ctx context.Context, floor uint64) (Snapshot, error) {
 		if err == nil {
 			return s, nil
 		}
+		behind = behind || errors.Is(err, ErrBehind)
 		last = err
 		if ctx.Err() != nil {
 			break
 		}
+	}
+	if behind {
+		return Snapshot{}, ErrBehind
 	}
 	return Snapshot{}, fmt.Errorf("vendor registry unavailable: %w", last)
 }
@@ -122,13 +127,14 @@ func (r *Reader) read(ctx context.Context, endpoint string, floor uint64) (Snaps
 		Number    hexutil.Uint64
 		Timestamp hexutil.Uint64
 	}
-	if c.CallContext(ctx, &block, "eth_getBlockByNumber", "finalized", false) != nil || block.Number == 0 || uint64(block.Number) < floor {
-		return Snapshot{}, errors.New("missing or regressed finalized block")
+	if c.CallContext(ctx, &block, "eth_getBlockByNumber", "finalized", false) != nil || block.Number == 0 {
+		return Snapshot{}, errors.New("missing finalized block")
 	}
-	stamp := time.Unix(int64(block.Timestamp), 0)
-	now := time.Now()
-	if stamp.After(now.Add(30*time.Second)) || !stamp.Add(maxAge).After(now) {
+	if block.Timestamp == 0 || uint64(block.Timestamp) > uint64(time.Now().Unix()+30) {
 		return Snapshot{}, errors.New("invalid finalized block time")
+	}
+	if uint64(block.Number) < floor {
+		return Snapshot{}, ErrBehind
 	}
 	var result hexutil.Bytes
 	call := map[string]string{"to": r.cfg.Address, "data": r.data}
@@ -144,7 +150,7 @@ func (r *Reader) read(ctx context.Context, endpoint string, floor uint64) (Snaps
 		return Snapshot{}, errors.New("invalid registry flags")
 	}
 	flags := out[0].([]bool)
-	s := Snapshot{Height: uint64(block.Number), Expires: stamp.Add(maxAge), Allowed: make(map[string]bool)}
+	s := Snapshot{Height: uint64(block.Number), Allowed: make(map[string]bool)}
 	for i, channel := range r.channels {
 		s.Allowed[channel] = flags[i]
 	}

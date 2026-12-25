@@ -18,14 +18,13 @@ type activeRoutes struct {
 	allowed map[string]bool
 	height  uint64
 	vendors map[string]Vendor
-	expires time.Time
 }
 
 // Initial startup requires all grants. A live edit must authorize any
 // expansion, but previously revoked channels can remain suspended.
 func (e *Egress) checkAdmission(s *activeRoutes) error {
-	if s == nil || !time.Now().Before(s.expires) {
-		return fmt.Errorf("%w: expired snapshot", errRegistryUnavailable)
+	if s == nil {
+		return fmt.Errorf("%w: missing snapshot", errRegistryUnavailable)
 	}
 	for channel := range e.config.grants {
 		if (e.required == nil || e.required[channel]) && !s.allowed[channel] {
@@ -41,7 +40,7 @@ func (e *Egress) activeVendor(channel string) (Vendor, bool) {
 		return v, ok
 	}
 	routes := e.routes.Load()
-	if routes == nil || !time.Now().Before(routes.expires) {
+	if routes == nil {
 		return Vendor{}, false
 	}
 	v, ok := routes.vendors[channel]
@@ -73,13 +72,11 @@ func (e *Egress) watchRegistry(ctx context.Context, read readRegistry, interval 
 		if err != nil {
 			return fmt.Errorf("%w: %w", errRegistryUnavailable, err)
 		}
-		next := &activeRoutes{allowed: s.Allowed, height: s.Height, expires: s.Expires, vendors: map[string]Vendor{}}
+		next := &activeRoutes{allowed: s.Allowed, height: s.Height, vendors: map[string]Vendor{}}
 		if initial {
 			if err := e.checkAdmission(next); err != nil {
 				return err
 			}
-		} else if !time.Now().Before(s.Expires) {
-			return errors.New("expired vendor registry snapshot")
 		}
 		for channel, v := range e.config.Vendors {
 			if s.Allowed[channel] {
@@ -103,6 +100,11 @@ func (e *Egress) watchRegistry(ctx context.Context, read readRegistry, interval 
 				return
 			case <-ticker.C:
 				if err := refresh(false); err != nil {
+					// A lagging RPC cannot supersede an already verified snapshot.
+					if errors.Is(err, allowlist.ErrBehind) {
+						log.Print("TeeTLS vendor registry behind, retaining current routes")
+						continue
+					}
 					e.routes.Store(nil)
 					if ctx.Err() == nil {
 						log.Printf("TeeTLS vendor routes suspended: %v", err)

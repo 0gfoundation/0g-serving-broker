@@ -253,8 +253,12 @@ func TestRuntimeCatalogRepairRetry(t *testing.T) {
 
 func TestRuntimeBaselinePricePending(t *testing.T) {
 	var ops []string
+	fail := true
 	h := managementFixture(t, func(socket, op string, in, out any) error {
 		ops = append(ops, op)
+		if op == "price" && fail {
+			return errors.New("no readback")
+		}
 		if op == "reset" {
 			*out.(*bool) = false
 		}
@@ -267,9 +271,19 @@ func TestRuntimeBaselinePricePending(t *testing.T) {
 	a.current.Models["model@beta"] = model
 	require.NoError(t, a.stage("sock", routeUpdate{Config: a.current}, "reset"))
 	require.Contains(t, a.unconfirmed, "model@beta")
-	require.Equal(t, 200, runtimeRequest(h, "PUT", "/internal/models/model@beta", "v1", runtimeSecret, runtimeModelBody).Code)
+	changed := strings.Replace(runtimeModelBody, `"ratio":2`, `"ratio":4`, 1)
+	require.Equal(t, 503, runtimeRequest(h, "PUT", "/internal/models/model@beta", "v1", runtimeSecret, changed).Code)
+	get := func() string {
+		return runtimeRequest(h, "GET", "/internal/config", "", runtimeSecret, "").Body.String()
+	}
+	require.Contains(t, get(), `"unverified_baseline":{"model@beta":true}`)
+	require.Equal(t, 2.0, a.current.Models["model@beta"].Pricing.Ratio)
+	require.Equal(t, 4.0, a.unconfirmed["model@beta"].Ratio)
+	fail = false
+	require.Equal(t, 200, runtimeRequest(h, "PUT", "/internal/models/model@beta", a.current.Version, runtimeSecret, runtimeModelBody).Code)
+	require.NotContains(t, get(), "unverified_baseline")
 	require.Empty(t, a.unconfirmed)
-	require.Equal(t, []string{"reset", "runtime/commit", "price"}, ops)
+	require.Equal(t, []string{"reset", "runtime/commit", "price", "price"}, ops)
 }
 
 func TestRuntimeEgressRestart(t *testing.T) {
@@ -303,7 +317,7 @@ func TestRuntimeAdmissionChanges(t *testing.T) {
 	u := routeUpdate{Previous: "old", Config: c.clone(), KeyChannel: "c"}
 	u.Config.Models["n"] = RuntimeModel{Channel: "b", Enabled: true}
 	e := &Egress{config: &Config{grants: c.grants()}, required: u.requiredGrants(c)}
-	s := &activeRoutes{allowed: map[string]bool{"c": true}, expires: time.Now().Add(time.Minute)}
+	s := &activeRoutes{allowed: map[string]bool{"c": true}}
 	require.Error(t, e.checkAdmission(s))
 	s.allowed["b"] = true
 	require.NoError(t, e.checkAdmission(s))

@@ -35,6 +35,11 @@ type routeControl struct {
 
 func (e *Egress) runtimeMux(ctx context.Context, mux *http.ServeMux) {
 	c := &routeControl{base: e}
+	c.register(ctx, mux)
+}
+
+func (c *routeControl) register(ctx context.Context, mux *http.ServeMux) {
+	e := c.base
 	mux.HandleFunc("POST /runtime/{action}", func(w http.ResponseWriter, r *http.Request) {
 		c.mu.Lock()
 		defer c.mu.Unlock()

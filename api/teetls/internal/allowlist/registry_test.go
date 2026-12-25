@@ -36,7 +36,7 @@ func TestMeasuredConfig(t *testing.T) {
 }
 
 func TestFinalizedBatch(t *testing.T) {
-	for _, mode := range []string{"allow", "deny", "wrong chain", "stale", "future", "rollback", "missing", "bad flags", "bad length", "bad offset", "fallback", "redirect"} {
+	for _, mode := range []string{"allow", "deny", "wrong chain", "stale", "future", "rollback", "missing", "bad flags", "bad length", "bad offset", "fallback", "lag fallback", "redirect"} {
 		t.Run(mode, func(t *testing.T) {
 			cfg := settings()
 			var hits int
@@ -72,11 +72,15 @@ func TestFinalizedBatch(t *testing.T) {
 					now := time.Now()
 					switch mode {
 					case "stale":
-						now = now.Add(-6 * time.Minute)
+						now = now.Add(-24 * time.Hour)
 					case "future":
 						now = now.Add(time.Hour)
 					}
-					result = map[string]string{"number": "0x2a", "timestamp": hexutil.EncodeUint64(uint64(now.Unix()))}
+					height := "0x2a"
+					if r.URL.Path == "/lag" {
+						height = "0x29"
+					}
+					result = map[string]string{"number": height, "timestamp": hexutil.EncodeUint64(uint64(now.Unix()))}
 				case "eth_call":
 					hits++
 					if string(req.Params[1]) != `"0x2a"` {
@@ -105,6 +109,8 @@ func TestFinalizedBatch(t *testing.T) {
 			defer srv.Close()
 			cfg.RPCs = []string{srv.URL}
 			switch mode {
+			case "lag fallback":
+				cfg.RPCs = []string{srv.URL + "/lag", srv.URL}
 			case "fallback":
 				cfg.RPCs = []string{srv.URL + "/down", srv.URL}
 			case "redirect":
@@ -121,7 +127,10 @@ func TestFinalizedBatch(t *testing.T) {
 			}
 			snapshot, err := reader.Read(t.Context(), floor)
 			srv.Close()
-			if mode == "allow" || mode == "deny" || mode == "fallback" {
+			if mode == "rollback" {
+				require.ErrorIs(t, err, ErrBehind)
+			}
+			if mode == "stale" || mode == "allow" || mode == "deny" || mode == "fallback" || mode == "lag fallback" {
 				require.NoError(t, err)
 				require.Equal(t, mode != "deny", snapshot.Allowed["one"])
 				require.Equal(t, 1, hits)

@@ -29,20 +29,65 @@ func managedEgress(t *testing.T) *Egress {
 	return NewEgress(cfg)
 }
 
+func TestStaleRequestCannotReachNewGeneration(t *testing.T) {
+	e := managedEgress(t)
+	e.config.revision = "current"
+	e.routes.Store(&activeRoutes{vendors: e.config.Vendors})
+	t.Setenv("TEETLS_UPSTREAM_ONE_KEY", "local-test-key-one")
+	t.Setenv("TEETLS_UPSTREAM_TWO_KEY", "local-test-key-two")
+	require.NoError(t, e.loadAuth())
+	calls := 0
+	e.client.Transport = guardTransport(func(*http.Request) (*http.Response, error) { calls++; return nil, errors.New("test vendor") })
+	send := func(id, revision string) int {
+		require.NoError(t, e.store.Reserve(id, evidence.Expectation{Revision: revision, Vendor: "one", Model: "chat@a", WireModel: "wire-a", Operation: chatOperation}))
+		req := httptest.NewRequest("POST", "/one/chat/completions", strings.NewReader(`{"model":"wire-a","messages":[{"role":"user","content":"test"}]}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(evidence.Header, id)
+		w := httptest.NewRecorder()
+		e.ServeHTTP(w, req)
+		return w.Code
+	}
+	require.Equal(t, 503, send(strings.Repeat("1", 32), "old"))
+	require.Zero(t, calls)
+	require.Zero(t, e.store.Stats().Active)
+	require.Equal(t, 502, send(strings.Repeat("2", 32), "current"))
+	require.Equal(t, 1, calls)
+}
+
 func TestRegistryAdmission(t *testing.T) {
 	e := managedEgress(t)
 	require.Error(t, e.startRegistry(t.Context()))
 	read := func(ctx context.Context, floor uint64) (allowlist.Snapshot, error) {
-		return allowlist.Snapshot{Height: 10, Expires: time.Now().Add(time.Minute), Allowed: map[string]bool{"one": true}}, nil
+		return allowlist.Snapshot{Height: 10, Allowed: map[string]bool{"one": true}}, nil
 	}
 	require.Error(t, e.watchRegistry(t.Context(), read, time.Minute))
 	delete(e.config.Vendors, "two")
 	require.Error(t, e.watchRegistry(t.Context(), read, time.Minute), "enabled channels without models must be approved too")
 	_, ok := e.activeVendor("one")
 	require.False(t, ok)
-	e.routes.Store(&activeRoutes{vendors: e.config.Vendors, expires: time.Now().Add(-time.Second)})
-	_, ok = e.activeVendor("one")
+	require.ErrorIs(t, e.checkAdmission(nil), errRegistryUnavailable)
+}
+
+func TestRegistryLagKeepsLastAuthorization(t *testing.T) {
+	e := managedEgress(t)
+	var behind atomic.Int32
+	read := func(ctx context.Context, floor uint64) (allowlist.Snapshot, error) {
+		if floor == 0 {
+			return allowlist.Snapshot{Height: 41, Allowed: map[string]bool{"one": true, "two": true}}, nil
+		}
+		if floor == 41 {
+			return allowlist.Snapshot{Height: 42, Allowed: map[string]bool{"two": true}}, nil
+		}
+		behind.Add(1)
+		return allowlist.Snapshot{}, allowlist.ErrBehind
+	}
+	require.NoError(t, e.watchRegistry(t.Context(), read, 10*time.Millisecond))
+	require.Eventually(t, func() bool { return behind.Load() >= 2 }, time.Second, time.Millisecond)
+	_, ok := e.activeVendor("one")
 	require.False(t, ok)
+	_, ok = e.activeVendor("two")
+	require.True(t, ok)
+	require.EqualValues(t, 42, e.registryHeight.Load())
 }
 
 func TestRegistrySuspendsAndRestores(t *testing.T) {
@@ -56,7 +101,7 @@ func TestRegistrySuspendsAndRestores(t *testing.T) {
 		if fail.Load() {
 			return allowlist.Snapshot{}, errors.New("RPC down")
 		}
-		return allowlist.Snapshot{Height: 42, Expires: time.Now().Add(time.Minute), Allowed: map[string]bool{"one": true, "two": true}}, nil
+		return allowlist.Snapshot{Height: 42, Allowed: map[string]bool{"one": true, "two": true}}, nil
 	}
 	require.NoError(t, e.watchRegistry(t.Context(), read, 20*time.Millisecond))
 	for range 1000 {
