@@ -179,6 +179,9 @@ func (a *adminClient) catalogChannels(p *plan, create bool) error {
 	seen := map[string]bool{}
 	for _, c := range channels.Items {
 		want, ok := p.Channels[c.Name]
+		if !ok && p.adding != "" {
+			continue
+		}
 		if !ok || seen[c.Name] || c.Status != 1 || c.Type != want.Type || c.Group != want.Group || c.URL != want.URL || c.Models != want.Models || !sameJSON(c.Mapping, want.Mapping) || !sameJSON(c.Header, want.Header) || !sameJSON(c.Setting, want.Setting) {
 			return errors.New("unexpected channel configuration")
 		}
@@ -222,6 +225,9 @@ func (a *adminClient) catalogModels(p *plan, create bool) error {
 	known := map[string]bool{}
 	for _, m := range models.Items {
 		target, ok := p.Metadata[m.Name]
+		if !ok && p.adding != "" {
+			continue
+		}
 		if !ok || known[m.Name] || m.Status != 1 || m.Tags != target.Tags || !sameJSON(m.Endpoints, target.Endpoints) {
 			return errors.New("unexpected model metadata")
 		}

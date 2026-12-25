@@ -129,7 +129,7 @@ func TestRuntimeNewAPI(t *testing.T) {
 		t.Helper()
 		reply := runtimeRequest(h, "PUT", "/internal/vendors/beta", h.operator.current.Version, token, vendor)
 		require.Equal(t, status, reply.Code)
-		require.JSONEq(t, fmt.Sprintf(`{"error":%q,"catalog_repair_pending":false}`, code), reply.Body.String())
+		require.JSONEq(t, fmt.Sprintf(`{"error":%q}`, code), reply.Body.String())
 	}
 	offline.Store(true)
 	rejected(503, "registry_unavailable")
@@ -142,11 +142,11 @@ func TestRuntimeNewAPI(t *testing.T) {
 	edit("PUT", "vendors/beta?dry_run=true", vendor, 200)
 	require.NotContains(t, h.operator.current.Vendors, "beta")
 	edit("PUT", "vendors/beta", strings.Replace(vendor, "runtime-vendor-beta", "unpublished-test-key", 1), 200)
-	require.NotContains(t, lab.e.runtime.Load().upstreamKeys, "beta")
+	require.NotContains(t, h.snapshot().shell.config.Vendors, "beta")
 	edit("PUT", "vendors/beta", vendor, 200)
-	require.NotContains(t, lab.e.runtime.Load().upstreamKeys, "beta")
+	require.NotContains(t, h.snapshot().shell.config.Vendors, "beta")
 	edit("PUT", "models/gpt-4o@beta", model, 200)
-	require.Equal(t, "runtime-vendor-beta", lab.e.runtime.Load().upstreamKeys["beta"])
+	require.Contains(t, h.snapshot().shell.config.Vendors, "beta")
 	edit("PUT", "models/gpt-4o@beta", strings.Replace(model, "ratio\":2", "ratio\":3", 1), 200)
 	edit("GET", "config", "", 200)
 	require.Equal(t, 3.0, h.operator.current.Models["gpt-4o@beta"].Pricing.Ratio)
@@ -173,10 +173,10 @@ func TestRuntimeNewAPI(t *testing.T) {
 	off := strings.Replace(noKey, "true", "false", 1)
 	edit("PUT", "vendors/beta", strings.Replace(strings.Replace(vendor, "true", "false", 1), "runtime-vendor-beta", "json", 1), 422)
 	edit("PUT", "vendors/beta", off, 200)
-	require.NotContains(t, lab.e.runtime.Load().upstreamKeys, "beta")
+	require.NotContains(t, h.snapshot().shell.config.Vendors, "beta")
 	chat("gpt-4o@alpha", false)
 	edit("PUT", "vendors/beta", noKey, 200)
-	require.Equal(t, "runtime-vendor-beta", lab.e.runtime.Load().upstreamKeys["beta"])
+	require.Contains(t, h.snapshot().shell.config.Vendors, "beta")
 	// A different channel's key must never suppress Alpha's JSON or SSE replies.
 	for _, media := range []string{"application/json", "text/event-stream"} {
 		edit("PUT", "vendors/beta", strings.Replace(vendor, "runtime-vendor-beta", media, 1), 200)
@@ -231,79 +231,67 @@ func TestRuntimeNewAPI(t *testing.T) {
 		edit("PUT", "models/sibling@beta", model, 200)
 	}, true)
 	inFlight("beta", false, func() {
-		edit("PUT", "models/sibling@beta", strings.Replace(model, "gpt-4o", "other", 1), 200)
+		edit("PUT", "models/sibling@beta", strings.Replace(model, "gpt-4o", "other", 1), 409)
 	}, true)
 	edit("PUT", "models/sibling@beta", strings.Replace(model, "true", "false", 1), 200)
-	edit("DELETE", "models/sibling@beta", "", 200)
+	edit("DELETE", "models/sibling@beta", "", 405)
 	inFlight("beta", false, func() {
-		edit("PUT", "vendors/beta", strings.Replace(vendor, "runtime-vendor-beta", "rotated-vendor-key", 1), 200)
+		edit("PUT", "vendors/beta", off, 200)
+	}, true)
+	edit("PUT", "vendors/beta", noKey, 200)
+	// A revocation, unlike an ordinary pause, cancels unforwarded traffic.
+	inFlight("beta", true, func() {
+		deny.Store(true)
+		height.Add(1)
+		h.operator.refresh(h.shell.config)
 	}, false)
+	require.False(t, h.operator.authorized()["beta"])
+	deny.Store(false)
+	height.Add(1)
+	h.operator.refresh(h.shell.config)
+	chat("gpt-4o@beta", true)
+	// Losing the vendor write reply never replaces a Shell catalog or
+	// restarts the credential session. Retrying the same PUT is safe.
+	before := h.snapshot().shell
+	call := h.operator.call
+	h.operator.call = func(socket, op string, in, out any) error {
+		err := call(socket, op, in, out)
+		if op == "runtime/key" && err == nil {
+			return fmt.Errorf("key acknowledgement lost")
+		}
+		return err
+	}
+	edit("PUT", "vendors/beta", vendor, 503)
+	h.operator.call = call
+	require.Same(t, before, h.snapshot().shell)
+	require.False(t, h.runtimeLost())
+	chat("gpt-4o@alpha", true)
 	edit("PUT", "vendors/beta", vendor, 200)
-	// Clear the only mapping and restore it without replacing the channel.
-	same := strings.Replace(strings.Replace(model, "gpt-4o", "gpt-4o@beta", 1), `"ratio":2`, `"ratio":3`, 1)
-	edit("PUT", "models/gpt-4o@beta", same, 200)
-	chat("gpt-4o@beta", false)
-	edit("PUT", "models/gpt-4o@beta", strings.Replace(model, `"ratio":2`, `"ratio":3`, 1), 200)
 	// A hidden alias must not extend the mapping of an existing model.
 	edit("PUT", "models/alias@beta", strings.Replace(model, "gpt-4o", "future@beta", 1), 200)
 	chat("alias@beta", false)
 	edit("PUT", "models/future@beta", strings.Replace(model, "true", "false", 1), 400)
 	chat("alias@beta", false)
-	edit("PUT", "models/alias@beta", strings.Replace(model, "gpt-4o", "alias@beta", 1), 200)
-	chat("alias@beta", false) // clear one mapping
-	edit("PUT", "models/alias@beta", strings.Replace(model, "true", "false", 1), 200)
-	edit("DELETE", "models/alias@beta", "", 200)
-	// Reject commit after a real New API channel update. Both mappings
-	// and the previous independent price must survive.
-	before := lab.e.runtime.Load()
+	edit("PUT", "models/alias@beta", model, 409)
+	// Lose only the new alias acknowledgement. No commit, repair or
+	// restart may be needed, and the existing alias keeps its price.
 	relay := h.operator.call
 	h.operator.call = func(socket, op string, in, out any) error {
-		if op == "runtime/commit" {
-			// Simulate the live watcher advancing after prepare. Let the
-			// real Egress socket reject the stale candidate.
-			before.registryHeight.Store(height.Add(1))
-			err := relay(socket, op, in, out)
-			require.ErrorContains(t, err, "409")
-			return err
-		}
-		return relay(socket, op, in, out)
+		require.Equal(t, "add", op)
+		require.NoError(t, relay(socket, op, in, out))
+		return fmt.Errorf("lost acknowledgement")
 	}
-	edit("PUT", "models/gpt-4o@beta", strings.Replace(strings.Replace(model, "gpt-4o", "other", 1), `"ratio":2`, `"ratio":3`, 1), 503)
-	h.operator.call = relay
-	require.Same(t, before, lab.e.runtime.Load())
-	require.False(t, h.operator.catalogDirty)
-	id := chat("gpt-4o@beta", false)
-	checkBill(id, 48)
-	// Fail both the commit and the first repair. The next healthy status
-	// tick must restore the prior model without another admin mutation.
-	blockRepair := false
-	h.operator.call = func(socket, op string, in, out any) error {
-		if op == "runtime/commit" {
-			blockRepair = true
-			return fmt.Errorf("commit refused")
-		}
-		if op == "apply" && blockRepair {
-			return fmt.Errorf("temporarily unavailable")
-		}
-		return relay(socket, op, in, out)
-	}
-	edit("PUT", "models/gpt-4o@beta", strings.Replace(strings.Replace(model, "gpt-4o", "other", 1), `"ratio":2`, `"ratio":3`, 1), 503)
-	require.True(t, h.operator.catalogDirty)
+	edit("PUT", "models/retry@beta", model, 503)
 	h.operator.call = relay
 	require.False(t, h.runtimeLost())
-	require.False(t, h.operator.catalogDirty)
-	chat("gpt-4o@beta", true)
+	require.NotContains(t, invoke(h, "/api/pricing", "", "", "").Body.String(), "retry@beta")
+	require.NotContains(t, invoke(h, "/v1/models", "", lineSecret, "").Body.String(), "retry@beta")
+	id := chat("gpt-4o@beta", false)
+	checkBill(id, 48)
+	edit("PUT", "models/retry@beta", model, 200)
+	chat("retry@beta", true)
 	edit("PUT", "models/gpt-4o@beta", model, 200)
-	edit("PUT", "models/gpt-4o@beta", strings.Replace(model, "tools", "response_format", 1), 200)
-	w = invoke(h, "/api/pricing", "", "", "")
-	require.Equal(t, 200, w.Code)
-	require.Contains(t, w.Body.String(), "cap:response_format")
-	require.NotContains(t, w.Body.String(), "cap:tools")
-	edit("PUT", "models/alias@beta", model, 200)
-	chat("alias@beta", false)
-	edit("DELETE", "models/alias@beta", "", 409)
-	edit("PUT", "models/alias@beta", strings.Replace(model, "true", "false", 1), 200)
-	edit("DELETE", "models/alias@beta", "", 200)
+	edit("PUT", "models/gpt-4o@beta", strings.Replace(model, "tools", "response_format", 1), 409)
 	require.Contains(t, invoke(h, "/api/pricing", "", "", "").Body.String(), "gpt-4o@beta")
 	edit("PUT", "models/gpt-4o@beta", strings.Replace(model, "true", "false", 1), 200)
 	require.NotContains(t, invoke(h, "/api/pricing", "", "", "").Body.String(), "gpt-4o@beta")
@@ -331,40 +319,33 @@ func TestRuntimeNewAPI(t *testing.T) {
 	edit("PUT", "models/gpt-4o@beta", changed, 200)
 	require.Empty(t, h.operator.unconfirmed)
 	edit("PUT", "models/gpt-4o@beta", model, 200)
-	edit("DELETE", "vendors/beta", "", 409)
-	edit("PUT", "models/gpt-4o@beta", strings.Replace(model, "true", "false", 1), 200)
-	edit("DELETE", "models/gpt-4o@beta", "", 200)
-	edit("DELETE", "vendors/beta", "", 200)
-	require.NotContains(t, lab.e.runtime.Load().upstreamKeys, "beta")
-	edit("PUT", "vendors/beta", vendor, 200)
-	edit("PUT", "models/gpt-4o@beta?dry_run=true", strings.Replace(model, "ratio\":2", "ratio\":3", 1), 200)
-	edit("DELETE", "vendors/beta", "", 200)
-	edit("PUT", "vendors/beta", vendor, 200)
-	edit("PUT", "models/gpt-4o@beta", model, 200)
-	// Keep the public identity and alias count unchanged while switching
-	// the actual destination. The mock replies identify the physical host.
+	edit("DELETE", "vendors/beta", "", 405)
+	edit("DELETE", "models/gpt-4o@beta", "", 405)
+	// Existing aliases and their upstream identity remain immutable.
 	second := strings.ReplaceAll(vendor, "beta", "alpha")
 	second = strings.Replace(second, `"identity":"alpha"`, `"identity":"beta"`, 1)
 	edit("PUT", "vendors/alternate", second, 200)
-	edit("PUT", "models/gpt-4o@beta", strings.Replace(model, "beta", "alternate", 1), 200)
-	moved := invoke(h, "/v1/chat/completions", `{"model":"gpt-4o@beta","messages":[{"role":"user","content":"ok"}]}`, lineSecret, "beta")
-	require.Equal(t, 200, moved.Code, moved.Body.String())
-	require.Contains(t, moved.Body.String(), "alpha-ok")
-	signedText(t, h, moved.Header().Get("ZG-Res-Key"))
-	edit("PUT", "models/gpt-4o@beta", model, 200)
+	edit("PUT", "models/gpt-4o@beta", strings.Replace(model, "beta", "alternate", 1), 409)
 	chat("gpt-4o@beta", false)
-	edit("DELETE", "vendors/alternate", "", 200)
-	// Two simultaneous revocations must not prevent sequential removal.
 	deny.Store(true)
 	disabled := strings.Replace(strings.Replace(vendor, `"api_key":"runtime-vendor-beta",`, "", 1), "true", "false", 1)
 	edit("PUT", "vendors/beta", disabled, 200)
-	_, ok := lab.e.runtime.Load().activeVendor("alpha")
+	h.operator.refresh(h.shell.config)
+	_, ok := lab.e.runtime.lookup("alpha", cfg.revision)
 	require.False(t, ok)
-	edit("PUT", "vendors/beta", vendor, 422)
+	edit("PUT", "vendors/beta", noKey, 422)
 	edit("PUT", "vendors/alpha", strings.ReplaceAll(disabled, "beta", "alpha"), 200)
 	deny.Store(false)
+	edit("PUT", "vendors/beta", noKey, 200)
+	chat("gpt-4o@beta", false)
+	// A credential reset must discard dynamic destinations and make
+	// reservations from the previous process unusable.
+	oldSession := cfg.revision
 	h = boot()
-	require.NotContains(t, lab.e.runtime.Load().upstreamKeys, "beta")
+	require.NotEqual(t, oldSession, cfg.revision)
+	_, ok = lab.e.runtime.lookup("beta", cfg.revision)
+	require.False(t, ok)
+	require.NotContains(t, h.snapshot().shell.config.Vendors, "beta")
 	require.Empty(t, h.operator.current.Vendors["beta"].Origin)
 	edit("PUT", "vendors/beta", vendor, 200)
 	checkBill(id, 48)
@@ -394,42 +375,13 @@ func TestRuntimeIndependentReadsDuringUpdate(t *testing.T) {
 	require.False(t, h.proofs["ready"].pending)
 }
 
-func TestRuntimeCommitHeightFloor(t *testing.T) {
-	base := &Egress{}
-	generation := func(version string) *routeGeneration {
-		e := &Egress{config: &Config{}}
-		e.registryHeight.Store(41)
-		e.routes.Store(&activeRoutes{height: 41})
-		return &routeGeneration{handler: e, config: RuntimeConfig{Version: version}, cancel: func() {}}
-	}
-	live, next := generation("live"), generation("next")
-	base.runtime.Store(live.handler)
-	control := routeControl{base: base, live: live, pending: next}
-	mux := http.NewServeMux()
-	control.register(t.Context(), mux)
-	commit := func() int {
-		w := httptest.NewRecorder()
-		mux.ServeHTTP(w, httptest.NewRequest("POST", "/runtime/commit", strings.NewReader(`{"Config":{"version":"next"}}`)))
-		return w.Code
-	}
-	// The live watcher advanced after prepare, before commit.
-	live.handler.registryHeight.Store(42)
-	live.handler.routes.Store(&activeRoutes{height: 42})
-	require.Equal(t, 409, commit())
-	require.Same(t, live.handler, base.runtime.Load())
-	next.handler.registryHeight.Store(42)
-	next.handler.routes.Store(&activeRoutes{height: 42})
-	require.Equal(t, 204, commit())
-	require.Same(t, next.handler, base.runtime.Load())
-}
-
 // Hold response delivery open, then stall the control plane. Neither may
 // prevent the next valid POST from reading its body before ReadTimeout.
 func TestRuntimeSlowEditDoesNotBlockInference(t *testing.T) {
 	h, _ := setupLineFixture(t, false, false)
 	preparing, finish := make(chan struct{}), make(chan struct{})
 	h.operator = managementFixture(t, func(socket, op string, in, out any) error {
-		if op == "runtime/prepare" {
+		if op == "runtime/registry" {
 			close(preparing)
 			<-finish
 		}
@@ -481,7 +433,7 @@ func TestRuntimeSlowEditDoesNotBlockInference(t *testing.T) {
 	defer response.Body.Close()
 	require.Equal(t, 200, response.StatusCode)
 	unblock()
-	require.Equal(t, 422, <-edit)
+	require.Equal(t, 503, <-edit)
 	release()
 	<-delivered
 	require.Equal(t, 200, w.Code)

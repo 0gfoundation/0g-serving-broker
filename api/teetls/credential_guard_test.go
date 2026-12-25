@@ -261,3 +261,35 @@ func TestCredentialGuardParallelTools(t *testing.T) {
 		}
 	}
 }
+
+func TestRuntimeRotationGuardsWithTheKeyActuallySent(t *testing.T) {
+	l := newLab(t, false)
+	t.Setenv("TEETLS_RUNTIME_TEST", "1")
+	e := l.e
+	const old = "runtime-vendor-alpha"
+	u := credentialUpdate{Channel: "alpha", Vendor: RuntimeVendor{"alpha", "https://alpha.test", "bearer", true}, Key: old}
+	e.runtime = &destinations{session: "boot", entries: map[string]destination{}}
+	require.True(t, e.runtime.set(u))
+	transport := e.client.Transport
+	e.client.Transport = guardTransport(func(r *http.Request) (*http.Response, error) {
+		require.Equal(t, "Bearer "+old, r.Header.Get("Authorization"))
+		resp, err := transport.RoundTrip(r)
+		require.NoError(t, err)
+		resp.Body.Close()
+		u.Key = "replacement-vendor-alpha"
+		require.True(t, e.runtime.set(u))
+		resp.Body = io.NopCloser(strings.NewReader(`{"choices":[{"message":{"content":"` + old + `"}}]}`))
+		return resp, nil
+	})
+	id := strings.Repeat("1", 32)
+	require.NoError(t, e.store.Reserve(id, evidence.Expectation{Revision: "boot", Vendor: "alpha", Model: "gpt-4o@alpha", WireModel: "gpt-4o", Operation: chatOperation}))
+	req := httptest.NewRequest("POST", "/alpha/v1/chat/completions", strings.NewReader(`{"model":"gpt-4o","messages":[{"role":"user","content":"hello"}]}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(evidence.Header, id)
+	w := httptest.NewRecorder()
+	e.ServeHTTP(w, req)
+	require.Equal(t, 502, w.Code)
+	require.Equal(t, "vendor response rejected\n", w.Body.String())
+	require.NotContains(t, w.Body.String(), old)
+	require.EqualValues(t, 1, l.hits["alpha"].Load())
+}

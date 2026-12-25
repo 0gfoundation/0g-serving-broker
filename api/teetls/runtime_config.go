@@ -83,7 +83,7 @@ func (c RuntimeConfig) RuntimeRoutes() (map[string]Vendor, error) {
 }
 
 // RelayRoutes keeps disabled mappings provisioned. Shell hides them from both
-// catalog endpoints and Egress never admits traffic to them.
+// catalog endpoints and creates no new reservations for them.
 func (c RuntimeConfig) RelayRoutes() (map[string]Vendor, error) { return c.routes(true) }
 func (c RuntimeConfig) routes(includeDisabled bool) (map[string]Vendor, error) {
 	if len(c.Models) > 100 || len(c.Vendors) > 100 {

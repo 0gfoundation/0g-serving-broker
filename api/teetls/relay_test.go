@@ -325,9 +325,7 @@ func newLabWithTasks(t *testing.T, real bool, dir string) *lab {
 		ln, err := net.Listen("tcp", ":8080")
 		must(t, err)
 		h := &http.Server{Handler: l.e}
-		if os.Getenv("TEETLS_RUNTIME_TEST") == "1" {
-			h.Handler = http.HandlerFunc(l.e.dispatchRuntime)
-		}
+
 		go h.Serve(ln)
 		t.Cleanup(func() { h.Close() })
 	} else {

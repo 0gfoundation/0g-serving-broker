@@ -61,6 +61,7 @@ func capabilityTags(caps []string, endpoints map[string]string) (string, error) 
 }
 
 type plan struct {
+	adding   string // Non-empty only for a runtime addition scoped to one channel and alias.
 	Channels map[string]channel
 	Metadata map[string]modelMetadata
 	Options  map[string]object

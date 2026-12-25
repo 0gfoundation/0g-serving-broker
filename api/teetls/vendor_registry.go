@@ -20,14 +20,13 @@ type activeRoutes struct {
 	vendors map[string]Vendor
 }
 
-// Initial startup requires all grants. A live edit must authorize any
-// expansion, but previously revoked channels can remain suspended.
+// Static managed mode requires every grant at startup.
 func (e *Egress) checkAdmission(s *activeRoutes) error {
 	if s == nil {
 		return fmt.Errorf("%w: missing snapshot", errRegistryUnavailable)
 	}
 	for channel := range e.config.grants {
-		if (e.required == nil || e.required[channel]) && !s.allowed[channel] {
+		if !s.allowed[channel] {
 			return fmt.Errorf("vendor registry denied enabled channel %s", channel)
 		}
 	}

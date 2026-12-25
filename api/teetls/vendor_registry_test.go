@@ -1,8 +1,10 @@
 package teetls
 
 import (
+	"bytes"
 	"context"
 	"crypto/x509"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -190,33 +192,93 @@ func TestVendorRegistryAnvil(t *testing.T) {
 	require.Equal(t, 1, sent)
 	// A registered destination can be added even when it was not injected
 	// under this channel. Neither a different path nor a revoked entry may pass.
-	ctrl := routeControl{base: e}
-	completion := 1.0
-	candidate := routeUpdate{Previous: "active", KeyChannel: "extra", Key: "test-key", Config: RuntimeConfig{
-		Version: "next", Vendors: map[string]RuntimeVendor{"extra": {"a", "https://a.example/v1", "bearer", true}},
-		Models: map[string]RuntimeModel{"extra@a": {Channel: "extra", Upstream: "wire-a", Enabled: true, Pricing: RuntimePrice{1, &completion}}},
+	mux := http.NewServeMux()
+	eg := NewEgress(e.config)
+	eg.runtimeMux(ctx, mux)
+	a := &runtimeAdmin{call: func(_, op string, in, out any) error {
+		b, _ := json.Marshal(in)
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, httptest.NewRequest("POST", "/"+op, bytes.NewReader(b)))
+		if w.Code/100 != 2 {
+			return fmt.Errorf("status %d", w.Code)
+		}
+		if out != nil {
+			return json.Unmarshal(w.Body.Bytes(), out)
+		}
+		return nil
 	}}
-	_, err = ctrl.prepare(ctx, candidate)
-	require.ErrorContains(t, err, "invalid credential")
-	candidate.Key = strings.Repeat("x", 16)
-	next, err := ctrl.prepare(ctx, candidate)
-	require.NoError(t, err)
-	defer next.cancel()
-	_, allowed := next.handler.activeVendor("extra")
+	t.Setenv("TEETLS_UPSTREAM_ONE_KEY", "local-test-key-one")
+	t.Setenv("TEETLS_UPSTREAM_TWO_KEY", "local-test-key-two")
+	cfgRuntime := *e.config
+	cfgRuntime.revision = "boot"
+	var base map[string]RuntimeVendor
+	require.NoError(t, a.call("", "runtime/base", credentialUpdate{}, &base))
+	require.NoError(t, a.call("", "runtime/reset", credentialUpdate{Session: "boot", Base: base}, nil))
+	candidate := credentialUpdate{Channel: "extra", Session: "boot", Key: strings.Repeat("x", 16), Vendor: RuntimeVendor{"a", "https://a.example/v1", "bearer", true}}
+	require.NoError(t, a.admit(&cfgRuntime, candidate, false))
+	_, allowed := eg.runtime.lookup("extra", "boot")
 	require.True(t, allowed)
 	wrong := candidate
-	wrong.Config = candidate.Config.clone()
-	wrong.Config.Vendors["extra"] = RuntimeVendor{"a", "https://a.example/other", "bearer", false}
-	_, err = ctrl.prepare(ctx, wrong)
-	require.Error(t, err)
+	wrong.Vendor.Origin = "https://a.example/other"
+	require.ErrorIs(t, a.admit(&cfgRuntime, wrong, false), errInvalidRuntime)
 	change("disable", os.Getenv("GUARDIAN"), false)
-	require.Eventually(t, func() bool { _, ok := next.handler.activeVendor("extra"); return !ok }, 5*time.Second, 10*time.Millisecond)
-	_, err = ctrl.prepare(ctx, candidate)
-	require.Error(t, err)
+	a.refresh(&cfgRuntime)
+	require.False(t, a.authorized()["extra"])
+	_, allowed = eg.runtime.lookup("extra", "boot")
+	require.False(t, allowed)
+	require.ErrorIs(t, a.admit(&cfgRuntime, candidate, false), errInvalidRuntime)
+
 	require.Equal(t, 503, send(2))
 	require.Equal(t, 1, sent)
 	require.ErrorContains(t, NewEgress(e.config).startRegistry(ctx), "denied enabled channel")
 	change("enable", os.Getenv("PUBLISHER"), true)
 	require.Equal(t, 502, send(3))
 	require.Equal(t, 2, sent)
+}
+
+func TestRuntimeEgressRequiresOneExactReservation(t *testing.T) {
+	e := managedEgress(t)
+	e.runtime = &destinations{session: "boot", entries: map[string]destination{}}
+	u := credentialUpdate{Session: "boot", Channel: "extra", Vendor: RuntimeVendor{"a", "https://a.example/v1", "bearer", true}, Key: "synthetic-first-key"}
+	require.True(t, e.runtime.set(u))
+	sent := 0
+	e.client.Transport = guardTransport(func(r *http.Request) (*http.Response, error) {
+		sent++
+		require.Equal(t, "https://a.example/v1/chat/completions", r.URL.String())
+		require.Equal(t, "Bearer "+u.Key, r.Header.Get("Authorization"))
+		return nil, errors.New("local transport")
+	})
+	send := func(id, channel, path, model string) int {
+		t.Helper()
+		r := httptest.NewRequest("POST", "/"+channel+path, strings.NewReader(`{"model":"`+model+`","messages":[{"role":"user","content":"hello"}]}`))
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set(evidence.Header, id)
+		w := httptest.NewRecorder()
+		e.ServeHTTP(w, r)
+		return w.Code
+	}
+	exp := evidence.Expectation{Revision: "boot", Vendor: "extra", Model: "new@a", WireModel: "wire", Operation: chatOperation}
+	require.Equal(t, 409, send(strings.Repeat("0", 32), "extra", chatOperation, "wire"))
+	for i, tc := range []struct {
+		session, channel, path, model string
+		status                        int
+	}{
+		{"old", "extra", chatOperation, "wire", 503},
+		{"boot", "other", chatOperation, "wire", 409},
+		{"boot", "extra", "/messages", "wire", 403},
+		{"boot", "extra", chatOperation, "other", 403},
+		{"boot", "extra", "/v1/chat/completions", "wire", 502},
+	} {
+		id := fmt.Sprintf("%032x", i+1)
+		exp.Revision = tc.session
+		require.NoError(t, e.store.Reserve(id, exp))
+		if tc.status == 502 {
+			require.Zero(t, sent)
+			u.Key = "synthetic-rotated-key"
+			require.True(t, e.runtime.set(u))
+		}
+		require.Equal(t, tc.status, send(id, tc.channel, tc.path, tc.model))
+		require.Equal(t, 409, send(id, "extra", chatOperation, "wire"))
+	}
+	require.Equal(t, 1, sent)
 }

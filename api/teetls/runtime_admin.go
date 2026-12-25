@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"net"
 	"net/http"
 	"os"
@@ -16,13 +17,12 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/0glabs/0g-serving-broker/teetls/internal/allowlist"
 	"github.com/google/uuid"
 )
 
 const AdminEnv = "TEETLS_ADMIN_TOKEN"
 const configureSocket = "/tokens/configure.sock"
-
-var errCatalogUpdate = errors.New("relay catalog update failed")
 
 type controlCall func(string, string, any, any) error
 
@@ -40,7 +40,10 @@ func socketCall(socket, path string, body, out any) error {
 		return errors.New("control unavailable")
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode == 503 && (path == "runtime/prepare" || path == "runtime/commit") {
+	if path == "runtime/registry" && resp.StatusCode == 409 {
+		return allowlist.ErrBehind
+	}
+	if path == "runtime/registry" && resp.StatusCode == 503 {
 		return errRegistryUnavailable
 	}
 	if resp.StatusCode == 422 {
@@ -61,8 +64,10 @@ type runtimeAdmin struct {
 	current            RuntimeConfig
 	call               controlCall
 	edits              sync.Mutex // Serialize admin requests separately from in-flight inference.
-	catalogDirty       bool       // A failed relay write may have changed the live mappings.
-	repairsLeft        int
+	registryMu         sync.Mutex // Never held for inference or New API calls.
+	grants             map[string]allowlist.Vendor
+	height             uint64
+	access             atomic.Pointer[allowlist.Snapshot]
 	unconfirmed        map[string]RuntimePrice
 	unverifiedBaseline map[string]bool // Baseline has never passed public price verification.
 }
@@ -73,79 +78,92 @@ type RelayUpdate struct {
 	NewAlias string `json:"new_alias,omitempty"`
 }
 
-// Repair only the relay mappings. An empty NewAlias leaves every price intact.
-func (a *runtimeAdmin) repairCatalog() error {
-	err := a.call(configureSocket, "apply", RelayUpdate{RuntimeConfig: a.current}, nil)
-	a.catalogDirty = err != nil
-	if err != nil {
-		log.Print("TeeTLS relay catalog recovery pending")
+// Only startup resets the private relay. Live additions never delete resources.
+func (a *runtimeAdmin) resetCatalog(c RuntimeConfig) error {
+	var confirmed bool
+	if err := a.call(configureSocket, "reset", RelayUpdate{RuntimeConfig: c}, &confirmed); err != nil {
+		return err
 	}
-	return err
+	if !confirmed {
+		a.unconfirmed = make(map[string]RuntimePrice)
+		a.unverifiedBaseline = make(map[string]bool)
+		for name, m := range c.Models {
+			a.unconfirmed[name] = m.Pricing
+			a.unverifiedBaseline[name] = true
+		}
+		log.Print("TeeTLS baseline prices unconfirmed, retry via model PUT")
+	}
+	return nil
 }
 
-// Only mapping changes touch the relay catalog. The caller publishes Shell's
-// new snapshot after Egress confirms the same revision.
-func (a *runtimeAdmin) stage(socket string, u routeUpdate, op string) error {
-	marker := routeUpdate{Config: RuntimeConfig{Version: u.Config.Version}}
-	if a.catalogDirty {
-		if err := a.repairCatalog(); err != nil {
-			_ = a.call(socket, "runtime/abort", marker, nil)
+func (a *runtimeAdmin) registry(cfg *Config, grants map[string]allowlist.Vendor, refresh bool) (allowlist.Snapshot, error) {
+	var s allowlist.Snapshot
+	q := registryQuery{Session: cfg.revision, Floor: a.height, Vendors: grants, Refresh: refresh}
+	if err := a.call(cfg.Socket, "runtime/registry", q, &s); err != nil {
+		return s, err
+	}
+	if s.Height < a.height || s.Height == 0 || len(s.Allowed) != len(grants) {
+		return s, errRegistryUnavailable
+	}
+	for name := range grants {
+		if _, ok := s.Allowed[name]; !ok {
+			return s, errRegistryUnavailable
+		}
+	}
+	return s, nil
+}
+
+// Use the same read for all channels on a timer. A lagging node cannot
+// override a verified block. An outage on a management preflight is local.
+func (a *runtimeAdmin) refresh(cfg *Config) {
+	a.registryMu.Lock()
+	defer a.registryMu.Unlock()
+	s, err := a.registry(cfg, a.grants, true)
+	if errors.Is(err, allowlist.ErrBehind) {
+		return
+	}
+	if err != nil {
+		log.Print("TeeTLS registry unavailable, suspending new admissions until refresh")
+		s = allowlist.Snapshot{}
+	}
+	if err == nil {
+		a.height = s.Height
+	}
+	a.access.Store(&s)
+}
+
+func (a *runtimeAdmin) admit(cfg *Config, u credentialUpdate, dry bool) error {
+	a.registryMu.Lock()
+	defer a.registryMu.Unlock()
+	v := allowlist.Vendor{Identity: u.Vendor.Identity, Origin: u.Vendor.Origin}
+	s, err := a.registry(cfg, map[string]allowlist.Vendor{u.Channel: v}, false)
+	if err != nil {
+		return errRegistryUnavailable
+	}
+	if !s.Allowed[u.Channel] {
+		return errInvalidRuntime
+	}
+	if dry {
+		return nil
+	}
+	if u.Key != "" || !a.authorized()[u.Channel] {
+		if err := a.call(cfg.Socket, "runtime/key", u, nil); err != nil {
 			return err
 		}
 	}
-	if op != "" {
-		// One immediate rollback, then at most three more attempts on the
-		// existing status ticker. Never replay the requested change.
-		a.repairsLeft = 3
-		update := RelayUpdate{RuntimeConfig: u.Config}
-		if op == "add" {
-			for name := range u.Config.Models {
-				if _, existing := a.current.Models[name]; !existing {
-					update.NewAlias = name
-					break
-				}
-			}
-			op = "apply"
-		}
-		var result any
-		var confirmed bool
-		if op == "reset" {
-			result = &confirmed
-		}
-		if err := a.call(configureSocket, op, update, result); err != nil {
-			_ = a.call(socket, "runtime/abort", marker, nil)
-			if op == "apply" {
-				_ = a.repairCatalog()
-				return fmt.Errorf("%w: %w", errCatalogUpdate, err)
-			}
-			return err
-		}
-		if op == "reset" && !confirmed {
-			a.unconfirmed = make(map[string]RuntimePrice, len(u.Config.Models))
-			a.unverifiedBaseline = make(map[string]bool, len(u.Config.Models))
-			for name, m := range u.Config.Models {
-				a.unconfirmed[name] = m.Pricing
-				a.unverifiedBaseline[name] = true
-			}
-			log.Print("TeeTLS baseline prices unconfirmed, retry via model PUT")
-		}
+	if a.grants == nil {
+		a.grants = map[string]allowlist.Vendor{}
 	}
-	if err := a.call(socket, "runtime/commit", marker, nil); err != nil {
-		var live string
-		// Serialize abort with any outstanding commit before deciding which
-		// generation is live. Never revert a successfully committed generation.
-		_ = a.call(socket, "runtime/abort", marker, nil)
-		if a.call(socket, "runtime/status", routeUpdate{}, &live) != nil {
-			a.catalogDirty = op == "apply"
-			return err
+	a.height = s.Height
+	a.grants[u.Channel] = v
+	if old := a.access.Load(); old != nil {
+		s.Allowed = maps.Clone(old.Allowed)
+		if s.Allowed == nil {
+			s.Allowed = map[string]bool{}
 		}
-		if live != u.Config.Version {
-			if op == "apply" {
-				_ = a.repairCatalog()
-			}
-			return err
-		}
+		s.Allowed[u.Channel] = true
 	}
+	a.access.Store(&s)
 	return nil
 }
 
@@ -189,12 +207,12 @@ func BootRuntime(cfg *Config) error {
 	if os.Getenv("TEETLS_RUNTIME") != "1" {
 		return nil
 	}
-	if len(token) < 32 || strings.TrimSpace(token) != token || cfg.ChatModels == nil || cfg.Line == nil {
-		return errors.New("runtime requires managed chat and independent admin token")
+	if len(token) < 32 || strings.TrimSpace(token) != token || cfg.ChatModels == nil || cfg.Line == nil || cfg.VendorRegistry == nil {
+		return errors.New("runtime requires managed chat, vendor registry and independent admin token")
 	}
 	a := &runtimeAdmin{token: token, call: socketCall}
 	c := RuntimeConfig{Version: uuid.NewString(), Models: map[string]RuntimeModel{}}
-	if err := a.call(cfg.Socket, "runtime/base", routeUpdate{}, &c.Vendors); err != nil {
+	if err := a.call(cfg.Socket, "runtime/base", credentialUpdate{}, &c.Vendors); err != nil {
 		return err
 	}
 	var prices map[string]struct {
@@ -209,6 +227,7 @@ func BootRuntime(cfg *Config) error {
 	for channel, v := range cfg.Vendors {
 		for alias, wire := range v.Models {
 			p := prices[alias]
+			slices.Sort(p.Capabilities)
 			c.Models[alias] = RuntimeModel{channel, wire, true, RuntimePrice{p.Ratio, p.Completion}, p.Capabilities}
 		}
 	}
@@ -216,15 +235,26 @@ func BootRuntime(cfg *Config) error {
 	if err != nil {
 		return err
 	}
-	u := routeUpdate{Config: c}
-	if err := a.call(cfg.Socket, "runtime/prepare", u, nil); err != nil {
+	cfg.revision = c.Version
+	a.grants = c.grants()
+	s, err := a.registry(cfg, a.grants, false)
+	if err != nil {
 		return err
 	}
-	if err := a.stage(cfg.Socket, u, "reset"); err != nil {
+	for name := range a.grants {
+		if !s.Allowed[name] {
+			return errInvalidRuntime
+		}
+	}
+	a.height = s.Height
+	a.access.Store(&s)
+	if err := a.call(cfg.Socket, "runtime/reset", credentialUpdate{Session: cfg.revision, Base: c.Vendors}, nil); err != nil {
+		return err
+	}
+	if err := a.resetCatalog(c); err != nil {
 		return err
 	}
 	cfg.Vendors = routes
-	cfg.revision, cfg.routeVersions = c.Version, nil
 	a.current = c
 	cfg.operator = a
 	return nil
@@ -254,13 +284,13 @@ func (l *Line) manage(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("ETag", `"`+a.current.Version+`"`)
 		lineJSON(w, struct {
 			RuntimeConfig
-			CatalogDirty       bool                    `json:"catalog_repair_pending"`
+			Authorized         map[string]bool         `json:"authorized"`
 			Unconfirmed        map[string]RuntimePrice `json:"unconfirmed_prices,omitempty"`
 			UnverifiedBaseline map[string]bool         `json:"unverified_baseline,omitempty"`
-		}{a.current, a.catalogDirty, a.unconfirmed, a.unverifiedBaseline})
+		}{a.current, a.authorized(), a.unconfirmed, a.unverifiedBaseline})
 		return
 	}
-	if r.Method != "PUT" && r.Method != "DELETE" {
+	if r.Method != "PUT" {
 		rejectEdit(w, 405, "method_not_allowed")
 		return
 	}
@@ -270,7 +300,7 @@ func (l *Line) manage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	raw, err := readBounded(r.Body, 64<<10)
-	if err != nil || r.Method == "DELETE" && len(raw) != 0 {
+	if err != nil {
 		rejectEdit(w, 400, "invalid_request")
 		return
 	}
@@ -286,46 +316,40 @@ func (l *Line) manage(w http.ResponseWriter, r *http.Request) {
 	next := a.current.clone()
 	next.Version = uuid.NewString()
 	previous := l.snapshot().shell
-	u := routeUpdate{Previous: previous.config.revision}
-	op := ""
+	var grant *credentialUpdate
+	var add bool
 	alias := ""
 	name, isVendor := strings.CutPrefix(r.URL.Path, "/internal/vendors/")
 	if isVendor {
-		if !validChannel(name) {
-			rejectEdit(w, 400, "invalid_channel")
+		var v vendorInput
+		if !validChannel(name) || !validEdit(raw, &v) || !v.valid() {
+			rejectEdit(w, 400, "invalid_vendor")
 			return
 		}
 		old, exists := next.Vendors[name]
-		if r.Method == "DELETE" {
-			if !exists {
-				rejectEdit(w, 404, "vendor_not_found")
-				return
-			}
-			for _, m := range next.Models {
-				if m.Channel == name {
-					rejectEdit(w, 409, "vendor_has_models")
-					return
-				}
-			}
-			delete(next.Vendors, name)
-		} else {
-			var v vendorInput
-			if !validEdit(raw, &v) || !v.valid() {
-				rejectEdit(w, 400, "invalid_vendor")
-				return
-			}
-			if v.Key != nil {
-				if !validRuntimeKey(*v.Key) {
-					rejectEdit(w, 422, "invalid_api_key_format")
-					return
-				}
-				u.KeyChannel, u.Key = name, *v.Key
-			} else if !exists || v.Identity != old.Identity || v.Origin != old.Origin || v.AuthType != old.AuthType {
-				rejectEdit(w, 400, "api_key_required")
-				return
-			}
-			next.Vendors[name] = v.RuntimeVendor
+		if exists && (v.Identity != old.Identity || v.Origin != old.Origin || v.AuthType != old.AuthType) {
+			rejectEdit(w, 409, "immutable_vendor")
+			return
 		}
+		if !exists && v.Key == nil {
+			rejectEdit(w, 400, "api_key_required")
+			return
+		}
+		if v.Key != nil && !validRuntimeKey(*v.Key) {
+			rejectEdit(w, 422, "invalid_api_key_format")
+			return
+		}
+		if exists && v.Key != nil && old.Enabled != v.Enabled {
+			rejectEdit(w, 409, "separate_key_update_required")
+			return
+		}
+		if v.Key != nil || !old.Enabled && v.Enabled {
+			grant = &credentialUpdate{Session: previous.config.revision, Channel: name, Vendor: v.RuntimeVendor}
+			if v.Key != nil {
+				grant.Key = *v.Key
+			}
+		}
+		next.Vendors[name] = v.RuntimeVendor
 	} else {
 		alias = strings.TrimPrefix(r.URL.Path, "/internal/models/")
 		if len(alias) > maxAliasBytes {
@@ -333,43 +357,27 @@ func (l *Line) manage(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		old, exists := next.Models[alias]
-		if r.Method == "DELETE" {
-			if !exists {
-				rejectEdit(w, 404, "model_not_found")
+		var m RuntimeModel
+		if !validEdit(raw, &m) || !m.Pricing.valid() {
+			rejectEdit(w, 400, "invalid_model_or_price")
+			return
+		}
+		slices.Sort(m.Capabilities)
+		next.Models[alias] = m
+		add = !exists
+		if exists {
+			if !sameMapping(old, m) {
+				rejectEdit(w, 409, "immutable_model")
 				return
 			}
-			if old.Enabled {
-				rejectEdit(w, 409, "model_still_enabled")
-				return
-			}
-			op = "apply"
-			delete(next.Models, alias)
-		} else {
-			var m RuntimeModel
-			if !validEdit(raw, &m) || !m.Pricing.valid() {
-				rejectEdit(w, 400, "invalid_model_or_price")
-				return
-			}
-			next.Models[alias] = m
-			if !exists {
-				op = "add"
-			} else {
-				_, uncertain := a.unconfirmed[alias]
-				if !old.Pricing.equal(m.Pricing) || uncertain && sameMapping(old, m) && old.Enabled == m.Enabled {
-					if !sameMapping(old, m) || old.Enabled != m.Enabled {
-						rejectEdit(w, 409, "separate_price_update_required")
-						return
-					}
-					if !dry && a.catalogDirty && !l.recoverCurrent() {
-						rejectEdit(w, 503, "catalog_repair_pending")
-						return
-					}
-					a.reprice(w, next, alias, dry)
+			_, uncertain := a.unconfirmed[alias]
+			if !old.Pricing.equal(m.Pricing) || uncertain && old.Enabled == m.Enabled {
+				if old.Enabled != m.Enabled {
+					rejectEdit(w, 409, "separate_price_update_required")
 					return
 				}
-				if !sameMapping(old, m) {
-					op = "apply"
-				}
+				a.reprice(w, next, alias, dry)
+				return
 			}
 		}
 	}
@@ -392,8 +400,7 @@ func (l *Line) manage(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	cfg.Vendors = vendors
-	u.Config = next
-	u.bindRoutes(&cfg, previous.config, a.current)
+
 	catalog, err := lineCatalog(&cfg)
 	if err != nil {
 		rejectEdit(w, 400, "invalid_catalog")
@@ -410,36 +417,36 @@ func (l *Line) manage(w http.ResponseWriter, r *http.Request) {
 	if r.Context().Err() != nil {
 		return
 	}
-	err = a.call(cfg.Socket, "runtime/prepare", u, nil)
-	if err == nil {
-		if dry {
-			err = a.call(cfg.Socket, "runtime/abort", routeUpdate{Config: RuntimeConfig{Version: next.Version}}, nil)
-		} else {
-			if r.Context().Err() != nil {
-				_ = a.call(cfg.Socket, "runtime/abort", routeUpdate{Config: RuntimeConfig{Version: next.Version}}, nil)
+	if grant != nil {
+		err = a.admit(&cfg, *grant, dry)
+		if err != nil {
+			switch {
+			case errors.Is(err, errRegistryUnavailable):
+				rejectEdit(w, 503, "registry_unavailable")
+			case errors.Is(err, errInvalidRuntime):
+				rejectEdit(w, 422, "route_not_admitted")
+			default:
+				if !dry {
+					a.current.Version = next.Version
+					w.Header().Set("ETag", "\""+next.Version+"\"")
+				}
+				rejectEdit(w, 503, "key_update_unconfirmed")
+			}
+			return
+		}
+	}
+	if !isVendor {
+		m := next.Models[alias]
+		if next.active(m) && !a.authorized()[m.Channel] {
+			rejectEdit(w, 422, "route_not_admitted")
+			return
+		}
+		if add && !dry {
+			if err := a.call(configureSocket, "add", RelayUpdate{RuntimeConfig: next, NewAlias: alias}, nil); err != nil {
+				rejectEdit(w, 503, "catalog_update_failed")
 				return
 			}
-			err = a.stage(cfg.Socket, u, op)
 		}
-	}
-	if err != nil {
-		status, reason := 503, "route_update_unconfirmed"
-		switch {
-		case errors.Is(err, errRegistryUnavailable):
-			reason = "registry_unavailable"
-		case errors.Is(err, errCatalogUpdate):
-			reason = "catalog_update_failed"
-		case errors.Is(err, errInvalidRuntime):
-			status, reason = 422, "route_not_admitted"
-		}
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(status)
-		lineJSON(w, map[string]any{"error": reason, "catalog_repair_pending": a.catalogDirty})
-		return
-	}
-	if _, exists := next.Models[alias]; !dry && !exists {
-		delete(a.unconfirmed, alias)
-		delete(a.unverifiedBaseline, alias)
 	}
 	if !dry {
 		a.live.Store(&lineSnapshot{shell, catalog})
@@ -450,33 +457,34 @@ func (l *Line) manage(w http.ResponseWriter, r *http.Request) {
 	lineJSON(w, map[string]any{"version": a.current.Version, "dry_run": dry})
 }
 
-// Repair only the catalog for a confirmed live revision. A lost commit
-// acknowledgement must never cause an old mapping to overwrite a newer one.
-// The caller holds edits. No Shell or Egress state is replaced here.
-func (l *Line) recoverCurrent() bool {
-	a := l.operator
-	var revision string
-	return a.call(l.shell.config.Socket, "runtime/status", routeUpdate{}, &revision) == nil &&
-		revision == l.snapshot().shell.config.revision && a.repairCatalog() == nil
+func (a *runtimeAdmin) authorized() map[string]bool {
+	if s := a.access.Load(); s != nil {
+		return s.Allowed
+	}
+	return nil
 }
 
-// Egress keeps runtime credentials only in memory. If it was independently
-// restarted, let Compose restart Shell and restore the measured baseline.
-// An unreachable socket alone is not evidence that credentials were lost.
+// Only an actual Egress restart loses the in-memory keys. Ordinary edits,
+// rejected writes and lost control replies never change the session.
 func (l *Line) WatchRuntime(ctx context.Context, stop context.CancelFunc) {
 	a := l.operator
 	if a == nil {
 		return
 	}
-	tick := time.NewTicker(5 * time.Second)
-	defer tick.Stop()
+	cfg := l.shell.config
+	refresh := time.NewTicker(cfg.VendorRegistry.Interval())
+	defer refresh.Stop()
+	status := time.NewTicker(5 * time.Second)
+	defer status.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-tick.C:
+		case <-refresh.C:
+			a.refresh(cfg)
+		case <-status.C:
 			if l.runtimeLost() {
-				log.Print("TeeTLS route generation lost, restarting Shell")
+				log.Print("TeeTLS credential session lost, restarting Shell")
 				stop()
 				return
 			}
@@ -484,23 +492,8 @@ func (l *Line) WatchRuntime(ctx context.Context, stop context.CancelFunc) {
 	}
 }
 
-// Skip a tick during an edit. A transport failure is not a lost generation.
 func (l *Line) runtimeLost() bool {
-	a := l.operator
-	if !a.edits.TryLock() {
-		return false
-	}
-	defer a.edits.Unlock()
-	var revision string
-	if a.call(l.shell.config.Socket, "runtime/status", routeUpdate{}, &revision) != nil {
-		return false
-	}
-	if revision != l.snapshot().shell.config.revision {
-		return true
-	}
-	if a.catalogDirty && a.repairsLeft > 0 {
-		a.repairsLeft--
-		_ = a.repairCatalog()
-	}
-	return false
+	var session string
+	cfg := l.shell.config
+	return l.operator.call(cfg.Socket, "runtime/status", credentialUpdate{}, &session) == nil && session != cfg.revision
 }

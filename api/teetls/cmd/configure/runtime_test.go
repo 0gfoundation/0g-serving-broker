@@ -74,6 +74,8 @@ func TestRuntimeRefusedChannelUpdateKeepsOriginal(t *testing.T) {
 	var updates atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method + " " + r.URL.Path {
+		case "GET /api/option/":
+			fmt.Fprint(w, `{"success":true,"data":[{"key":"RetryTimes","value":"0"}]}`)
 		case "GET /api/channel/":
 			fmt.Fprint(w, `{"success":true,"data":{"total":1,"items":[{"id":7,"name":"line-beta","type":1,"group":"teetls","status":1,"base_url":"http://egress:8080/beta","models":"m@beta","model_mapping":"{\"m@beta\":\"m\"}"}]}}`)
 		case "GET /api/models/":
@@ -81,8 +83,8 @@ func TestRuntimeRefusedChannelUpdateKeepsOriginal(t *testing.T) {
 		case "PUT /api/channel/":
 			updates.Add(1)
 			var body object
-			if json.NewDecoder(r.Body).Decode(&body) != nil || body["id"] != float64(7) || body["model_mapping"] != "" {
-				t.Error("expected in-place mapping clear")
+			if json.NewDecoder(r.Body).Decode(&body) != nil || body["id"] != float64(7) || body["model_mapping"] != `{"m@beta":"m","new@beta":"new"}` {
+				t.Error("expected in-place addition")
 			}
 			for _, k := range []string{"status", "key"} {
 				if _, exists := body[k]; exists {
@@ -96,7 +98,19 @@ func TestRuntimeRefusedChannelUpdateKeepsOriginal(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	p := &plan{Channels: map[string]channel{"line-beta": {Name: "line-beta", Status: 1, Models: "m@beta", Type: 1, Group: "teetls", URL: "http://egress:8080/beta"}}}
-	require.Error(t, newAdmin(server.URL).reconcile(p, false, ""))
+	t.Setenv("NEWAPI_URL", server.URL)
+	p := &plan{adding: "new@beta", Channels: map[string]channel{"line-beta": {Name: "line-beta", Status: 1, Models: "m@beta,new@beta", Mapping: `{"m@beta":"m","new@beta":"new"}`, Type: 1, Group: "teetls", URL: "http://egress:8080/beta"}}}
+	require.Error(t, newAdmin(server.URL).reconcile(p))
 	require.EqualValues(t, 1, updates.Load())
+}
+
+func TestAddOnlyPreservesSiblingMappings(t *testing.T) {
+	current := channel{Models: "first@a,last@a", Mapping: `{"first@a":"wire-a","last@a":"wire-z"}`}
+	want := channel{Models: "first@a,insert@a,last@a", Mapping: `{"insert@a":"wire-i","first@a":"wire-a","last@a":"wire-z"}`}
+	require.True(t, canAppend(current, want, "insert@a"))
+	require.True(t, canAppend(want, want, "insert@a"))
+	require.False(t, canAppend(current, want, "last@a"))
+	want.Mapping = `{"insert@a":"wire-i","first@a":"other","last@a":"wire-z"}`
+	require.False(t, canAppend(current, want, "insert@a"))
+	require.True(t, canAppend(channel{Models: "first@a"}, channel{Models: "first@a,last@a", Mapping: `{"last@a":"wire"}`}, "last@a"))
 }

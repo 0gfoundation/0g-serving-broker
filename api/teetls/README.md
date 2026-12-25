@@ -99,15 +99,13 @@ Router 的 server 和 worker 使用相同的 TeeTLS 线路名和 HTTPS 地址，
 
 使用 `deploy/managed/render.py --enable-admin` 生成清单，由部署端仅向 Shell 注入独立的 `TEETLS_ADMIN_TOKEN`，至少 32 字节，建议用 32 字节安全随机数的十六进制编码。默认关闭。需先在镜像中配置 VendorRegistry，并让部署端支持新增的 Secret 和清单。管理路径和业务共用 Shell 端口，建议在入口限制管理来源。传递厂商 Key 前必须确认 TLS 终止点、代理和日志都在信任范围内，禁止记录 Authorization 和请求体。
 
-管理请求使用 `Authorization: Bearer <TEETLS_ADMIN_TOKEN>`。先读取配置，写入时把响应的 ETag 原样放入 If-Match（含双引号）。每次成功写入都会返回新 ETag。PUT 是完整替换，只有同一厂商、地址及认证方式下的 api_key 可以省略以沿用旧值。DELETE 不带请求体。
+管理请求使用 `Authorization: Bearer <TEETLS_ADMIN_TOKEN>`。先 GET 配置，再把响应的 ETag 原样放入写请求的 If-Match（含双引号）。成功写入后使用新 ETag。PUT 需提供完整记录，必须显式填写 enabled。停用请设置 enabled 为 false。运行时不支持 DELETE，清理和更换已有映射随部署完成。
 
 | 方法和路径 | 用途 |
-| --- | --- |
-| GET /internal/config | 查看版本、厂商、模型、配置价格、基准价确认状态、未确认的调价请求和目录恢复状态。不会返回 Key。enabled 表示期望配置，链上撤销或 RPC 不可用时仍会拒绝转发。 |
-| PUT /internal/vendors/{channel} | 新增、启停或替换厂商、轮换 Key。即使新渠道暂时禁用，也要通过链上校验。 |
-| DELETE /internal/vendors/{channel} | 须先移除全部关联模型。临时停用请改 enabled。 |
-| PUT /internal/models/{alias}@{identity} | 配置对应渠道、上游模型、能力和价格。支持在线调价。 |
-| DELETE /internal/models/{alias}@{identity} | 先将模型自身的 enabled 设为 false，再删除。 |
+|---|---|
+| GET /internal/config | 查看厂商、模型、价格、版本和未确认的价格。enabled 为管理设置，authorized 为 Shell 最近得到的渠道授权结果。不会返回 Key。 |
+| PUT /internal/vendors/{channel} | 新增时必须提供 api_key。已有渠道只可启停或单独换 Key，身份、地址、认证方式不可改。启停时省略 api_key。 |
+| PUT /internal/models/{alias}@{identity} | 新增时指定渠道、上游模型、能力和价格。已有模型只可启停或单独调价。切换渠道、上游模型或能力时使用新别名。 |
 
 运行时管理模式下，环境注入和接口传入的厂商 Key 均须为 16 至 8192 字节的可打印 ASCII 字符串，不含空格。禁用渠道和无已启用模型渠道的 Key 仅在内存中保留，重新启用时可复用。Egress 只用本次请求实际发送的 Key 检查响应头、JSON 和流式内容，其他渠道的 Key 不参与匹配。
 
@@ -135,11 +133,17 @@ Router 的 server 和 worker 使用相同的 TeeTLS 线路名和 HTTPS 地址，
 
 - 调价独立提交，不用下架或等待冷却。仅更新该别名在 New API 中的价格选项，回读一次公开的价格接口，不切换 Egress 路由，也不等待在途推理。Router 下一次成功同步后使用新价格。同步前以及跨越调价的请求可能出现价差，故障时延迟可能更长。
 - 若写入失败或回读不一致，管理请求返回 503 和 `price_unconfirmed`，不自动回滚、不暂停推理。**部分或全部价格可能已生效。** 日志记录模型、原配置价、原配置价是否已验证、目标价、版本和结果。重新 GET 配置获取新 ETag，`models[alias].pricing` 通常是上次确认值，若 `unverified_baseline[alias]` 为 true，则是尚未验证的启动基准价，`unconfirmed_prices[alias]` 是本次目标值。对照 `/api/pricing` 获取当前公开报价（仅已上架模型），再用期望值重新 PUT，确认成功后标记清除。公开报价可能存在缓存，不能替代实际消费记录。
-- 启动时必须成功配置目录、价格选项和内部凭证。如果仅公开价格回读失败，服务继续启动，基准价格作为目标值列入 `unconfirmed_prices`，同时标记 `unverified_baseline`。后续调价失败时只更新目标值，价格验证成功或删除模型后清除标记。可逐个 PUT 同一价格重新确认。确认条件包括分组倍率、模型价格和在 teetls 或 all 分组下的 OpenAI 接口可见性。
-- 正常情况下，换 Key、增删空渠道、仅修改厂商或模型启用状态不写 New API。下架时保留内部渠道和模型配置，Shell 将其从两个目录接口移除并拒绝新请求，Egress 同步移除路由。增删模型或更改映射、能力时同步 New API 目录。已有渠道原地更新，仅删除不再使用的渠道。管理写入串行执行。每个推理请求使用自己的路由快照，更新不等待在途请求结束。未变更的模型保留原路由版本，同一渠道增删其他模型也不会让旧请求失效。渠道地址、身份、凭证或启用状态变更会影响该渠道下的模型。切换期间，若尚未转发的请求所用路由已变更，Egress 会拒绝该请求，不自动重试。目录写入失败或 Egress 明确拒绝提交时，尝试恢复上一版目录，不回滚价格。恢复失败或提交状态不明时，受影响的渠道可能暂时不可用。
-- `catalog_repair_pending` 为 true 时，Shell 在每 5 秒的状态检查中确认 Egress 仍使用原版本后，最多额外尝试 3 次恢复原目录。不会重放失败的修改。若仍待恢复，下一次有效路由写入或重新提交价格时也会尝试修复。若 Egress 版本已变化，Shell 将按重启流程恢复。临时无法读取状态不会触发重启。
+- 启动时必须成功配置目录、价格选项和内部凭证。如果仅公开价格回读失败，服务继续启动，基准价格作为目标值列入 `unconfirmed_prices`，同时标记 `unverified_baseline`。后续调价失败时只更新目标值，价格验证成功后清除标记。可逐个 PUT 同一价格重新确认。确认条件包括分组倍率、模型价格和在 teetls 或 all 分组下的 OpenAI 接口可见性。
+
+### 路由更新和失败重试
+
+- Shell 通过 Egress 私有 socket 查询固定的链上合约，负责启动准入、定期刷新和新增授权。新增厂商（包括禁用项）、换 Key 和重新启用厂商会查询最新 finalized 授权。查询或预检失败只拒绝此次修改。推理不逐次调用 RPC。定期刷新沿用[授权和 RPC 故障策略](contracts/README.md)。
+- 启停由 Shell 控制，停用后从模型和价格列表隐藏并拒绝新请求。普通停用不撤销已接受请求。链上撤销会拦截已登记但尚未通过出站检查的请求。已发送的请求继续使用发送时的凭证检查响应。
+- Egress 只维护渠道目标和凭证。运行时每次出站均需匹配 Shell 的一次性登记，包括启动会话、渠道、接口和上游模型。新增厂商不写 New API。更换 Key 不改变模型目录，不测试密钥是否真实有效。若返回 `key_update_unconfirmed`，新值可能已生效，重新 GET 后用相同目标 Key 重试。
+- 新增模型时，Configure 只追加目标渠道的映射、模型元数据和该别名的价格。确认成功后 Shell 才发布。失败时返回 `catalog_update_failed`，已写入的部分仍留在 New API，Shell 不开放此别名，也不自动回滚其他配置。用同一别名和配置重试，避免同一渠道存在未完成的新增操作时继续追加其他模型。已有映射冲突时拒绝更新。
+- 写操作串行执行，推理使用独立快照。配置的 ETag 与凭证进程会话相互独立。Shell 每 5 秒检查一次 Egress 会话，临时读失败不会触发重启。
 - Configure 在管理会话的访问令牌临近过期时使用内存中的 Cookie 续期，续期被拒绝后重新登录。普通配置错误不会创建新会话。
-- 写请求可加 `?dry_run=true` 做参数和版本检查。涉及路由时检查链上授权。不会更新 New API、验证厂商 Key 有效性或发起推理。最多 100 个渠道、100 个模型，含禁用项。
-- 管理接口失败时返回 JSON 的 `error` 字段。400 包括 `model_mapping_conflict` 和 `model_alias_too_long`，401 表示令牌错误，412 表示版本不匹配，409 表示删除前置条件未满足或调价与其他改动混在一次写入中，422 包括 `invalid_api_key_format` 和 `route_not_admitted`。503 包括 `registry_unavailable`、`catalog_update_failed`、`catalog_repair_pending`、`route_update_unconfirmed` 和 `price_unconfirmed`。超时后先重新 GET。
-- 重启 Shell 会从环境变量和镜像配置恢复。Egress 单独重启丢失内存状态后 Shell 检测到版本不一致也会退出，由 Compose 重启。运行时 Key 不落盘。New API 在自己的数据库保存渠道映射、价格和历史用量，启动时重新同步生效目录。需要永久保留的配置必须同步更新部署源。
+- 写请求可加 `?dry_run=true` 做参数和版本检查。厂商准入检查会查询链上授权，模型使用 Shell 的授权缓存。不会更新 New API、验证厂商 Key 有效性或发起推理。最多 100 个渠道、100 个模型，含禁用项。
+- 管理接口失败时返回 JSON 的 `error` 字段。400 包括 `model_mapping_conflict` 和 `model_alias_too_long`，401 表示令牌错误，412 表示版本不匹配，405 表示不支持的操作，409 表示更改不可变字段或混合提交启停与换 Key、调价，422 包括 `invalid_api_key_format` 和 `route_not_admitted`。503 包括 `registry_unavailable`、`catalog_update_failed`、`key_update_unconfirmed` 和 `price_unconfirmed`。超时后先重新 GET。
+- 重启 Shell 会从环境变量和镜像配置恢复。Egress 单独重启丢失内存状态后 Shell 检测到启动会话丢失也会退出，由 Compose 重启。运行时 Key 不落盘。New API 在自己的数据库保存渠道映射、价格和历史用量，启动时重新同步生效目录。需要永久保留的配置必须同步更新部署源。
 - 本地验证使用 `go test -race ./...`、`contracts/script/test-local.sh` 和 `tests/local/runtime.sh`。最后一项需要 Docker Compose、Python 3 与 PyYAML，工作区上级目录要能被 Docker 挂载。只使用隔离网络、临时数据库和模拟上游。
