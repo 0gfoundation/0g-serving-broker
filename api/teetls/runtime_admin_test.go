@@ -1,0 +1,217 @@
+package teetls
+
+import (
+	"encoding/json"
+
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+)
+
+const runtimeSecret = "runtime-test-operator-0123456789abcdef"
+const runtimeVendorBody = `{"identity":"beta","origin":"https://beta.test","auth_type":"bearer","api_key":"synthetic-beta","enabled":true}`
+const runtimeModelBody = `{"channel":"beta","upstream_model":"model","enabled":true,"pricing":{"ratio":2,"completion":3}}`
+
+func managementFixture(t *testing.T, call controlCall) *Line {
+	t.Helper()
+	t.Setenv("RUNTIME_LINE", "line")
+	cfg := &Config{ChatModels: map[string]map[string]string{}, Line: &LineConfig{TokenEnv: "RUNTIME_LINE", AccessEnv: "ACCESS", Group: "teetls"}}
+	shell, err := NewShell(cfg)
+	require.NoError(t, err)
+	return &Line{pluginHandler: &pluginHandler{shell: shell}, operator: &runtimeAdmin{token: runtimeSecret, current: RuntimeConfig{"v1", map[string]RuntimeVendor{}, map[string]RuntimeModel{}}, call: call}}
+}
+
+func TestRuntimeManagement(t *testing.T) {
+	var calls []string
+	h := managementFixture(t, func(socket, op string, body, out any) error {
+		calls = append(calls, op)
+		if socket == configureSocket {
+			b, _ := json.Marshal(body)
+			require.NotContains(t, string(b), "synthetic-beta")
+		}
+		return nil
+	})
+	send := func(method, path, body string, code int) {
+		t.Helper()
+		r := runtimeRequest(h, method, "/internal/"+path, h.operator.current.Version, runtimeSecret, body)
+		require.Equal(t, code, r.Code, path)
+		require.NotContains(t, r.Body.String(), "synthetic-beta")
+		if code == 200 {
+			require.Equal(t, `"`+h.operator.current.Version+`"`, r.Header().Get("ETag"))
+		}
+	}
+	for _, key := range []string{"", lineSecret, "read", "drain"} {
+		require.Equal(t, 401, runtimeRequest(h, "GET", "/internal/config", "", key, "").Code)
+		require.Equal(t, 401, runtimeRequest(h, "PUT", "/internal/vendors/beta", "v1", key, runtimeVendorBody).Code)
+	}
+	send("GET", "config", "", 200)
+	send("PUT", "vendors/beta?dry_run=true", runtimeVendorBody, 200)
+	require.Equal(t, []string{"runtime/prepare", "runtime/abort"}, calls)
+	require.Empty(t, h.operator.current.Vendors)
+	for _, bad := range []string{strings.Replace(runtimeVendorBody, "https", "http", 1), strings.Replace(runtimeVendorBody, "true", "null", 1), strings.Replace(runtimeVendorBody, "true", `true,"enabled":false`, 1), strings.Replace(runtimeVendorBody, "api_key", "key_env", 1), strings.Replace(runtimeVendorBody, `"synthetic-beta"`, "null", 1)} {
+		send("PUT", "vendors/beta", bad, 400)
+	}
+	send("PUT", "vendors/beta", runtimeVendorBody, 200)
+	send("GET", "config", "", 200)
+	require.Equal(t, 412, runtimeRequest(h, "DELETE", "/internal/vendors/beta", "v1", runtimeSecret, "").Code)
+	noKey := strings.Replace(runtimeVendorBody, `"api_key":"synthetic-beta",`, "", 1)
+	send("PUT", "vendors/beta", strings.Replace(noKey, "beta.test", "other.test", 1), 400)
+	send("PUT", "models/model@alpha", runtimeModelBody, 400)
+	send("PUT", "models/model@beta", strings.Replace(runtimeModelBody, `"ratio":2`, `"ratio":0`, 1), 400)
+	send("PUT", "models/model@beta", runtimeModelBody, 200)
+	require.Len(t, h.catalog, 1)
+	send("PUT", "vendors/beta", strings.Replace(noKey, "true", "false", 1), 200)
+	require.Empty(t, h.catalog)
+	send("PUT", "vendors/beta", noKey, 200)
+	send("PUT", "models/model@beta", strings.Replace(runtimeModelBody, "true", "false", 1), 200)
+	send("PUT", "models/model@beta", strings.Replace(strings.Replace(runtimeModelBody, "true", "false", 1), "2", "3", 1), 200)
+	send("DELETE", "vendors/beta", "", 409)
+	send("DELETE", "models/model@beta", "", 200)
+	send("DELETE", "vendors/beta", "", 200)
+	require.Empty(t, h.operator.current.Models)
+	require.Empty(t, h.catalog)
+	send("DELETE", "vendors/beta", "", 404)
+}
+
+func TestRuntimeConcurrentEdits(t *testing.T) {
+	h := managementFixture(t, func(string, string, any, any) error { return nil })
+	h.operator.mu.RLock()
+	done := make(chan int, 2)
+	for i := 0; i < 2; i++ {
+		go func() {
+			done <- runtimeRequest(h, "PUT", "/internal/vendors/beta", "v1", runtimeSecret, runtimeVendorBody).Code
+		}()
+	}
+	select {
+	case <-done:
+		t.Fatal("mutation ran before active read drained")
+	case <-time.After(30 * time.Millisecond):
+	}
+	h.operator.mu.RUnlock()
+	require.ElementsMatch(t, []int{200, 412}, []int{<-done, <-done})
+}
+
+func TestRuntimeDefaults(t *testing.T) {
+	t.Setenv("TEETLS_RUNTIME", "")
+	t.Setenv(AdminEnv, runtimeSecret)
+	cfg := &Config{}
+	require.NoError(t, BootRuntime(cfg))
+	require.Nil(t, cfg.operator)
+	t.Setenv("TEETLS_RUNTIME", "1")
+	t.Setenv(AdminEnv, "")
+	require.Error(t, BootRuntime(cfg))
+}
+
+func TestRuntimePriceFailureIsLocal(t *testing.T) {
+	var ops []string
+	fail := false
+	h := managementFixture(t, func(socket, op string, in, out any) error {
+		ops = append(ops, op)
+		if fail && op == "price" {
+			return errInvalidRuntime
+		}
+		return nil
+	})
+	a := h.operator
+	send := func(path, body string, code int) {
+		t.Helper()
+		r := runtimeRequest(h, "PUT", "/internal/"+path, a.current.Version, runtimeSecret, body)
+		require.Equal(t, code, r.Code)
+	}
+	send("vendors/beta", runtimeVendorBody, 200)
+	send("models/model@beta", runtimeModelBody, 200)
+	oldRevision := h.shell.config.revision
+	oldETag := a.current.Version
+	oldShell := h.shell
+	ops = nil
+	price := strings.Replace(runtimeModelBody, `"ratio":2`, `"ratio":3`, 1)
+	send("models/model@beta?dry_run=true", price, 200)
+	require.Equal(t, oldETag, a.current.Version)
+	require.Empty(t, ops)
+	send("models/model@beta", strings.Replace(price, "true", "false", 1), 409)
+	fail = true
+	// Hold a read lock like a streaming request. Neither the write nor recovery
+	// may acquire the routing lock or touch Egress.
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	send("models/model@beta", price, 503)
+	require.Equal(t, []string{"price"}, ops)
+	require.NotEqual(t, oldETag, a.current.Version)
+	require.Equal(t, 2.0, a.current.Models["model@beta"].Pricing.Ratio)
+	require.Equal(t, 3.0, a.unconfirmed["model@beta"].Ratio)
+	get := runtimeRequest(h, "GET", "/internal/config", "", runtimeSecret, "")
+	require.Contains(t, get.Body.String(), "unconfirmed_prices")
+	require.Equal(t, 412, runtimeRequest(h, "PUT", "/internal/models/model@beta", oldETag, runtimeSecret, price).Code)
+	fail = false
+	send("models/model@beta", runtimeModelBody, 200)
+	require.Empty(t, a.unconfirmed)
+	send("models/model@beta", price, 200)
+	require.Equal(t, 3.0, a.current.Models["model@beta"].Pricing.Ratio)
+	require.Equal(t, []string{"price", "price", "price"}, ops)
+	require.Same(t, oldShell, h.shell)
+	require.Equal(t, oldRevision, h.shell.config.revision)
+}
+
+func TestRuntimeNoRelayForKeysOrVisibility(t *testing.T) {
+	var writes int
+	h := managementFixture(t, func(socket, op string, in, out any) error {
+		if socket == configureSocket {
+			writes++
+		}
+		return nil
+	})
+	send := func(path, body string) {
+		t.Helper()
+		require.Equal(t, 200, runtimeRequest(h, "PUT", "/internal/"+path, h.operator.current.Version, runtimeSecret, body).Code)
+	}
+	send("vendors/beta", runtimeVendorBody)
+	send("models/model@beta", runtimeModelBody)
+	require.Equal(t, 1, writes)
+	send("vendors/beta", strings.Replace(runtimeVendorBody, "synthetic-beta", "replacement", 1))
+	send("vendors/beta", strings.Replace(runtimeVendorBody, "true", "false", 1))
+	send("vendors/beta", runtimeVendorBody)
+	send("models/model@beta", strings.Replace(runtimeModelBody, "true", "false", 1))
+	routes, err := h.operator.current.RelayRoutes()
+	require.NoError(t, err)
+	require.Contains(t, routes["beta"].Models, "model@beta")
+	require.Empty(t, h.catalog)
+	send("models/model@beta", runtimeModelBody)
+	require.Equal(t, 1, writes)
+}
+
+func TestRuntimeRecovery(t *testing.T) {
+	for _, failure := range []string{"prepare", "apply", "commit", "lost_reply"} {
+		t.Run(failure, func(t *testing.T) {
+			var version string
+			var ops []string
+			h := managementFixture(t, func(socket, op string, in, out any) error {
+				ops = append(ops, op)
+				if op == "runtime/prepare" {
+					version = in.(routeUpdate).Config.Version
+				}
+				if op == "runtime/status" && failure == "lost_reply" {
+					*out.(*string) = version
+				}
+				if op == "runtime/"+failure || op == failure || failure == "lost_reply" && op == "runtime/commit" {
+					return errInvalidRuntime
+				}
+				return nil
+			})
+			h.operator.current.Vendors["beta"] = RuntimeVendor{"beta", "https://beta.test", "bearer", true}
+			result := runtimeRequest(h, "PUT", "/internal/models/model@beta", "v1", runtimeSecret, runtimeModelBody)
+			if failure == "lost_reply" {
+				require.Equal(t, 200, result.Code)
+				require.Equal(t, version, h.operator.current.Version)
+				return
+			}
+			require.Equal(t, 422, result.Code)
+			require.Equal(t, "v1", h.operator.current.Version)
+			require.Empty(t, h.catalog)
+			if failure == "apply" {
+				require.Equal(t, []string{"runtime/prepare", "apply", "runtime/abort"}, ops)
+			}
+		})
+	}
+}

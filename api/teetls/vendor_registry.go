@@ -49,7 +49,7 @@ func (e *Egress) startRegistry(ctx context.Context) error {
 type readRegistry func(context.Context, uint64) (allowlist.Snapshot, error)
 
 func (e *Egress) watchRegistry(ctx context.Context, read readRegistry, interval time.Duration) error {
-	var height uint64
+	height := e.registryHeight.Load()
 	refresh := func(initial bool) error {
 		s, err := read(ctx, height)
 		if err != nil {
@@ -72,6 +72,7 @@ func (e *Egress) watchRegistry(ctx context.Context, read readRegistry, interval 
 			}
 		}
 		height = s.Height
+		e.registryHeight.Store(height)
 		e.routes.Store(next)
 		return nil
 	}

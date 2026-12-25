@@ -21,6 +21,9 @@ import (
 const ConfigEnv = "ZG_TEETLS_CONFIG"
 
 type Config struct {
+	operator            *runtimeAdmin
+	runtimeGrants       map[string]chatGrant
+	revision            string
 	projection          evidence.Catalog
 	grants              map[string]allowlist.Vendor
 	VendorRegistry      *allowlist.Config `json:",omitempty"`

@@ -94,3 +94,45 @@ Router 的 server 和 worker 使用相同的 TeeTLS 线路名和 HTTPS 地址，
 
 - 每个专用模型别名只发布一种端点。Embedding 用 `embedding`，Decisions 用 `decisions`，均按输入 token 收费。Decisions 的输出倍率必须为零。渠道需要匹配实际协议和使用量字段。
 - 语音转写用 `audio-transcription`。目前导入 New API 按次收费的模型，Router 发布 `input_unit=request`，一笔成功调用按一次结算。不要将每秒单价填为按次价格。
+
+## 运行时管理（可选，仅受管同步 Chat Completions）
+
+使用 `deploy/managed/render.py --enable-admin` 生成清单，由部署端仅向 Shell 注入独立的 `TEETLS_ADMIN_TOKEN`，至少 32 字节，建议用 32 字节安全随机数的十六进制编码。默认关闭。需先在镜像中配置 VendorRegistry，并让部署端支持新增的 Secret 和清单。管理路径和业务共用 Shell 端口，建议在入口限制管理来源。传递厂商 Key 前必须确认 TLS 终止点、代理和日志都在信任范围内，禁止记录 Authorization 和请求体。
+
+管理请求使用 `Authorization: Bearer <TEETLS_ADMIN_TOKEN>`。先读取配置，写入时把响应的 ETag 原样放入 If-Match（含双引号）。每次成功写入都会返回新 ETag。PUT 是完整替换，只有同一厂商、地址及认证方式下的 api_key 可以省略以沿用旧值。DELETE 不带请求体。
+
+| 方法和路径 | 用途 |
+| --- | --- |
+| GET /internal/config | 查看版本、厂商、模型、上次确认的价格和未确认的调价请求。不会返回 Key。enabled 表示期望配置，链上撤销或 RPC 不可用时仍会拒绝转发。 |
+| PUT /internal/vendors/{channel} | 新增、启停或替换厂商、轮换 Key。即使新渠道暂时禁用，也要通过链上校验。 |
+| DELETE /internal/vendors/{channel} | 须先移除全部关联模型。临时停用请改 enabled。 |
+| PUT /internal/models/{alias}@{identity} | 配置对应渠道、上游模型、能力和价格。支持在线调价。 |
+| DELETE /internal/models/{alias}@{identity} | 先将模型自身的 enabled 设为 false，再删除。 |
+
+例如先 PUT `/internal/vendors/example-chat`，其中 origin 必须与链上授权完全一致，支持 bearer 和 x-api-key。
+
+```json
+{"identity":"example","origin":"https://example.invalid/v1","auth_type":"bearer","enabled":true,"api_key":"<provided-securely>"}
+```
+
+再 PUT `/internal/models/chat-v1@example`。可选能力为 tools、tool_choice（需同时声明 tools）、response_format。ratio 为输入倍率，completion 为相对于输入的输出倍率。
+
+```json
+{"channel":"example-chat","upstream_model":"chat","enabled":true,"pricing":{"ratio":1,"completion":3},"capabilities":["tools"]}
+```
+
+### 在线调价和故障处理
+
+例如把上例的输入倍率调整为 1.2。使用最新 ETag 和同一个模型路径 PUT，保持其余字段不变。
+
+```json
+{"channel":"example-chat","upstream_model":"chat","enabled":true,"pricing":{"ratio":1.2,"completion":3},"capabilities":["tools"]}
+```
+
+- 调价独立提交，不用下架或等待冷却。仅更新该别名在 New API 中的价格选项，回读一次公开的价格接口，不切换 Egress 路由，也不等待在途推理。Router 下一次成功同步后使用新价格。同步前以及跨越调价的请求可能出现价差，故障时延迟可能更长。
+- 若写入失败或回读不一致，管理请求返回 503 和 `price_unconfirmed`，不自动回滚、不暂停推理。**部分或全部价格可能已生效。** 日志记录模型、原价、目标价、版本和结果。重新 GET 配置获取新 ETag，`models[alias].pricing` 是上次确认值，`unconfirmed_prices[alias]` 是本次目标值。对照 `/api/pricing` 获取当前公开报价（仅已上架模型），再用期望值重新 PUT，确认成功后标记清除。公开报价可能存在缓存，不能替代实际消费记录。
+- 换 Key、增删空渠道、仅修改厂商或模型启用状态不写 New API。下架时保留内部渠道和模型配置，Shell 将其从两个目录接口移除并拒绝新请求，Egress 同步移除路由。增删模型或更改映射、能力时同步 New API 目录。路由切换需要等在途请求结束，期间新请求可能排队。目录更新失败不会触发全局停服，若 New API 已部分修改，受影响渠道可能需重试本次操作。
+- 写请求可加 `?dry_run=true` 做参数和版本检查。涉及路由时检查链上授权。不会更新 New API、验证厂商 Key 有效性或发起推理。最多 100 个渠道、100 个模型，含禁用项。
+- 401 表示令牌错误，412 表示版本不匹配，409 表示删除前置条件未满足或调价与其他改动混在一次写入中，422 表示准入失败，503 表示控制操作失败或结果未确认。超时后先重新 GET。
+- 重启 Shell 会从环境变量和镜像配置恢复。Egress 单独重启丢失内存状态后 Shell 检测到版本不一致也会退出，由 Compose 重启。运行时 Key 不落盘。New API 在自己的数据库保存渠道映射、价格和历史用量，启动时重新同步生效目录。需要永久保留的配置必须同步更新部署源。
+- 本地验证使用 `go test -race ./...`、`contracts/script/test-local.sh` 和 `tests/local/runtime.sh`。最后一项需要 Docker Compose、Python 3 与 PyYAML，工作区上级目录要能被 Docker 挂载。只使用隔离网络、临时数据库和模拟上游。

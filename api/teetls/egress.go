@@ -22,13 +22,15 @@ import (
 )
 
 type Egress struct {
-	routes       atomic.Pointer[activeRoutes]
-	upstreamKeys map[string]string
-	downloadKeys map[string]string
-	tasks        videoTasks
-	config       *Config
-	store        *evidence.Store
-	client       *http.Client
+	runtime        atomic.Pointer[Egress]
+	registryHeight atomic.Uint64
+	routes         atomic.Pointer[activeRoutes]
+	upstreamKeys   map[string]string
+	downloadKeys   map[string]string
+	tasks          videoTasks
+	config         *Config
+	store          *evidence.Store
+	client         *http.Client
 }
 
 func NewEgress(cfg *Config) *Egress {
@@ -73,6 +75,10 @@ func (e *Egress) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			e.store.Cancel(id)
 		}
 	}()
+	if exp.Revision != e.config.revision {
+		http.Error(w, "stale runtime", 503)
+		return
+	}
 	// Refuse mismatched deployments before the vendor can charge for a task.
 	if exp.Operation == "/videos" && exp.VideoReadySeconds > e.config.VideoReadySeconds {
 		http.Error(w, "video receipt retention too short", 503)
@@ -262,8 +268,13 @@ func (e *Egress) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (e *Egress) Run(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	if err := e.startRegistry(ctx); err != nil {
-		return err
+	// Managed generations start their own watcher during prepare, before
+	// the first request can be dispatched. Do not poll twice for the base.
+	runtimeEnabled := os.Getenv("TEETLS_RUNTIME") == "1"
+	if !runtimeEnabled {
+		if err := e.startRegistry(ctx); err != nil {
+			return err
+		}
 	}
 	if err := e.loadAuth(); err != nil {
 		return err
@@ -298,6 +309,13 @@ func (e *Egress) Run(ctx context.Context) error {
 	defer upstream.Close()
 	api := &http.Server{Handler: e, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: e.config.timeout(), WriteTimeout: e.config.timeout(), IdleTimeout: time.Minute}
 	mux := http.NewServeMux()
+	if runtimeEnabled {
+		if e.config.ChatModels == nil {
+			return errors.New("runtime requires managed chat")
+		}
+		e.runtimeMux(ctx, mux)
+		api.Handler = http.HandlerFunc(e.dispatchRuntime)
+	}
 	mux.HandleFunc("GET /content/{vendor}/{id}", e.videoContent)
 	mux.HandleFunc("POST /image/{id}", e.takeImage)
 	mux.HandleFunc("GET /video/pending", e.pendingVideo)

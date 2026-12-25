@@ -59,6 +59,12 @@ func requestOptions(method string, update option) ([]option, error) {
 }
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "manage" {
+		if err := serveRuntime(); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
 	if len(os.Args) > 1 {
 		if len(os.Args) != 2 || (os.Args[1] != "provision" && os.Args[1] != "check") {
 			log.Fatal("expected check or provision")

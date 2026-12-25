@@ -158,6 +158,13 @@ func sameJSON(x, y string) bool {
 // Only add missing resources. Drift on the dedicated relay is a deployment
 // error, never silently adopt an extra route or fall back to another channel.
 func (a *adminClient) catalog(p *plan, create bool) error {
+	if err := a.catalogChannels(p, create); err != nil {
+		return err
+	}
+	return a.catalogModels(p, create)
+}
+
+func (a *adminClient) catalogChannels(p *plan, create bool) error {
 	var channels struct {
 		Total int
 		Items []channel
@@ -188,6 +195,10 @@ func (a *adminClient) catalog(p *plan, create bool) error {
 			return err
 		}
 	}
+	return nil
+}
+
+func (a *adminClient) catalogModels(p *plan, create bool) error {
 	var models struct {
 		Total int
 		Items []struct {

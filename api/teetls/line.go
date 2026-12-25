@@ -42,7 +42,8 @@ type lineRoute struct {
 	ops    []string
 }
 type Line struct {
-	drain drainState
+	operator *runtimeAdmin
+	drain    drainState
 	*pluginHandler
 	ctx            context.Context
 	catalog        map[string]lineRoute
@@ -131,6 +132,12 @@ func buildLine(ctx context.Context, c *Config, t *tee.TeeService) (*Line, error)
 	if err := l.initDrain(); err != nil {
 		return nil, err
 	}
+	if c.operator != nil {
+		if !distinctTokens(secret, os.Getenv(a.TokenEnv), read, admin, l.drain.key, c.operator.token) {
+			return nil, errors.New("runtime requires independent admin token")
+		}
+		l.operator = c.operator
+	}
 	for vendor := range c.Vendors {
 		l.tokenVendor = vendor
 		break
@@ -170,6 +177,14 @@ func (l *Line) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.URL.RawPath != "" || !validPath(path) || len(r.Header.Values("Content-Type")) > 1 {
 		w.WriteHeader(400)
 		return
+	}
+	if a := l.operator; a != nil {
+		if path == "/internal/config" || strings.HasPrefix(path, "/internal/vendors/") || strings.HasPrefix(path, "/internal/models/") {
+			l.manage(w, r)
+			return
+		}
+		a.mu.RLock()
+		defer a.mu.RUnlock()
 	}
 	if path == "/internal/drain-status" || path == "/internal/drain" {
 		l.drainControl(w, r)

@@ -90,3 +90,43 @@ func TestRenderChatPolicy(t *testing.T) {
 		require.Equal(t, []string{"egress"}, consumers)
 	}
 }
+
+func TestRuntimeRenderIsolation(t *testing.T) {
+	for _, admin := range []bool{false, true} {
+		dir := filepath.Join(t.TempDir(), "teetls-staging-v9")
+		args := []string{"deploy/managed/render.py", "sha256:" + strings.Repeat("a", 64), dir, "--enable-drain", "--upstream-key", "TEETLS_UPSTREAM_A_KEY"}
+		if admin {
+			args = append(args, "--enable-admin")
+		}
+		require.NoError(t, exec.Command("python3", args...).Run())
+		raw, err := os.ReadFile(filepath.Join(dir, "docker-compose.yml"))
+		require.NoError(t, err)
+		var doc struct {
+			Services map[string]struct {
+				Environment map[string]string
+				Command     []string
+				Restart     string
+				Healthcheck struct{ Test []string }
+			}
+		}
+		require.NoError(t, yaml.Unmarshal(raw, &doc))
+		for name, service := range doc.Services {
+			_, has := service.Environment[AdminEnv]
+			require.Equal(t, admin && name == "shell", has, name)
+			require.Equal(t, admin && (name == "shell" || name == "egress"), service.Environment["TEETLS_RUNTIME"] == "1", name)
+			require.Equal(t, name == "egress", service.Environment["TEETLS_UPSTREAM_A_KEY"] != "", name)
+		}
+		c := doc.Services["configure"]
+		if admin {
+			require.Equal(t, "manage", c.Command[1])
+			require.Equal(t, "unless-stopped", c.Restart)
+			require.Contains(t, c.Healthcheck.Test, configureSocket)
+		} else {
+			require.Equal(t, "provision", c.Command[1])
+			require.Equal(t, "no", c.Restart)
+		}
+		raw, err = os.ReadFile(filepath.Join(dir, "cvm.yaml"))
+		require.NoError(t, err)
+		require.Equal(t, admin, strings.Contains(string(raw), AdminEnv))
+	}
+}

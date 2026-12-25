@@ -310,6 +310,9 @@ func newLabWithTasks(t *testing.T, real bool, dir string) *lab {
 		}
 		store.ServeHTTP(w, r)
 	})
+	if os.Getenv("TEETLS_RUNTIME_TEST") == "1" {
+		l.e.runtimeMux(t.Context(), mux)
+	}
 	srv := &http.Server{Handler: mux}
 	go srv.Serve(sock)
 	t.Cleanup(func() { srv.Close() })
@@ -318,6 +321,9 @@ func newLabWithTasks(t *testing.T, real bool, dir string) *lab {
 		ln, err := net.Listen("tcp", ":8080")
 		must(t, err)
 		h := &http.Server{Handler: l.e}
+		if os.Getenv("TEETLS_RUNTIME_TEST") == "1" {
+			h.Handler = http.HandlerFunc(l.e.dispatchRuntime)
+		}
 		go h.Serve(ln)
 		t.Cleanup(func() { h.Close() })
 	} else {

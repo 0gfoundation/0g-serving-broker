@@ -172,6 +172,7 @@ func (cfg *Config) resolveChatModels(role configRole) error {
 			return err
 		}
 		// Include enabled grants without a local model in the startup check.
+		cfg.runtimeGrants = grants
 		cfg.grants = make(map[string]allowlist.Vendor, len(grants))
 		for channel, grant := range grants {
 			cfg.grants[channel] = allowlist.Vendor{Identity: grant.identity, Origin: grant.origin}

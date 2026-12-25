@@ -1,0 +1,192 @@
+package teetls
+
+import (
+	"crypto/x509"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/0glabs/0g-serving-broker/common/config"
+	applog "github.com/0glabs/0g-serving-broker/common/log"
+	"github.com/0glabs/0g-serving-broker/common/tee"
+	"github.com/0glabs/0g-serving-broker/teetls/internal/allowlist"
+	"github.com/0glabs/0g-serving-broker/teetls/internal/credentials"
+	"github.com/stretchr/testify/require"
+)
+
+func runtimeRequest(h *Line, method, path, version, token, body string) *httptest.ResponseRecorder {
+	r := httptest.NewRequest(method, path, strings.NewReader(body))
+	r.Header.Set("Authorization", "Bearer "+token)
+	r.Header.Set("If-Match", `"`+version+`"`)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	return w
+}
+
+// Only invoked by tests/local/runtime.sh on an internal Docker network.
+func TestRuntimeNewAPI(t *testing.T) {
+	if os.Getenv("TEETLS_RUNTIME_TEST") != "1" {
+		t.Skip("isolated relay required")
+	}
+	var deny atomic.Bool
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			ID     int
+			Method string
+			Params []json.RawMessage
+		}
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&in))
+		var result any
+		switch in.Method {
+		case "eth_chainId":
+			result = "0x1"
+		case "eth_getBlockByNumber":
+			result = map[string]string{"number": "0x1", "timestamp": fmt.Sprintf("0x%x", time.Now().Unix())}
+		case "eth_call":
+			var call map[string]string
+			json.Unmarshal(in.Params[0], &call)
+			n := (len(call["data"]) - 10 - 128) / 64
+			flag := 1
+			if deny.Load() {
+				flag = 0
+			}
+			result = fmt.Sprintf("0x%064x%064x", 32, n) + strings.Repeat(fmt.Sprintf("%064x", flag), n)
+		}
+		json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": in.ID, "result": result})
+	}))
+	defer srv.Close()
+	roots := x509.NewCertPool()
+	roots.AddCert(srv.Certificate())
+	x509.SetFallbackRoots(roots)
+	require.NoError(t, os.WriteFile("/tmp/lines.json", []byte(`{"alpha":"a","beta":"b"}`), 0600))
+	lab := newLab(t, true)
+	cfg, err := CheckProfile("/etc/teetls/line.json")
+	require.NoError(t, err)
+	cfg.Socket = lab.cfg.Socket
+	cfg.VendorRegistry = &allowlist.Config{ChainID: 1, Address: "0x" + strings.Repeat("1", 40), RPCs: []string{srv.URL}}
+	cfg.runtimeGrants = map[string]chatGrant{"alpha": {"alpha", "https://alpha.test", UpstreamAuth{"bearer", "TEETLS_UPSTREAM_ALPHA_KEY"}}}
+	lab.e.config = cfg
+	token := strings.Repeat("T", 32)
+	t.Setenv("TEETLS_RUNTIME", "1")
+	t.Setenv(AdminEnv, token)
+	t.Setenv("TEETLS_LINE_TOKEN", lineSecret)
+	t.Setenv("TEETLS_READ_TOKEN", strings.Repeat("R", 32))
+	boot := func() *Line {
+		require.NoError(t, BootRuntime(cfg))
+		for _, k := range []string{"NEWAPI_LINE_TOKEN", "NEWAPI_READ_TOKEN"} {
+			value, err := credentials.Read("/tokens/" + k)
+			require.NoError(t, err)
+			t.Setenv(k, value)
+		}
+		logger, err := applog.GetLogger(&config.LoggerConfig{Level: "error", Format: applog.TextLogFormat})
+		require.NoError(t, err)
+		signer, err := tee.NewTeeService(tee.Mock, logger)
+		require.NoError(t, err)
+		require.NoError(t, signer.SyncQuote(t.Context(), false))
+		h, err := NewLine(t.Context(), cfg, signer)
+		require.NoError(t, err)
+		return h
+	}
+	h := boot()
+	edit := func(method, path, body string, want int) {
+		w := runtimeRequest(h, method, "/internal/"+path, h.operator.current.Version, token, body)
+		require.Equal(t, want, w.Code, path+" "+w.Body.String())
+	}
+	const vendor = `{"identity":"beta","origin":"https://beta.test","auth_type":"bearer","api_key":"vendor-beta","enabled":true}`
+	const model = `{"channel":"beta","upstream_model":"gpt-4o","pricing":{"ratio":2,"completion":3},"enabled":true,"capabilities":["tools"]}`
+	deny.Store(true)
+	edit("PUT", "vendors/beta", vendor, 422)
+	require.NotContains(t, h.operator.current.Vendors, "beta")
+	deny.Store(false)
+	edit("PUT", "vendors/beta?dry_run=true", vendor, 200)
+	require.NotContains(t, h.operator.current.Vendors, "beta")
+	edit("PUT", "vendors/beta", strings.Replace(vendor, "vendor-beta", "unpublished", 1), 200)
+	require.Equal(t, "unpublished", lab.e.runtime.Load().upstreamKeys["beta"])
+	edit("PUT", "vendors/beta", vendor, 200)
+	require.Equal(t, "vendor-beta", lab.e.runtime.Load().upstreamKeys["beta"])
+	edit("PUT", "models/gpt-4o@beta", model, 200)
+	edit("PUT", "models/gpt-4o@beta", strings.Replace(model, "ratio\":2", "ratio\":3", 1), 200)
+	edit("GET", "config", "", 200)
+	require.Equal(t, 3.0, h.operator.current.Models["gpt-4o@beta"].Pricing.Ratio)
+	w := invoke(h, "/api/pricing", "", "", "")
+	require.Contains(t, w.Body.String(), "gpt-4o@beta")
+	require.Contains(t, w.Body.String(), "cap:tools")
+	chat := func(alias string, stream bool) string {
+		vendor := strings.Split(alias, "@")[1]
+		result := invoke(h, "/v1/chat/completions", fmt.Sprintf(`{"model":%q,"stream":%t,"messages":[{"role":"user","content":"ok"}]}`, alias, stream), lineSecret, vendor)
+		require.Equal(t, 200, result.Code, result.Body.String())
+		require.Contains(t, result.Body.String(), vendor+"-ok")
+		signedText(t, h, result.Header().Get("ZG-Res-Key"))
+		requestID := result.Header().Get("X-Oneapi-Request-Id")
+		require.NotEmpty(t, requestID)
+		return requestID
+	}
+	checkBill := func(id string, quota int) {
+		require.Eventually(t, func() bool {
+			r := invoke(h, "/api/log/?type=2&p=1&page_size=10&request_id="+id, "", strings.Repeat("R", 32), "")
+			return r.Code == 200 && strings.Contains(r.Body.String(), id) && strings.Contains(r.Body.String(), fmt.Sprintf(`"quota":%d`, quota))
+		}, 5*time.Second, 200*time.Millisecond)
+	}
+	chat("gpt-4o@alpha", false)
+	id := chat("gpt-4o@beta", false)
+	checkBill(id, 48)
+	chat("gpt-4o@beta", true)
+	edit("PUT", "models/gpt-4o@beta", model, 200)
+	edit("PUT", "models/gpt-4o@beta", strings.Replace(model, "tools", "response_format", 1), 200)
+	edit("PUT", "models/alias@beta", model, 200)
+	chat("alias@beta", false)
+	edit("DELETE", "models/alias@beta", "", 409)
+	edit("PUT", "models/alias@beta", strings.Replace(model, "true", "false", 1), 200)
+	edit("DELETE", "models/alias@beta", "", 200)
+	require.Contains(t, invoke(h, "/api/pricing", "", "", "").Body.String(), "gpt-4o@beta")
+	edit("PUT", "models/gpt-4o@beta", strings.Replace(model, "true", "false", 1), 200)
+	require.NotContains(t, invoke(h, "/api/pricing", "", "", "").Body.String(), "gpt-4o@beta")
+	require.NotContains(t, invoke(h, "/v1/models", "", lineSecret, "").Body.String(), "gpt-4o@beta")
+	require.Equal(t, 403, invoke(h, "/v1/chat/completions", `{"model":"gpt-4o@beta","messages":[{"role":"user","content":"ok"}]}`, lineSecret, "beta").Code)
+	edit("PUT", "models/gpt-4o@beta", model, 200)
+	checkBill(chat("gpt-4o@beta", false), 32)
+	// Drop the acknowledgement AFTER New API accepted a new completion ratio.
+	// The public price, actual quota and inference must remain live.
+	original := h.operator.call
+	h.operator.call = func(socket, op string, in, out any) error {
+		if op != "price" {
+			t.Fatalf("unexpected operation %s", op)
+		}
+		require.NoError(t, original(socket, op, in, out))
+		return fmt.Errorf("lost reply")
+	}
+	changed := strings.Replace(model, `"completion":3`, `"completion":5`, 1)
+	edit("PUT", "models/gpt-4o@beta", changed, 503)
+	h.operator.call = original
+	require.Contains(t, h.operator.unconfirmed, "gpt-4o@beta")
+	require.Contains(t, invoke(h, "/api/pricing", "", "", "").Body.String(), `"completion_ratio":5`)
+	checkBill(chat("gpt-4o@beta", false), 40)
+	chat("gpt-4o@alpha", false)
+	edit("PUT", "models/gpt-4o@beta", changed, 200)
+	require.Empty(t, h.operator.unconfirmed)
+	edit("PUT", "models/gpt-4o@beta", model, 200)
+	edit("DELETE", "vendors/beta", "", 409)
+	edit("PUT", "models/gpt-4o@beta", strings.Replace(model, "true", "false", 1), 200)
+	edit("DELETE", "models/gpt-4o@beta", "", 200)
+	edit("DELETE", "vendors/beta", "", 200)
+	require.NotContains(t, lab.e.runtime.Load().upstreamKeys, "beta")
+	edit("PUT", "vendors/beta", vendor, 200)
+	edit("PUT", "models/gpt-4o@beta?dry_run=true", strings.Replace(model, "ratio\":2", "ratio\":3", 1), 200)
+	edit("DELETE", "vendors/beta", "", 200)
+	edit("PUT", "vendors/beta", vendor, 200)
+	edit("PUT", "models/gpt-4o@beta", model, 200)
+	h = boot()
+	require.NotContains(t, lab.e.runtime.Load().upstreamKeys, "beta")
+	require.Empty(t, h.operator.current.Vendors["beta"].Origin)
+	edit("PUT", "vendors/beta", vendor, 200)
+	checkBill(id, 48)
+	w = invoke(h, "/api/pricing", "", "", "")
+	require.NotContains(t, w.Body.String(), "gpt-4o@beta")
+	require.Contains(t, w.Body.String(), "gpt-4o@alpha")
+}

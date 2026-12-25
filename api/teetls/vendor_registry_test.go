@@ -143,7 +143,28 @@ func TestVendorRegistryAnvil(t *testing.T) {
 	}
 	require.Equal(t, 502, send(1))
 	require.Equal(t, 1, sent)
+	// A registered destination can be added even when it was not injected
+	// under this channel. Neither a different path nor a revoked entry may pass.
+	ctrl := routeControl{base: e}
+	completion := 1.0
+	candidate := routeUpdate{Previous: "active", KeyChannel: "extra", Key: "test-key", Config: RuntimeConfig{
+		Version: "next", Vendors: map[string]RuntimeVendor{"extra": {"a", "https://a.example/v1", "bearer", true}},
+		Models: map[string]RuntimeModel{"extra@a": {Channel: "extra", Upstream: "wire-a", Enabled: true, Pricing: RuntimePrice{1, &completion}}},
+	}}
+	next, err := ctrl.prepare(ctx, candidate)
+	require.NoError(t, err)
+	defer next.cancel()
+	_, allowed := next.handler.activeVendor("extra")
+	require.True(t, allowed)
+	wrong := candidate
+	wrong.Config = candidate.Config.clone()
+	wrong.Config.Vendors["extra"] = RuntimeVendor{"a", "https://a.example/other", "bearer", false}
+	_, err = ctrl.prepare(ctx, wrong)
+	require.Error(t, err)
 	change("disable", os.Getenv("GUARDIAN"), false)
+	require.Eventually(t, func() bool { _, ok := next.handler.activeVendor("extra"); return !ok }, 5*time.Second, 10*time.Millisecond)
+	_, err = ctrl.prepare(ctx, candidate)
+	require.Error(t, err)
 	require.Equal(t, 503, send(2))
 	require.Equal(t, 1, sent)
 	require.ErrorContains(t, NewEgress(e.config).startRegistry(ctx), "denied enabled channel")

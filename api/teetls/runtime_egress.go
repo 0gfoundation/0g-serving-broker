@@ -1,0 +1,171 @@
+package teetls
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/0glabs/0g-serving-broker/teetls/internal/allowlist"
+)
+
+// Only Shell can reach this control socket. The New API HTTP listener
+// never exposes these methods. Nothing here returns a key.
+type routeUpdate struct {
+	Previous        string
+	Config          RuntimeConfig
+	KeyChannel, Key string
+}
+type routeGeneration struct {
+	config  RuntimeConfig
+	handler *Egress
+	cancel  context.CancelFunc
+}
+type routeControl struct {
+	mu            sync.Mutex
+	base          *Egress
+	live, pending *routeGeneration
+}
+
+func (e *Egress) runtimeMux(ctx context.Context, mux *http.ServeMux) {
+	c := &routeControl{base: e}
+	mux.HandleFunc("POST /runtime/{action}", func(w http.ResponseWriter, r *http.Request) {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		var u routeUpdate
+		raw, err := readBounded(r.Body, 1<<20)
+		if err != nil || !strictRuntime(raw, &u) {
+			w.WriteHeader(400)
+			return
+		}
+		switch r.PathValue("action") {
+		case "status":
+			if c.live == nil {
+				lineJSON(w, "")
+				return
+			}
+			lineJSON(w, c.live.config.Version)
+			return
+		case "base":
+			vendors := map[string]RuntimeVendor{}
+			for name, g := range e.config.runtimeGrants {
+				vendors[name] = RuntimeVendor{g.identity, g.origin, g.auth.Type, true}
+			}
+			lineJSON(w, vendors)
+			return
+		case "prepare":
+			if c.pending != nil {
+				c.pending.cancel()
+				c.pending = nil
+			}
+			if u.Previous != "" && (c.live == nil || u.Previous != c.live.config.Version) {
+				w.WriteHeader(409)
+				return
+			}
+			candidate, err := c.prepare(ctx, u)
+			if err != nil {
+				w.WriteHeader(422)
+				return
+			}
+			c.pending = candidate
+		case "abort":
+			if c.pending != nil && c.pending.config.Version == u.Config.Version {
+				c.pending.cancel()
+				c.pending = nil
+			}
+		case "commit":
+			if c.pending == nil || c.pending.config.Version != u.Config.Version {
+				w.WriteHeader(409)
+				return
+			}
+			next := c.pending
+			routes := next.handler.routes.Load()
+			if c.live != nil && next.handler.registryHeight.Load() < c.live.handler.registryHeight.Load() {
+				w.WriteHeader(409)
+				return
+			}
+			if routes == nil || !time.Now().Before(routes.expires) || len(routes.vendors) != len(next.handler.config.Vendors) {
+				w.WriteHeader(409)
+				return
+			}
+			if c.live != nil {
+				c.live.cancel()
+			}
+			c.live, c.pending = next, nil
+			e.runtime.Store(next.handler)
+		default:
+			w.WriteHeader(404)
+			return
+		}
+		w.WriteHeader(204)
+	})
+}
+
+func (c *routeControl) prepare(ctx context.Context, u routeUpdate) (*routeGeneration, error) {
+	if u.Config.Version == "" {
+		return nil, errInvalidRuntime
+	}
+	vendors, err := u.Config.RuntimeRoutes()
+	if err != nil {
+		return nil, err
+	}
+	cfg := *c.base.config
+	cfg.Vendors = vendors
+	cfg.grants = u.Config.grants()
+	cfg.revision = u.Config.Version
+	e := &Egress{config: &cfg, client: c.base.client, store: c.base.store, upstreamKeys: map[string]string{}}
+	if c.live != nil {
+		e.registryHeight.Store(c.live.handler.registryHeight.Load())
+	}
+	for name, def := range u.Config.Vendors {
+		var key string
+		switch {
+		case u.Previous == "":
+			g, ok := cfg.runtimeGrants[name]
+			if !ok || g.identity != def.Identity || g.origin != def.Origin || g.auth.Type != def.AuthType {
+				return nil, errInvalidRuntime
+			}
+			key = os.Getenv(g.auth.KeyEnv)
+		case name == u.KeyChannel:
+			key = u.Key
+		default:
+			old, ok := c.live.config.Vendors[name]
+			if !ok || old.Identity != def.Identity || old.Origin != def.Origin || old.AuthType != def.AuthType {
+				return nil, errInvalidRuntime
+			}
+			key = c.live.handler.upstreamKeys[name]
+		}
+		if key == "" || len(key) > 8192 || strings.IndexFunc(key, func(r rune) bool { return r < 33 || r > 126 }) >= 0 {
+			return nil, errors.New("invalid credential")
+		}
+		e.upstreamKeys[name] = key
+		if v, ok := vendors[name]; ok {
+			v.Origin = def.Origin
+			// Credentials are already in memory. Never resolve a caller-supplied env name.
+			v.Auth = &UpstreamAuth{Type: def.AuthType, KeyEnv: "TEETLS_UPSTREAM_" + strings.ToUpper(strings.ReplaceAll(name, "-", "_")) + "_KEY"}
+			vendors[name] = v
+		}
+	}
+	// Even a newly added disabled vendor must have an authorized destination.
+	if u.KeyChannel != "" {
+		def := u.Config.Vendors[u.KeyChannel]
+		cfg.grants[u.KeyChannel] = allowlist.Vendor{Identity: def.Identity, Origin: def.Origin}
+	}
+	child, cancel := context.WithCancel(ctx)
+	if err := e.startRegistry(child); err != nil {
+		cancel()
+		return nil, err
+	}
+	return &routeGeneration{u.Config, e, cancel}, nil
+}
+
+func (e *Egress) dispatchRuntime(w http.ResponseWriter, r *http.Request) {
+	if child := e.runtime.Load(); child != nil {
+		child.ServeHTTP(w, r)
+		return
+	}
+	http.Error(w, "runtime not initialized", 503)
+}

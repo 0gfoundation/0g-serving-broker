@@ -69,6 +69,7 @@ type plan struct {
 }
 
 type channel struct {
+	ID      int    `json:"id,omitempty"`
 	Name    string `json:"name"`
 	Type    int    `json:"type"`
 	Status  int    `json:"status"`

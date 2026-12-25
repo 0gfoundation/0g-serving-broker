@@ -10,6 +10,7 @@ parser.add_argument("--upstream-key", action="append", metavar="ENV_NAME",
                     help="repeat for each Egress credential alias, omit for disabled channels")
 parser.add_argument("--isolate-egress", action="store_true", help="remove public egress network for injection-only tests")
 parser.add_argument("--enable-drain", action="store_true", help="include the operator token and persistent drain volume")
+parser.add_argument("--enable-admin", action="store_true", help="enable volatile chat catalog management")
 args = parser.parse_args()
 
 if not re.fullmatch(r"sha256:[a-f0-9]{64}", args.digest):
@@ -31,6 +32,15 @@ if args.upstream_key:
     manifest += "".join(f"  - {k}\n" for k in keys)
 if re.fullmatch(r"teetls-staging-v[1-9][0-9]*", args.destination.name):
     manifest = manifest.replace("name: teetls-staging-v1", f"name: {args.destination.name}")
+if args.enable_admin:
+    if args.isolate_egress:
+        parser.error("runtime requires access to the vendor registry")
+    compose = compose.replace('"/usr/local/bin/configure", "provision"', '"/usr/local/bin/configure", "manage"')
+    compose = compose.replace('configure: {condition: service_completed_successfully}', 'configure: {condition: service_healthy}')
+    compose = compose.replace('    restart: "no"\n  egress:', '    healthcheck:\n      test: ["CMD", "/usr/bin/test", "-S", "/tokens/configure.sock"]\n      interval: 2s\n      retries: 30\n    restart: unless-stopped\n  egress:')
+    compose = compose.replace('      TEETLS_UPSTREAMS:', '      TEETLS_RUNTIME: "1"\n      TEETLS_UPSTREAMS:')
+    compose = compose.replace('      TEETLS_LINE_TOKEN:', '      TEETLS_RUNTIME: "1"\n      TEETLS_ADMIN_TOKEN: ${TEETLS_ADMIN_TOKEN}\n      TEETLS_LINE_TOKEN:')
+    manifest += "  - TEETLS_ADMIN_TOKEN\n"
 if args.enable_drain:
     compose = compose.replace("# drain: ", "")
     manifest += "  - TEETLS_DRAIN_TOKEN\n"
