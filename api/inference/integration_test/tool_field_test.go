@@ -3,6 +3,7 @@
 package integration_test
 
 import (
+	"bytes"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -124,6 +125,15 @@ func TestTool_RequestToolIsBound(t *testing.T) {
 			_ = json.Unmarshal(env["_e2ee"], &e)
 			e["Unbound_fields"] = json.RawMessage(`["x_0g_trace","tool"]`)
 			env["_e2ee"], _ = json.Marshal(e)
+		},
+		// Some repeated members are read differently by different parts of the
+		// protocol (SPEC §7.8), so it refuses any member given twice, whatever
+		// the values: even an identical copy.
+		"_e2ee member repeated": func(env map[string]json.RawMessage) {
+			var e map[string]json.RawMessage
+			_ = json.Unmarshal(env["_e2ee"], &e)
+			raw := bytes.TrimSuffix(bytes.TrimSpace(env["_e2ee"]), []byte("}"))
+			env["_e2ee"] = append(append(raw, `,"key_id":`...), append(e["key_id"], '}')...)
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
