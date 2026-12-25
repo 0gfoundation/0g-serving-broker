@@ -15,6 +15,7 @@ import (
 // until the next edit. No model directory or pricing is sent to Egress.
 type credentialUpdate struct {
 	Session, Channel, Key string
+	Height                uint64
 	Vendor                RuntimeVendor
 	Base                  map[string]RuntimeVendor `json:",omitempty"`
 }
@@ -107,8 +108,13 @@ func (e *Egress) runtimeMux(ctx context.Context, mux *http.ServeMux) {
 				return
 			}
 			e.registryHeight.Store(s.Height)
-			if q.Refresh && q.Session == d.session {
+			if q.Refresh {
 				for name, grant := range q.Vendors {
+					// A refresh in flight across a Shell restart can still
+					// revoke the same destination, but cannot re-enable it.
+					if q.Session != d.session && s.Allowed[name] {
+						continue
+					}
 					if dest, ok := d.entries[name]; ok && dest.vendor.Origin == grant.Origin && dest.vendor.identity == grant.Identity {
 						dest.blocked = !s.Allowed[name]
 						d.entries[name] = dest
@@ -126,7 +132,14 @@ func (e *Egress) runtimeMux(ctx context.Context, mux *http.ServeMux) {
 		}
 		d.mu.Lock()
 		defer d.mu.Unlock()
-		switch r.PathValue("action") {
+		action := r.PathValue("action")
+		// Admission and the credential write are separate socket calls.
+		// Compare under the same lock as refresh before replacing any entry.
+		if (action == "reset" || action == "key") && (u.Height == 0 || u.Height != e.registryHeight.Load()) {
+			w.WriteHeader(412)
+			return
+		}
+		switch action {
 		case "status":
 			lineJSON(w, d.session)
 			return

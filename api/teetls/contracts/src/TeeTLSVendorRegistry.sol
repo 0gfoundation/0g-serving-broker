@@ -74,7 +74,7 @@ contract TeeTLSVendorRegistry {
     // and matches the exact string, without prefix, wildcard or suffix matching.
     function _validate(bytes calldata name, bytes calldata url) private pure {
         if (
-            name.length == 0 || name.length > 64 || url.length <= 8 || url.length > 512 || bytes8(url[:8]) != "https://"
+            name.length == 0 || name.length > 50 || url.length <= 8 || url.length > 512 || bytes8(url[:8]) != "https://"
                 || url[8] == "/" || url[url.length - 1] == "/"
         ) revert InvalidVendor();
         for (uint256 i; i < name.length; ++i) {

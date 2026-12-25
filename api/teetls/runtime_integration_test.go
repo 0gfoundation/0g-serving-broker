@@ -293,6 +293,12 @@ func TestRuntimeNewAPI(t *testing.T) {
 	_, active = lab.e.runtime.lookup("beta", cfg.revision)
 	require.False(t, active)
 	height.Store(revokedAt + 1)
+	// Shell missed the revocation. Re-enable must restore the destination
+	// even when no new Key is supplied and before the next full refresh.
+	require.True(t, h.operator.authorized()["beta"])
+	edit("PUT", "vendors/beta", off, 200)
+	edit("PUT", "vendors/beta", noKey, 200)
+	chat("gpt-4o@beta", false)
 	h.operator.refresh(h.shell.config)
 	chat("gpt-4o@beta", false)
 	// Losing the vendor write reply never replaces a Shell catalog or
@@ -416,6 +422,52 @@ func TestRuntimeNewAPI(t *testing.T) {
 	require.Equal(t, 200, result.Code, result.Body.String())
 	require.Contains(t, result.Body.String(), "beta-ok")
 	signedText(t, h, result.Header().Get("ZG-Res-Key"))
+
+	// Interleave the next boot's admission and reset with an old refresh.
+	// A later revocation must survive either order of the two writes.
+	var base map[string]RuntimeVendor
+	require.NoError(t, cfg.socketCall(cfg.Socket, "runtime/base", credentialUpdate{}, &base))
+	next := *cfg
+	next.revision = "next-session"
+	newAdmin := &runtimeAdmin{call: cfg.socketCall}
+	grants := (RuntimeConfig{Vendors: base}).grants()
+	s, err := newAdmin.registry(&next, grants, false)
+	require.NoError(t, err)
+	require.True(t, s.Allowed["alpha"])
+	reset := credentialUpdate{Session: next.revision, Base: base, Height: s.Height}
+	deny.Store(true)
+	height.Add(1)
+	h.operator.refresh(cfg)
+	require.ErrorIs(t, cfg.socketCall(cfg.Socket, "runtime/reset", reset, nil), errRegistryUnavailable)
+	require.False(t, h.runtimeLost())
+	staleKey := credentialUpdate{Session: cfg.revision, Channel: "alpha", Vendor: base["alpha"], Height: s.Height}
+	require.ErrorIs(t, cfg.socketCall(cfg.Socket, "runtime/key", staleKey, nil), errRegistryUnavailable)
+	_, ok = lab.e.runtime.lookup("alpha", cfg.revision)
+	require.False(t, ok)
+
+	deny.Store(false)
+	height.Add(1)
+	s, err = newAdmin.registry(&next, grants, false)
+	require.NoError(t, err)
+	reset.Height = s.Height
+	require.NoError(t, cfg.socketCall(cfg.Socket, "runtime/reset", reset, nil))
+	_, ok = lab.e.runtime.lookup("alpha", next.revision)
+	require.True(t, ok)
+	deny.Store(true)
+	height.Add(1)
+	h.operator.refresh(cfg)
+	_, ok = lab.e.runtime.lookup("alpha", next.revision)
+	require.False(t, ok)
+	// A late reply from an old session cannot unblock a new session.
+	deny.Store(false)
+	height.Add(1)
+	h.operator.refresh(cfg)
+	_, ok = lab.e.runtime.lookup("alpha", next.revision)
+	require.False(t, ok)
+	newAdmin.grants = grants
+	newAdmin.refresh(&next)
+	_, ok = lab.e.runtime.lookup("alpha", next.revision)
+	require.True(t, ok)
 }
 
 func TestRuntimeIndependentReadsDuringUpdate(t *testing.T) {

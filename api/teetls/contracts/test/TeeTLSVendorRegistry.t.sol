@@ -42,6 +42,14 @@ contract RegistryTest {
         require(r.getEnabledVendors().length == 3 && r.isAllowed("one", b));
     }
 
+    function testIdentityLengthMatchesRouter() public {
+        string memory name = "01234567890123456789012345678901234567890123456789";
+        r.addVendor(name, a);
+        require(r.isAllowed(name, a));
+        vm.expectRevert(Registry.InvalidVendor.selector);
+        r.addVendor(string.concat(name, "x"), a);
+    }
+
     function testInvalidRegistration() public {
         vm.expectRevert(Registry.InvalidAddress.selector);
         new Registry(address(0), guardian);

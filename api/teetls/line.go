@@ -191,15 +191,18 @@ func authorized(r *http.Request, key string) bool {
 func (l *Line) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	path := r.URL.Path
+	management := l.operator != nil && (path == "/internal/config" || strings.HasPrefix(path, "/internal/vendors/") || strings.HasPrefix(path, "/internal/models/"))
 	if r.URL.RawPath != "" || !validPath(path) || len(r.Header.Values("Content-Type")) > 1 {
-		w.WriteHeader(400)
+		if management {
+			rejectEdit(w, 400, "invalid_request")
+		} else {
+			w.WriteHeader(400)
+		}
 		return
 	}
-	if a := l.operator; a != nil {
-		if path == "/internal/config" || strings.HasPrefix(path, "/internal/vendors/") || strings.HasPrefix(path, "/internal/models/") {
-			l.manage(w, r)
-			return
-		}
+	if management {
+		l.manage(w, r)
+		return
 	}
 	if path == "/internal/drain-status" || path == "/internal/drain" {
 		l.drainControl(w, r)

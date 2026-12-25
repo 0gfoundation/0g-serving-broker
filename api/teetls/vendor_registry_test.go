@@ -223,7 +223,9 @@ func TestVendorRegistryAnvil(t *testing.T) {
 	cfgRuntime.revision = "boot"
 	var base map[string]RuntimeVendor
 	require.NoError(t, a.call("", "runtime/base", credentialUpdate{}, &base))
-	require.NoError(t, a.call("", "runtime/reset", credentialUpdate{Session: "boot", Base: base}, nil))
+	s, err := a.registry(&cfgRuntime, (RuntimeConfig{Vendors: base}).grants(), false)
+	require.NoError(t, err)
+	require.NoError(t, a.call("", "runtime/reset", credentialUpdate{Session: "boot", Base: base, Height: s.Height}, nil))
 	candidate := credentialUpdate{Channel: "extra", Session: "boot", Key: strings.Repeat("x", 16), Vendor: RuntimeVendor{"a", "https://a.example/v1", "bearer", true}}
 	require.NoError(t, a.admit(&cfgRuntime, candidate, false))
 	_, allowed := eg.runtime.lookup("extra", "boot")

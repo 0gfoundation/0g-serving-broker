@@ -108,8 +108,8 @@ func buildPlan(cfg *teetls.Config, models map[string]modelPlan) (*plan, error) {
 			if !ok || strings.ContainsAny(model, ",*") || strings.TrimSpace(model) != model {
 				return nil, fmt.Errorf("missing tariff or invalid model %s", model)
 			}
-			if cfg.ChatModels != nil && (m.Ratio == nil || m.Completion == nil || *m.Completion <= 0 || m.Plugin != "") {
-				return nil, fmt.Errorf("expected token pricing with positive input and output multipliers and no plugins for %s", model)
+			if cfg.ChatModels != nil && (m.Ratio == nil || m.Completion == nil || !teetls.ValidChatPrice(*m.Ratio, *m.Completion) || m.Plugin != "") {
+				return nil, fmt.Errorf("expected token pricing with nonzero Router input and output prices and no plugins for %s", model)
 			}
 			if m.Plugin != "" {
 				if !pluginName.MatchString(m.Plugin) {

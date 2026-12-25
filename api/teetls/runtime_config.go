@@ -73,8 +73,16 @@ func (v RuntimeVendor) valid() bool {
 	return ok && len(v.Origin) <= 512 && identifier.MatchString(v.Identity) && len(v.Identity) <= maxIdentityBytes && (v.AuthType == "bearer" || v.AuthType == "x-api-key")
 }
 
+// ValidChatPrice mirrors Router's USD/token rounding for the TeeTLS group
+// (group ratio 1). A ratio of 2.5e-10 gives half a unit at 15 decimal places.
+func ValidChatPrice(ratio, completion float64) bool {
+	const minRatio = 2.5e-10
+	output := ratio * completion
+	return ratio >= minRatio && output >= minRatio && !math.IsInf(output, 0)
+}
+
 func (p RuntimePrice) valid() bool {
-	return p.Ratio > 0 && p.Completion != nil && *p.Completion > 0 && !math.IsInf(p.Ratio*(*p.Completion), 0)
+	return p.Completion != nil && ValidChatPrice(p.Ratio, *p.Completion)
 }
 func (p RuntimePrice) equal(other RuntimePrice) bool {
 	return p.valid() && other.valid() && p.Ratio == other.Ratio && *p.Completion == *other.Completion

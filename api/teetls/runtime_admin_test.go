@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
@@ -365,6 +366,10 @@ func TestRuntimeRejectBeforeWrite(t *testing.T) {
 		path, body, reason string
 		status             int
 	}{
+		{"models/chat%40beta", runtimeModelBody, "invalid_request", 400},
+		{"models/chat..v2@beta", runtimeModelBody, "invalid_request", 400},
+		{"models/live@beta", strings.Replace(runtimeModelBody, `"completion":3`, `"completion":1e-10`, 1), "invalid_model_or_price", 400},
+		{"models/new@beta", strings.Replace(runtimeModelBody, `"ratio":2`, `"ratio":1e-10`, 1), "invalid_model_or_price", 400},
 		{"models/next@beta", runtimeModelBody, "model_mapping_conflict", 400},
 		{"models/next@beta", strings.Replace(runtimeModelBody, "true", "false", 1), "model_mapping_conflict", 400},
 		{"models/next@beta", strings.Replace(runtimeModelBody, `"model"`, `"live@beta"`, 1), "model_mapping_conflict", 400},
@@ -426,7 +431,12 @@ func TestRuntimeOperationsAreLocal(t *testing.T) {
 	require.Empty(t, h.snapshot().catalog)
 	put(model, runtimeModelBody, 200)
 	put(ch, strings.Replace(noKey, "true", "false", 1), 200)
-	put(ch, noKey, 200, "runtime/registry")
+	fail = "runtime/key"
+	put(ch, noKey, 503, "runtime/registry", "runtime/key")
+	require.False(t, a.current.Vendors["beta"].Enabled)
+	require.Empty(t, h.snapshot().catalog)
+	fail = ""
+	put(ch, noKey, 200, "runtime/registry", "runtime/key")
 	put(ch, strings.Replace(runtimeVendorBody, "true", "false", 1), 409)
 	put(ch, strings.Replace(runtimeVendorBody, "bearer", "x-api-key", 1), 409)
 	put(ch, strings.Replace(runtimeVendorBody, "beta.test", "other.test", 1), 409)
@@ -577,4 +587,56 @@ func TestRuntimeControlTimeout(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, time.Second, cfg.timeout())
 	require.Equal(t, 300*time.Second, cfg.controlTimeout())
+}
+
+func TestRuntimeSlowRegistryUsesControlTimeout(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "rt-")
+	require.NoError(t, err)
+	defer os.RemoveAll(dir)
+	socket := dir + "/registry.sock"
+	ln, err := net.Listen("unix", socket)
+	require.NoError(t, err)
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/runtime/registry" {
+			http.NotFound(w, r)
+			return
+		}
+		time.Sleep(1300 * time.Millisecond)
+		lineJSON(w, allowlist.Snapshot{Height: 1, Allowed: map[string]bool{"beta": true}})
+	})}
+	go srv.Serve(ln)
+	defer srv.Close()
+	h := managementFixture(t, nil)
+	cfg := h.shell.config
+	cfg.Socket, cfg.TimeoutSeconds, cfg.ControlTimeoutSeconds = socket, 1, 25
+	h.operator.call = cfg.socketCall
+	// The outer HTTP deadline and the internal Unix client deadline must
+	// both allow the full control request even when inference times out first.
+	shell := httptest.NewUnstartedServer(h)
+	shell.Config.WriteTimeout = time.Second
+	shell.Start()
+	defer shell.Close()
+	req, err := http.NewRequest("PUT", shell.URL+"/internal/vendors/beta?dry_run=true", strings.NewReader(runtimeVendorBody))
+	require.NoError(t, err)
+	req.Header.Set("Authorization", "Bearer "+runtimeSecret)
+	req.Header.Set("If-Match", `"v1"`)
+	res, err := shell.Client().Do(req)
+	require.NoError(t, err)
+	defer res.Body.Close()
+	require.Equal(t, 200, res.StatusCode)
+	require.Equal(t, `"v1"`, res.Header.Get("ETag"))
+	require.Empty(t, h.operator.current.Vendors)
+}
+
+func TestRuntimeRejectDuplicateContentType(t *testing.T) {
+	h := managementFixture(t, nil)
+	r := httptest.NewRequest("PUT", "/internal/vendors/beta", strings.NewReader(runtimeVendorBody))
+	r.Header.Set("Authorization", "Bearer "+runtimeSecret)
+	r.Header.Set("If-Match", `"v1"`)
+	r.Header["Content-Type"] = []string{"application/json", "text/plain"}
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	require.Equal(t, 400, w.Code)
+	require.Equal(t, "application/json", w.Header().Get("Content-Type"))
+	require.JSONEq(t, `{"error":"invalid_request"}`, w.Body.String())
 }

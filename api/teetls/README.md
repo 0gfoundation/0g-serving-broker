@@ -103,8 +103,8 @@ Router 的 server 和 worker 使用相同的 TeeTLS 线路名和 HTTPS 地址，
 
 | 方法和路径 | 用途 |
 |---|---|
-| GET /internal/config | 查看厂商、模型、价格、版本和未确认的价格。enabled 为管理设置，authorized 为 Shell 最近得到的渠道授权结果。不会返回 Key。 |
-| PUT /internal/vendors/{channel} | 新增时必须提供 api_key。已有渠道只可启停或单独换 Key，身份、地址、认证方式不可改。启停时省略 api_key。 |
+| GET /internal/config | 查看厂商、模型、价格、版本和未确认的价格。enabled 为管理设置，authorized 为 Shell 最近应用的渠道授权快照，单次预检失败不会更新此项。不会返回 Key。 |
+| PUT /internal/vendors/{channel} | 新增时必须提供 api_key。已有渠道只可启停或单独换 Key，身份、地址、认证方式不可改。启停时省略 api_key。重新启用需 Egress 确认复用已有 Key 后才会生效。 |
 | PUT /internal/models/{alias}@{identity} | 新增时指定渠道、上游模型、能力和价格。已有模型只可启停或单独调价。切换渠道、上游模型或能力时使用新别名。 |
 
 运行时管理模式下，环境注入和接口传入的厂商 Key 均须为 16 至 8192 字节的可打印 ASCII 字符串，不含空格。禁用渠道和无已启用模型渠道的 Key 仅在内存中保留，重新启用时可复用。Egress 只用本次请求实际发送的 Key 检查响应头、JSON 和流式内容，其他渠道的 Key 不参与匹配。
@@ -117,7 +117,7 @@ Router 的 server 和 worker 使用相同的 TeeTLS 线路名和 HTTPS 地址，
 {"identity":"example","origin":"https://example.invalid/v1","auth_type":"bearer","enabled":true,"api_key":"<provided-securely>"}
 ```
 
-再 PUT `/internal/models/chat-v1@example`。可选能力为 tools、tool_choice（需同时声明 tools）、response_format。ratio 为输入倍率，completion 为相对于输入的输出倍率。受管 Chat 模型的两个倍率都必须大于 0，确保 Router 可以为 0G 结算账户计算价格。
+再 PUT `/internal/models/chat-v1@example`。可选能力为 tools、tool_choice（需同时声明 tools）、response_format。ratio 为输入倍率，completion 为相对于输入的输出倍率。受管 Chat 模型的 `ratio` 和 `ratio × completion` 均须为有限值且至少为 `2.5e-10`，防止 Router 按 15 位小数计算每 token 美元单价时舍入为零。启动检查和运行时更新使用相同规则。
 
 ```json
 {"channel":"example-chat","upstream_model":"chat","enabled":true,"pricing":{"ratio":1,"completion":3},"capabilities":["tools"]}
@@ -144,6 +144,7 @@ Router 的 server 和 worker 使用相同的 TeeTLS 线路名和 HTTPS 地址，
 - 写操作串行执行，推理使用独立快照。配置的 ETag 与凭证进程会话相互独立。Shell 独立于白名单刷新每 5 秒探测 Egress 会话，单次探测超时 3 秒，临时读失败不会触发重启。
 - Configure 在管理会话的访问令牌临近过期时使用内存中的 Cookie 续期，续期被拒绝后重新登录。调价和目录更新共用会话。遇到 401 会标记会话失效，下次管理操作再续期，不自动重放写请求。正常停止 Configure 时先等待正在处理的操作结束，再限时注销。强制终止、请求未及时结束或 New API 已离线时，旧会话可能保留至过期。
 - 写请求可加 `?dry_run=true` 做参数和版本检查。厂商准入检查会查询链上授权，模型使用 Shell 的授权缓存。不会更新 New API、验证厂商 Key 有效性或发起推理。最多 100 个渠道、100 个模型，含禁用项。
-- 管理接口失败时返回 JSON 的 `error` 字段。400 包括 `model_mapping_conflict` 和 `model_alias_too_long`，401 表示令牌错误，412 表示版本不匹配，405 表示不支持的操作，409 表示更改不可变字段或混合提交启停与换 Key、调价，422 包括 `invalid_api_key_format` 和 `route_not_admitted`。503 包括 `registry_unavailable`、`catalog_update_failed`、`key_update_unconfirmed` 和 `price_unconfirmed`。超时后先重新 GET。
+- 模型路径中直接使用 `@`。编码为 `%40`、路径含 `..` 或重复发送 Content-Type 都会返回 400 和 `invalid_request`。
+- 管理接口失败时返回 JSON 的 `error` 字段。400 包括 `invalid_model_or_price`、`model_mapping_conflict` 和 `model_alias_too_long`，401 表示令牌错误，412 表示版本不匹配，405 表示不支持的操作，409 表示更改不可变字段或混合提交启停与换 Key、调价，422 包括 `invalid_api_key_format` 和 `route_not_admitted`。503 包括 `registry_unavailable`、`catalog_update_failed`、`key_update_unconfirmed` 和 `price_unconfirmed`。超时后先重新 GET。
 - 重启 Shell 会从环境变量和镜像配置恢复。Egress 单独重启丢失内存状态后 Shell 检测到启动会话丢失也会退出，由 Compose 重启。运行时 Key 不落盘。New API 在自己的数据库保存渠道映射、价格和历史用量，启动时重新同步生效目录。需要永久保留的配置必须同步更新部署源。
 - 本地验证使用 `go test -race ./...`、`contracts/script/test-local.sh` 和 `tests/local/runtime.sh`。最后一项需要 Docker Compose、Python 3 与 PyYAML，工作区上级目录要能被 Docker 挂载。只使用隔离网络、临时数据库和模拟上游。

@@ -169,7 +169,7 @@ func TestChatCatalogProjection(t *testing.T) {
 	require.ErrorContains(t, err, "missing tariff")
 }
 
-func TestManagedChatRejectsFreeCompletion(t *testing.T) {
+func TestManagedChatRouterPricePrecision(t *testing.T) {
 	cfg, err := teetls.CheckProfile("../../deploy/profiles/staging/line.json")
 	require.NoError(t, err)
 	rates := map[string]modelPlan{}
@@ -179,6 +179,14 @@ func TestManagedChatRejectsFreeCompletion(t *testing.T) {
 			rates[alias] = modelPlan{Ratio: &in, Completion: &out}
 		}
 	}
-	_, err = buildPlan(cfg, rates)
-	require.ErrorContains(t, err, "expected token pricing")
+	for _, pair := range [][2]float64{{1, 0}, {1, 1e-10}, {1e-10, 3}, {1e-5, 1e-5}, {1e300, 1e300}} {
+		in, out = pair[0], pair[1]
+		_, err = buildPlan(cfg, rates)
+		require.ErrorContains(t, err, "expected token pricing", pair)
+	}
+	for _, pair := range [][2]float64{{1, 2.5e-10}, {2.5e-10, 1}, {1, 3}} {
+		in, out = pair[0], pair[1]
+		_, err = buildPlan(cfg, rates)
+		require.NoError(t, err, pair)
+	}
 }

@@ -50,6 +50,9 @@ func (cfg *Config) socketCall(socket, path string, body, out any) error {
 	if path == "runtime/registry" && resp.StatusCode == 503 {
 		return errRegistryUnavailable
 	}
+	if (path == "runtime/reset" || path == "runtime/key") && resp.StatusCode == 412 {
+		return errRegistryUnavailable
+	}
 	if resp.StatusCode == 422 {
 		return errInvalidRuntime
 	}
@@ -147,10 +150,11 @@ func (a *runtimeAdmin) admit(cfg *Config, u credentialUpdate, dry bool) error {
 	if dry {
 		return nil
 	}
-	if u.Key != "" || !a.authorized()[u.Channel] {
-		if err := a.call(cfg.Socket, "runtime/key", u, nil); err != nil {
-			return err
-		}
+	// A lost refresh reply can leave Egress blocked even if Shell still
+	// considers the channel authorized. Confirm every admission before publish.
+	u.Height = s.Height
+	if err := a.call(cfg.Socket, "runtime/key", u, nil); err != nil {
+		return err
 	}
 	if a.grants == nil {
 		a.grants = map[string]allowlist.Vendor{}
@@ -247,7 +251,7 @@ func BootRuntime(cfg *Config) error {
 		}
 	}
 	a.access.Store(&s)
-	if err := a.call(cfg.Socket, "runtime/reset", credentialUpdate{Session: cfg.revision, Base: c.Vendors}, nil); err != nil {
+	if err := a.call(cfg.Socket, "runtime/reset", credentialUpdate{Session: cfg.revision, Base: c.Vendors, Height: s.Height}, nil); err != nil {
 		return err
 	}
 	if err := a.resetCatalog(c); err != nil {
@@ -273,6 +277,10 @@ func (l *Line) manage(w http.ResponseWriter, r *http.Request) {
 		rejectEdit(w, 401, "unauthorized")
 		return
 	}
+	// Vendor edits can make two sequential calls (registry and key).
+	// Only authenticated management requests override the inference deadline.
+	budget := 2*l.shell.config.controlTimeout() + time.Minute
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(budget))
 	if r.URL.Path == "/internal/config" {
 		if r.Method != "GET" || r.URL.RawQuery != "" {
 			rejectEdit(w, 405, "method_not_allowed")
