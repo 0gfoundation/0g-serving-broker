@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.30;
 
+import {Initializable} from "@openzeppelin/contracts/proxy/utils/Initializable.sol";
+
 /// @notice Public HTTPS origins approved for TeeTLS. Never put credentials in an origin.
-contract TeeTLSVendorRegistry {
+contract TeeTLSVendorRegistry is Initializable {
     struct Vendor {
         string identity;
         string origin;
         bool enabled;
     }
 
+    // Proxy storage: append fields only. Never reorder or extend the Vendor array element.
     address public publisher;
     address public guardian;
     address public pendingPublisher;
@@ -29,7 +32,12 @@ contract TeeTLSVendorRegistry {
     event RoleProposed(bool indexed isPublisher, address indexed nominee);
     event RoleChanged(bool indexed isPublisher, address indexed holder);
 
-    constructor(address publisher_, address guardian_) {
+    /// @custom:oz-upgrades-unsafe-allow constructor
+    constructor() {
+        _disableInitializers();
+    }
+
+    function initialize(address publisher_, address guardian_) external initializer {
         if (publisher_ == address(0) || guardian_ == address(0)) revert InvalidAddress();
         publisher = publisher_;
         guardian = guardian_;

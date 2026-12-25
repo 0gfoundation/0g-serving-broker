@@ -2,6 +2,7 @@
 pragma solidity 0.8.30;
 
 import {TeeTLSVendorRegistry as Registry} from "../src/TeeTLSVendorRegistry.sol";
+import {TransparentUpgradeableProxy} from "@openzeppelin/contracts/proxy/transparent/TransparentUpgradeableProxy.sol";
 
 interface VmTest {
     function toString(uint256 value) external pure returns (string memory);
@@ -18,7 +19,17 @@ contract RegistryTest {
     string private constant b = "https://b.example/v2";
 
     function setUp() public {
-        r = new Registry(address(this), guardian);
+        r = deploy(address(this), guardian);
+    }
+
+    function deploy(address pub, address guard) public returns (Registry) {
+        return Registry(
+            address(
+                new TransparentUpgradeableProxy(
+                    address(new Registry()), address(4), abi.encodeCall(Registry.initialize, (pub, guard))
+                )
+            )
+        );
     }
 
     function testListAndExactScope() public {
@@ -52,9 +63,9 @@ contract RegistryTest {
 
     function testInvalidRegistration() public {
         vm.expectRevert(Registry.InvalidAddress.selector);
-        new Registry(address(0), guardian);
+        this.deploy(address(0), guardian);
         vm.expectRevert(Registry.InvalidAddress.selector);
-        new Registry(other, address(0));
+        this.deploy(other, address(0));
         vm.expectRevert(Registry.InvalidVendor.selector);
         r.addVendor("bad--name", a);
         string[7] memory invalid = [
