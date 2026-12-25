@@ -120,6 +120,9 @@ func chatGrants(raw, environment string, unique map[string]bool) (map[string]cha
 		if !*row.Enabled {
 			continue
 		}
+		if len(row.Identity) > maxIdentityBytes {
+			return nil, errors.New("chat identity exceeds Router limit")
+		}
 		if p.Status != "active" {
 			return nil, errors.New("candidate policy cannot enable inference")
 		}
@@ -196,7 +199,7 @@ func (cfg *Config) resolveChatModels(role configRole) error {
 		v := Vendor{Models: models, AllowConversion: true, Operations: map[string]string{chatOperation: chatOperation}}
 		for model, wire := range models {
 			_, id, _ := strings.Cut(model, "@")
-			if !validChatMapping(model, id, wire) || (unique[channel] && id != channel) || !identifier.MatchString(id) || len(id) > 64 || (v.identity != "" && v.identity != id) ||
+			if !validChatMapping(model, id, wire) || (unique[channel] && id != channel) || !identifier.MatchString(id) || (v.identity != "" && v.identity != id) ||
 				seen[strings.ToLower(model)] {
 				return errors.New("invalid or ambiguous model@identity mapping")
 			}

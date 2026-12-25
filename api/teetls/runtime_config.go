@@ -42,7 +42,12 @@ type vendorInput struct {
 
 var errInvalidRuntime = errors.New("invalid runtime configuration")
 
-const maxAliasBytes = 128 // New API model metadata column, including @identity.
+const (
+	maxAliasBytes    = 128 // New API model metadata column, including @identity.
+	maxModelBytes    = 100 // Router providers.model_id
+	maxIdentityBytes = 50  // Router providers.provider_identity
+)
+
 var errMappingConflict = errors.New("model mapping conflict")
 var modelLabel = regexp.MustCompile("^[a-zA-Z0-9][a-zA-Z0-9._:/+-]*$")
 
@@ -52,7 +57,7 @@ var wireLabel = regexp.MustCompile("^[a-zA-Z0-9][a-zA-Z0-9._:/+@-]{0,254}$")
 
 func validChatMapping(alias, identity, wire string) bool {
 	base, id, ok := strings.Cut(alias, "@")
-	return len(alias) <= maxAliasBytes && ok && id == identity && modelLabel.MatchString(base) && validPath("/internal/models/"+alias) && wireLabel.MatchString(wire)
+	return len(alias) <= maxAliasBytes && ok && len(base) <= maxModelBytes && len(id) <= maxIdentityBytes && id == identity && modelLabel.MatchString(base) && validPath("/internal/models/"+alias) && wireLabel.MatchString(wire)
 }
 
 func (c RuntimeConfig) clone() RuntimeConfig {
@@ -65,11 +70,11 @@ func validChannel(channel string) bool {
 
 func (v RuntimeVendor) valid() bool {
 	_, ok := upstreamURL(v.Origin)
-	return ok && len(v.Origin) <= 512 && identifier.MatchString(v.Identity) && len(v.Identity) <= 64 && (v.AuthType == "bearer" || v.AuthType == "x-api-key")
+	return ok && len(v.Origin) <= 512 && identifier.MatchString(v.Identity) && len(v.Identity) <= maxIdentityBytes && (v.AuthType == "bearer" || v.AuthType == "x-api-key")
 }
 
 func (p RuntimePrice) valid() bool {
-	return p.Ratio > 0 && p.Completion != nil && *p.Completion >= 0 && !math.IsInf(p.Ratio*(*p.Completion), 0)
+	return p.Ratio > 0 && p.Completion != nil && *p.Completion > 0 && !math.IsInf(p.Ratio*(*p.Completion), 0)
 }
 func (p RuntimePrice) equal(other RuntimePrice) bool {
 	return p.valid() && other.valid() && p.Ratio == other.Ratio && *p.Completion == *other.Completion

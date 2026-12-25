@@ -89,29 +89,33 @@ func (e *Egress) runtimeMux(ctx context.Context, mux *http.ServeMux) {
 				w.WriteHeader(503)
 				return
 			}
-			s, err := reader.Read(ctx, q.Floor)
-			if errors.Is(err, allowlist.ErrBehind) {
+			s, err := reader.Read(ctx, max(q.Floor, e.registryHeight.Load()))
+			if err != nil {
+				if errors.Is(err, allowlist.ErrBehind) {
+					w.WriteHeader(409)
+				} else {
+					w.WriteHeader(503)
+				}
+				return
+			}
+			// Record every verified height before replying. A lost reply or a Shell
+			// restart cannot let an older RPC undo an observed revocation.
+			d.mu.Lock()
+			if s.Height < e.registryHeight.Load() {
+				d.mu.Unlock()
 				w.WriteHeader(409)
 				return
 			}
-			if q.Refresh {
-				// A scheduled refresh also cuts off reserved but unsent requests.
-				// A rejected edit or dry run never changes existing destinations.
-				d.mu.Lock()
-				if q.Session == d.session {
-					for name, grant := range q.Vendors {
-						if dest, ok := d.entries[name]; ok && dest.vendor.Origin == grant.Origin && dest.vendor.identity == grant.Identity {
-							dest.blocked = err != nil || !s.Allowed[name]
-							d.entries[name] = dest
-						}
+			e.registryHeight.Store(s.Height)
+			if q.Refresh && q.Session == d.session {
+				for name, grant := range q.Vendors {
+					if dest, ok := d.entries[name]; ok && dest.vendor.Origin == grant.Origin && dest.vendor.identity == grant.Identity {
+						dest.blocked = !s.Allowed[name]
+						d.entries[name] = dest
 					}
 				}
-				d.mu.Unlock()
 			}
-			if err != nil {
-				w.WriteHeader(503)
-				return
-			}
+			d.mu.Unlock()
 			lineJSON(w, s)
 			return
 		}

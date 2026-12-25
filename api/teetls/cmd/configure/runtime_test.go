@@ -1,11 +1,12 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -14,8 +15,6 @@ import (
 )
 
 func TestRuntimeAdminSession(t *testing.T) {
-	t.Setenv("NEWAPI_ADMIN_TOKEN", "")
-	t.Setenv("NEWAPI_ADMIN_USER", "")
 	var logins, refreshes, writes, refreshStatus atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -58,7 +57,7 @@ func TestRuntimeAdminSession(t *testing.T) {
 	require.EqualValues(t, 0, refreshes.Load())
 	a.expiresAt = time.Now().Unix() + 30
 	require.NoError(t, a.ensureSession("test"))
-	require.Equal(t, "test-1", os.Getenv("NEWAPI_ADMIN_TOKEN"))
+	require.Equal(t, "test-1", a.token)
 	require.EqualValues(t, 1, logins.Load())
 	a.expiresAt = 0
 	refreshStatus.Store(503)
@@ -113,4 +112,71 @@ func TestAddOnlyPreservesSiblingMappings(t *testing.T) {
 	want.Mapping = `{"insert@a":"wire-i","first@a":"other","last@a":"wire-z"}`
 	require.False(t, canAppend(current, want, "insert@a"))
 	require.True(t, canAppend(channel{Models: "first@a"}, channel{Models: "first@a,last@a", Mapping: `{"last@a":"wire"}`}, "last@a"))
+}
+
+// A rejected price write can already have taken effect. Invalidate the
+// session immediately but leave any retry to the next management request.
+func TestPrice401RefreshesWithoutReplay(t *testing.T) {
+	var writes, refreshes atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/option/":
+			if r.Header.Get("Authorization") != "Bearer first" || r.Header.Get("New-Api-User") != "7" {
+				t.Error("missing session")
+			}
+			if r.Method == "GET" {
+				fmt.Fprint(w, `{"success":true,"data":[{"key":"ModelRatio","value":"{}"},{"key":"CompletionRatio","value":"{}"}]}`)
+				return
+			}
+			writes.Add(1)
+			w.WriteHeader(401)
+		case "/api/user/auth/refresh":
+			refreshes.Add(1)
+			fmt.Fprint(w, `{"success":true,"data":{"access_token":"second","access_expires_at":4102444800,"user":{"id":7}}}`)
+		default:
+			t.Error("unexpected request", r.URL.Path)
+			w.WriteHeader(500)
+		}
+	}))
+	defer srv.Close()
+	a := newAdmin(srv.URL)
+	a.token, a.user, a.expiresAt = "first", "7", time.Now().Add(time.Hour).Unix()
+	err := a.updatePrice(&plan{Options: map[string]object{"ModelRatio": {"x": 2.0}, "CompletionRatio": {"x": 3.0}}})
+	require.ErrorIs(t, err, errUnauthorized)
+	require.Zero(t, a.expiresAt)
+	require.NoError(t, a.ensureSession("test"))
+	require.Equal(t, "second", a.token)
+	require.EqualValues(t, 1, writes.Load())
+	require.EqualValues(t, 1, refreshes.Load())
+}
+
+func TestShutdownRefreshesExpiredSessionWithoutLogin(t *testing.T) {
+	var refreshes, logouts atomic.Int32
+	relay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/user/auth/refresh":
+			refreshes.Add(1)
+			fmt.Fprint(w, `{"success":true,"data":{"access_token":"refreshed","access_expires_at":4102444800,"user":{"id":1}}}`)
+		case "/api/user/auth/logout":
+			if r.Header.Get("Authorization") != "Bearer refreshed" {
+				t.Error("unexpected logout credential")
+			}
+			logouts.Add(1)
+			fmt.Fprint(w, `{"success":true}`)
+		default:
+			t.Errorf("unexpected request during shutdown: %s", r.URL.Path)
+			w.WriteHeader(500)
+		}
+	}))
+	defer relay.Close()
+	a := newAdmin(relay.URL)
+	a.token, a.user = "expired", "1"
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer l.Close()
+	ctx, stop := context.WithCancel(t.Context())
+	stop()
+	require.NoError(t, a.serve(ctx, l))
+	require.EqualValues(t, 1, refreshes.Load())
+	require.EqualValues(t, 1, logouts.Load())
 }

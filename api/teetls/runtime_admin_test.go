@@ -1,9 +1,12 @@
 package teetls
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
+	"net/http"
 	"os"
 	"strings"
 	"testing"
@@ -227,16 +230,37 @@ func TestRuntimeEgressRestart(t *testing.T) {
 	defer os.RemoveAll(dir)
 	e.config.Socket = dir + "/control.sock"
 	e.config.Listen = "127.0.0.1:0"
+	e.config.TimeoutSeconds = 1
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() { done <- e.Run(ctx) }()
 	defer func() { cancel(); require.NoError(t, <-done) }()
 	var base map[string]RuntimeVendor
-	require.Eventually(t, func() bool { return socketCall(e.config.Socket, "runtime/base", credentialUpdate{}, &base) == nil }, 3*time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool {
+		return e.config.socketCall(e.config.Socket, "runtime/base", credentialUpdate{}, &base) == nil
+	}, 3*time.Second, 10*time.Millisecond)
 	require.Len(t, base, 2)
-	h := managementFixture(t, socketCall)
+	// A control response must still be writable after the one-second
+	// inference deadline. Delay only the last bytes of the local request.
+	conn, err := net.DialTimeout("unix", e.config.Socket, time.Second)
+	require.NoError(t, err)
+	defer conn.Close()
+	require.NoError(t, conn.SetDeadline(time.Now().Add(4*time.Second)))
+	_, err = conn.Write([]byte("POST /runtime/status HTTP/1.1\r\nHost: control\r\nContent-Length: 2\r\n\r\n"))
+	require.NoError(t, err)
+	time.Sleep(1200 * time.Millisecond)
+	_, err = conn.Write([]byte("{}"))
+	require.NoError(t, err)
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	require.NoError(t, err)
+	resp.Body.Close()
+	require.Equal(t, 200, resp.StatusCode)
+	h := managementFixture(t, e.config.socketCall)
 	h.shell.config.Socket = e.config.Socket
-	h.shell.config.VendorRegistry = &allowlist.Config{}
+	h.shell.config.VendorRegistry = &allowlist.Config{RefreshSeconds: 1}
+	// The periodic refresh cannot finish, but status must still detect the restart.
+	h.operator.registryMu.Lock()
+	defer h.operator.registryMu.Unlock()
 	h.snapshot().shell.config.revision = "previous-generation"
 	watchdog, stop := context.WithTimeout(ctx, 8*time.Second)
 	defer stop()
@@ -307,8 +331,8 @@ func TestManagedModelNames(t *testing.T) {
 		alias, wire string
 		valid       bool
 	}{
-		{strings.Repeat("x", 126) + "@a", "wire", true},
-		{strings.Repeat("x", 127) + "@a", "wire", false},
+		{strings.Repeat("x", 100) + "@a", "wire", true},
+		{strings.Repeat("x", 101) + "@a", "wire", false},
 		{"chat@a", "org/chat@v2", true}, {"chat@a", strings.Repeat("x", 255), true},
 		{"chat@a", strings.Repeat("x", 256), false}, {"chat..v2@a", "wire", false},
 		{"chat//v2@a", "wire", false}, {"Other@a", "wire", false},
@@ -445,9 +469,12 @@ func TestRuntimeRegistryRefreshIsolation(t *testing.T) {
 	failure = allowlist.ErrBehind
 	a.refresh(cfg)
 	require.True(t, a.authorized()["beta"])
+	failure = context.DeadlineExceeded
+	a.refresh(cfg)
+	require.True(t, a.authorized()["beta"])
 	failure = errors.New("RPC outage")
 	a.refresh(cfg)
-	require.False(t, a.authorized()["beta"])
+	require.True(t, a.authorized()["beta"])
 	failure = nil
 	a.refresh(cfg)
 	require.True(t, a.authorized()["beta"])
@@ -476,4 +503,78 @@ func TestRuntimeSessionSurvivesControlErrors(t *testing.T) {
 	require.False(t, h.runtimeLost())
 	session = ""
 	require.True(t, h.runtimeLost())
+}
+
+func TestAdmissionDoesNotForgetDenial(t *testing.T) {
+	height := uint64(101)
+	var writes int
+	h := managementFixture(t, func(_, op string, in, out any) error {
+		if op == "runtime/registry" {
+			s := out.(*allowlist.Snapshot)
+			s.Height = height
+			s.Allowed["beta"] = height != 101
+		} else {
+			writes++
+		}
+		return nil
+	})
+	a := h.operator
+	a.height = 100
+	put := func() int {
+		return runtimeRequest(h, "PUT", "/internal/vendors/beta", a.current.Version, runtimeSecret, runtimeVendorBody).Code
+	}
+	require.Equal(t, 422, put())
+	height = 100
+	require.Equal(t, 503, put())
+	require.Zero(t, writes)
+	require.Empty(t, a.authorized())
+	height = 102
+	require.Equal(t, 200, put())
+	require.Equal(t, 1, writes)
+}
+
+func TestRuntimeRouterLimits(t *testing.T) {
+	id := strings.Repeat("v", 50)
+	for _, tc := range []struct {
+		base, id int
+		ok       bool
+	}{{100, 27, true}, {77, 50, true}, {78, 50, false}, {101, 1, false}, {1, 51, false}} {
+		vendor := strings.Repeat("v", tc.id)
+		name := strings.Repeat("m", tc.base) + "@" + vendor
+		require.Equal(t, tc.ok, validChatMapping(name, vendor, "upstream"))
+		_, err := CheckProfile(chatProfile(t, strings.Replace(chatFile, "chat@a", name, 1)))
+		require.Equal(t, tc.ok, err == nil)
+	}
+	h := managementFixture(t, func(_, op string, _, _ any) error {
+		if op == "add" || op == "price" {
+			t.Fatal("unexpected relay mutation")
+		}
+		return nil
+	})
+	put := func(path, body string) int {
+		return runtimeRequest(h, "PUT", "/internal/"+path, h.operator.current.Version, runtimeSecret, body).Code
+	}
+	vendor := strings.Replace(runtimeVendorBody, `"identity":"beta"`, `"identity":"`+id+`"`, 1)
+	require.Equal(t, 400, put("vendors/beta", strings.Replace(vendor, id, id+"x", 1)))
+	require.Equal(t, 200, put("vendors/beta", vendor))
+	for _, price := range []string{`"ratio":0,"completion":1`, `"ratio":1,"completion":0`} {
+		require.Equal(t, 400, put("models/m@"+id, strings.Replace(runtimeModelBody, `"ratio":2,"completion":3`, price, 1)))
+	}
+	t.Setenv(UpstreamsEnv, catalogHeader+strings.Replace(grantA, `"identity":"a"`, `"identity":"`+id+`x"`, 1)+"]}")
+	_, err := LoadEgress(chatProfile(t, chatFile))
+	require.ErrorContains(t, err, "Router limit")
+}
+
+func TestRuntimeControlTimeout(t *testing.T) {
+	cfg, err := CheckProfile(chatProfile(t, chatFile))
+	require.NoError(t, err)
+	require.Equal(t, 150*time.Second, cfg.controlTimeout())
+	for _, v := range []string{"-1", "24", "3601"} {
+		_, err := CheckProfile(chatProfile(t, `{"ControlTimeoutSeconds":`+v+","+chatFile[1:]))
+		require.ErrorContains(t, err, "ControlTimeoutSeconds")
+	}
+	cfg, err = CheckProfile(chatProfile(t, `{"TimeoutSeconds":1,"ControlTimeoutSeconds":300,`+chatFile[1:]))
+	require.NoError(t, err)
+	require.Equal(t, time.Second, cfg.timeout())
+	require.Equal(t, 300*time.Second, cfg.controlTimeout())
 }

@@ -92,28 +92,38 @@ func TestRegistryLagKeepsLastAuthorization(t *testing.T) {
 	require.EqualValues(t, 42, e.registryHeight.Load())
 }
 
-func TestRegistrySuspendsAndRestores(t *testing.T) {
+func TestRegistryOutageRetainsVerifiedRoutes(t *testing.T) {
 	e := managedEgress(t)
-	var fail atomic.Bool
-	var reads atomic.Int32
+	var stage atomic.Int32
+	var failures atomic.Int32
 	read := func(ctx context.Context, floor uint64) (allowlist.Snapshot, error) {
-		if reads.Add(1) > 1 && floor != 42 {
-			t.Error("forgot previous finalized height")
-		}
-		if fail.Load() {
-			return allowlist.Snapshot{}, errors.New("RPC down")
+		switch stage.Load() {
+		case 1, 3:
+			failures.Add(1)
+			return allowlist.Snapshot{}, context.DeadlineExceeded
+		case 2:
+			return allowlist.Snapshot{Height: 43, Allowed: map[string]bool{"one": false, "two": true}}, nil
 		}
 		return allowlist.Snapshot{Height: 42, Allowed: map[string]bool{"one": true, "two": true}}, nil
 	}
-	require.NoError(t, e.watchRegistry(t.Context(), read, 20*time.Millisecond))
-	for range 1000 {
-		_, ok := e.activeVendor("one")
-		require.True(t, ok)
-	}
-	fail.Store(true)
+	stage.Store(1)
+	require.Error(t, e.watchRegistry(t.Context(), read, time.Minute))
+	stage.Store(0)
+	require.NoError(t, e.watchRegistry(t.Context(), read, 10*time.Millisecond))
+	stage.Store(1)
+	require.Eventually(t, func() bool { return failures.Load() >= 3 }, time.Second, time.Millisecond)
+	_, ok := e.activeVendor("one")
+	require.True(t, ok)
+	stage.Store(2)
 	require.Eventually(t, func() bool { _, ok := e.activeVendor("one"); return !ok }, time.Second, time.Millisecond)
-	fail.Store(false)
-	require.Eventually(t, func() bool { _, ok := e.activeVendor("two"); return ok }, time.Second, time.Millisecond)
+	stage.Store(3)
+	before := failures.Load()
+	require.Eventually(t, func() bool { return failures.Load() >= before+2 }, time.Second, time.Millisecond)
+	_, ok = e.activeVendor("one")
+	require.False(t, ok)
+	_, ok = e.activeVendor("two")
+	require.True(t, ok)
+	require.EqualValues(t, 43, e.registryHeight.Load())
 }
 
 // Run only through contracts/script/test-local.sh in a fresh process so the

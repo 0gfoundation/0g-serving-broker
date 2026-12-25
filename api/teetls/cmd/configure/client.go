@@ -8,7 +8,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/cookiejar"
-	"os"
 	"strconv"
 	"time"
 )
@@ -118,8 +117,5 @@ func (a *adminClient) authenticate(path string, body object) error {
 	}
 	a.user = strconv.Itoa(data.User.ID)
 	a.token, a.expiresAt = data.Access, data.ExpiresAt
-	if err := os.Setenv("NEWAPI_ADMIN_USER", a.user); err != nil {
-		return err
-	}
-	return os.Setenv("NEWAPI_ADMIN_TOKEN", a.token)
+	return nil
 }

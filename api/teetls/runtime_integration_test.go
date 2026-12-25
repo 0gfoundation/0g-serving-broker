@@ -134,11 +134,23 @@ func TestRuntimeNewAPI(t *testing.T) {
 	offline.Store(true)
 	rejected(503, "registry_unavailable")
 	require.NotContains(t, h.operator.current.Vendors, "beta")
+	h.operator.refresh(h.shell.config)
+	require.True(t, h.operator.authorized()["alpha"])
+	_, active := lab.e.runtime.lookup("alpha", cfg.revision)
+	require.True(t, active)
 	offline.Store(false)
 	deny.Store(true)
+	height.Store(2)
 	rejected(422, "route_not_admitted")
 	require.NotContains(t, h.operator.current.Vendors, "beta")
 	deny.Store(false)
+	height.Store(1)
+	rejected(503, "registry_unavailable")
+	// Neither a new Shell nor a lost response can reset Egress's height.
+	fresh := &runtimeAdmin{call: cfg.socketCall}
+	_, err = fresh.registry(cfg, h.operator.grants, false)
+	require.ErrorIs(t, err, allowlist.ErrBehind)
+	height.Store(3)
 	edit("PUT", "vendors/beta?dry_run=true", vendor, 200)
 	require.NotContains(t, h.operator.current.Vendors, "beta")
 	edit("PUT", "vendors/beta", strings.Replace(vendor, "runtime-vendor-beta", "unpublished-test-key", 1), 200)
@@ -183,6 +195,14 @@ func TestRuntimeNewAPI(t *testing.T) {
 		chat("gpt-4o@alpha", media == "text/event-stream")
 	}
 	edit("PUT", "vendors/beta", vendor, 200)
+	// An outage must neither admit a credential change nor interrupt
+	// a request using a previously approved destination.
+	offline.Store(true)
+	h.operator.refresh(h.shell.config)
+	rejected(503, "registry_unavailable")
+	chat("gpt-4o@alpha", false)
+	chat("gpt-4o@beta", true)
+	offline.Store(false)
 	// Hold real requests after Shell registered the evidence but before
 	// New API dispatch. Each mutation must finish while the request is held.
 	inFlight := func(channel string, stream bool, change func(), succeeds bool) {
@@ -246,10 +266,35 @@ func TestRuntimeNewAPI(t *testing.T) {
 		h.operator.refresh(h.shell.config)
 	}, false)
 	require.False(t, h.operator.authorized()["beta"])
+	offline.Store(true)
+	h.operator.refresh(h.shell.config)
+	require.False(t, h.operator.authorized()["beta"])
+	_, active = lab.e.runtime.lookup("beta", cfg.revision)
+	require.False(t, active)
+	offline.Store(false)
 	deny.Store(false)
 	height.Add(1)
 	h.operator.refresh(h.shell.config)
 	chat("gpt-4o@beta", true)
+	// Lose the response after Egress has revoked the route. The next
+	// stale RPC must not re-enable it, even with Shell still one block behind.
+	previousCall := h.operator.call
+	h.operator.call = func(socket, op string, in, out any) error {
+		require.NoError(t, previousCall(socket, op, in, out))
+		return context.DeadlineExceeded
+	}
+	deny.Store(true)
+	revokedAt := height.Add(1)
+	h.operator.refresh(h.shell.config)
+	h.operator.call = previousCall
+	deny.Store(false)
+	height.Store(revokedAt - 1)
+	h.operator.refresh(h.shell.config)
+	_, active = lab.e.runtime.lookup("beta", cfg.revision)
+	require.False(t, active)
+	height.Store(revokedAt + 1)
+	h.operator.refresh(h.shell.config)
+	chat("gpt-4o@beta", false)
 	// Losing the vendor write reply never replaces a Shell catalog or
 	// restarts the credential session. Retrying the same PUT is safe.
 	before := h.snapshot().shell
@@ -347,11 +392,30 @@ func TestRuntimeNewAPI(t *testing.T) {
 	require.False(t, ok)
 	require.NotContains(t, h.snapshot().shell.config.Vendors, "beta")
 	require.Empty(t, h.operator.current.Vendors["beta"].Origin)
-	edit("PUT", "vendors/beta", vendor, 200)
+	edit("PUT", "vendors/beta", strings.Replace(vendor, `"identity":"beta"`, `"identity":"acme"`, 1), 200)
 	checkBill(id, 48)
 	w = invoke(h, "/api/pricing", "", "", "")
 	require.NotContains(t, w.Body.String(), "gpt-4o@beta")
 	require.Contains(t, w.Body.String(), "gpt-4o@alpha")
+	// A disabled model must already exist in the relay when it is made
+	// visible. Authorization is by channel beta, proof identity by acme.
+	const alias = "staged@acme"
+	edit("PUT", "models/"+alias, strings.Replace(model, "true", "false", 1), 200)
+	for _, path := range []string{"/api/pricing", "/v1/models"} {
+		result := invoke(h, path, "", lineSecret, "")
+		require.Equal(t, 200, result.Code)
+		require.NotContains(t, result.Body.String(), alias)
+	}
+	edit("PUT", "models/"+alias, model, 200)
+	for _, path := range []string{"/api/pricing", "/v1/models"} {
+		result := invoke(h, path, "", lineSecret, "")
+		require.Equal(t, 200, result.Code)
+		require.Contains(t, result.Body.String(), alias)
+	}
+	result := invoke(h, "/v1/chat/completions", `{"model":"staged@acme","messages":[{"role":"user","content":"ok"}]}`, lineSecret, "acme")
+	require.Equal(t, 200, result.Code, result.Body.String())
+	require.Contains(t, result.Body.String(), "beta-ok")
+	signedText(t, h, result.Header().Get("ZG-Res-Key"))
 }
 
 func TestRuntimeIndependentReadsDuringUpdate(t *testing.T) {

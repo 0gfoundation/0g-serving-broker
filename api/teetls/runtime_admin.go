@@ -26,7 +26,11 @@ const configureSocket = "/tokens/configure.sock"
 
 type controlCall func(string, string, any, any) error
 
-func socketCall(socket, path string, body, out any) error {
+func (cfg *Config) socketCall(socket, path string, body, out any) error {
+	timeout := cfg.controlTimeout()
+	if path == "runtime/status" {
+		timeout = 3 * time.Second
+	}
 	data, err := json.Marshal(body)
 	if err != nil {
 		return err
@@ -34,7 +38,7 @@ func socketCall(socket, path string, body, out any) error {
 	tr := &http.Transport{DisableKeepAlives: true, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, "unix", socket)
 	}}
-	cl := http.Client{Transport: tr, Timeout: 150 * time.Second, CheckRedirect: noRedirect}
+	cl := http.Client{Transport: tr, Timeout: timeout, CheckRedirect: noRedirect}
 	resp, err := cl.Post("http://control/"+path, "application/json", bytes.NewReader(data))
 	if err != nil {
 		return errors.New("control unavailable")
@@ -110,6 +114,9 @@ func (a *runtimeAdmin) registry(cfg *Config, grants map[string]allowlist.Vendor,
 			return s, errRegistryUnavailable
 		}
 	}
+	// Remember a verified height even if admission is denied, only simulated,
+	// or followed by a failed credential write.
+	a.height = s.Height
 	return s, nil
 }
 
@@ -119,15 +126,9 @@ func (a *runtimeAdmin) refresh(cfg *Config) {
 	a.registryMu.Lock()
 	defer a.registryMu.Unlock()
 	s, err := a.registry(cfg, a.grants, true)
-	if errors.Is(err, allowlist.ErrBehind) {
-		return
-	}
 	if err != nil {
-		log.Print("TeeTLS registry unavailable, suspending new admissions until refresh")
-		s = allowlist.Snapshot{}
-	}
-	if err == nil {
-		a.height = s.Height
+		log.Print("TeeTLS registry refresh failed, retaining verified authorizations")
+		return
 	}
 	a.access.Store(&s)
 }
@@ -154,7 +155,6 @@ func (a *runtimeAdmin) admit(cfg *Config, u credentialUpdate, dry bool) error {
 	if a.grants == nil {
 		a.grants = map[string]allowlist.Vendor{}
 	}
-	a.height = s.Height
 	a.grants[u.Channel] = v
 	if old := a.access.Load(); old != nil {
 		s.Allowed = maps.Clone(old.Allowed)
@@ -210,7 +210,7 @@ func BootRuntime(cfg *Config) error {
 	if len(token) < 32 || strings.TrimSpace(token) != token || cfg.ChatModels == nil || cfg.Line == nil || cfg.VendorRegistry == nil {
 		return errors.New("runtime requires managed chat, vendor registry and independent admin token")
 	}
-	a := &runtimeAdmin{token: token, call: socketCall}
+	a := &runtimeAdmin{token: token, call: cfg.socketCall}
 	c := RuntimeConfig{Version: uuid.NewString(), Models: map[string]RuntimeModel{}}
 	if err := a.call(cfg.Socket, "runtime/base", credentialUpdate{}, &c.Vendors); err != nil {
 		return err
@@ -246,7 +246,6 @@ func BootRuntime(cfg *Config) error {
 			return errInvalidRuntime
 		}
 	}
-	a.height = s.Height
 	a.access.Store(&s)
 	if err := a.call(cfg.Socket, "runtime/reset", credentialUpdate{Session: cfg.revision, Base: c.Vendors}, nil); err != nil {
 		return err
@@ -472,16 +471,28 @@ func (l *Line) WatchRuntime(ctx context.Context, stop context.CancelFunc) {
 		return
 	}
 	cfg := l.shell.config
-	refresh := time.NewTicker(cfg.VendorRegistry.Interval())
-	defer refresh.Stop()
+	// A slow registry RPC (or pending vendor admission) must not delay
+	// detection of an Egress restart. Only one scheduled read runs at a time.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go func() {
+		refresh := time.NewTicker(cfg.VendorRegistry.Interval())
+		defer refresh.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-refresh.C:
+				a.refresh(cfg)
+			}
+		}
+	}()
 	status := time.NewTicker(5 * time.Second)
 	defer status.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-refresh.C:
-			a.refresh(cfg)
 		case <-status.C:
 			if l.runtimeLost() {
 				log.Print("TeeTLS credential session lost, restarting Shell")

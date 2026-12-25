@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -8,9 +9,11 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/signal"
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/0glabs/0g-serving-broker/teetls"
@@ -35,13 +38,42 @@ func serveRuntime() error {
 	if err = os.Chmod(path, 0600); err != nil {
 		return err
 	}
-	srv := http.Server{Handler: runtimeHandler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second}
-	return srv.Serve(l)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return newAdmin(os.Getenv("NEWAPI_URL")).serve(ctx, l)
 }
 
-func runtimeHandler() http.Handler {
+// Drain before touching the session. Leave time for logout within Docker's
+// default stop grace period. A forced exit cannot guarantee cleanup.
+func (a *adminClient) serve(ctx context.Context, l net.Listener) error {
+	srv := http.Server{Handler: a.runtimeHandler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second}
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(l) }()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+	}
+	deadline, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(deadline); err != nil {
+		return err
+	}
+	if a.token == "" {
+		return nil
+	}
+	a.http.Timeout = 2 * time.Second
+	if time.Now().Unix() >= a.expiresAt {
+		// Refresh the existing cookie only. Never create a new login on shutdown.
+		if err := a.authenticate("user/auth/refresh", object{}); err != nil {
+			return err
+		}
+	}
+	return a.call("POST", "user/auth/logout", object{}, nil)
+}
+
+func (a *adminClient) runtimeHandler() http.Handler {
 	var mu sync.Mutex
-	a := newAdmin(os.Getenv("NEWAPI_URL"))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
@@ -237,7 +269,7 @@ func (a *adminClient) reconcile(p *plan) error {
 	if !reset && (!channelSpace || !modelSpace) {
 		return errors.New("relay catalog full")
 	}
-	if err := syncOptions(p, reset); err != nil {
+	if err := a.syncOptions(p, reset); err != nil {
 		return err
 	}
 	// rc.45 requires status to be absent on PUT. Keep existing channel IDs
@@ -297,7 +329,7 @@ func (a *adminClient) reconcile(p *plan) error {
 // Update just one alias in New API's shared option maps. A partial write
 // must be reported to the operator, never compensated with a stale snapshot.
 func (a *adminClient) updatePrice(p *plan) error {
-	if err := syncOptions(&plan{Options: map[string]object{"ModelRatio": p.Options["ModelRatio"], "CompletionRatio": p.Options["CompletionRatio"]}}, false); err != nil {
+	if err := a.syncOptions(&plan{Options: map[string]object{"ModelRatio": p.Options["ModelRatio"], "CompletionRatio": p.Options["CompletionRatio"]}}, false); err != nil {
 		return err
 	}
 	return a.verifyPrices(p)

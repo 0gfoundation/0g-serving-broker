@@ -350,6 +350,9 @@ func (e *Egress) Run(ctx context.Context) error {
 	}
 	mux.Handle("/", e.store.Handler())
 	control := &http.Server{Handler: mux, ReadTimeout: 3 * time.Second, WriteTimeout: e.config.timeout(), IdleTimeout: time.Minute}
+	if runtimeEnabled {
+		control.WriteTimeout = e.config.controlTimeout()
+	}
 	defer api.Close()
 	defer control.Close()
 	done := make(chan error, 2)

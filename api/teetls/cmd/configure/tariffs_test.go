@@ -77,8 +77,6 @@ func TestOnlinePriceWrite(t *testing.T) {
 				}
 			}))
 			defer srv.Close()
-			t.Setenv("NEWAPI_URL", srv.URL)
-			t.Setenv("NEWAPI_ADMIN_TOKEN", "test")
 			p := &plan{Metadata: map[string]modelMetadata{"x": {}}, Options: map[string]object{"ModelRatio": {"x": 3.0}, "CompletionRatio": {"x": 4.0}}}
 			err := newAdmin(srv.URL).updatePrice(p)
 			if mode == "ok" {

@@ -33,3 +33,14 @@ for n in $(seq 1 60); do
 done
 compose exec -T -e GODEBUG=x509usefallbackroots=1 runner /bin-test/line.test \
     -test.run '^TestRuntimeNewAPI$' -test.v -test.timeout 240s
+
+# Stopping the long-lived manager should release its root login even when
+# the dedicated New API database survives the process.
+active_sessions() {
+    compose exec -T newapi-db psql -U newapi -d newapi -Atc \
+        "SELECT count(*) FROM user_sessions WHERE status = 'active' AND user_id = (SELECT id FROM users WHERE username = 'root')"
+}
+test "$(active_sessions)" = 1
+compose stop configure
+test "$(active_sessions)" = 0
+echo "Configure released its New API session"

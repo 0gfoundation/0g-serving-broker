@@ -109,7 +109,7 @@ Router 的 server 和 worker 使用相同的 TeeTLS 线路名和 HTTPS 地址，
 
 运行时管理模式下，环境注入和接口传入的厂商 Key 均须为 16 至 8192 字节的可打印 ASCII 字符串，不含空格。禁用渠道和无已启用模型渠道的 Key 仅在内存中保留，重新启用时可复用。Egress 只用本次请求实际发送的 Key 检查响应头、JSON 和流式内容，其他渠道的 Key 不参与匹配。
 
-受管配置与管理接口共用模型命名规则。公开别名为 `模型名@厂商身份`，包括 `@厂商身份` 在内最长 128 字节。模型名须以英文字母或数字开头，其余允许英文字母、数字和 `._:/+-`，不允许 `..` 或 `//`，别名忽略大小写后不能重复。上游模型名最长 255 字节，还可包含 `@`，例如 `org/chat@v2`。同一渠道内的上游名不能再指向会被重映射的别名，包括已禁用模型。启动、预检和实际写入均拒绝链式和循环映射。
+受管配置与管理接口共用模型命名规则。公开别名为 `模型名@厂商身份`，模型名最长 100 字节，厂商身份最长 50 字节，包含 `@` 的完整别名还要满足 New API 的 128 字节上限。Router 需要在 models.yaml 中注册基础模型。若配置了 ModelSuffix，还要为后缀预留模型名长度。模型名须以英文字母或数字开头，其余允许英文字母、数字和 `._:/+-`，不允许 `..` 或 `//`，别名忽略大小写后不能重复。上游模型名最长 255 字节，还可包含 `@`，例如 `org/chat@v2`。同一渠道内的上游名不能再指向会被重映射的别名，包括已禁用模型。启动、预检和实际写入均拒绝链式和循环映射。
 
 例如先 PUT `/internal/vendors/example-chat`，其中 origin 必须与链上授权完全一致，支持 bearer 和 x-api-key。
 
@@ -117,7 +117,7 @@ Router 的 server 和 worker 使用相同的 TeeTLS 线路名和 HTTPS 地址，
 {"identity":"example","origin":"https://example.invalid/v1","auth_type":"bearer","enabled":true,"api_key":"<provided-securely>"}
 ```
 
-再 PUT `/internal/models/chat-v1@example`。可选能力为 tools、tool_choice（需同时声明 tools）、response_format。ratio 为输入倍率，completion 为相对于输入的输出倍率。
+再 PUT `/internal/models/chat-v1@example`。可选能力为 tools、tool_choice（需同时声明 tools）、response_format。ratio 为输入倍率，completion 为相对于输入的输出倍率。受管 Chat 模型的两个倍率都必须大于 0，确保 Router 可以为 0G 结算账户计算价格。
 
 ```json
 {"channel":"example-chat","upstream_model":"chat","enabled":true,"pricing":{"ratio":1,"completion":3},"capabilities":["tools"]}
@@ -141,8 +141,8 @@ Router 的 server 和 worker 使用相同的 TeeTLS 线路名和 HTTPS 地址，
 - 启停由 Shell 控制，停用后从模型和价格列表隐藏并拒绝新请求。普通停用不撤销已接受请求。链上撤销会拦截已登记但尚未通过出站检查的请求。已发送的请求继续使用发送时的凭证检查响应。
 - Egress 只维护渠道目标和凭证。运行时每次出站均需匹配 Shell 的一次性登记，包括启动会话、渠道、接口和上游模型。新增厂商不写 New API。更换 Key 不改变模型目录，不测试密钥是否真实有效。若返回 `key_update_unconfirmed`，新值可能已生效，重新 GET 后用相同目标 Key 重试。
 - 新增模型时，Configure 只追加目标渠道的映射、模型元数据和该别名的价格。确认成功后 Shell 才发布。失败时返回 `catalog_update_failed`，已写入的部分仍留在 New API，Shell 不开放此别名，也不自动回滚其他配置。用同一别名和配置重试，避免同一渠道存在未完成的新增操作时继续追加其他模型。已有映射冲突时拒绝更新。
-- 写操作串行执行，推理使用独立快照。配置的 ETag 与凭证进程会话相互独立。Shell 每 5 秒检查一次 Egress 会话，临时读失败不会触发重启。
-- Configure 在管理会话的访问令牌临近过期时使用内存中的 Cookie 续期，续期被拒绝后重新登录。普通配置错误不会创建新会话。
+- 写操作串行执行，推理使用独立快照。配置的 ETag 与凭证进程会话相互独立。Shell 独立于白名单刷新每 5 秒探测 Egress 会话，单次探测超时 3 秒，临时读失败不会触发重启。
+- Configure 在管理会话的访问令牌临近过期时使用内存中的 Cookie 续期，续期被拒绝后重新登录。调价和目录更新共用会话。遇到 401 会标记会话失效，下次管理操作再续期，不自动重放写请求。正常停止 Configure 时先等待正在处理的操作结束，再限时注销。强制终止、请求未及时结束或 New API 已离线时，旧会话可能保留至过期。
 - 写请求可加 `?dry_run=true` 做参数和版本检查。厂商准入检查会查询链上授权，模型使用 Shell 的授权缓存。不会更新 New API、验证厂商 Key 有效性或发起推理。最多 100 个渠道、100 个模型，含禁用项。
 - 管理接口失败时返回 JSON 的 `error` 字段。400 包括 `model_mapping_conflict` 和 `model_alias_too_long`，401 表示令牌错误，412 表示版本不匹配，405 表示不支持的操作，409 表示更改不可变字段或混合提交启停与换 Key、调价，422 包括 `invalid_api_key_format` 和 `route_not_admitted`。503 包括 `registry_unavailable`、`catalog_update_failed`、`key_update_unconfirmed` 和 `price_unconfirmed`。超时后先重新 GET。
 - 重启 Shell 会从环境变量和镜像配置恢复。Egress 单独重启丢失内存状态后 Shell 检测到启动会话丢失也会退出，由 Compose 重启。运行时 Key 不落盘。New API 在自己的数据库保存渠道映射、价格和历史用量，启动时重新同步生效目录。需要永久保留的配置必须同步更新部署源。

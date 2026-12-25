@@ -24,7 +24,7 @@ func (a *adminClient) provision(p *plan) (err error) {
 			err = logout
 		}
 	}()
-	if err = ensureOptions(p); err != nil {
+	if err = a.syncOptions(p, true); err != nil {
 		return err
 	}
 	for plugin := range p.Plugins {
@@ -48,9 +48,8 @@ func (a *adminClient) provision(p *plan) (err error) {
 	return credentials.Write("/tokens/NEWAPI_LINE_TOKEN", token)
 }
 
-func ensureOptions(p *plan) error { return syncOptions(p, true) }
-func syncOptions(p *plan, enforceRetries bool) error {
-	values, err := options("GET")
+func (a *adminClient) syncOptions(p *plan, enforceRetries bool) error {
+	values, err := a.options()
 	if err != nil {
 		return err
 	}
@@ -93,7 +92,7 @@ func syncOptions(p *plan, enforceRetries bool) error {
 		}
 		if len(updates) == 0 {
 			if len(p.Speech) > 0 {
-				return configureSpeech(values, encode(p.Speech))
+				return a.configureSpeech(values, encode(p.Speech))
 			}
 			return nil
 		}
@@ -101,11 +100,11 @@ func syncOptions(p *plan, enforceRetries bool) error {
 			return fmt.Errorf("New API option mismatch: %s", updates[0].Key)
 		}
 		for _, update := range updates {
-			if _, err = requestOptions("PUT", update); err != nil {
+			if err = a.setOption(update); err != nil {
 				return fmt.Errorf("update %s: %w", update.Key, err)
 			}
 		}
-		values, err = options("GET")
+		values, err = a.options()
 		if err != nil {
 			return err
 		}

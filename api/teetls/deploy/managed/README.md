@@ -53,7 +53,7 @@
 }
 ```
 
-所有本地模型都要配置价格，包括暂未启用的模型。模型、渠道名和价格会随镜像公开，修改后重新构建发布。仅使用已验证兼容的文本渠道。不要同时声明 Vendors。
+所有本地模型都要配置价格，包括暂未启用的模型。受管 Chat 的 Ratio 和 Completion 都必须大于 0。公开模型名、identity 和完整别名的长度上限分别为 100、50 和 128 字节。模型、渠道名和价格会随镜像公开，修改后重新构建发布。仅使用已验证兼容的文本渠道。不要同时声明 Vendors。
 
 聊天模型可在 pricing.json 的 `Capabilities` 中声明 `tools`、`tool_choice` 和 `response_format`。省略时不声明额外能力。`tool_choice` 需同时声明 `tools`。Router 通过 New API 的 `cap:` 标签筛选模型，JSON Mode 与 JSON Schema 共用 `response_format`。按具体渠道的实际支持情况配置，标签不会改变厂商能力或计费倍率。
 

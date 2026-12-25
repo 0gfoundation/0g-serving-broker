@@ -29,8 +29,8 @@ func TestSpeechPrices(t *testing.T) {
 			}
 			json.NewEncoder(w).Encode(map[string]any{"success": true, "data": values})
 		}))
-		t.Setenv("NEWAPI_URL", server.URL)
-		err := configureSpeech(values, rates)
+		a := newAdmin(server.URL)
+		err := a.configureSpeech(values, rates)
 		require.Equal(t, []string{"CompletionRatio", "AudioCompletionRatio", "ModelRatio", "ModelPrice"}, writes)
 		if ignore {
 			require.Error(t, err)
@@ -41,16 +41,16 @@ func TestSpeechPrices(t *testing.T) {
 			for _, i := range []int{2, 3} {
 				require.JSONEq(t, `{"voice":0}`, values[i].Value)
 			}
-			require.NoError(t, configureSpeech(values, rates))
+			require.NoError(t, a.configureSpeech(values, rates))
 			require.Len(t, writes, 4)
 		}
 		server.Close()
 	}
 }
 func TestSpeechInvalidConfig(t *testing.T) {
-	require.NoError(t, configureSpeech(nil, ""))
+	require.NoError(t, newAdmin("").configureSpeech(nil, ""))
 	for _, raw := range []string{"{}", "null", `{"*":1}`, `{"voice":0}`, `{"voice":-1}`, `{"voice":1}`} {
-		require.Error(t, configureSpeech(nil, raw))
+		require.Error(t, newAdmin("").configureSpeech(nil, raw))
 	}
 	_, err := speechUpdates([]option{{"CompletionRatio", "null"}}, map[string]float64{"x": 1})
 	require.Error(t, err)
