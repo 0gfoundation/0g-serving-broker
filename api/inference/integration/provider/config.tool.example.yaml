@@ -1,0 +1,92 @@
+# Example: server-side tools (Web Search, Web Fetch, file parsing). The broker accepts sealed requests on
+# POST /v1/proxy/tools/run, opens them, calls the tool server in the same CVM, and
+# seals and signs the answer.
+#
+# A proxy in front of the broker (nginx, a load balancer) must, on /v1/proxy:
+#   - take bodies of at least 16 MiB, the largest the router sends (a 7 MB file is
+#     about 12.4 MB sealed), and at most 32 MiB, the broker's own limit. nginx's
+#     default, client_max_body_size 1m, refuses every file with 413;
+#   - wait well past providerHttp.totalTimeout below for the answer: the broker
+#     also opens, checks, seals and signs (nginx: proxy_read_timeout; 90s here,
+#     the default is 60s);
+#   - not give up on a body still arriving (nginx: client_body_timeout, default
+#     60s between two reads, not for the whole body).
+# provider/nginx.conf, all-in-one/nginx.conf and the one integration/config
+# generates set all three. They also buffer the whole body before calling the
+# broker (nginx's default), so nginx, not the broker, holds a slow upload: the
+# broker's read deadline for large tool bodies (below) never fires behind them,
+# and a body that stalls for client_body_timeout ends with nginx closing the
+# connection, with no response, instead of the broker's 408 request_timeout.
+
+interval:
+  autoSettleBufferTime: "60s"
+  forceSettlementProcessor: "10m"
+  settlementProcessor: "5m"
+
+network:
+  url: "https://evmrpc-testnet.0g.ai"
+  chainID: 16602
+  privateKeys:
+    - <Private_Key>
+  transactionLimit: 5000000
+  gasEstimationBuffer: 100000
+
+service:
+  type: "tool"
+  # The tool server receives the decrypted request, so it has to run in this CVM:
+  # providerType "decentralized", and targetUrl names it by its compose service name.
+  providerType: "decentralized"
+  targetUrl: "http://tool-server:8080"
+  servingUrl: <Serving URL>
+  # The tool name, on chain and in the request. Aliases and renames are refused.
+  model: "web-search"
+  # Every tool this broker offers, service.model included; the tool server has to serve
+  # them all. A request for any other tool gets 404 unknown_tool. Leave the list out to
+  # offer service.model alone. Adding or removing the whole list changes the on-chain
+  # additionalInfo, so the owner has to acknowledge the TEE signer again.
+  modelPricing:
+    - model: "web-search"
+    - model: "web-fetch"
+    - model: "file-parse"
+  verifiability: "TeeML"
+  # The router charges for tool calls, at its own price per tool (it has to have one for
+  # each tool listed here), so the price here must be 0. NATIVE, because a zero price needs no exchange rate.
+  priceDenomination: "NATIVE"
+  inputPrice: "0"
+  outputPrice: "0"
+
+# Longer than the slowest tool (file-parse: 37s in the tool server), and shorter than
+# nginx's default of 60s where nginx is in front. The router has to wait longer than this.
+providerHttp:
+  totalTimeout: "50s"
+  responseHeaderTimeout: "50s"
+
+# All tools share maxGlobalConcurrent, and a call over it gets 429 tool_busy (other
+# service types get 503). File parsing is slow
+# (the tool server runs 4 at a time and queues the rest for up to 5s), so it also has a
+# cap of its own, maxFileParseConcurrent (default 8): a file call over it gets 429
+# tool_busy. A request over 1 MiB counts as a file before its body is read and takes
+# only a file slot, so searches and fetches keep all of maxGlobalConcurrent; it must
+# arrive at 1 MiB/s or faster (plus 5s), unless a buffering proxy in front sends it
+# (see the top). Memory: each file slot can hold a 7 MB file,
+# about 130 MB in flight; a global slot holds at most a 1 MiB tool body.
+concurrencyLimit:
+  maxGlobalConcurrent: 20
+  maxFileParseConcurrent: 8
+
+# Needed for the ZG-Failure-Source header on every error, which the router reads to tell
+# whose fault a failure is: the caller's, the broker's or the tool server's. It also turns
+# on the broker's /metrics, which only metricsReader may read (unset: nobody can), and, if
+# an event process runs with this config, that process's /metrics on eventAddress (default
+# 0g-serving-provider-event:3081), which is unauthenticated and carries settlement metrics,
+# nothing from tool calls.
+monitor:
+  enable: true
+  # metricsReader: <Metrics Reader Address>
+
+# The router's wallet. An account that is not listed is served too, at price 0, once it
+# has acknowledged this provider and holds the minimum locked balance.
+whitelist:
+  enabled: true
+  userAddresses:
+    - <Router Wallet Address>

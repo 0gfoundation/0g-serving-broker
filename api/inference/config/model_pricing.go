@@ -1411,14 +1411,14 @@ func validateModelPricing(cfg *Config) error {
 	svc := &cfg.Service
 	// Per-model billing is wired only for the modalities whose request path
 	// resolves the request model before billing: chatbot + speech-to-text +
-	// embedding (token billing) and video-generation (per-effective-second
-	// billing). On other modalities the allowlist would never run and every
-	// request would silently fall back to the on-chain max price, so reject at
-	// load time.
+	// embedding (token billing), video-generation (per-effective-second billing)
+	// and tool (always 0, see validateToolService). On other modalities the
+	// allowlist would never run and every request would silently fall back to the
+	// on-chain max price, so reject at load time.
 	switch svc.Type {
-	case constant.ServiceTypeChatbot, constant.ServiceTypeSpeechToText, constant.ServiceTypeEmbedding, constant.ServiceTypeVideoGeneration:
+	case constant.ServiceTypeChatbot, constant.ServiceTypeSpeechToText, constant.ServiceTypeEmbedding, constant.ServiceTypeVideoGeneration, constant.ServiceTypeTool:
 	default:
-		return fmt.Errorf("invalid config: service.modelPricing is only supported for service type '%s', '%s', '%s', or '%s', got '%s'", constant.ServiceTypeChatbot, constant.ServiceTypeSpeechToText, constant.ServiceTypeEmbedding, constant.ServiceTypeVideoGeneration, svc.Type)
+		return fmt.Errorf("invalid config: service.modelPricing is only supported for service type '%s', '%s', '%s', '%s', or '%s', got '%s'", constant.ServiceTypeChatbot, constant.ServiceTypeSpeechToText, constant.ServiceTypeEmbedding, constant.ServiceTypeVideoGeneration, constant.ServiceTypeTool, svc.Type)
 	}
 	// A decentralized provider fronting several models is several engines inside
 	// its own CVM (e.g. one sglang per model on a shared GPU). That is the whole

@@ -132,6 +132,59 @@ func validateDecentralizedModelTarget(targetURL string) error {
 	return nil
 }
 
+// validateToolService checks what a tool service needs beyond the rules shared by
+// every type. Call it after providerType and priceDenomination are normalized.
+//
+// The broker hands the tool server the opened request, so the server must be in this
+// CVM: a decentralized provider without targetSeparated, whose targetUrl
+// validateDecentralizedModelTarget then holds to a compose service name.
+//
+// The price must be 0 because the router charges the caller, at its own price per tool,
+// and this broker bills nothing for a tool. NATIVE only: a zero price needs no exchange
+// rate, and under USD a rate outage would refuse requests over one.
+func validateToolService(svc *Service) error {
+	if svc.ProviderType != constant.ProviderTypeDecentralized || svc.TargetSeparated {
+		return fmt.Errorf("invalid config: service type '%s' requires providerType '%s' without targetSeparated (the tool server receives the decrypted request, so it must run in this CVM)", constant.ServiceTypeTool, constant.ProviderTypeDecentralized)
+	}
+	if _, ok := constant.ToolMaxUnits[svc.ModelType]; !ok {
+		return fmt.Errorf("invalid config: service.model %q is not a known tool", svc.ModelType)
+	}
+	if svc.PriceDenomination != constant.PriceDenominationNative {
+		return fmt.Errorf("invalid config: service type '%s' requires priceDenomination '%s', got '%s'", constant.ServiceTypeTool, constant.PriceDenominationNative, svc.PriceDenomination)
+	}
+	if !isZeroOrEmptyPrice(svc.InputPrice) || !isZeroOrEmptyPrice(svc.OutputPrice) {
+		return fmt.Errorf("invalid config: service.inputPrice / service.outputPrice must be 0 for service type '%s' (the router charges for tool calls, the broker does not)", constant.ServiceTypeTool)
+	}
+	// Spelled as the chain returns it, so a restart does not see a price change.
+	svc.InputPrice, svc.OutputPrice = "0", "0"
+
+	for i := range svc.ModelPricing {
+		e := &svc.ModelPricing[i]
+		if _, ok := constant.ToolMaxUnits[e.Model]; !ok {
+			return fmt.Errorf("invalid config: service.modelPricing[%d].model %q is not a known tool", i, e.Model)
+		}
+		if !isZeroOrEmptyPrice(e.InputPrice) || !isZeroOrEmptyPrice(e.OutputPrice) {
+			return fmt.Errorf("invalid config: service.modelPricing[%d].inputPrice / outputPrice must be 0 for service type '%s' (the router charges for tool calls, the broker does not) (tool '%s')", i, constant.ServiceTypeTool, e.Model)
+		}
+		e.InputPrice, e.OutputPrice = "0", "0"
+		// Every tool runs on service.targetUrl at price 0, so any other field would be
+		// ignored or advertise a price nobody is charged.
+		if !reflect.DeepEqual(*e, ModelPricingEntry{Model: e.Model, Type: e.Type, InputPrice: "0", OutputPrice: "0", ModelInfo: e.ModelInfo}) {
+			return fmt.Errorf("invalid config: service.modelPricing[%d] may set only model, type, inputPrice, outputPrice and modelInfo for service type '%s' (tool '%s')", i, constant.ServiceTypeTool, e.Model)
+		}
+	}
+	return nil
+}
+
+// ServesTool reports whether a tool service offers the named tool: one of its
+// modelPricing entries, or service.model when there are none.
+func (s *Service) ServesTool(name string) bool {
+	if s.HasMultiModelPricing() {
+		return s.HasExactModelPricing(name)
+	}
+	return name == s.ModelType
+}
+
 var (
 	// exporterName is a /metrics/<name> path segment.
 	exporterName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
@@ -1670,6 +1723,15 @@ type ConcurrencyLimitConfig struct {
 	PerUserTPMBurst      int `yaml:"perUserTPMBurst"`      // Max burst size for per-user TPM limit (default: 0)
 	PerUserIPM           int `yaml:"perUserIPM"`           // Max images per minute per user (default: 0 = disabled, text-to-image/image-editing)
 	PerUserIPMBurst      int `yaml:"perUserIPMBurst"`      // Max burst size for per-user IPM limit (default: 0)
+
+	// MaxFileParseConcurrent caps the file-parse calls of a tool service in flight
+	// at once (default: 8; 0 or unset means 8, the cap cannot be turned off). A
+	// call over it gets 429 tool_busy at once, like a full tool server. A tool
+	// request with a body over 1 MiB (or of unknown length) is taken for a file
+	// before its body is read: it takes one of these slots instead of a
+	// MaxGlobalConcurrent one, so files never crowd out searches and fetches, and
+	// is refused unread when they are full. A smaller file call holds both.
+	MaxFileParseConcurrent int `yaml:"maxFileParseConcurrent"`
 
 	// PerUserOverrides grants specific addresses different per-user limits than
 	// the shared defaults above, without changing the limit for everyone else.
@@ -3360,15 +3422,15 @@ func applyAndValidateWith(cfg *Config, raw map[string]interface{}, overrides fun
 	// service.upstreamModel / modelAliases / canonicalID are consumed only by
 	// PrepareHTTPRequest's single-model rewrite path (proxy.go), which runs
 	// exclusively on the chatbot JSON request path — setting any of them on an
-	// embedding or decisions service would silently no-op (no rewrite, no alias
+	// embedding, decisions or tool service would silently no-op (no rewrite, no alias
 	// acceptance, no canonical mapping) rather than producing the behavior an
 	// operator configuring them would expect. Reject at load rather than let
 	// a config that looks correct do nothing at request time. Scoped to
-	// embedding and decisions only: the other non-chatbot types (speech-to-text,
+	// those three only: the other non-chatbot types (speech-to-text,
 	// text-to-image, image-editing, video-generation) have this exact same
 	// gap pre-existing this change, and retroactively tightening it for them
 	// is out of scope here.
-	if cfg.Service.Type == constant.ServiceTypeEmbedding || cfg.Service.Type == constant.ServiceTypeDecisions {
+	if cfg.Service.Type == constant.ServiceTypeEmbedding || cfg.Service.Type == constant.ServiceTypeDecisions || cfg.Service.Type == constant.ServiceTypeTool {
 		if cfg.Service.UpstreamModel != "" {
 			return fmt.Errorf("invalid config: service.upstreamModel is only supported for service type '%s' (the body rewrite runs only on the JSON chatbot path), got '%s'", constant.ServiceTypeChatbot, cfg.Service.Type)
 		}
@@ -3723,6 +3785,11 @@ func applyAndValidateWith(cfg *Config, raw map[string]interface{}, overrides fun
 			return fmt.Errorf("invalid config: service.outputPrice / service.outputPriceUSDPerMillionTokens must be 0 for service type '%s' (the router bills decisions on input only; a non-zero output price would settle what the user was never charged)", constant.ServiceTypeDecisions)
 		}
 	}
+	if cfg.Service.Type == constant.ServiceTypeTool {
+		if err := validateToolService(&cfg.Service); err != nil {
+			return err
+		}
+	}
 	multiModelUSD := len(cfg.Service.ModelPricing) > 0
 	switch cfg.Service.PriceDenomination {
 	case constant.PriceDenominationNative:
@@ -4054,15 +4121,16 @@ func defaultConfigBase() *Config {
 			UserAddresses: []string{},
 		},
 		ConcurrencyLimit: ConcurrencyLimitConfig{
-			MaxGlobalConcurrent:  20,
-			MaxPerUserConcurrent: 5,
-			PerUserRPM:           30,
-			PerUserBurst:         5,
-			PerUserTPM:           0, // disabled by default
-			PerUserTPMBurst:      0,
-			PerUserIPM:           0, // disabled by default
-			PerUserIPMBurst:      0,
-			PerUserOverrides:     nil,
+			MaxGlobalConcurrent:    20,
+			MaxPerUserConcurrent:   5,
+			PerUserRPM:             30,
+			PerUserBurst:           5,
+			PerUserTPM:             0, // disabled by default
+			PerUserTPMBurst:        0,
+			PerUserIPM:             0, // disabled by default
+			PerUserIPMBurst:        0,
+			PerUserOverrides:       nil,
+			MaxFileParseConcurrent: 8,
 		},
 		Async: AsyncConfig{
 			Enabled:           true,

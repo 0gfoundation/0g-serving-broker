@@ -75,8 +75,9 @@ func (d *DB) AccumulateAndDeleteRequests(requests []*model.Request, opts Accumul
 
 	// speech-to-text writes seconds into input_count for whisper rows. Token
 	// accumulation would silently corrupt daily_stat.input_tokens, so skip
-	// it until #530 lands a dedicated audio_seconds column.
-	skipTokenAccumulation := opts.ServiceType == constant.ServiceTypeSpeechToText
+	// it until #530 lands a dedicated audio_seconds column. A tool's units are not
+	// tokens either; hourly_usage_stat keeps them under their own unit.
+	skipTokenAccumulation := opts.ServiceType == constant.ServiceTypeSpeechToText || opts.ServiceType == constant.ServiceTypeTool
 
 	// Per-wallet aggregation grouped by (user_address, model). Keyed off the
 	// same request batch so it shares the STT skip and never double-counts.

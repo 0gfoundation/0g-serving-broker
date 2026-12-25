@@ -127,7 +127,7 @@ multi-upstream routing lands. **No schema or query change is needed when that ha
 ### `Request.Unit` (new field)
 
 A new column on `model.Request` recording the authoritative billing unit (`tokens` /
-`seconds` / `images`) for that request's `InputCount`/`OutputCount`. Stamped at the point the
+`seconds` / `images` / `units`) for that request's `InputCount`/`OutputCount`. Stamped at the point the
 response processor decides the unit and sets the counts — in particular the `isDurationBilled`
 branch in `ctrl/speech_to_text.go`, since STT splits between seconds (whisper) and tokens
 (gpt-4o-transcribe) by response shape, so the unit cannot be inferred from `service_type`
@@ -144,7 +144,7 @@ and with the `upstream`, `model`, and `unit` dimensions added:
 | `hour` | DATETIME (UTC, truncated to the hour) | Part of primary key; bucketed by the request's `created_at`, **not** settlement time (see below) |
 | `upstream` | VARCHAR | Part of primary key; vendor label from `Request.Upstream` |
 | `model` | VARCHAR | Part of primary key; the served model |
-| `unit` | VARCHAR | Part of primary key; the authoritative billing unit for the count columns (`tokens` / `seconds` / `images`) |
+| `unit` | VARCHAR | Part of primary key; the authoritative billing unit for the count columns (`tokens` / `seconds` / `images` / `units`) |
 | `rate_class` | VARCHAR | Part of primary key; the mutually-exclusive, whole-request price class within a `unit` (chatbot input-length tier `tier:<=32000`, video resolution `res:1080p`). Populated in Phase 2 (was reserved-empty in Phase 1); `""` when the request carries no price class (untiered chatbot, per-image, whisper seconds). Being in the PK from the start avoided a primary-key-altering migration. See [the cost dimension](#cost-dimension-reconciliation-a-generic-rate_class-dimension--raw-base-unit). |
 | `is_whitelisted` | BOOL | Part of primary key; whitelisted traffic is counted here (it hits the upstream) but tagged so settlement-side views still exclude it — see [Definitional alignment](#whitelisted-traffic-must-be-counted-even-though-it-is-not-billed) |
 | `service_type` | VARCHAR | Informational context (`chatbot` / `speech-to-text` / `text-to-image` / …) |
@@ -190,6 +190,7 @@ lossy token-column skip `daily_stat` makes for STT (#530):
 | video-generation | `seconds` | 0 | raw output seconds (resolution carried in `rate_class`) |
 | embedding | `tokens` | input tokens | 0 |
 | decisions | `tokens` | input tokens | output tokens |
+| tool | `units` | 0 | the tool's own count (`usage.units`), 0 included |
 
 Reconciliation interprets the counts from `unit`: a `tokens` statement (MiniMax) is compared
 token-for-token, an `images` statement against `output_count`, a `seconds` statement against

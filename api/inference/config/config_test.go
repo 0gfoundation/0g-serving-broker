@@ -3987,6 +3987,111 @@ service:
 	}
 }
 
+// A config that leaves maxFileParseConcurrent out gets 8.
+func TestDefaultConfig_FileParseCap(t *testing.T) {
+	if got := defaultConfig().ConcurrencyLimit.MaxFileParseConcurrent; got != 8 {
+		t.Errorf("default maxFileParseConcurrent = %d, want 8", got)
+	}
+}
+
+// The shipped example must load as it is.
+func TestLoadConfig_ToolExampleLoads(t *testing.T) {
+	t.Setenv("CONFIG_FILE", "../integration/provider/config.tool.example.yaml")
+	cfg := &Config{}
+	if err := loadConfig(cfg); err != nil {
+		t.Fatalf("load the example: %v", err)
+	}
+	svc := cfg.Service
+	if svc.Type != constant.ServiceTypeTool || svc.ModelType != "web-search" || svc.TargetURL != "http://tool-server:8080" {
+		t.Errorf("type/model/targetUrl = %q/%q/%q", svc.Type, svc.ModelType, svc.TargetURL)
+	}
+	if svc.PriceDenomination != constant.PriceDenominationNative || svc.InputPrice != "0" || svc.OutputPrice != "0" {
+		t.Errorf("price = %s %q/%q, want NATIVE 0/0", svc.PriceDenomination, svc.InputPrice, svc.OutputPrice)
+	}
+	if !cfg.Whitelist.Enabled {
+		t.Error("the example must enable the whitelist")
+	}
+	// Without it no error carries ZG-Failure-Source, which the router reads.
+	if !cfg.Monitor.Enable {
+		t.Error("the example must enable monitor")
+	}
+	if got := cfg.ConcurrencyLimit.MaxFileParseConcurrent; got != 8 {
+		t.Errorf("maxFileParseConcurrent = %d, want 8", got)
+	}
+	for tool := range constant.ToolMaxUnits {
+		if !svc.ServesTool(tool) {
+			t.Errorf("the example does not offer %s", tool)
+		}
+	}
+	// The broker has to wait longer than 40s, and nginx gives up after 60s.
+	if d := cfg.ProviderHttp.TotalTimeout; d <= 40*time.Second || d >= 60*time.Second || cfg.ProviderHttp.ResponseHeaderTimeout != d {
+		t.Errorf("providerHttp = %+v", cfg.ProviderHttp)
+	}
+}
+
+func TestLoadConfig_ToolService(t *testing.T) {
+	const feed = "priceFeed:\n  sources: [\"coingecko\"]\n"
+	for _, tt := range []struct {
+		name, model, target, extra string
+		wantErr                    string // "" = loads
+	}{
+		{name: "zero price", extra: "  inputPrice: \"0\"\n  outputPrice: \"0\"\n"},
+		{name: "no price", extra: ""},
+		{name: "input price", extra: "  inputPrice: \"1\"\n", wantErr: "must be 0 for service type 'tool'"},
+		{name: "output price", extra: "  outputPrice: \"1\"\n", wantErr: "must be 0 for service type 'tool'"},
+		{name: "USD", extra: "  priceDenomination: USD\n  inputPriceUSDPerMillionTokens: \"0\"\n  outputPriceUSDPerMillionTokens: \"0\"\n" + feed, wantErr: "requires priceDenomination 'NATIVE'"},
+		{name: "unknown tool", model: "web-serch", wantErr: "is not a known tool"},
+		{name: "separated", extra: "  targetSeparated: true\n", wantErr: "without targetSeparated"},
+		{name: "centralized provider", target: "https://tools.example.com", extra: "  providerType: centralized\n  providerIdentity: exa\n", wantErr: "requires providerType 'decentralized'"},
+		{name: "server outside the CVM", target: "https://tools.example.com", wantErr: "targetUrl"},
+		{name: "upstreamModel", extra: "  upstreamModel: \"exa\"\n", wantErr: "upstreamModel"},
+		{name: "modelAliases", extra: "  modelAliases: [\"search\"]\n", wantErr: "modelAliases"},
+		{name: "several tools", extra: "  modelPricing:\n    - model: web-search\n    - {model: file-parse, inputPrice: \"0\", outputPrice: \"0\"}\n"},
+		{name: "several tools, type and modelInfo", extra: "  modelPricing:\n    - model: web-search\n      type: tool\n      modelInfo: {name: Web Search, description: Searches the web, contextLength: 1, maxCompletionTokens: 1, architecture: {modality: text->text, inputModalities: [text], outputModalities: [text]}, supportedParameters: [query]}\n"},
+		{name: "several tools, one unknown", extra: "  modelPricing:\n    - model: web-search\n    - model: web-ftch\n", wantErr: "is not a known tool"},
+		{name: "several tools, wildcard", extra: "  modelPricing:\n    - model: web-search\n    - model: \"*\"\n", wantErr: "is not a known tool"},
+		{name: "several tools, input price", extra: "  modelPricing:\n    - {model: web-search, inputPrice: \"1\"}\n", wantErr: "must be 0 for service type 'tool'"},
+		{name: "several tools, output price", extra: "  modelPricing:\n    - {model: web-search, outputPrice: \"1\"}\n", wantErr: "must be 0 for service type 'tool'"},
+		{name: "several tools, USD price", extra: "  modelPricing:\n    - {model: web-search, inputPriceUSDPerMillionTokens: \"1\"}\n", wantErr: "may set only"},
+		{name: "several tools, own target", extra: "  modelPricing:\n    - {model: web-search, targetUrl: \"http://other:1\"}\n", wantErr: "may set only"},
+		{name: "several tools, own identity", extra: "  modelPricing:\n    - {model: web-search, providerIdentity: exa}\n", wantErr: "may set only"},
+		{name: "several tools, twice the same", extra: "  modelPricing:\n    - model: web-search\n    - model: web-search\n", wantErr: "duplicate model"},
+		{name: "several tools, service.model missing", extra: "  modelPricing:\n    - model: web-fetch\n", wantErr: "must be one of the service.modelPricing entries"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			model, target := "web-search", "http://tool-server:8080"
+			if tt.model != "" {
+				model = tt.model
+			}
+			if tt.target != "" {
+				target = tt.target
+			}
+			t.Setenv("CONFIG_FILE", writeTestConfig(t, `
+service:
+  servingUrl: "http://example.com"
+  targetUrl: "`+target+`"
+  type: "tool"
+  model: "`+model+`"
+  verifiability: "TeeML"
+`+tt.extra))
+			cfg := &Config{}
+			err := loadConfig(cfg)
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Fatalf("want the config to load, got: %v", err)
+				}
+				if cfg.Service.InputPrice != "0" || cfg.Service.OutputPrice != "0" {
+					t.Errorf("prices = %q/%q, want 0/0", cfg.Service.InputPrice, cfg.Service.OutputPrice)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("want an error containing %q, got: %v", tt.wantErr, err)
+			}
+		})
+	}
+}
+
 // TestLoadConfig_EmbeddingRejectsServiceLevelModelAliases mirrors
 // TestLoadConfig_EmbeddingRejectsServiceLevelUpstreamModel for
 // service.modelAliases — same rewrite-path gap, same fix.

@@ -65,7 +65,7 @@ func (c *Ctrl) recordWhitelistedUsage(reqModel model.Request, inputCount, output
 }
 
 // UnitTotals is the broker's usage summed across all models for one billing unit
-// ("tokens" / "seconds" / "images") over the report window.
+// ("tokens" / "seconds" / "images" / "units") over the report window.
 type UnitTotals struct {
 	RequestCount          int64 `json:"requestCount"`
 	InputCount            int64 `json:"inputCount"`

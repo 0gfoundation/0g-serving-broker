@@ -21,6 +21,7 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/gin-gonic/gin"
 	"github.com/patrickmn/go-cache"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/wait"
 
@@ -35,6 +36,7 @@ import (
 	"github.com/0glabs/0g-serving-broker/inference/internal/db"
 	"github.com/0glabs/0g-serving-broker/inference/internal/proxy"
 	"github.com/0glabs/0g-serving-broker/inference/model"
+	"github.com/0glabs/0g-serving-broker/inference/monitor"
 )
 
 // Shared MySQL container DSN, initialized in TestMain.
@@ -133,6 +135,7 @@ type testEnv struct {
 	privateKey   *ecdsa.PrivateKey
 	userAddr     string
 	providerAddr string
+	metrics      *prometheus.Registry // empty unless cfg.Monitor.Enable
 
 	// The enclave's E2EE identity (0g-pc SPEC §4), populated only for a test that
 	// asked for it via setupSealedTestEnv. A sealed-request test needs all three: encPub to
@@ -145,6 +148,9 @@ type testEnv struct {
 	encPub    pccrypto.PublicKey
 	keyID     []byte
 	teeSigner string
+
+	// logger is the one the broker logs to, for a test that asserts on its output.
+	logger brokerlog.Logger
 }
 
 // setupTestEnv stands up the broker with no E2EE enclave key: the shape every
@@ -283,6 +289,10 @@ func setupTestEnvOpts(t *testing.T, e2eeEnabled bool, opts ...func(*config.Confi
 	}
 
 	c := ctrl.New(database, provContract, cfg, svcCache, teeService, nil, logger)
+	metrics := prometheus.NewRegistry()
+	if cfg.Monitor.Enable {
+		c.SetMetrics(monitor.NewMetrics("test", providerAddr, metrics))
+	}
 
 	// Pre-seed caches to avoid contract calls
 	c.SeedContractAccountCache(userAddr.Hex(), &contract.Account{
@@ -318,6 +328,8 @@ func setupTestEnvOpts(t *testing.T, e2eeEnabled bool, opts ...func(*config.Confi
 		privateKey:   privateKey,
 		userAddr:     userAddr.Hex(),
 		providerAddr: providerAddr,
+		logger:       logger,
+		metrics:      metrics,
 	}
 	if teeService != nil {
 		env.encPub = teeService.EncPublicKey

@@ -1,0 +1,323 @@
+package ctrl
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+
+	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
+
+	"github.com/0gfoundation/0g-pc-e2ee/protocol/proof"
+	"github.com/0gfoundation/0g-pc-e2ee/protocol/wire"
+	"github.com/0glabs/0g-serving-broker/common/errors"
+	constant "github.com/0glabs/0g-serving-broker/inference/const"
+	"github.com/0glabs/0g-serving-broker/inference/internal/db"
+	"github.com/0glabs/0g-serving-broker/inference/model"
+	"github.com/0glabs/0g-serving-broker/inference/monitor"
+)
+
+// This file serves the "tool" service type (0g-pc SPEC §7.8): a sealed request is
+// opened, run by a tool server in this CVM, and answered sealed and signed.
+//
+// A tool's arguments and results are the caller's content. Errors can pass the router
+// in the clear and logs are readable by the operator, so neither may quote anything the
+// caller, the tool server or its backend sent. Every message below is fixed text, and
+// an error returned from here is safe to log.
+
+// toolRoute is the one route a sealed tool request is accepted on (see
+// MaybeUnsealRequest).
+const toolRoute = "/tools/run"
+
+// maxToolErrorBody bounds how much of a tool server's error body is read for its code.
+const maxToolErrorBody = 64 << 10
+
+// toolError is an error as the caller sees it: {"error":{"message","type","code"}}.
+type toolError struct {
+	status  int
+	Message string `json:"message"`
+	Type    string `json:"type"`
+	Code    string `json:"code"`
+}
+
+var (
+	errToolEncryptionRequired = toolError{http.StatusBadRequest, "The tool request must be encrypted.", "invalid_request_error", "encryption_required"}
+	errUnknownTool            = toolError{http.StatusNotFound, "Unknown tool.", "invalid_request_error", "unknown_tool"}
+	errToolBackendFailed      = toolError{http.StatusBadGateway, "The tool backend failed.", "api_error", "tool_backend_failed"}
+	errToolRequestTimeout     = toolError{http.StatusRequestTimeout, "The request body did not arrive in time.", "invalid_request_error", "request_timeout"}
+
+	// toolServerErrors are the errors a tool server may report. Only the code is taken
+	// from its body, and only if it is one of these: an unknown code is text the
+	// broker cannot vouch for.
+	toolServerErrors = map[string]toolError{
+		"invalid_tool_input":          {http.StatusBadRequest, "The tool input is invalid.", "invalid_request_error", "invalid_tool_input"},
+		"query_empty_after_redaction": {http.StatusBadRequest, "Nothing is left to search for after redaction.", "invalid_request_error", "query_empty_after_redaction"},
+		"unsupported_file_type":       {http.StatusBadRequest, "The file type is not supported.", "invalid_request_error", "unsupported_file_type"},
+		"file_parse_failed":           {http.StatusBadRequest, "The file could not be parsed.", "invalid_request_error", "file_parse_failed"},
+		"tool_busy":                   {http.StatusTooManyRequests, "The tool is busy. Try again later.", "rate_limit_error", "tool_busy"},
+		errUnknownTool.Code:           errUnknownTool,
+		errToolBackendFailed.Code:     errToolBackendFailed,
+	}
+)
+
+// writeToolError answers with e and attributes the failure to source, one of the
+// monitor.FailureSource* values.
+func writeToolError(ctx *gin.Context, e toolError, source string) {
+	if source == monitor.FailureSourceClient || e.status < http.StatusInternalServerError {
+		ctx.Set("ignoreError", true)
+	}
+	ctx.Set(monitor.CtxKeyFailureSource, source)
+	ctx.JSON(e.status, gin.H{"error": e})
+	ctx.Abort()
+}
+
+// IsSealedToolRequest reports whether MaybeUnsealRequest opened this request under the
+// tool profile.
+func IsSealedToolRequest(ctx *gin.Context) bool {
+	_, sealed := e2eeSealedRequest(ctx)
+	profile, ok := e2eeProfile(ctx)
+	return sealed && ok && profile == wire.ProfileTool
+}
+
+// RefuseUnsealedTool answers a request that reached a tool service in the clear.
+func (c *Ctrl) RefuseUnsealedTool(ctx *gin.Context) {
+	writeToolError(ctx, errToolEncryptionRequired, monitor.FailureSourceClient)
+}
+
+// RefuseBusyTool answers 429 tool_busy, as a tool server short of capacity does, and
+// sets the failure's model label to the tool.
+func (c *Ctrl) RefuseBusyTool(ctx *gin.Context) {
+	ctx.Set(monitor.CtxKeyMetricModel, c.metricModel(ctx))
+	writeToolError(ctx, toolServerErrors["tool_busy"], monitor.FailureSourceUpstream)
+}
+
+// RefuseSlowToolBody answers 408 request_timeout, the caller's fault, to a tool
+// call whose body did not arrive before the connection's read deadline. It is in
+// the tool error format: the router takes any other body from a broker as the
+// broker refusing it, and counts it against the provider.
+//
+// The body is unread, so no tool is known: the failure's model label is left to
+// the caller (file-parse for a large body), never derived here.
+func (c *Ctrl) RefuseSlowToolBody(ctx *gin.Context) {
+	writeToolError(ctx, errToolRequestTimeout, monitor.FailureSourceClient)
+}
+
+// RefuseBusyToolUnread answers 429 tool_busy, attributed to the upstream, to a
+// tool call refused before its body was read. No tool is known yet, so the
+// failure has no model label, and none is derived: RefuseBusyTool's derivation
+// would fall back to the service's default tool, and log a broken invariant, on
+// every refusal of a burst.
+func (c *Ctrl) RefuseBusyToolUnread(ctx *gin.Context) {
+	writeToolError(ctx, toolServerErrors["tool_busy"], monitor.FailureSourceUpstream)
+}
+
+// AcceptTool records which tool an opened request names, or answers 404 unknown_tool
+// and returns false when this service does not offer it.
+//
+// The name is read as the tool server gets it (toolServerRequest), and the reader
+// behind usage and metrics has to see the same one: it also matches a key such as
+// "MODEL", so a body carrying both could run one tool and be counted as another.
+func (c *Ctrl) AcceptTool(ctx *gin.Context, reqBody []byte) bool {
+	var req map[string]json.RawMessage
+	var tool string
+	if json.Unmarshal(reqBody, &req) != nil || json.Unmarshal(req["model"], &tool) != nil ||
+		!c.Service.ServesTool(tool) || ExtractModelName(reqBody, ctx.GetHeader("Content-Type")) != tool {
+		writeToolError(ctx, errUnknownTool, monitor.FailureSourceClient)
+		return false
+	}
+	ctx.Set(CtxKeyResolvedModel, tool)
+	return true
+}
+
+// toolServerRequest is the body a tool server gets: the two fields of the contract.
+// Any other field came in the clear and may say who is calling, so it is dropped.
+func toolServerRequest(reqBody []byte) ([]byte, error) {
+	var req map[string]json.RawMessage
+	if json.Unmarshal(reqBody, &req) != nil {
+		return nil, errors.New("tool request is not a JSON object")
+	}
+	for field := range req {
+		if field != "model" && field != "input" {
+			delete(req, field)
+		}
+	}
+	body, err := json.Marshal(req)
+	return body, errors.Wrap(err, "encode tool request")
+}
+
+// failToolTransport answers a call the tool server never replied to. The transport
+// error itself is dropped: net/http quotes the bytes of a malformed reply in it.
+func (c *Ctrl) failToolTransport(ctx *gin.Context, err error) error {
+	cause := "request failed"
+	var op *net.OpError
+	switch {
+	case errors.Is(err, context.Canceled): // only the caller can cancel a tool call
+		c.logger.Warnf("call tool server failed: caller disconnected")
+		writeToolError(ctx, errToolBackendFailed, monitor.FailureSourceClient)
+		return errors.New("call tool server: caller disconnected")
+	case isUpstreamTimeout(err):
+		cause = "timeout"
+	case errors.As(err, &op) && op.Op == "dial":
+		cause = "cannot connect"
+	}
+	c.logger.Errorf("call tool server failed: %s", cause)
+	writeToolError(ctx, errToolBackendFailed, monitor.FailureSourceUpstream)
+	return fmt.Errorf("call tool server: %s", cause)
+}
+
+// handleToolServiceError relays a tool server's non-200 reply: the status and code of
+// an error it is known to report, with the broker's own message. Anything else is
+// tool_backend_failed.
+func (c *Ctrl) handleToolServiceError(ctx *gin.Context, resp *http.Response) error {
+	var body struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxToolErrorBody))
+	if err == nil {
+		_ = json.Unmarshal(raw, &body) // an unreadable body has no known code
+	}
+	e, known := toolServerErrors[body.Error.Code]
+	if !known {
+		e = errToolBackendFailed
+	}
+	// A 429 is the tool server short of capacity, not the caller's fault (as in
+	// handleServiceError).
+	source := monitor.FailureSourceUpstream
+	if e.status < http.StatusInternalServerError && e.status != http.StatusTooManyRequests {
+		source = monitor.FailureSourceClient
+	}
+	c.logger.Errorf("Tool server returned an error: model=%s, status=%d, code=%s, recognized=%t", c.metricModel(ctx), resp.StatusCode, e.Code, known)
+	writeToolError(ctx, e, source)
+	return nil
+}
+
+// handleToolResponse answers a sealed tool request with the tool server's result.
+//
+// It writes nothing until the frame is sealed and its signature is cached, so a
+// failure at any step leaves the caller with an error, no result and no ZG-Res-Key.
+// The usage is the tool server's own count, never an estimate: a response without a
+// valid one is refused.
+func (c *Ctrl) handleToolResponse(ctx *gin.Context, resp *http.Response, reqBody []byte, reqModel model.Request) error {
+	defer resp.Body.Close()
+
+	fail := func(step string, err error, source string) error {
+		err = errors.Wrap(err, step)
+		c.logger.Errorf("tool response refused: %v", err)
+		writeToolError(ctx, errToolBackendFailed, source)
+		return err
+	}
+
+	// The proxy already refuses these; a result must not leave unsealed by any path.
+	if !IsSealedToolRequest(ctx) {
+		c.RefuseUnsealedTool(ctx)
+		return errors.New("tool response for a request that was not sealed")
+	}
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		// Not err: net/http quotes the bytes of a malformed trailer in it.
+		source := monitor.FailureSourceUpstream
+		if errors.Is(err, context.Canceled) {
+			source = monitor.FailureSourceClient
+		}
+		return fail("read tool response", errors.New("the body is broken or was cut off"), source)
+	}
+	tool, units, frame, err := checkToolResponse(reqBody, body)
+	if err != nil {
+		return fail("check tool response", err, monitor.FailureSourceUpstream)
+	}
+
+	sealed, _, respBindHash, err := c.maybeSealNonStreamResponse(ctx, frame)
+	if err != nil {
+		return fail("seal tool response", err, monitor.FailureSourceBroker)
+	}
+	reqBindHash, ok := e2eeReqBindHash(ctx)
+	if !ok {
+		return fail("sign tool response", errors.New("request binding hash missing from context"), monitor.FailureSourceBroker)
+	}
+	chatKey := uuid.NewString()
+	signedText := proof.SignedTextE2EEFromHashes(reqBindHash, respBindHash)
+	if err := c.signChatResponse(ctx, reqBody, sealed, chatKey, signedText, reqModel.Upstream); err != nil {
+		return fail("sign tool response", err, monitor.FailureSourceBroker)
+	}
+
+	ctx.Writer.Header().Set("ZG-Res-Key", chatKey)
+	ctx.Writer.Header().Set("Content-Type", "application/json")
+	if _, err := ctx.Writer.Write(sealed); err != nil {
+		// The tool ran, so the usage below still counts.
+		c.logger.Warnf("write tool response (%d bytes): %v", len(sealed), err)
+	}
+
+	reqModel.ModelName = tool
+	reqModel.Unit = constant.BillingUnitUnits
+	if reqModel.IsWhitelisted {
+		c.recordWhitelistedUsage(reqModel, 0, units, 0, 0, "")
+		return nil
+	}
+	return c.closeToolRequest(reqModel, units)
+}
+
+// closeToolRequest counts a finished call and removes its request row, as settlement
+// does for other service types. The price is 0 (config.validateToolService), so there
+// is nothing to settle: left to settlement, the row would stay below minSettlementFee
+// for good, and one with 0 units would be pruned as unfinished and never counted.
+func (c *Ctrl) closeToolRequest(reqModel model.Request, units int64) error {
+	reqModel.OutputCount = units
+	return errors.Wrap(c.db.AccumulateAndDeleteRequests([]*model.Request{&reqModel}, db.AccumulateOptions{
+		ServiceType:     c.Service.Type,
+		RecordPerWallet: c.userUsageStats.Enabled,
+		FallbackModel:   c.Service.ModelType,
+	}), "record tool usage")
+}
+
+// checkToolResponse validates a tool server's response against the request it answers
+// and returns the tool that ran, its billable units, and the plaintext frame to seal.
+//
+// The frame is rebuilt from the three fields of the contract. Whatever else the tool
+// server sent is dropped: everything but `output` travels in the clear.
+func checkToolResponse(reqBody, respBody []byte) (tool string, units int64, frame []byte, err error) {
+	var req, resp, usage map[string]json.RawMessage
+	if json.Unmarshal(reqBody, &req) != nil {
+		return "", 0, nil, errors.New("request is not a JSON object")
+	}
+	if json.Unmarshal(respBody, &resp) != nil {
+		return "", 0, nil, errors.New("response is not a JSON object")
+	}
+
+	var requested string
+	if json.Unmarshal(req["model"], &requested) != nil || requested == "" {
+		return "", 0, nil, errors.New("request names no tool")
+	}
+	if json.Unmarshal(resp["model"], &tool) != nil || tool != requested {
+		return "", 0, nil, errors.New("response model is not the requested tool")
+	}
+	maxUnits, ok := constant.ToolMaxUnits[tool]
+	if !ok {
+		return "", 0, nil, errors.New("no unit limit is known for the requested tool")
+	}
+
+	var count *int64
+	if json.Unmarshal(resp["usage"], &usage) != nil || json.Unmarshal(usage["units"], &count) != nil || count == nil {
+		return "", 0, nil, errors.New("usage.units is missing or not a whole number")
+	}
+	if *count < 0 || *count > maxUnits {
+		return "", 0, nil, fmt.Errorf("usage.units is %d, want 0 to %d", *count, maxUnits)
+	}
+
+	var output map[string]json.RawMessage
+	if json.Unmarshal(resp["output"], &output) != nil || output == nil {
+		return "", 0, nil, errors.New("output is missing or not an object")
+	}
+
+	frame, err = json.Marshal(map[string]any{
+		"model":  tool,
+		"output": resp["output"],
+		"usage":  map[string]int64{"units": *count},
+	})
+	return tool, *count, frame, errors.Wrap(err, "encode response")
+}

@@ -45,6 +45,15 @@ type Proxy struct {
 	perUserRateLimiter        *middleware.PerUserRateLimiter
 	perUserTPMLimiter         *middleware.PerUserTPMLimiter
 	perUserIPMLimiter         *middleware.PerUserTPMLimiter
+
+	// fileParseLimiter caps the file-parse calls in flight on a tool service.
+	fileParseLimiter *middleware.ConcurrencyLimiter
+	// A large tool body must arrive within largeBodyGrace plus its length at
+	// largeBodyMinRate bytes a second; see limitLargeBodyRead.
+	largeBodyMinRate        int64
+	largeBodyGrace          time.Duration
+	largeBodyDeadlineFailed sync.Once
+
 	// imageServeLimiter throttles the unauthenticated /v1/proxy/images/{key}/{i}
 	// endpoint per-client-IP. The endpoint bypasses session auth (UUID-as-token
 	// model), so a bandwidth-amplification bound is the only defence against a
@@ -75,6 +84,9 @@ func New(ctrl *ctrl.Ctrl, engine *gin.Engine, allowOrigins []string, concurrency
 	if concurrencyConfig.MaxPerUserConcurrent <= 0 {
 		concurrencyConfig.MaxPerUserConcurrent = 5
 	}
+	if concurrencyConfig.MaxFileParseConcurrent <= 0 {
+		concurrencyConfig.MaxFileParseConcurrent = 8
+	}
 
 	// Resolve per-address overrides into one map per limiter dimension. Keys are
 	// lowercase addresses; only dimensions whose global limiter is enabled below
@@ -97,6 +109,9 @@ func New(ctrl *ctrl.Ctrl, engine *gin.Engine, allowOrigins []string, concurrency
 		// Configure concurrency limiter to match backend GPU capacity
 		concurrencyLimiter:        middleware.NewConcurrencyLimiter(concurrencyConfig.MaxGlobalConcurrent),
 		perUserConcurrencyLimiter: middleware.NewPerUserConcurrencyLimiter(concurrencyConfig.MaxPerUserConcurrent, concOverrides),
+		fileParseLimiter:          middleware.NewConcurrencyLimiter(concurrencyConfig.MaxFileParseConcurrent),
+		largeBodyMinRate:          largeBodyMinRate,
+		largeBodyGrace:            largeBodyReadGrace,
 	}
 
 	// Initialize per-user rate limiter if configured
@@ -168,6 +183,13 @@ func New(ctrl *ctrl.Ctrl, engine *gin.Engine, allowOrigins []string, concurrency
 
 	logger.Infof("Concurrency limits: global=%d, per-user=%d",
 		concurrencyConfig.MaxGlobalConcurrent, concurrencyConfig.MaxPerUserConcurrent)
+	if ctrl.Service.Type == constant.ServiceTypeTool && ctrl.Service.ServesTool(constant.ToolFileParse) {
+		logger.Infof("Concurrency limit: file-parse=%d", concurrencyConfig.MaxFileParseConcurrent)
+		if concurrencyConfig.MaxFileParseConcurrent >= concurrencyConfig.MaxGlobalConcurrent {
+			logger.Warnf("concurrencyLimit.maxFileParseConcurrent (%d) is not below maxGlobalConcurrent (%d): small file calls (1 MiB or less, which also hold a global slot) can take every global slot, and searches and fetches then get 429 tool_busy",
+				concurrencyConfig.MaxFileParseConcurrent, concurrencyConfig.MaxGlobalConcurrent)
+		}
+	}
 
 	// Configure CORS middleware
 	// IMPORTANT: This must handle OPTIONS preflight requests before they reach the proxy handler
@@ -209,7 +231,7 @@ func New(ctrl *ctrl.Ctrl, engine *gin.Engine, allowOrigins []string, concurrency
 	// 503 never reached the metrics and the broker looked failure-free precisely
 	// while shedding the most load. Now the abort unwinds back through
 	// TrackMetrics, which counts it (source=broker, status="Service
-	// Unavailable"). This also makes the concurrency limiter's ignoreError flag
+	// Unavailable"; on a tool service 429 tool_busy, source=upstream). This also makes the concurrency limiter's ignoreError flag
 	// live again: it keeps the 503 out of ErrorCount while FailureCount still
 	// records it. (RateLimitMiddleware is a no-op; the size limit 413 and the
 	// per-user 429s are emitted inside the handler, so those were already
@@ -253,10 +275,139 @@ func New(ctrl *ctrl.Ctrl, engine *gin.Engine, allowOrigins []string, concurrency
 //
 // The user address is empty because the cap aborts before ValidateSession
 // resolves one; record() treats "" as "count the total, attribute to no user".
+//
+// On a tool service a full global cap answers 429 tool_busy instead of 503,
+// attributed to the upstream, with no model label, and a signature fetch takes
+// no slot. A body over 1 MiB takes a
+// file-parse slot here instead of a global one; refused, it gets 429 tool_busy
+// under tool_concurrency, labelled file-parse, with its body unread.
 func (p *Proxy) globalConcurrencyMiddleware() gin.HandlerFunc {
-	return middleware.ConcurrencyLimitMiddleware(p.concurrencyLimiter, func(c *gin.Context) {
+	global := middleware.ConcurrencyLimitMiddleware(p.concurrencyLimiter, func(c *gin.Context) {
 		p.reject(c, monitor.RejectionGlobalConcurrency, "")
 	})
+	return func(c *gin.Context) {
+		p.serviceRoutesLock.RLock()
+		tool := p.serviceType == constant.ServiceTypeTool
+		p.serviceRoutesLock.RUnlock()
+		if !tool {
+			global(c)
+			return
+		}
+		// The router fetches each tool call's signature before it charges, so
+		// refusing the fetch would withhold a result that already ran. A tool
+		// service answers it from its signature cache, or with 404, and never
+		// forwards it, so it takes no slot.
+		if isSignatureFetch(c.Request) {
+			c.Next()
+			return
+		}
+		if !isLargeBody(c.Request) {
+			// A full global cap on a tool service is a busy tool to the router:
+			// 429 tool_busy, attributed to the upstream, which the router counts
+			// as a client fault in availability and relays as tool_busy. On a
+			// 503, whatever its body, the router marks the provider failed, so a
+			// burst of searches alone would take it out for everyone; a 429 only
+			// throttles it, where the router's throttle window is set (as on
+			// mainnet). The tool error format is what lets the router relay
+			// tool_busy instead of answering 502 tool_backend_failed and alerting.
+			if !p.concurrencyLimiter.Acquire() {
+				p.reject(c, monitor.RejectionGlobalConcurrency, "")
+				p.ctrl.RefuseBusyToolUnread(c)
+				return
+			}
+			defer p.concurrencyLimiter.Release()
+			c.Next()
+			return
+		}
+		// A body declared over the size cap is refused before it can hold a
+		// slot, or set a read deadline as long as the length it claims.
+		if c.Request.ContentLength > middleware.MaxRequestSize {
+			c.Set("ignoreError", true)
+			c.AbortWithStatusJSON(http.StatusRequestEntityTooLarge, gin.H{
+				"error": "Request body size exceeds the maximum allowed size of 32MB",
+			})
+			return
+		}
+		// A large tool request is a file (a search or fetch body is a few KB). It
+		// takes a file-parse slot instead of a global one, before its body is
+		// read: refused at once when files are full, it never holds a body in
+		// memory or a slot searches and fetches need while it arrives.
+		if !p.fileParseLimiter.Acquire() {
+			p.reject(c, monitor.RejectionToolConcurrency, "")
+			c.Set(monitor.CtxKeyMetricModel, constant.ToolFileParse)
+			p.ctrl.RefuseBusyTool(c)
+			return
+		}
+		defer p.fileParseLimiter.Release()
+		c.Set(ctxKeyLargeToolBody, true)
+		p.limitLargeBodyRead(c)
+		c.Next()
+	}
+}
+
+// A large tool body must have arrived within largeBodyReadGrace plus its length
+// at largeBodyMinRate bytes a second, as on the router: a 7 MB file is a 12.4 MB
+// body, so 17s; a body of unknown length is given largeBodyAssumed's, and one
+// declared over the size cap never gets here, so no deadline passes 37s.
+// Otherwise a caller sending slowly holds a file-parse slot for as long as the
+// server lets a body take, and a few such callers stop all file parsing. The
+// router sends from a data centre, far faster than 1 MiB/s.
+//
+// It is a bound, not a defence: the slot is taken before the caller is
+// authenticated (the broker validates the session after it has read and
+// unsealed the body), so a few connections sending slowly can still keep the
+// file-parse slots busy, each for up to that long. A per-IP limit would also
+// limit the router, which sends every sealed call from a few addresses.
+const (
+	largeBodyMinRate   = 1 << 20
+	largeBodyReadGrace = 5 * time.Second
+	largeBodyAssumed   = 16 << 20
+)
+
+// limitLargeBodyRead sets the connection's read deadline to the time c's body
+// may take. On HTTP/1, net/http clears it once the handler has read the body to
+// EOF (the proxy reads it whole), so a call then waiting for its tool is not cut
+// off. If the writer cannot set one (a test recorder), it warns once, and the
+// server's own read timeout, if any, is the only bound.
+func (p *Proxy) limitLargeBodyRead(c *gin.Context) {
+	n := c.Request.ContentLength
+	if n < 0 {
+		n = largeBodyAssumed
+	}
+	deadline := time.Now().Add(p.largeBodyGrace + time.Duration(n)*time.Second/time.Duration(p.largeBodyMinRate))
+	if err := http.NewResponseController(c.Writer).SetReadDeadline(deadline); err != nil {
+		p.largeBodyDeadlineFailed.Do(func() {
+			p.logger.Warnf("large tool bodies have no read deadline on this server: %v", err)
+		})
+	}
+}
+
+// isSignatureFetch reports whether r is a bodyless GET of /signature/<id> on a
+// canonical path.
+func isSignatureFetch(r *http.Request) bool {
+	if r.Method != http.MethodGet || r.ContentLength != 0 {
+		return false
+	}
+	_, targetPath := constant.SplitTargetRoute(r.RequestURI)
+	if constant.UnsafeMatchPath(targetPath) {
+		return false
+	}
+	return strings.HasPrefix(strings.ToLower(targetPath), "/signature/") && constant.IsAllowedFreePath(targetPath)
+}
+
+// largeToolBodyBytes is where a tool request body counts as a file, as the
+// router's LargeToolBodyBytes: a sealed 7 MB file is about 12.4 MB, a search or
+// fetch a few KB.
+const largeToolBodyBytes int64 = 1 << 20
+
+// ctxKeyLargeToolBody marks a request that holds a file-parse slot from
+// globalConcurrencyMiddleware.
+const ctxKeyLargeToolBody = "largeToolBody"
+
+// isLargeBody reports whether r declares a body over largeToolBodyBytes, or one
+// of unknown length (chunked), which may be as large.
+func isLargeBody(r *http.Request) bool {
+	return r.ContentLength > largeToolBodyBytes || r.ContentLength < 0
 }
 
 // SetOverloadGuard installs the engine-saturation gate. Call before serving;
@@ -426,7 +577,7 @@ func (p *Proxy) Close() {
 
 func (p *Proxy) Start() error {
 	switch p.ctrl.Service.Type {
-	case "zgStorage", "chatbot", "text-to-image", "speech-to-text", "image-editing", "video-generation", "embedding", "decisions":
+	case "zgStorage", "chatbot", "text-to-image", "speech-to-text", "image-editing", "video-generation", "embedding", "decisions", constant.ServiceTypeTool:
 		p.AddHTTPRoute(p.ctrl.Service.TargetURL, p.ctrl.Service.Type)
 	default:
 		return errors.New("invalid service type")
@@ -453,6 +604,13 @@ func (p *Proxy) AddHTTPRoute(targetURL, svcType string) {
 	p.serviceGroup.Any("*any", h)
 }
 
+// isReadTimeout reports whether err is the connection's read deadline passing
+// while the request body was read.
+func isReadTimeout(err error) bool {
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
 func (p *Proxy) proxyHTTPRequest(ctx *gin.Context) {
 	p.serviceRoutesLock.RLock()
 	targetURL := p.serviceTarget
@@ -477,6 +635,22 @@ func (p *Proxy) proxyHTTPRequest(ctx *gin.Context) {
 
 	p.logger.Debugf("Proxy: method=%s, url=%s, Content-Type=%s, Content-Length=%s", ctx.Request.Method, ctx.Request.URL.String(), ctx.Request.Header.Get("Content-Type"), ctx.Request.Header.Get("Content-Length"))
 	reqBody, err := io.ReadAll(ctx.Request.Body)
+	if err != nil && isReadTimeout(err) {
+		// The caller sent its body too slowly: its fault, not the broker's.
+		p.logger.Warnf("Proxy: request body did not arrive in time, method=%s, path=%s, Content-Length=%s", ctx.Request.Method, ctx.Request.URL.Path, ctx.Request.Header.Get("Content-Length"))
+		if svcType == constant.ServiceTypeTool {
+			if ctx.GetBool(ctxKeyLargeToolBody) {
+				ctx.Set(monitor.CtxKeyMetricModel, constant.ToolFileParse)
+			}
+			p.ctrl.RefuseSlowToolBody(ctx)
+			return
+		}
+		ctx.Set("ignoreError", true)
+		ctx.AbortWithStatusJSON(http.StatusRequestTimeout, gin.H{
+			"error": "The request body did not arrive in time.",
+		})
+		return
+	}
 	if err != nil {
 		p.logger.Errorf("Proxy: ReadAll error: %v, method=%s, url=%s, Content-Length=%s", err, ctx.Request.Method, ctx.Request.URL.String(), ctx.Request.Header.Get("Content-Length"))
 		// Check if the error is due to request body size limit
@@ -497,9 +671,16 @@ func (p *Proxy) proxyHTTPRequest(ctx *gin.Context) {
 	// E2EE (0g-pc SPEC §5–§6): if the request is sealed to this enclave, unseal it
 	// in-enclave and continue with the reconstructed plaintext body, so all
 	// downstream processing (model enforcement, billing, forwarding) operates on
-	// the real request. Fail-closed: a sealed request that cannot be opened is a
-	// client-caused rejection, never forwarded as cleartext.
+	// the real request. Fail-closed: a sealed request that cannot be opened is
+	// refused, never forwarded as cleartext. The client caused it, unless the
+	// broker holds no enc key: a tool service then answers 503, its own fault;
+	// other service types keep the 400.
 	unsealed, err := p.ctrl.MaybeUnsealRequest(ctx, targetPath, reqBody)
+	if svcType == constant.ServiceTypeTool && errors.Is(err, ctrl.ErrE2EEKeyUnavailable) {
+		// The broker's own fault, so not marked ignoreError.
+		p.handleBrokerError(ctx, errors.ServiceUnavailable(err), "")
+		return
+	}
 	if err != nil {
 		ctx.Set("ignoreError", true)
 		if errors.Is(err, ctrl.ErrE2EEKeyMismatch) {
@@ -530,6 +711,14 @@ func (p *Proxy) proxyHTTPRequest(ctx *gin.Context) {
 		}
 
 		if p.handleImageServeRoute(ctx, targetPath) {
+			return
+		}
+
+		// A tool server serves /tools/run and nothing else, and what reaches it must
+		// have come sealed. So a tool service proxies none of the routes below.
+		if svcType == constant.ServiceTypeTool {
+			ctx.Set("ignoreError", true)
+			ctx.JSON(http.StatusNotFound, gin.H{"error": "not found"})
 			return
 		}
 
@@ -724,6 +913,16 @@ func (p *Proxy) proxyHTTPRequest(ctx *gin.Context) {
 		return
 	}
 
+	// A tool's arguments are only ever accepted sealed. Past this point a request on a
+	// tool service was opened by MaybeUnsealRequest, on /tools/run.
+	if svcType == constant.ServiceTypeTool && !ctrl.IsSealedToolRequest(ctx) {
+		p.ctrl.RefuseUnsealedTool(ctx)
+		return
+	}
+	if svcType == constant.ServiceTypeTool && !p.ctrl.AcceptTool(ctx, reqBody) {
+		return
+	}
+
 	userAddress, err := p.ctrl.ValidateSession(ctx)
 	if err != nil {
 		// Session validation errors are user-caused (invalid token, expired session, etc.)
@@ -778,6 +977,21 @@ func (p *Proxy) proxyHTTPRequest(ctx *gin.Context) {
 				ctx.Set("ipmLimiter", p.perUserIPMLimiter)
 			}
 		}
+	}
+
+	// File parsing is slow and memory-heavy, so it has a cap of its own: past it
+	// a call gets 429 tool_busy, and searches and fetches keep the global cap. A
+	// large body took its file-parse slot before it was read; a small file takes
+	// one here, after the per-user gates, so a call they refuse never holds one.
+	// A large body that turns out not to be a file keeps the slot it holds.
+	if svcType == constant.ServiceTypeTool && !ctx.GetBool(ctxKeyLargeToolBody) &&
+		ctx.GetString(ctrl.CtxKeyResolvedModel) == constant.ToolFileParse {
+		if !p.fileParseLimiter.Acquire() {
+			p.reject(ctx, monitor.RejectionToolConcurrency, userAddress)
+			p.ctrl.RefuseBusyTool(ctx)
+			return
+		}
+		defer p.fileParseLimiter.Release()
 	}
 
 	// Set rate limit response headers BEFORE forwarding to backend.
@@ -986,6 +1200,12 @@ func (p *Proxy) proxyHTTPRequest(ctx *gin.Context) {
 	switch svcType {
 	case "zgStorage", "chatbot", "speech-to-text", "embedding", "decisions":
 		expectedInputFee = "0"
+	case constant.ServiceTypeTool:
+		expectedInputFee = "0"
+		// A tool row is counted when the call ends (ctrl.closeToolRequest), from this
+		// copy and not from the database, so the copy has to carry the receive time.
+		receivedAt := time.Now()
+		req.CreatedAt = &receivedAt
 	case "text-to-image":
 		_, imageNum, err := p.ctrl.GetTextToImageInputFeeAndImageNum(reqBody)
 		if err != nil {
