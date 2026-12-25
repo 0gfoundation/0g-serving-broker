@@ -61,17 +61,23 @@ func runtimeHandler() http.Handler {
 			w.WriteHeader(422)
 			return
 		}
-		if err := a.applyRuntime(input, r.URL.Path); err != nil {
+		var confirmed bool
+		if err := a.applyRuntime(input, r.URL.Path, &confirmed); err != nil {
 			a = newAdmin(os.Getenv("NEWAPI_URL"))
 			log.Printf("TeeTLS catalog update refused: %v", err)
 			w.WriteHeader(503)
+			return
+		}
+		if r.URL.Path == "/reset" {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(confirmed)
 			return
 		}
 		w.WriteHeader(204)
 	})
 }
 
-func (a *adminClient) applyRuntime(input teetls.RelayUpdate, op string) error {
+func (a *adminClient) applyRuntime(input teetls.RelayUpdate, op string, confirmed *bool) error {
 	reset := op == "/reset"
 	if reset {
 		if _, err := readPlan(os.Getenv(teetls.ConfigEnv), "/etc/teetls", true); err != nil {
@@ -136,7 +142,13 @@ func (a *adminClient) applyRuntime(input teetls.RelayUpdate, op string) error {
 	if err = a.readToken(password, "/tokens/NEWAPI_READ_TOKEN"); err != nil {
 		return err
 	}
-	return credentials.Write("/tokens/NEWAPI_LINE_TOKEN", token)
+	if err = credentials.Write("/tokens/NEWAPI_LINE_TOKEN", token); err != nil {
+		return err
+	}
+	// The options and catalog have already been verified. A stale public cache
+	// must not prevent Shell from serving the measured baseline.
+	*confirmed = a.verifyPrices(p) == nil
+	return nil
 }
 
 // Reconcile only the dedicated chat relay. Do not truncate the database,
@@ -223,10 +235,7 @@ func (a *adminClient) reconcile(p *plan, reset bool, added string) error {
 	if err := a.catalog(p, false); err != nil {
 		return err
 	}
-	if reset {
-		return a.verifyPrices(p)
-	}
-	if added != "" {
+	if !reset && added != "" {
 		return a.verifyPrices(&plan{Options: p.Options, Metadata: map[string]modelMetadata{added: p.Metadata[added]}})
 	}
 	return nil
@@ -235,7 +244,7 @@ func (a *adminClient) reconcile(p *plan, reset bool, added string) error {
 // Update just one alias in New API's shared option maps. A partial write
 // must be reported to the operator, never compensated with a stale snapshot.
 func (a *adminClient) updatePrice(p *plan) error {
-	if err := ensureOptions(&plan{Options: map[string]object{"ModelRatio": p.Options["ModelRatio"], "CompletionRatio": p.Options["CompletionRatio"]}}); err != nil {
+	if err := syncOptions(&plan{Options: map[string]object{"ModelRatio": p.Options["ModelRatio"], "CompletionRatio": p.Options["CompletionRatio"]}}, false); err != nil {
 		return err
 	}
 	return a.verifyPrices(p)

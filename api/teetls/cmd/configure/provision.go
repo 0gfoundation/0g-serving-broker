@@ -48,7 +48,8 @@ func (a *adminClient) provision(p *plan) (err error) {
 	return credentials.Write("/tokens/NEWAPI_LINE_TOKEN", token)
 }
 
-func ensureOptions(p *plan) error {
+func ensureOptions(p *plan) error { return syncOptions(p, true) }
+func syncOptions(p *plan, enforceRetries bool) error {
 	values, err := options("GET")
 	if err != nil {
 		return err
@@ -59,7 +60,7 @@ func ensureOptions(p *plan) error {
 			current[v.Key] = v.Value
 		}
 		updates := []option{}
-		if current["RetryTimes"] != "0" {
+		if enforceRetries && current["RetryTimes"] != "0" {
 			updates = append(updates, option{"RetryTimes", "0"})
 		}
 		for key, changes := range p.Options {

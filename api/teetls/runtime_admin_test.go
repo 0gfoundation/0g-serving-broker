@@ -1,8 +1,10 @@
 package teetls
 
 import (
+	"context"
 	"encoding/json"
-
+	"errors"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -210,8 +212,110 @@ func TestRuntimeRecovery(t *testing.T) {
 			require.Equal(t, "v1", h.operator.current.Version)
 			require.Empty(t, h.catalog)
 			if failure == "apply" {
-				require.Equal(t, []string{"runtime/prepare", "apply", "runtime/abort"}, ops)
+				require.Equal(t, []string{"runtime/prepare", "apply", "runtime/abort", "apply"}, ops)
 			}
 		})
 	}
+}
+
+func TestRuntimeCatalogRepairRetry(t *testing.T) {
+	var writes int
+	h := managementFixture(t, func(socket, op string, in, out any) error {
+		if op == "apply" {
+			writes++
+			update := in.(RelayUpdate)
+			require.Empty(t, update.NewAlias)
+			if writes == 1 {
+				require.Equal(t, "replacement", update.Models["model@beta"].Upstream)
+			} else {
+				require.Equal(t, "model", update.Models["model@beta"].Upstream)
+			}
+			if writes <= 3 {
+				return errors.New("relay unavailable")
+			}
+		}
+		return nil
+	})
+	h.operator.current.Vendors["beta"] = RuntimeVendor{"beta", "https://beta.test", "bearer", true}
+	var model RuntimeModel
+	require.NoError(t, json.Unmarshal([]byte(runtimeModelBody), &model))
+	h.operator.current.Models["model@beta"] = model
+	edit := func(body string) int {
+		return runtimeRequest(h, "PUT", "/internal/models/model@beta", "v1", runtimeSecret, body).Code
+	}
+	require.Equal(t, 503, edit(strings.Replace(runtimeModelBody, `"model"`, `"replacement"`, 1)))
+	require.True(t, h.operator.catalogDirty)
+	require.Equal(t, 503, edit(runtimeModelBody))
+	require.Equal(t, 200, edit(runtimeModelBody))
+	require.False(t, h.operator.catalogDirty)
+	require.Equal(t, 4, writes)
+}
+
+func TestRuntimeBaselinePricePending(t *testing.T) {
+	var ops []string
+	h := managementFixture(t, func(socket, op string, in, out any) error {
+		ops = append(ops, op)
+		if op == "reset" {
+			*out.(*bool) = false
+		}
+		return nil
+	})
+	a := h.operator
+	a.current.Vendors["beta"] = RuntimeVendor{"beta", "https://beta.test", "bearer", true}
+	var model RuntimeModel
+	require.NoError(t, json.Unmarshal([]byte(runtimeModelBody), &model))
+	a.current.Models["model@beta"] = model
+	require.NoError(t, a.stage("sock", routeUpdate{Config: a.current}, "reset"))
+	require.Contains(t, a.unconfirmed, "model@beta")
+	require.Equal(t, 200, runtimeRequest(h, "PUT", "/internal/models/model@beta", "v1", runtimeSecret, runtimeModelBody).Code)
+	require.Empty(t, a.unconfirmed)
+	require.Equal(t, []string{"reset", "runtime/commit", "price"}, ops)
+}
+
+func TestRuntimeEgressRestart(t *testing.T) {
+	t.Setenv("TEETLS_RUNTIME", "1")
+	t.Setenv("TEETLS_UPSTREAM_ONE_KEY", "test-one")
+	t.Setenv("TEETLS_UPSTREAM_TWO_KEY", "test-two")
+	e := managedEgress(t)
+	dir, err := os.MkdirTemp("/tmp", "rt-")
+	require.NoError(t, err)
+	defer os.RemoveAll(dir)
+	e.config.Socket = dir + "/control.sock"
+	e.config.Listen = "127.0.0.1:0"
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- e.Run(ctx) }()
+	defer func() { cancel(); require.NoError(t, <-done) }()
+	var base map[string]RuntimeVendor
+	require.Eventually(t, func() bool { return socketCall(e.config.Socket, "runtime/base", routeUpdate{}, &base) == nil }, 3*time.Second, 10*time.Millisecond)
+	require.Len(t, base, 2)
+	h := managementFixture(t, socketCall)
+	h.shell.config.Socket = e.config.Socket
+	h.shell.config.revision = "previous-generation"
+	watchdog, stop := context.WithTimeout(ctx, 8*time.Second)
+	defer stop()
+	h.WatchRuntime(watchdog, stop)
+	require.ErrorIs(t, watchdog.Err(), context.Canceled)
+}
+
+func TestRuntimeAdmissionChanges(t *testing.T) {
+	c := RuntimeConfig{Vendors: map[string]RuntimeVendor{"a": {Enabled: true}, "b": {Enabled: true}, "c": {Enabled: true}}, Models: map[string]RuntimeModel{"m": {Channel: "a", Enabled: true}, "n": {Channel: "b"}}}
+	u := routeUpdate{Previous: "old", Config: c.clone(), KeyChannel: "c"}
+	u.Config.Models["n"] = RuntimeModel{Channel: "b", Enabled: true}
+	e := &Egress{config: &Config{grants: c.grants()}, required: u.requiredGrants(c)}
+	s := &activeRoutes{allowed: map[string]bool{"c": true}, expires: time.Now().Add(time.Minute)}
+	require.Error(t, e.checkAdmission(s))
+	s.allowed["b"] = true
+	require.NoError(t, e.checkAdmission(s))
+	delete(s.allowed, "c")
+	require.Error(t, e.checkAdmission(s))
+	u.Config.Models["m"] = RuntimeModel{Channel: "a", Enabled: true, Capabilities: []string{"tools"}}
+	require.True(t, u.requiredGrants(c)["a"])
+}
+
+func TestExactBill(t *testing.T) {
+	body := []byte(`{"success":true,"data":{"items":[{"request_id":"abc","quota":480}]}}`)
+	require.False(t, billed(body, "abc", 48))
+	require.False(t, billed(body, "ab", 480))
+	require.True(t, billed(body, "abc", 480))
 }

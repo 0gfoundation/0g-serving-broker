@@ -50,12 +50,13 @@ func socketCall(socket, path string, body, out any) error {
 }
 
 type runtimeAdmin struct {
-	mu          sync.RWMutex
-	token       string
-	current     RuntimeConfig
-	call        controlCall
-	edits       sync.Mutex // Serialize admin requests separately from in-flight inference.
-	unconfirmed map[string]RuntimePrice
+	mu           sync.RWMutex
+	token        string
+	current      RuntimeConfig
+	call         controlCall
+	edits        sync.Mutex // Serialize admin requests separately from in-flight inference.
+	catalogDirty bool       // A failed relay write may have removed an existing channel.
+	unconfirmed  map[string]RuntimePrice
 }
 
 // RelayUpdate contains no credentials. Only a newly provisioned alias needs initial prices.
@@ -64,10 +65,26 @@ type RelayUpdate struct {
 	NewAlias string `json:"new_alias,omitempty"`
 }
 
+// Repair only the relay mappings. An empty NewAlias leaves every price intact.
+func (a *runtimeAdmin) repairCatalog() error {
+	err := a.call(configureSocket, "apply", RelayUpdate{RuntimeConfig: a.current}, nil)
+	a.catalogDirty = err != nil
+	if err != nil {
+		log.Print("TeeTLS relay catalog recovery pending")
+	}
+	return err
+}
+
 // Only mapping changes touch the relay catalog. The caller publishes Shell's
 // new generation under mu after Egress confirms the same revision.
 func (a *runtimeAdmin) stage(socket string, u routeUpdate, op string) error {
 	marker := routeUpdate{Config: RuntimeConfig{Version: u.Config.Version}}
+	if a.catalogDirty {
+		if err := a.repairCatalog(); err != nil {
+			_ = a.call(socket, "runtime/abort", marker, nil)
+			return err
+		}
+	}
 	if op != "" {
 		update := RelayUpdate{RuntimeConfig: u.Config}
 		if op == "add" {
@@ -79,14 +96,39 @@ func (a *runtimeAdmin) stage(socket string, u routeUpdate, op string) error {
 			}
 			op = "apply"
 		}
-		if err := a.call(configureSocket, op, update, nil); err != nil {
+		var result any
+		var confirmed bool
+		if op == "reset" {
+			result = &confirmed
+		}
+		if err := a.call(configureSocket, op, update, result); err != nil {
 			_ = a.call(socket, "runtime/abort", marker, nil)
+			if op == "apply" {
+				_ = a.repairCatalog()
+			}
 			return err
+		}
+		if op == "reset" && !confirmed {
+			a.unconfirmed = make(map[string]RuntimePrice, len(u.Config.Models))
+			for name, m := range u.Config.Models {
+				a.unconfirmed[name] = m.Pricing
+			}
+			log.Print("TeeTLS baseline prices unconfirmed, retry via model PUT")
 		}
 	}
 	if err := a.call(socket, "runtime/commit", marker, nil); err != nil {
 		var live string
-		if a.call(socket, "runtime/status", routeUpdate{}, &live) != nil || live != u.Config.Version {
+		// Serialize abort with any outstanding commit before deciding which
+		// generation is live. Never revert a successfully committed generation.
+		_ = a.call(socket, "runtime/abort", marker, nil)
+		if a.call(socket, "runtime/status", routeUpdate{}, &live) != nil {
+			a.catalogDirty = op == "apply"
+			return err
+		}
+		if live != u.Config.Version {
+			if op == "apply" {
+				_ = a.repairCatalog()
+			}
 			return err
 		}
 	}
@@ -324,13 +366,19 @@ func (l *Line) manage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	u.Config = next
+	// Drain in-flight requests before taking a finalized registry snapshot.
+	if !dry {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if r.Context().Err() != nil {
+			return
+		}
+	}
 	err = a.call(cfg.Socket, "runtime/prepare", u, nil)
 	if err == nil {
 		if dry {
 			err = a.call(cfg.Socket, "runtime/abort", routeUpdate{Config: RuntimeConfig{Version: next.Version}}, nil)
 		} else {
-			a.mu.Lock()
-			defer a.mu.Unlock()
 			if r.Context().Err() != nil {
 				_ = a.call(cfg.Socket, "runtime/abort", routeUpdate{Config: RuntimeConfig{Version: next.Version}}, nil)
 				return

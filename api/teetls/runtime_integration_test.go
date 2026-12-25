@@ -29,6 +29,23 @@ func runtimeRequest(h *Line, method, path, version, token, body string) *httptes
 	return w
 }
 
+func billed(body []byte, id string, quota int) bool {
+	var page struct {
+		Success bool
+		Data    struct {
+			Items []struct {
+				ID    string `json:"request_id"`
+				Quota *int
+			}
+		}
+	}
+	if json.Unmarshal(body, &page) != nil || !page.Success || len(page.Data.Items) != 1 {
+		return false
+	}
+	row := page.Data.Items[0]
+	return row.ID == id && row.Quota != nil && *row.Quota == quota
+}
+
 // Only invoked by tests/local/runtime.sh on an internal Docker network.
 func TestRuntimeNewAPI(t *testing.T) {
 	if os.Getenv("TEETLS_RUNTIME_TEST") != "1" {
@@ -130,15 +147,31 @@ func TestRuntimeNewAPI(t *testing.T) {
 	checkBill := func(id string, quota int) {
 		require.Eventually(t, func() bool {
 			r := invoke(h, "/api/log/?type=2&p=1&page_size=10&request_id="+id, "", strings.Repeat("R", 32), "")
-			return r.Code == 200 && strings.Contains(r.Body.String(), id) && strings.Contains(r.Body.String(), fmt.Sprintf(`"quota":%d`, quota))
+			return r.Code == 200 && billed(r.Body.Bytes(), id, quota)
 		}, 5*time.Second, 200*time.Millisecond)
 	}
 	chat("gpt-4o@alpha", false)
+	// Reject commit after a real New API channel replacement. Both mappings
+	// and the previous independent price must survive.
+	relay := h.operator.call
+	h.operator.call = func(socket, op string, in, out any) error {
+		if op == "runtime/commit" {
+			return fmt.Errorf("stale snapshot")
+		}
+		return relay(socket, op, in, out)
+	}
+	edit("PUT", "models/gpt-4o@beta", strings.Replace(strings.Replace(model, "gpt-4o", "other", 1), `"ratio":2`, `"ratio":3`, 1), 503)
+	h.operator.call = relay
+	require.False(t, h.operator.catalogDirty)
 	id := chat("gpt-4o@beta", false)
 	checkBill(id, 48)
 	chat("gpt-4o@beta", true)
 	edit("PUT", "models/gpt-4o@beta", model, 200)
 	edit("PUT", "models/gpt-4o@beta", strings.Replace(model, "tools", "response_format", 1), 200)
+	w = invoke(h, "/api/pricing", "", "", "")
+	require.Equal(t, 200, w.Code)
+	require.Contains(t, w.Body.String(), "cap:response_format")
+	require.NotContains(t, w.Body.String(), "cap:tools")
 	edit("PUT", "models/alias@beta", model, 200)
 	chat("alias@beta", false)
 	edit("DELETE", "models/alias@beta", "", 409)
@@ -181,6 +214,15 @@ func TestRuntimeNewAPI(t *testing.T) {
 	edit("DELETE", "vendors/beta", "", 200)
 	edit("PUT", "vendors/beta", vendor, 200)
 	edit("PUT", "models/gpt-4o@beta", model, 200)
+	// Two simultaneous revocations must not prevent sequential removal.
+	deny.Store(true)
+	disabled := strings.Replace(strings.Replace(vendor, `"api_key":"vendor-beta",`, "", 1), "true", "false", 1)
+	edit("PUT", "vendors/beta", disabled, 200)
+	_, ok := lab.e.runtime.Load().activeVendor("alpha")
+	require.False(t, ok)
+	edit("PUT", "vendors/beta", vendor, 422)
+	edit("PUT", "vendors/alpha", strings.ReplaceAll(disabled, "beta", "alpha"), 200)
+	deny.Store(false)
 	h = boot()
 	require.NotContains(t, lab.e.runtime.Load().upstreamKeys, "beta")
 	require.Empty(t, h.operator.current.Vendors["beta"].Origin)

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"slices"
 )
 
 // Verify the public view consumed by Router as well as the management options.
@@ -19,6 +20,8 @@ func (a *adminClient) verifyPrices(p *plan) error {
 		Success bool
 		Groups  map[string]float64 `json:"group_ratio"`
 		Data    []struct {
+			Groups     []string `json:"enable_groups"`
+			Endpoints  []string `json:"supported_endpoint_types"`
 			Model      string   `json:"model_name"`
 			Type       *int     `json:"quota_type"`
 			Ratio      float64  `json:"model_ratio"`
@@ -32,6 +35,9 @@ func (a *adminClient) verifyPrices(p *plan) error {
 	for _, m := range prices.Data {
 		if _, ok := p.Metadata[m.Model]; !ok {
 			continue
+		}
+		if (!slices.Contains(m.Groups, "teetls") && !slices.Contains(m.Groups, "all")) || !slices.Contains(m.Endpoints, "openai") {
+			return errors.New("relay price invisible to TeeTLS")
 		}
 		if seen[m.Model] || m.Type == nil || *m.Type != 0 || m.Completion == nil || p.Options["ModelRatio"][m.Model] != m.Ratio || p.Options["CompletionRatio"][m.Model] != *m.Completion {
 			return errors.New("relay price mismatch")

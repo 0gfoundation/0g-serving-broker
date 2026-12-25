@@ -8,7 +8,6 @@ parser.add_argument("digest")
 parser.add_argument("destination", type=Path)
 parser.add_argument("--upstream-key", action="append", metavar="ENV_NAME",
                     help="repeat for each Egress credential alias, omit for disabled channels")
-parser.add_argument("--isolate-egress", action="store_true", help="remove public egress network for injection-only tests")
 parser.add_argument("--enable-drain", action="store_true", help="include the operator token and persistent drain volume")
 parser.add_argument("--enable-admin", action="store_true", help="enable volatile chat catalog management")
 args = parser.parse_args()
@@ -18,10 +17,6 @@ if not re.fullmatch(r"sha256:[a-f0-9]{64}", args.digest):
 base = Path(__file__).parent
 compose = (base / "compose.yaml.in").read_text().replace("@IMAGE@", "ghcr.io/0gfoundation/teetls@" + args.digest)
 manifest = (base / "cvm.yaml").read_text()
-if args.isolate_egress:
-    compose = compose.replace("networks: [vendor, internet]", "networks: [vendor]").replace("  internet: {}\n", "")
-    if "internet" in compose or "networks: [vendor]" not in compose:
-        parser.error("could not isolate Egress")
 if args.upstream_key:
     keys = sorted(set(args.upstream_key))
     if len(keys) != len(args.upstream_key) or any(
@@ -33,8 +28,8 @@ if args.upstream_key:
 if re.fullmatch(r"teetls-staging-v[1-9][0-9]*", args.destination.name):
     manifest = manifest.replace("name: teetls-staging-v1", f"name: {args.destination.name}")
 if args.enable_admin:
-    if args.isolate_egress:
-        parser.error("runtime requires access to the vendor registry")
+    # A read-only mount still grants access to the Egress control socket.
+    compose = compose.replace(', "evidence:/run/teetls:ro"', '')
     compose = compose.replace('"/usr/local/bin/configure", "provision"', '"/usr/local/bin/configure", "manage"')
     compose = compose.replace('configure: {condition: service_completed_successfully}', 'configure: {condition: service_healthy}')
     compose = compose.replace('    restart: "no"\n  egress:', '    healthcheck:\n      test: ["CMD", "/usr/bin/test", "-S", "/tokens/configure.sock"]\n      interval: 2s\n      retries: 30\n    restart: unless-stopped\n  egress:')

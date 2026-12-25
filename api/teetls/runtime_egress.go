@@ -7,7 +7,6 @@ import (
 	"os"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/0glabs/0g-serving-broker/teetls/internal/allowlist"
 )
@@ -83,11 +82,11 @@ func (e *Egress) runtimeMux(ctx context.Context, mux *http.ServeMux) {
 			}
 			next := c.pending
 			routes := next.handler.routes.Load()
-			if c.live != nil && next.handler.registryHeight.Load() < c.live.handler.registryHeight.Load() {
+			if next.handler.checkAdmission(routes) != nil {
 				w.WriteHeader(409)
 				return
 			}
-			if routes == nil || !time.Now().Before(routes.expires) || len(routes.vendors) != len(next.handler.config.Vendors) {
+			if c.live != nil && routes.height < c.live.handler.registryHeight.Load() {
 				w.WriteHeader(409)
 				return
 			}
@@ -102,6 +101,22 @@ func (e *Egress) runtimeMux(ctx context.Context, mux *http.ServeMux) {
 		}
 		w.WriteHeader(204)
 	})
+}
+
+func (u routeUpdate) requiredGrants(old RuntimeConfig) map[string]bool {
+	required := map[string]bool{}
+	for name, v := range u.Config.Vendors {
+		if name == u.KeyChannel || v.Enabled && old.Vendors[name] != v {
+			required[name] = true
+		}
+	}
+	for name, m := range u.Config.Models {
+		prev, exists := old.Models[name]
+		if u.Config.active(m) && (!exists || !old.active(prev) || !sameMapping(prev, m)) {
+			required[m.Channel] = true
+		}
+	}
+	return required
 }
 
 func (c *routeControl) prepare(ctx context.Context, u routeUpdate) (*routeGeneration, error) {
@@ -119,6 +134,9 @@ func (c *routeControl) prepare(ctx context.Context, u routeUpdate) (*routeGenera
 	e := &Egress{config: &cfg, client: c.base.client, store: c.base.store, upstreamKeys: map[string]string{}}
 	if c.live != nil {
 		e.registryHeight.Store(c.live.handler.registryHeight.Load())
+		if u.Previous != "" {
+			e.required = u.requiredGrants(c.live.config)
+		}
 	}
 	for name, def := range u.Config.Vendors {
 		var key string

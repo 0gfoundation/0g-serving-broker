@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -13,7 +14,7 @@ import (
 
 func TestEffectivePriceMismatch(t *testing.T) {
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte(`{"success":true,"group_ratio":{"teetls":1},"data":[{"model_name":"x","quota_type":0,"model_ratio":1,"completion_ratio":3}]}`))
+		w.Write([]byte(`{"success":true,"group_ratio":{"teetls":1},"data":[{"model_name":"x","enable_groups":["teetls"],"supported_endpoint_types":["openai"],"quota_type":0,"model_ratio":1,"completion_ratio":3}]}`))
 	}))
 	defer s.Close()
 	p := &plan{Metadata: map[string]modelMetadata{"x": {}}, Options: map[string]object{"ModelRatio": {"x": 1.0}, "CompletionRatio": {"x": 2.0}}}
@@ -29,7 +30,7 @@ func TestOnlinePriceWrite(t *testing.T) {
 	for _, mode := range []string{"ok", "partial", "stale", "unavailable"} {
 		t.Run(mode, func(t *testing.T) {
 			var writes, reads atomic.Int32
-			state := map[string]string{"RetryTimes": "0", "ModelRatio": `{"x":1,"other":7}`, "CompletionRatio": `{"x":2,"other":8}`}
+			state := map[string]string{"RetryTimes": "2", "ModelRatio": `{"x":1,"other":7}`, "CompletionRatio": `{"x":2,"other":8}`}
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.Method + " " + r.URL.Path {
 				case "GET /api/option/":
@@ -69,7 +70,7 @@ func TestOnlinePriceWrite(t *testing.T) {
 					if mode == "stale" {
 						ratio = 1
 					}
-					fmt.Fprintf(w, `{"success":true,"group_ratio":{"teetls":1},"data":[{"model_name":"x","quota_type":0,"model_ratio":%d,"completion_ratio":4}]}`, ratio)
+					fmt.Fprintf(w, `{"success":true,"group_ratio":{"teetls":1},"data":[{"model_name":"x","enable_groups":["teetls"],"supported_endpoint_types":["openai"],"quota_type":0,"model_ratio":%d,"completion_ratio":4}]}`, ratio)
 				default:
 					t.Errorf("unexpected request %s", r.URL.Path)
 					w.WriteHeader(404)
@@ -91,6 +92,29 @@ func TestOnlinePriceWrite(t *testing.T) {
 			} else {
 				require.EqualValues(t, 1, reads.Load())
 			}
+		})
+	}
+}
+
+func TestRelayPriceVisibility(t *testing.T) {
+	const item = `{"model_name":"x","quota_type":0,"model_ratio":1,"completion_ratio":2,"enable_groups":["all"],"supported_endpoint_types":["openai"]}`
+	for _, test := range []struct {
+		name  string
+		group float64
+		row   string
+		valid bool
+	}{
+		{"all", 1, item, true}, {"wrong multiplier", 2, item, false}, {"missing alias", 1, "", false},
+		{"hidden", 1, strings.Replace(item, "all", "other", 1), false},
+		{"wrong endpoint", 1, strings.Replace(item, "openai", "image", 1), false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprintf(w, `{"success":true,"group_ratio":{"teetls":%g},"data":[%s]}`, test.group, test.row)
+			}))
+			defer srv.Close()
+			p := &plan{Metadata: map[string]modelMetadata{"x": {}}, Options: map[string]object{"ModelRatio": {"x": 1.0}, "CompletionRatio": {"x": 2.0}}}
+			require.Equal(t, test.valid, newAdmin(srv.URL).verifyPrices(p) == nil)
 		})
 	}
 }

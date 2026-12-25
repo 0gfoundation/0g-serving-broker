@@ -117,6 +117,7 @@ func TestChatCatalogProjection(t *testing.T) {
 	var profile map[string]any
 	require.NoError(t, json.Unmarshal(raw, &profile))
 	profile["Socket"] = sock
+	delete(profile, "VendorRegistry")
 	delete(profile, "UniqueIdentities")
 	profile["ChatModels"] = map[string]map[string]string{"a": {"chat@vendor": "wire"}, "b": {"second@vendor": "other"}}
 	raw, err = json.Marshal(profile)
@@ -124,6 +125,19 @@ func TestChatCatalogProjection(t *testing.T) {
 	require.NoError(t, os.WriteFile(file, raw, 0600))
 	pricing := filepath.Join(dir, "pricing.json")
 	require.NoError(t, os.WriteFile(pricing, []byte(`{"chat@vendor":{"Ratio":1,"Completion":2,"Capabilities":["tools","response_format"]},"second@vendor":{"Ratio":2,"Completion":3}}`), 0600))
+	require.ErrorContains(t, checkRelease(file, dir), "VendorRegistry")
+	registry := map[string]any{"ChainID": 1, "Address": "0x" + strings.Repeat("1", 40), "RPCs": []string{"http://rpc.invalid"}}
+	profile["VendorRegistry"] = registry
+	writeProfile := func() {
+		data, err := json.Marshal(profile)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(file, data, 0600))
+	}
+	writeProfile()
+	require.ErrorContains(t, checkRelease(file, dir), "HTTPS")
+	registry["RPCs"] = []string{"https://rpc.invalid"}
+	writeProfile()
+	require.NoError(t, checkRelease(file, dir))
 	full, err := readPlan(file, dir, true)
 	require.NoError(t, err)
 	require.Len(t, full.Channels, 2)

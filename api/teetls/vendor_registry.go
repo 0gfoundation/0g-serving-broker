@@ -13,8 +13,24 @@ import (
 // Only the refresh goroutine writes snapshots. The original configuration
 // stays immutable so an approved route can be restored without reloading keys.
 type activeRoutes struct {
+	allowed map[string]bool
+	height  uint64
 	vendors map[string]Vendor
 	expires time.Time
+}
+
+// Initial startup requires all grants. A live edit must authorize any
+// expansion, but previously revoked channels can remain suspended.
+func (e *Egress) checkAdmission(s *activeRoutes) error {
+	if s == nil || !time.Now().Before(s.expires) {
+		return errors.New("expired vendor registry snapshot")
+	}
+	for channel := range e.config.grants {
+		if (e.required == nil || e.required[channel]) && !s.allowed[channel] {
+			return fmt.Errorf("vendor registry denied enabled channel %s", channel)
+		}
+	}
+	return nil
 }
 
 func (e *Egress) activeVendor(channel string) (Vendor, bool) {
@@ -55,17 +71,14 @@ func (e *Egress) watchRegistry(ctx context.Context, read readRegistry, interval 
 		if err != nil {
 			return err
 		}
-		if !s.Expires.After(time.Now()) {
+		next := &activeRoutes{allowed: s.Allowed, height: s.Height, expires: s.Expires, vendors: map[string]Vendor{}}
+		if initial {
+			if err := e.checkAdmission(next); err != nil {
+				return err
+			}
+		} else if !time.Now().Before(s.Expires) {
 			return errors.New("expired vendor registry snapshot")
 		}
-		if initial {
-			for channel := range e.config.grants {
-				if !s.Allowed[channel] {
-					return fmt.Errorf("vendor registry denied enabled channel %s", channel)
-				}
-			}
-		}
-		next := &activeRoutes{expires: s.Expires, vendors: map[string]Vendor{}}
 		for channel, v := range e.config.Vendors {
 			if s.Allowed[channel] {
 				next.vendors[channel] = v

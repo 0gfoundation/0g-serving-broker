@@ -54,6 +54,7 @@ doc["services"]["runner"] = {
                     "TEETLS_UPSTREAM_ALPHA_KEY": "vendor-alpha", "TEETLS_UPSTREAM_BETA_KEY": "vendor-beta"}
 }
 if runtime:
+    configure["volumes"].remove("evidence:/run/teetls:ro")
     configure["command"][1] = "manage"
     doc["services"]["runner"]["environment"]["TEETLS_RUNTIME_TEST"] = "1"
     for network in doc["networks"]:

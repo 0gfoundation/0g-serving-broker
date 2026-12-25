@@ -1,5 +1,5 @@
 // Configure the dedicated New API instance and read back the retry budget.
-// Only this short-lived container needs the management token.
+// Configure runs once for provision or stays on a private socket for manage.
 package main
 
 import (
@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/0glabs/0g-serving-broker/teetls"
+	"github.com/0glabs/0g-serving-broker/teetls/internal/allowlist"
 )
 
 type option struct {
@@ -58,6 +59,24 @@ func requestOptions(method string, update option) ([]option, error) {
 	return values, err
 }
 
+// Release checks must work offline, before any deployment secrets exist.
+func checkRelease(path, dir string) error {
+	cfg, err := teetls.CheckProfile(path)
+	if err != nil {
+		return err
+	}
+	if cfg.ChatModels != nil {
+		if cfg.VendorRegistry == nil {
+			return errors.New("missing VendorRegistry for managed chat release")
+		}
+		if _, err = allowlist.New(*cfg.VendorRegistry, nil); err != nil {
+			return err
+		}
+	}
+	_, err = readPlan(path, dir, true)
+	return err
+}
+
 func main() {
 	if len(os.Args) == 2 && os.Args[1] == "manage" {
 		if err := serveRuntime(); err != nil {
@@ -69,12 +88,16 @@ func main() {
 		if len(os.Args) != 2 || (os.Args[1] != "provision" && os.Args[1] != "check") {
 			log.Fatal("expected check or provision")
 		}
-		p, err := readPlan(os.Getenv(teetls.ConfigEnv), "/etc/teetls", os.Args[1] == "check")
+		path := os.Getenv(teetls.ConfigEnv)
+		if os.Args[1] == "check" {
+			if err := checkRelease(path, "/etc/teetls"); err != nil {
+				log.Fatal(err)
+			}
+			return
+		}
+		p, err := readPlan(path, "/etc/teetls", false)
 		if err != nil {
 			log.Fatal(err)
-		}
-		if os.Args[1] == "check" {
-			return
 		}
 		if os.Getenv("NEWAPI_URL") != "http://new-api:3000" {
 			log.Fatal("invalid managed New API endpoint")

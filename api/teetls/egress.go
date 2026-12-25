@@ -24,6 +24,7 @@ import (
 type Egress struct {
 	runtime        atomic.Pointer[Egress]
 	registryHeight atomic.Uint64
+	required       map[string]bool // nil requires all grants at startup
 	routes         atomic.Pointer[activeRoutes]
 	upstreamKeys   map[string]string
 	downloadKeys   map[string]string

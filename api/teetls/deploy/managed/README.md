@@ -26,8 +26,9 @@
 
 1. Ops 在新建或刷新时生成和 `GET /v1/services/teetls/upstreams?schema_version=2` 相同的[完整对象](upstreams.example.json)。CVM 不调用该接口。只向 Egress 注入一次 `TEETLS_UPSTREAMS`，每个渠道的 Key 单独注入。不要混入 v1 的 models、newapi_channel_type 或旧 0G PC Key。
 2. Egress 校验 schema_version=2、正整数 version、service=teetls、scope=text-only-chat 和与本地 UpstreamEnvironment 匹配的环境。当前 candidate 必须全禁用。代码预留 status=active 支持获批渠道，开启前须与 Ops 确认该状态值。仅接受 openai-chat、精确 /chat/completions 映射和 HTTPS origin。base_url 与 origin 同主机，origin 含实际版本路径。auth_type 支持 bearer 和 x-api-key。credential_alias 必须为渠道名转大写、连字符换下划线后加 TEETLS_UPSTREAM_ 前缀和 _KEY 后缀。禁用渠道不取 Key、不探测、不建路由。
-3. Egress 就绪后，Configure 和 Shell 通过内部 Unix socket 的 GET /catalog 获取模型配置摘要、有效渠道名和期望主机名摘要。仅 Egress 读取地址、认证方式和密钥。Shell 将签名绑定到请求摘要、响应摘要、centralized 和公开 identity，并核对已验证连接的主机名摘要。叶证书指纹留在 CVM 内部，Gateway 验证路由签名和厂商标识。
-4. 渠道、模型或价格变化使用新 CVM 蓝绿部署。仅轮换原有凭证时使用 refresh-secrets，确保 Egress 重启并验证新密钥。旧实例不能靠刷新增加变量。已运行的 v3 继续使用原镜像和清单。
+3. 默认模式下，Egress 就绪后，Configure 和 Shell 通过内部 Unix socket 的 GET /catalog 获取模型配置摘要、有效渠道名和期望主机名摘要。仅 Egress 读取注入的厂商配置和密钥。Shell 将签名绑定到请求摘要、响应摘要、centralized 和公开 identity，并核对已验证连接的主机名摘要。叶证书指纹留在 CVM 内部，Gateway 验证路由签名和厂商标识。
+4. 启用 [运行时管理](../../README.md#运行时管理可选仅受管同步-chat-completions) 后，Configure 常驻，只通过令牌卷上的私有 socket 接收目录和价格信息，无法访问 Egress 控制 socket。Shell 可读取渠道地址和认证方式，临时接收管理请求中的新 Key 并交给 Egress 在内存中保管。注入的厂商 Key 不返回 Shell。首个版本完成链上校验并提交后才开放推理。
+5. 需要持久化的渠道、模型或价格变化使用新 CVM 蓝绿部署。仅轮换原有凭证时使用 refresh-secrets，确保 Egress 重启并验证新密钥。旧实例不能靠刷新增加变量。已运行的 v3 继续使用原镜像和清单。
 
 ### 选择模型
 
@@ -60,7 +61,7 @@
 
 ### 部署门槛
 
-仅验证注入时使用 `--isolate-egress` 移除 Egress 的公网网络，只连接内部 vendor 网络。不提供上游服务时不能验证推理。生成器默认不申请渠道密钥。获批时逐个指定 `--upstream-key TEETLS_UPSTREAM_EXAMPLE_CHAT_KEY`，只传变量名。首次测试使用假密钥。请核对目标环境的服务策略、渠道授权和 Secret 映射。
+受管模式需要 Egress 能访问白名单合约的 HTTPS RPC。镜像发布前请在 line.json 填写真实 VendorRegistry 配置，详见[厂商白名单](../../contracts/README.md)。生成器默认不申请渠道密钥。获批时逐个指定 `--upstream-key TEETLS_UPSTREAM_EXAMPLE_CHAT_KEY`，只传变量名。首次测试使用假密钥。请核对目标环境的服务策略、渠道授权和 Secret 映射。
 
 ## 发布前准备
 
