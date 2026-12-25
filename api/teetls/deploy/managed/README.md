@@ -6,6 +6,8 @@
 
 当前版本只开放同步业务和流式响应。不要配置视频、异步图片、任务目录或任务容量。详见[发布范围](../../README.md#当前发布范围)。镜像构建时的 `configure check` 校验模型和价格。启动时的 `configure provision` 还要求厂商授权有效。
 
+需要在运行时新增渠道、换 Key、管理模型或调价时，生成清单前先确认 `--enable-admin` 和独立令牌的配置。操作示例及生效检查见[运行时管理接口使用指南](../../ADMIN.md)。
+
 ## Owner 映射
 
 由 provider-ops 生成 TEETLS_UPSTREAMS。其余变量在 teetls 服务的策略中单独映射，按 Staging 环境独立管理。Phala 管理 token 只由 provider-ops 使用。不要将这些值提供给镜像构建、Git、开发机或本地测试。
