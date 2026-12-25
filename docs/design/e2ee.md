@@ -28,6 +28,7 @@ Which fields those are is the **wire profile**'s answer, not a constant:
 | `image` | `prompt` | `data` | `usage.output_images` (§7.1) |
 | `speech` | `file_base64`, `filename`/`language`/`prompt` when present | `text`, plus `segments`/`words`/`language` when the frame carries them (§7.3) | `usage.seconds` OR top-level `duration` (§7.3) |
 | `embedding` | `input` | `data` | `usage.prompt_tokens` (§7.4) |
+| `tool` | `input` | `output` | `usage.units`, 0 included; also `tool`, bound in the request and bound and signed in the response (§7.8) |
 
 The last column is the one to read twice: `usage` staying CLEARTEXT is a floor
 rule, but that rule forbids *sealing* the field — it never requires the field to
@@ -166,11 +167,16 @@ current `key_id` as a non-authoritative hint). This is a retriable, self-healing
 signal: the router/gateway should re-fetch and re-verify the enc key (via the
 quote once §4.2 lands — never trust a forwarded key blindly) and re-seal to this
 provider, rather than treating it as a generic client error. It is detected
-pre-inference in `MaybeUnsealRequest`, so nothing is billed. All *other* unseal
-failures (tampered AAD, malformed envelope, unusable ephemeral key, `signer_addr`
+pre-inference in `MaybeUnsealRequest`, so nothing is billed. All *other*
+caller-side unseal failures (tampered AAD, malformed envelope, unusable ephemeral key, `signer_addr`
 mismatch) stay **400** fail-closed — re-fetching a key would not help. Detection
 uses the `ctrl.ErrE2EEKeyMismatch` sentinel; the router must key off the
 `e2ee_key_mismatch` token (coordinate with `0g-router#618`).
+
+A tool broker holding no enc key at all answers **503** without the `e2ee:`
+prefix (`ctrl.ErrE2EEKeyUnavailable`): that is its own fault, not the caller's.
+Other service types keep the fail-closed 400 for now. Startup fails without a
+key, so a running broker is not expected to answer it.
 
 ## Profile resolution (SPEC §5.1)
 
@@ -203,14 +209,40 @@ chatbot arm consults it.
 from the service type, so without a route check a sealed envelope POSTed to a
 route that serves no inference at all — `/signature/{chatID}`,
 `/attestation/report` — is OPENED rather than refused, and that route's response
-is never sealed. `speech` and `embedding` each carry an extra route check in
-`MaybeUnsealRequest` (`isJSONIfiedRoute`, and `targetPath == embeddingRoute`),
+is never sealed. `speech`, `embedding`, `decisions` and `tool` each carry an extra
+route check in `MaybeUnsealRequest` (`isJSONIfiedRoute`, `targetPath == embeddingRoute`, …),
 for the same reason: the change that gave each its profile is what made the
 envelope openable on that provider at all — before it, the arm returned
 `("", false)` and the envelope was refused everywhere. `image` has no such
 check; it was already route-blind before the rule existed, and that is the gap
-`#734` tracks. `#734`'s per-profile route set should replace all three: the two
-checks here and image's missing one.
+`#734` tracks. `#734`'s per-profile route set should replace the checks here and
+supply image's missing one.
+
+**`tool` is sealed-only.** On a tool service the proxy refuses an unsealed request to
+any billed route with 400 `encryption_required`, before the session check. It forwards
+no free or auth-only route, and takes no async job. Errors reach the router in the
+clear, so before the protocol bounds a sealed tool request's cleartext (16 KiB) no
+error quotes caller input: a stale key_id is named only re-encoded from its 8 bytes,
+and others give at most a length or a byte offset. Only `key_id`, `signer_addr` and
+`client_eph_pub` of `_e2ee` are decoded before the bound; the protocol decodes the
+rest after it. A request with more top-level members than the bound can hold
+(16384, counted as sent by the protocol's `wire.CheckToolMembers`) is refused before
+its body is decoded at all. The request binding hash comes out of the open itself
+(`wire.OpenRequestForWithBinding`), after the bound, so the envelope is not decoded
+a second time to hash it. Errors the protocol reports once the bound has passed may quote a
+member of about that size. Of a tool server's error body only a known `code` is used,
+and a tool server's `unknown_tool` (a tool the broker offers) is its fault, answered
+502 `tool_backend_failed` (`ctrl/tool.go`).
+
+One broker can offer several tools, listed in `service.modelPricing`. A tool it does not
+offer is refused with 404 `unknown_tool` by the broker itself (`Ctrl.AcceptTool`), so the
+tool server never sees the arguments. A request whose `tool` is missing, empty or not a
+string is malformed and gets 400 `invalid_tool_input` instead (for a sealed request, checked
+once opening has failed, so a broker without its key still answers 503 and a stale key 409),
+and so does one whose client sent `model` (checked after opening; a `model` added after
+sealing fails to open, an e2ee 400, when the client binds every field as the gateway does):
+the router pauses a provider that answers `unknown_tool`. A tool service lists what it
+offers on `GET /v1/tools`, and none of it on `/v1/models`.
 
 An **unrecognized** chatbot path is refused for the same reason, and it is the
 likelier way in: adding a chat route means adding to `constant.TargetRoute`,
@@ -471,6 +503,13 @@ every bound field (`choices` sealed, `usage`/`id` cleartext) stays tamper-eviden
 > to allow it is NOT an option — it would unauthenticate the token count and void
 > the §7.2 `message.content` check. Non-streaming Anthropic responses do carry a
 > top-level `model` and are unaffected. Coordinate with `0g-router`.
+
+**`tool` declares `["x_0g_trace"]` alone** (SPEC §7.8). A tool request and response
+name the tool by `tool`, never `model`; a request carrying `model` is refused with 400
+`invalid_tool_input`. The request's `tool` is bound, so a router cannot send a sealed
+input to another tool. The response's `tool` says which tool ran and is signed too: the
+router must not rewrite it, and both the router and the client compare it with the
+tool they asked for. See `responseUnboundFields`.
 
 Per the §8 corollary a router-injected value is not cryptographically trusted
 (trust comes from on-chain settlement), so these MUST be unbound, never

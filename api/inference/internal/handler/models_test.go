@@ -2029,3 +2029,23 @@ func TestVideoPriceUnit(t *testing.T) {
 		t.Errorf("videoPriceUnit(nil) = %q, want empty", got)
 	}
 }
+
+// A tool service lists its tools on GET /v1/tools, not here: /v1/models has none,
+// and does not read the chain for them.
+func TestGetModels_ToolServiceListsNothing(t *testing.T) {
+	cfg := config.Service{Type: "tool", ModelType: "web-search", ModelPricing: []config.ModelPricingEntry{
+		{Model: "web-search", InputPrice: "0", OutputPrice: "0"}, {Model: "file-parse", InputPrice: "0", OutputPrice: "0"},
+	}}
+	if err := cfg.BuildModelPricingMap(); err != nil {
+		t.Fatal(err)
+	}
+	h := newModelsTestHandler(&mockModelsCtrl{
+		service:       model.Service{ModelType: "web-search", Type: "tool"},
+		serviceErr:    errors.New("the chain is not read"),
+		serviceConfig: cfg,
+	})
+	w := performRequest(h.GetModels, "GET", "/v1/models", "", nil)
+	if want := `{"object":"list","data":[]}`; w.Code != http.StatusOK || w.Body.String() != want {
+		t.Errorf("answered %d %s, want 200 %s", w.Code, w.Body, want)
+	}
+}

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"os"
 	"strings"
 	"testing"
 	"text/template"
@@ -223,6 +224,9 @@ func TestEveryCombinationRendersParseableYAML(t *testing.T) {
 							if err := yaml.Unmarshal([]byte(rendered), &parsed); err != nil {
 								t.Fatalf("the generated compose is not parseable YAML: %v", err)
 							}
+							if nginx && !strings.Contains(rendered, "client_max_body_size 32m;") {
+								t.Error("nginx keeps its 1m body limit, below what the broker accepts")
+							}
 							if len(parsed.Services) == 0 {
 								t.Fatal("the generated compose defines no services")
 							}
@@ -377,6 +381,53 @@ func TestEveryHealthDependencyHasAHealthcheck(t *testing.T) {
 					}
 				}
 			}
+		}
+	}
+}
+
+// The static configs have to let a sealed file through, like the generated one.
+func TestStaticNginxConfigsTakeWhatTheBrokerTakes(t *testing.T) {
+	for _, path := range []string{"../provider/nginx.conf", "../all-in-one/nginx.conf"} {
+		conf, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, proxy, _ := strings.Cut(string(conf), "location /v1/proxy {")
+		proxy, _, _ = strings.Cut(proxy, "}")
+		checkNginxProxyLocation(t, path, proxy)
+	}
+	main, err := os.ReadFile("main.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, proxy, _ := strings.Cut(string(main), "location /v1/proxy {")
+	proxy, _, _ = strings.Cut(proxy, "}")
+	checkNginxProxyLocation(t, "the generated config", proxy)
+}
+
+// The health monitor reads a tool broker's GET /v1/tools from outside, so every
+// nginx config passes that exact path to the broker.
+func TestNginxConfigsPassTheToolCatalog(t *testing.T) {
+	for _, path := range []string{"../provider/nginx.conf", "../all-in-one/nginx.conf", "main.go"} {
+		conf, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, block, found := strings.Cut(string(conf), "location = /v1/tools {")
+		block, _, _ = strings.Cut(block, "}")
+		if !found || !strings.Contains(block, "proxy_pass http://") || strings.Contains(block, "deny") {
+			t.Errorf("%s: no public location = /v1/tools passed to the broker", path)
+		}
+	}
+}
+
+// checkNginxProxyLocation checks that an nginx /v1/proxy block takes a sealed
+// file and outlasts a tool call.
+func checkNginxProxyLocation(t *testing.T, name, block string) {
+	t.Helper()
+	for _, want := range []string{"client_max_body_size 32m;", "proxy_read_timeout 90s;", "client_body_timeout 60s;"} {
+		if !strings.Contains(block, want) {
+			t.Errorf("%s: /v1/proxy lacks %q", name, want)
 		}
 	}
 }

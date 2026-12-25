@@ -142,6 +142,8 @@ requests the model can technically handle.
 ```yaml
 concurrencyLimit:
   maxGlobalConcurrent: 20    # Total concurrent requests to backend
+  maxFileParseConcurrent: 8  # Tool services: file-parse calls in flight (429 tool_busy past it);
+                             # a body over 1 MiB takes one of these instead of a global slot
   maxPerUserConcurrent: 5    # Per-user concurrent requests
   perUserRPM: 30             # Requests per minute (0 = disabled)
   perUserBurst: 5            # RPM burst size

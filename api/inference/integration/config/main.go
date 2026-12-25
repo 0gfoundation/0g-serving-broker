@@ -473,12 +473,22 @@ const dockerComposeTemplate = `services:
               set $$broker_backend ${BROKER_BACKEND};
       
               location /v1/proxy {
+                  client_max_body_size 32m;
+                  proxy_read_timeout 90s;
+                  client_body_timeout 60s;
                   proxy_pass http://$$broker_backend;
                   proxy_set_header Host $$host;
                   proxy_set_header X-Real-IP $$remote_addr;
               }
       
               location /v1/quote {
+                  proxy_pass http://$$broker_backend;
+                  proxy_set_header Host $$host;
+                  proxy_set_header X-Real-IP $$remote_addr;
+              }
+
+              # A tool broker's catalog, read by the health monitor (404 on other services).
+              location = /v1/tools {
                   proxy_pass http://$$broker_backend;
                   proxy_set_header Host $$host;
                   proxy_set_header X-Real-IP $$remote_addr;

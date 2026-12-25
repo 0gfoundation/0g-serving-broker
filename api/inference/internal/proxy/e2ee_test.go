@@ -286,3 +286,180 @@ func TestSignatureRouteServesBrokerSignedChatKeyOnSeparatedProvider(t *testing.T
 		})
 	}
 }
+
+// A tool service forwards nothing that did not come sealed, whatever the route. The
+// env has no HTTP client, so a request that got past the guard would panic.
+func TestProxyToolServiceRefusesUnsealedRequests(t *testing.T) {
+	e := newE2EEProxyEnv(t)
+	e.p.serviceType = constant.ServiceTypeTool
+	e.p.ctrl.Service.Type = constant.ServiceTypeTool
+	for path, status := range map[string]int{
+		"/tools/run":          http.StatusBadRequest,
+		"/v1/tools/run":       http.StatusBadRequest,
+		"/chat/completions":   http.StatusBadRequest,
+		"/images/generations": http.StatusBadRequest,
+		"/attestation/report": http.StatusNotFound,
+		"/videos/x":           http.StatusNotFound,
+	} {
+		w := e.doPath(t, constant.ServicePrefix+path, []byte(`{"tool":"web-search","input":{"query":"q"}}`))
+		if w.Code != status || (status == http.StatusBadRequest) != strings.Contains(w.Body.String(), `"code":"encryption_required"`) {
+			t.Errorf("%s answered %d %s, want %d", path, w.Code, w.Body, status)
+		}
+	}
+}
+
+// A tool broker holding no enc key is at fault itself: 503 without the "e2ee:"
+// prefix the router reads as a caller error, and not marked as an expected client
+// error. Other service types keep the fail-closed 400.
+func TestProxyE2EE_NoEncKey(t *testing.T) {
+	for _, tt := range []struct {
+		svcType    string
+		path       string
+		profile    wire.Profile
+		payload    string
+		req        func(t *testing.T) wire.Request
+		wantStatus int
+		wantBody   string
+		wantIgnore bool
+	}{
+		{"chatbot", "/chat/completions", wire.ProfileChat, "messages", e2eeReq,
+			http.StatusBadRequest, `{"error":"e2ee: received a sealed request but the enclave enc key is not available"}`, true},
+		{constant.ServiceTypeTool, "/tools/run", wire.ProfileTool, "input", func(*testing.T) wire.Request {
+			return wire.Request{"tool": json.RawMessage(`"web-search"`), "input": json.RawMessage(`{"query":"q"}`)}
+		}, http.StatusServiceUnavailable, `{"error":"received a sealed request but the enclave enc key is not available"}`, false},
+	} {
+		t.Run(tt.svcType, func(t *testing.T) {
+			e := newE2EEProxyEnv(t)
+			e.p.serviceType = tt.svcType
+			e.p.ctrl.Service.Type = tt.svcType
+			e.p.ctrl.SetTeeServiceForTest(&teeutil.TeeService{})
+
+			sealed, err := wire.SealRequestFor(tt.profile, e.encPub, tt.req(t), []string{tt.payload}, e.signerHex, e.clientEphPub)
+			if err != nil {
+				t.Fatalf("SealRequestFor: %v", err)
+			}
+			body, _ := json.Marshal(sealed)
+
+			w := httptest.NewRecorder()
+			ctx, _ := gin.CreateTestContext(w)
+			ctx.Request = httptest.NewRequest("POST", constant.ServicePrefix+tt.path, bytes.NewReader(body))
+			e.p.proxyHTTPRequest(ctx)
+
+			if w.Code != tt.wantStatus || w.Body.String() != tt.wantBody {
+				t.Errorf("answered %d %s, want %d %s", w.Code, w.Body, tt.wantStatus, tt.wantBody)
+			}
+			if got := ctx.GetBool("ignoreError"); got != tt.wantIgnore {
+				t.Errorf("ignoreError = %v, want %v", got, tt.wantIgnore)
+			}
+		})
+	}
+}
+
+// A tool this service does not offer is refused by the broker itself, before the
+// session check and so before anything is stored or forwarded.
+func TestProxyRefusesAToolItDoesNotOffer(t *testing.T) {
+	e := newE2EEProxyEnv(t)
+	e.p.serviceType = constant.ServiceTypeTool
+	e.p.ctrl.Service = config.Service{Type: constant.ServiceTypeTool, ModelType: "web-search"}
+	sealed, err := wire.SealRequestFor(wire.ProfileTool, e.encPub, wire.Request{
+		"tool": json.RawMessage(`"file-parse"`), "input": json.RawMessage(`{"filename":"f"}`),
+	}, nil, e.signerHex, e.clientEphPub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := json.Marshal(sealed)
+	if w := e.doPath(t, constant.ServicePrefix+"/tools/run", body); w.Code != http.StatusNotFound || !strings.Contains(w.Body.String(), `"code":"unknown_tool"`) {
+		t.Errorf("answered %d %s, want 404 unknown_tool", w.Code, w.Body)
+	}
+}
+
+// A sealed tool request naming no tool is checked only once opening it has failed:
+// a broker without its key still answers its own 503, and a stale key the 409 the
+// router re-seals on. With a good key it is 400 invalid_tool_input, the caller's.
+func TestProxyE2EE_UnnamedToolEnvelope(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		noKey      bool
+		foreignKey bool
+		chatbot    bool
+		wantStatus int
+		wantBody   string // prefix
+		wantIgnore bool
+	}{
+		{"good key", false, false, false, http.StatusBadRequest, `{"error":{"message":"The tool field must name a tool.","type":"invalid_request_error","code":"invalid_tool_input"}}`, true},
+		{"no enc key", true, false, false, http.StatusServiceUnavailable, `{"error":"received a sealed request but the enclave enc key is not available"}`, false},
+		{"stale key", false, true, false, http.StatusConflict, `{"error":"e2ee_key_mismatch`, true},
+		// Not a tool service: the e2ee 400 it always gave.
+		{"chatbot service", false, false, true, http.StatusBadRequest, `{"error":"e2ee: `, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			e := newE2EEProxyEnv(t)
+			if !tt.chatbot {
+				e.p.serviceType = constant.ServiceTypeTool
+				e.p.ctrl.Service = config.Service{Type: constant.ServiceTypeTool, ModelType: "web-search"}
+			}
+			to := e.encPub
+			if tt.foreignKey {
+				_, other, err := pccrypto.GenerateRecipientKey()
+				if err != nil {
+					t.Fatal(err)
+				}
+				to = other
+			}
+			sealed, err := wire.SealRequestFor(wire.ProfileTool, to, wire.Request{
+				"tool": json.RawMessage(`"web-search"`), "input": json.RawMessage(`{"query":"q"}`),
+			}, nil, e.signerHex, e.clientEphPub)
+			if err != nil {
+				t.Fatalf("SealRequestFor: %v", err)
+			}
+			delete(sealed, "tool")
+			body, _ := json.Marshal(sealed)
+			if tt.noKey {
+				e.p.ctrl.SetTeeServiceForTest(&teeutil.TeeService{})
+			}
+
+			w := httptest.NewRecorder()
+			ctx, _ := gin.CreateTestContext(w)
+			ctx.Request = httptest.NewRequest("POST", constant.ServicePrefix+"/tools/run", bytes.NewReader(body))
+			e.p.proxyHTTPRequest(ctx)
+			if w.Code != tt.wantStatus || !strings.HasPrefix(w.Body.String(), tt.wantBody) {
+				t.Errorf("answered %d %s, want %d %s…", w.Code, w.Body, tt.wantStatus, tt.wantBody)
+			}
+			if got := ctx.GetBool("ignoreError"); got != tt.wantIgnore {
+				t.Errorf("ignoreError = %v, want %v", got, tt.wantIgnore)
+			}
+		})
+	}
+}
+
+// A tool request naming its tool but carrying a key_id that is no key id is the
+// caller's e2ee fault (400), not the stale key the gateway re-seals on (409).
+func TestProxyE2EE_MalformedToolKeyID(t *testing.T) {
+	e := newE2EEProxyEnv(t)
+	e.p.serviceType = constant.ServiceTypeTool
+	e.p.ctrl.Service = config.Service{Type: constant.ServiceTypeTool, ModelType: "web-search"}
+	sealed, err := wire.SealRequestFor(wire.ProfileTool, e.encPub, wire.Request{
+		"tool": json.RawMessage(`"web-search"`), "input": json.RawMessage(`{"query":"q"}`),
+	}, nil, e.signerHex, e.clientEphPub)
+	if err != nil {
+		t.Fatalf("SealRequestFor: %v", err)
+	}
+	var meta map[string]json.RawMessage
+	if err := json.Unmarshal(sealed["_e2ee"], &meta); err != nil {
+		t.Fatal(err)
+	}
+	meta["key_id"] = json.RawMessage(`"!!!!!!!!!!!"`)
+	sealed["_e2ee"], _ = json.Marshal(meta)
+	body, _ := json.Marshal(sealed)
+
+	w := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(w)
+	ctx.Request = httptest.NewRequest("POST", constant.ServicePrefix+"/tools/run", bytes.NewReader(body))
+	e.p.proxyHTTPRequest(ctx)
+	if want := `{"error":"e2ee: sealed request key_id is not a key id (8 bytes, base64url)"}`; w.Code != http.StatusBadRequest || w.Body.String() != want {
+		t.Errorf("answered %d %s, want 400 %s", w.Code, w.Body, want)
+	}
+	if !ctx.GetBool("ignoreError") {
+		t.Error("ignoreError = false, want the caller's fault")
+	}
+}

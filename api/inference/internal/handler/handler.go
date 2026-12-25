@@ -13,6 +13,7 @@ import (
 	"github.com/0glabs/0g-serving-broker/common/log"
 	"github.com/0glabs/0g-serving-broker/common/middleware"
 	"github.com/0glabs/0g-serving-broker/inference/config"
+	constant "github.com/0glabs/0g-serving-broker/inference/const"
 	"github.com/0glabs/0g-serving-broker/inference/internal/ctrl"
 	"github.com/0glabs/0g-serving-broker/inference/internal/modalprice"
 	"github.com/0glabs/0g-serving-broker/inference/internal/pricefeed"
@@ -126,6 +127,10 @@ func (h *Handler) Register(r *gin.Engine) {
 	// enc_pub against the quote's report_data).
 	group.GET("/e2ee/pubkey", corsMiddleware(), middleware.RateLimitMiddleware(h.rateLimiter), h.GetEncKey)
 	group.GET("/models", corsMiddleware(), middleware.RateLimitMiddleware(h.rateLimiter), h.GetModels)
+	// A tool service lists its tools here; other service types have no such route.
+	if h.ctrl.Service.Type == constant.ServiceTypeTool {
+		group.GET("/tools", corsMiddleware(), middleware.RateLimitMiddleware(h.rateLimiter), h.GetTools)
+	}
 
 	// User account query (authenticated: user can only query their own data)
 	group.GET("/user/:userAddress/unsettledfee", corsMiddleware(), middleware.RateLimitMiddleware(h.rateLimiter), h.GetUnsettledFee)
