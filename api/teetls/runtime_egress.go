@@ -121,7 +121,19 @@ func (c *routeControl) register(ctx context.Context, mux *http.ServeMux) {
 	})
 }
 
-func (u routeUpdate) requiredGrants(old RuntimeConfig) map[string]bool {
+func (c *Config) routeVersion(alias string) string {
+	if version := c.routeVersions[alias]; version != "" {
+		return version
+	}
+	return c.revision
+}
+
+// Both processes derive the same version per active alias. Keep the version
+// only if this request would use the same channel, credential and mapping.
+// The global version still orders management writes and detects restarts.
+func (u routeUpdate) bindRoutes(cfg, previous *Config, old RuntimeConfig) map[string]bool {
+	cfg.revision = u.Config.Version
+	cfg.routeVersions = make(map[string]string)
 	required := map[string]bool{}
 	for name, v := range u.Config.Vendors {
 		if name == u.KeyChannel || v.Enabled && old.Vendors[name] != v {
@@ -129,12 +141,21 @@ func (u routeUpdate) requiredGrants(old RuntimeConfig) map[string]bool {
 		}
 	}
 	for name, m := range u.Config.Models {
+		if !u.Config.active(m) {
+			continue
+		}
 		prev, exists := old.Models[name]
-		if u.Config.active(m) && (!exists || !old.active(prev) || !sameMapping(prev, m)) {
+		if !exists || !old.active(prev) || !sameMapping(prev, m) {
 			required[m.Channel] = true
+		} else if m.Channel != u.KeyChannel && old.Vendors[m.Channel] == u.Config.Vendors[m.Channel] {
+			cfg.routeVersions[name] = previous.routeVersion(name)
 		}
 	}
 	return required
+}
+
+func validRuntimeKey(key string) bool {
+	return len(key) >= 16 && len(key) <= 8192 && strings.IndexFunc(key, func(r rune) bool { return r < 33 || r > 126 }) < 0
 }
 
 func (c *routeControl) prepare(ctx context.Context, u routeUpdate) (*routeGeneration, error) {
@@ -148,12 +169,12 @@ func (c *routeControl) prepare(ctx context.Context, u routeUpdate) (*routeGenera
 	cfg := *c.base.config
 	cfg.Vendors = vendors
 	cfg.grants = u.Config.grants()
-	cfg.revision = u.Config.Version
+	cfg.revision, cfg.routeVersions = u.Config.Version, nil
 	e := &Egress{config: &cfg, client: c.base.client, store: c.base.store, upstreamKeys: map[string]string{}}
 	if c.live != nil {
 		e.registryHeight.Store(c.live.handler.registryHeight.Load())
 		if u.Previous != "" {
-			e.required = u.requiredGrants(c.live.config)
+			e.required = u.bindRoutes(&cfg, c.live.handler.config, c.live.config)
 		}
 	}
 	keys := make(map[string]string, len(u.Config.Vendors))
@@ -175,7 +196,7 @@ func (c *routeControl) prepare(ctx context.Context, u routeUpdate) (*routeGenera
 			}
 			key = c.live.credentials[name]
 		}
-		if len(key) < 16 || len(key) > 8192 || strings.IndexFunc(key, func(r rune) bool { return r < 33 || r > 126 }) >= 0 {
+		if !validRuntimeKey(key) {
 			return nil, errors.New("invalid credential")
 		}
 		keys[name] = key

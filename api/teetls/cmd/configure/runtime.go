@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"net"
 	"net/http"
 	"os"
@@ -63,7 +64,6 @@ func runtimeHandler() http.Handler {
 		}
 		var confirmed bool
 		if err := a.applyRuntime(input, r.URL.Path, &confirmed); err != nil {
-			a = newAdmin(os.Getenv("NEWAPI_URL"))
 			log.Printf("TeeTLS catalog update refused: %v", err)
 			w.WriteHeader(503)
 			return
@@ -108,10 +108,8 @@ func (a *adminClient) applyRuntime(input teetls.RelayUpdate, op string, confirme
 	if err != nil {
 		return err
 	}
-	if a.token == "" {
-		if err = a.login(password); err != nil {
-			return err
-		}
+	if err = a.ensureSession(password); err != nil {
+		return err
 	}
 	if op == "/price" {
 		if len(p.Metadata) != 1 {
@@ -179,7 +177,9 @@ func (a *adminClient) reconcile(p *plan, reset bool, added string) error {
 	if len(meta.Items) != meta.Total {
 		return errors.New("incomplete metadata")
 	}
+	missing := maps.Clone(p.Channels)
 	for _, c := range channels.Items {
+		delete(missing, c.Name)
 		if c.ID <= 0 || !strings.HasPrefix(c.Name, "line-") || c.Group != "teetls" || c.Type != 1 || c.URL != "http://egress:8080/"+strings.TrimPrefix(c.Name, "line-") {
 			return errors.New("unexpected existing channel")
 		}
@@ -194,19 +194,36 @@ func (a *adminClient) reconcile(p *plan, reset bool, added string) error {
 			return err
 		}
 	}
-	// First remove retired entries to avoid exceeding the page limit.
+	// When moving an alias to an empty channel, create the destination
+	// before touching the source. A reset can replace the entire catalog,
+	// so defer its creates until retired channels free up the page limit.
+	if !reset {
+		for _, want := range missing {
+			if err := a.createChannel(want); err != nil {
+				return err
+			}
+		}
+	}
+	// rc.45 requires status to be absent on PUT. Keep existing channel IDs
+	// and credentials intact, including when clearing the last mapping.
 	for _, c := range channels.Items {
-		// rc.45 rejects partial channel PUTs. Recreate only changed mappings
-		// while Shell holds the writer lock. Historical usage retains the original channel ID.
-		if want, ok := p.Channels[c.Name]; !ok || c.Models != want.Models || !sameJSON(c.Mapping, want.Mapping) {
+		want, keep := p.Channels[c.Name]
+		if !keep || (c.Models == want.Models && sameJSON(c.Mapping, want.Mapping)) {
+			continue
+		}
+		want.ID, want.Status = c.ID, 0
+		if err := a.call("PUT", "channel/", want, nil); err != nil {
+			return err
+		}
+	}
+	for _, c := range channels.Items {
+		if _, keep := p.Channels[c.Name]; !keep {
 			if err := a.call("DELETE", fmt.Sprintf("channel/%d", c.ID), nil, nil); err != nil {
 				return err
 			}
 		}
 	}
-	// rc.45 invalidates pricing on model metadata changes. Finish channel
-	// replacement first so the rebuilt view includes its surviving aliases.
-	if err := a.catalogChannels(p, true); err != nil {
+	if err := a.catalogChannels(p, reset); err != nil {
 		return err
 	}
 	for _, m := range meta.Items {

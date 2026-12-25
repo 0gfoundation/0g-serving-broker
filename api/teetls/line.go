@@ -41,6 +41,23 @@ type lineRoute struct {
 	vendor string
 	ops    []string
 }
+
+// A request keeps its Shell and catalog together, including during an edit.
+// The signer, proof cache, drain counters and New API line token live on Line.
+type lineSnapshot struct {
+	shell   *Shell
+	catalog map[string]lineRoute
+}
+
+func (l *Line) snapshot() lineSnapshot {
+	if l.operator != nil {
+		if live := l.operator.live.Load(); live != nil {
+			return *live
+		}
+	}
+	return lineSnapshot{l.shell, l.catalog}
+}
+
 type Line struct {
 	operator *runtimeAdmin
 	drain    drainState
@@ -234,12 +251,6 @@ func (l *Line) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	// Proofs, attestation, key discovery and drain state are independent of
-	// the mutable catalog. Never queue them behind a pending route update.
-	if a := l.operator; a != nil {
-		a.mu.RLock()
-		defer a.mu.RUnlock()
-	}
 	if r.Method == http.MethodGet {
 		switch path {
 		case "/api/pricing":
@@ -340,7 +351,8 @@ func (l *Line) submit(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	cfg := l.shell.config
+	snapshot := l.snapshot()
+	cfg := snapshot.shell.config
 	raw, err := readBounded(r.Body, cfg.MaxBodyBytes)
 	if err != nil {
 		w.WriteHeader(413)
@@ -390,7 +402,7 @@ func (l *Line) submit(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(400)
 		return
 	}
-	route, ok := l.catalog[model]
+	route, ok := snapshot.catalog[model]
 	v := cfg.Vendors[route.vendor]
 	identity := v.publicIdentity(route.vendor)
 	if !ok || !slices.Contains(route.ops, op) || !matchesUpstream(r.Header, identity) {
@@ -439,7 +451,7 @@ func (l *Line) submit(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 	var fp string
-	resp, err := l.shell.Forward(req, route.vendor, model, func(s string) { fp = s })
+	resp, err := snapshot.shell.Forward(req, route.vendor, model, func(s string) { fp = s })
 	if err != nil {
 		status := 502
 		if e, ok := err.(interface{ Status() int }); ok && (e.Status() == 400 || e.Status() == 503) {

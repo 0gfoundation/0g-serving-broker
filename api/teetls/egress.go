@@ -76,7 +76,7 @@ func (e *Egress) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			e.store.Cancel(id)
 		}
 	}()
-	if exp.Revision != e.config.revision {
+	if exp.Revision != e.config.routeVersion(exp.Model) {
 		http.Error(w, "stale runtime", 503)
 		return
 	}
@@ -158,19 +158,20 @@ func (e *Egress) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	var guard *streamGuard
 	guardChat := route.Auth != nil && route.Operations[exp.Operation] == "/chat/completions"
+	key := replyGuard(e.upstreamKeys[vendor])
 	if guardChat {
-		if e.guardChat(resp) != nil {
+		if key.guardChat(resp) != nil {
 			http.Error(w, errUnsafeReply.Error(), http.StatusBadGateway)
 			return
 		}
 		if isStream(resp.Header.Get("Content-Type")) {
-			guard = &streamGuard{e: e, partial: make(map[deltaField]string)}
+			guard = &streamGuard{key: key, partial: make(map[deltaField]string)}
 		}
 	}
 	var inspected []byte
 	if guardChat && resp.StatusCode/100 == 2 && !isStream(resp.Header.Get("Content-Type")) {
 		inspected, err = readBounded(resp.Body, e.config.MaxBodyBytes)
-		if err != nil || !e.safeJSON(inspected) {
+		if err != nil || !key.safeJSON(inspected) {
 			http.Error(w, errUnsafeReply.Error(), 502)
 			return
 		}

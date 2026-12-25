@@ -171,7 +171,7 @@ func (s *Shell) forward(req *http.Request, identity, billedModel string, publish
 	if chat && !validChatMessages(body) {
 		return nil, brokererrors.NewBadRequest("invalid chat payload")
 	}
-	expected := evidence.Expectation{Revision: s.config.revision, BrokerRequestHash: originalHash, WireModel: wireModel, SpeechHash: audioHash, Vendor: identity, Model: model, Operation: operation}
+	expected := evidence.Expectation{Revision: s.config.routeVersion(model), BrokerRequestHash: originalHash, WireModel: wireModel, SpeechHash: audioHash, Vendor: identity, Model: model, Operation: operation}
 	if operation == "/videos" {
 		expected.VideoReadySeconds = s.config.VideoReadySeconds
 	}

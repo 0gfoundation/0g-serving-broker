@@ -40,6 +40,7 @@ func TestCredentialGuardReply(t *testing.T) {
 	l.cfg.Vendors["alpha"] = v
 	t.Setenv(v.Auth.KeyEnv, key)
 	require.NoError(t, l.e.loadAuth())
+	l.e.upstreamKeys["beta"] = "application/json"
 	base := l.e.client.Transport
 	var logs bytes.Buffer
 	defer log.SetOutput(log.Writer())
@@ -143,13 +144,12 @@ func TestCredentialGuardStream(t *testing.T) {
 		"partial":     content("vendor-"),
 	} {
 		t.Run(name, func(t *testing.T) {
-			e := &Egress{upstreamKeys: map[string]string{"alpha": key, "beta": "secret-beta"}}
 			wire := safe + body + end
 			var completed, cancelled bool
 			b := &verifiedBody{
 				ReadCloser: io.NopCloser(iotest.OneByteReader(strings.NewReader(wire))),
 				stream:     streamDigest{operation: "/chat/completions"},
-				guard:      &streamGuard{e: e, partial: make(map[deltaField]string)},
+				guard:      &streamGuard{key: key, partial: make(map[deltaField]string)},
 				finish: func(hash string) error {
 					completed = true
 					require.Equal(t, digest([]byte(wire)), hash)
@@ -158,7 +158,7 @@ func TestCredentialGuardStream(t *testing.T) {
 				cancel: func() { cancelled = true },
 			}
 			got, err := io.ReadAll(b)
-			if name == "clean" || name == "partial" {
+			if name == "clean" || name == "partial" || name == "other" {
 				require.NoError(t, err)
 				require.Equal(t, wire, string(got))
 				require.True(t, completed)
@@ -186,7 +186,7 @@ func TestCredentialGuardWindow(t *testing.T) {
 	newBody := func(raw string) *verifiedBody {
 		return &verifiedBody{
 			ReadCloser: io.NopCloser(strings.NewReader(raw)), stream: streamDigest{operation: chatOperation, chat: true},
-			guard:  &streamGuard{e: &Egress{upstreamKeys: map[string]string{"a": "xyz", "b": key}}, partial: make(map[deltaField]string)},
+			guard:  &streamGuard{key: key, partial: make(map[deltaField]string)},
 			finish: func(sum string) error { require.Equal(t, digest([]byte(raw)), sum); return nil }, cancel: func() {},
 		}
 	}
@@ -245,7 +245,7 @@ func TestCredentialGuardParallelTools(t *testing.T) {
 			b := verifiedBody{
 				ReadCloser: io.NopCloser(iotest.OneByteReader(strings.NewReader(wire))),
 				stream:     streamDigest{operation: chatOperation, chat: true},
-				guard:      &streamGuard{e: &Egress{upstreamKeys: map[string]string{"alpha": key}}, partial: make(map[deltaField]string)},
+				guard:      &streamGuard{key: key, partial: make(map[deltaField]string)},
 				finish:     func(string) error { completed = true; return nil }, cancel: func() { cancelled = true },
 			}
 			got, err := io.ReadAll(&b)

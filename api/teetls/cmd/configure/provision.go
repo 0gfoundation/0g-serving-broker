@@ -191,12 +191,16 @@ func (a *adminClient) catalogChannels(p *plan, create bool) error {
 		if !create {
 			return errors.New("missing channel")
 		}
-		c.Key = "egress-managed"
-		if err := a.call("POST", "channel/", object{"mode": "single", "channel": c}, nil); err != nil {
+		if err := a.createChannel(c); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func (a *adminClient) createChannel(c channel) error {
+	c.Key = "egress-managed"
+	return a.call("POST", "channel/", object{"mode": "single", "channel": c}, nil)
 }
 
 func (a *adminClient) catalogModels(p *plan, create bool) error {

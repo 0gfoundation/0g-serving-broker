@@ -100,15 +100,18 @@ func (e *Egress) watchRegistry(ctx context.Context, read readRegistry, interval 
 				return
 			case <-ticker.C:
 				if err := refresh(false); err != nil {
+					// Retiring a generation cancels its RPC, not requests
+					// that have already selected this handler.
+					if ctx.Err() != nil {
+						return
+					}
 					// A lagging RPC cannot supersede an already verified snapshot.
 					if errors.Is(err, allowlist.ErrBehind) {
 						log.Print("TeeTLS vendor registry behind, retaining current routes")
 						continue
 					}
 					e.routes.Store(nil)
-					if ctx.Err() == nil {
-						log.Printf("TeeTLS vendor routes suspended: %v", err)
-					}
+					log.Printf("TeeTLS vendor routes suspended: %v", err)
 				}
 			}
 		}

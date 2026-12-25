@@ -72,7 +72,7 @@ type channel struct {
 	ID      int    `json:"id,omitempty"`
 	Name    string `json:"name"`
 	Type    int    `json:"type"`
-	Status  int    `json:"status"`
+	Status  int    `json:"status,omitempty"`
 	Group   string `json:"group"`
 	Models  string `json:"models"`
 	URL     string `json:"base_url"`

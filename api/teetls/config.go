@@ -24,6 +24,7 @@ type Config struct {
 	operator            *runtimeAdmin
 	runtimeGrants       map[string]chatGrant
 	revision            string
+	routeVersions       map[string]string
 	projection          evidence.Catalog
 	grants              map[string]allowlist.Vendor
 	VendorRegistry      *allowlist.Config `json:",omitempty"`

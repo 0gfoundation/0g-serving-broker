@@ -1,6 +1,7 @@
 package teetls
 
 import (
+	"context"
 	"crypto/x509"
 	"encoding/json"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -123,12 +125,18 @@ func TestRuntimeNewAPI(t *testing.T) {
 	}
 	const vendor = `{"identity":"beta","origin":"https://beta.test","auth_type":"bearer","api_key":"runtime-vendor-beta","enabled":true}`
 	const model = `{"channel":"beta","upstream_model":"gpt-4o","pricing":{"ratio":2,"completion":3},"enabled":true,"capabilities":["tools"]}`
+	rejected := func(status int, code string) {
+		t.Helper()
+		reply := runtimeRequest(h, "PUT", "/internal/vendors/beta", h.operator.current.Version, token, vendor)
+		require.Equal(t, status, reply.Code)
+		require.JSONEq(t, fmt.Sprintf(`{"error":%q,"catalog_repair_pending":false}`, code), reply.Body.String())
+	}
 	offline.Store(true)
-	edit("PUT", "vendors/beta", vendor, 503)
+	rejected(503, "registry_unavailable")
 	require.NotContains(t, h.operator.current.Vendors, "beta")
 	offline.Store(false)
 	deny.Store(true)
-	edit("PUT", "vendors/beta", vendor, 422)
+	rejected(422, "route_not_admitted")
 	require.NotContains(t, h.operator.current.Vendors, "beta")
 	deny.Store(false)
 	edit("PUT", "vendors/beta?dry_run=true", vendor, 200)
@@ -166,11 +174,86 @@ func TestRuntimeNewAPI(t *testing.T) {
 	edit("PUT", "vendors/beta", strings.Replace(strings.Replace(vendor, "true", "false", 1), "runtime-vendor-beta", "json", 1), 422)
 	edit("PUT", "vendors/beta", off, 200)
 	require.NotContains(t, lab.e.runtime.Load().upstreamKeys, "beta")
-	require.False(t, lab.e.runtime.Load().echoed("runtime-vendor-beta"))
 	chat("gpt-4o@alpha", false)
 	edit("PUT", "vendors/beta", noKey, 200)
-	require.True(t, lab.e.runtime.Load().echoed("runtime-vendor-beta"))
-	// Reject commit after a real New API channel replacement. Both mappings
+	require.Equal(t, "runtime-vendor-beta", lab.e.runtime.Load().upstreamKeys["beta"])
+	// A different channel's key must never suppress Alpha's JSON or SSE replies.
+	for _, media := range []string{"application/json", "text/event-stream"} {
+		edit("PUT", "vendors/beta", strings.Replace(vendor, "runtime-vendor-beta", media, 1), 200)
+		chat("gpt-4o@alpha", media == "text/event-stream")
+	}
+	edit("PUT", "vendors/beta", vendor, 200)
+	// Hold real requests after Shell registered the evidence but before
+	// New API dispatch. Each mutation must finish while the request is held.
+	inFlight := func(channel string, stream bool, change func(), succeeds bool) {
+		t.Helper()
+		client := h.snapshot().shell.client
+		base := client.Transport
+		entered, resume := make(chan struct{}), make(chan struct{})
+		client.Transport = guardTransport(func(r *http.Request) (*http.Response, error) {
+			close(entered)
+			select {
+			case <-resume:
+			case <-time.After(8 * time.Second):
+				return nil, fmt.Errorf("edit blocked on inference")
+			}
+			return base.RoundTrip(r)
+		})
+		hits := lab.hits[channel].Load()
+		result := make(chan *httptest.ResponseRecorder, 1)
+		go func() {
+			result <- invoke(h, "/v1/chat/completions", fmt.Sprintf(`{"model":"gpt-4o@%s","stream":%t,"messages":[{"role":"user","content":"ok"}]}`, channel, stream), lineSecret, channel)
+		}()
+		select {
+		case <-entered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("request never reached relay")
+		}
+		change()
+		close(resume)
+		got := <-result
+		client.Transport = base
+		if !succeeds {
+			require.NotEqual(t, 200, got.Code)
+			require.Equal(t, hits, lab.hits[channel].Load())
+			return
+		}
+		require.Equal(t, 200, got.Code, got.Body.String())
+		require.Contains(t, got.Body.String(), channel+"-ok")
+		require.Equal(t, hits+1, lab.hits[channel].Load())
+		signedText(t, h, got.Header().Get("ZG-Res-Key"))
+	}
+	inFlight("alpha", false, func() {
+		edit("PUT", "vendors/beta", off, 200)
+		edit("PUT", "vendors/beta", noKey, 200)
+	}, true)
+	inFlight("beta", true, func() {
+		edit("PUT", "models/sibling@beta", model, 200)
+	}, true)
+	inFlight("beta", false, func() {
+		edit("PUT", "models/sibling@beta", strings.Replace(model, "gpt-4o", "other", 1), 200)
+	}, true)
+	edit("PUT", "models/sibling@beta", strings.Replace(model, "true", "false", 1), 200)
+	edit("DELETE", "models/sibling@beta", "", 200)
+	inFlight("beta", false, func() {
+		edit("PUT", "vendors/beta", strings.Replace(vendor, "runtime-vendor-beta", "rotated-vendor-key", 1), 200)
+	}, false)
+	edit("PUT", "vendors/beta", vendor, 200)
+	// Clear the only mapping and restore it without replacing the channel.
+	same := strings.Replace(strings.Replace(model, "gpt-4o", "gpt-4o@beta", 1), `"ratio":2`, `"ratio":3`, 1)
+	edit("PUT", "models/gpt-4o@beta", same, 200)
+	chat("gpt-4o@beta", false)
+	edit("PUT", "models/gpt-4o@beta", strings.Replace(model, `"ratio":2`, `"ratio":3`, 1), 200)
+	// A hidden alias must not extend the mapping of an existing model.
+	edit("PUT", "models/alias@beta", strings.Replace(model, "gpt-4o", "future@beta", 1), 200)
+	chat("alias@beta", false)
+	edit("PUT", "models/future@beta", strings.Replace(model, "true", "false", 1), 400)
+	chat("alias@beta", false)
+	edit("PUT", "models/alias@beta", strings.Replace(model, "gpt-4o", "alias@beta", 1), 200)
+	chat("alias@beta", false) // clear one mapping
+	edit("PUT", "models/alias@beta", strings.Replace(model, "true", "false", 1), 200)
+	edit("DELETE", "models/alias@beta", "", 200)
+	// Reject commit after a real New API channel update. Both mappings
 	// and the previous independent price must survive.
 	before := lab.e.runtime.Load()
 	relay := h.operator.call
@@ -191,6 +274,24 @@ func TestRuntimeNewAPI(t *testing.T) {
 	require.False(t, h.operator.catalogDirty)
 	id := chat("gpt-4o@beta", false)
 	checkBill(id, 48)
+	// Fail both the commit and the first repair. The next healthy status
+	// tick must restore the prior model without another admin mutation.
+	blockRepair := false
+	h.operator.call = func(socket, op string, in, out any) error {
+		if op == "runtime/commit" {
+			blockRepair = true
+			return fmt.Errorf("commit refused")
+		}
+		if op == "apply" && blockRepair {
+			return fmt.Errorf("temporarily unavailable")
+		}
+		return relay(socket, op, in, out)
+	}
+	edit("PUT", "models/gpt-4o@beta", strings.Replace(strings.Replace(model, "gpt-4o", "other", 1), `"ratio":2`, `"ratio":3`, 1), 503)
+	require.True(t, h.operator.catalogDirty)
+	h.operator.call = relay
+	require.False(t, h.runtimeLost())
+	require.False(t, h.operator.catalogDirty)
 	chat("gpt-4o@beta", true)
 	edit("PUT", "models/gpt-4o@beta", model, 200)
 	edit("PUT", "models/gpt-4o@beta", strings.Replace(model, "tools", "response_format", 1), 200)
@@ -240,6 +341,19 @@ func TestRuntimeNewAPI(t *testing.T) {
 	edit("DELETE", "vendors/beta", "", 200)
 	edit("PUT", "vendors/beta", vendor, 200)
 	edit("PUT", "models/gpt-4o@beta", model, 200)
+	// Keep the public identity and alias count unchanged while switching
+	// the actual destination. The mock replies identify the physical host.
+	second := strings.ReplaceAll(vendor, "beta", "alpha")
+	second = strings.Replace(second, `"identity":"alpha"`, `"identity":"beta"`, 1)
+	edit("PUT", "vendors/alternate", second, 200)
+	edit("PUT", "models/gpt-4o@beta", strings.Replace(model, "beta", "alternate", 1), 200)
+	moved := invoke(h, "/v1/chat/completions", `{"model":"gpt-4o@beta","messages":[{"role":"user","content":"ok"}]}`, lineSecret, "beta")
+	require.Equal(t, 200, moved.Code, moved.Body.String())
+	require.Contains(t, moved.Body.String(), "alpha-ok")
+	signedText(t, h, moved.Header().Get("ZG-Res-Key"))
+	edit("PUT", "models/gpt-4o@beta", model, 200)
+	chat("gpt-4o@beta", false)
+	edit("DELETE", "vendors/alternate", "", 200)
 	// Two simultaneous revocations must not prevent sequential removal.
 	deny.Store(true)
 	disabled := strings.Replace(strings.Replace(vendor, `"api_key":"runtime-vendor-beta",`, "", 1), "true", "false", 1)
@@ -265,17 +379,8 @@ func TestRuntimeIndependentReadsDuringUpdate(t *testing.T) {
 	h.proofs["ready"] = cachedProof{body: []byte("{}"), expires: time.Now().Add(time.Minute), pending: true}
 	a := &runtimeAdmin{}
 	h.operator = a
-	// A stream holds a read lock while a catalog writer is queued.
-	a.mu.RLock()
-	defer a.mu.RUnlock()
-	go func() { a.mu.Lock(); a.mu.Unlock() }()
-	require.Eventually(t, func() bool {
-		if !a.mu.TryRLock() {
-			return true
-		}
-		a.mu.RUnlock()
-		return false
-	}, time.Second, time.Millisecond)
+	a.edits.Lock()
+	defer a.edits.Unlock()
 	for _, path := range []string{"/v1/signature/ready", "/v1/quote?legacy=false", "/v1/e2ee/pubkey", "/internal/drain-status"} {
 		result := make(chan int, 1)
 		go func() { result <- runtimeRequest(h, "GET", path, "", runtimeSecret, "").Code }()
@@ -316,4 +421,70 @@ func TestRuntimeCommitHeightFloor(t *testing.T) {
 	next.handler.routes.Store(&activeRoutes{height: 42})
 	require.Equal(t, 204, commit())
 	require.Same(t, next.handler, base.runtime.Load())
+}
+
+// Hold response delivery open, then stall the control plane. Neither may
+// prevent the next valid POST from reading its body before ReadTimeout.
+func TestRuntimeSlowEditDoesNotBlockInference(t *testing.T) {
+	h, _ := setupLineFixture(t, false, false)
+	preparing, finish := make(chan struct{}), make(chan struct{})
+	h.operator = managementFixture(t, func(socket, op string, in, out any) error {
+		if op == "runtime/prepare" {
+			close(preparing)
+			<-finish
+		}
+		return errInvalidRuntime
+	}).operator
+	a := h.operator
+	a.current.Vendors["alpha"] = RuntimeVendor{"alpha", "https://alpha.test", "bearer", true}
+	var m RuntimeModel
+	require.NoError(t, json.Unmarshal([]byte(strings.ReplaceAll(runtimeModelBody, "beta", "alpha")), &m))
+	a.current.Models["model@alpha"] = m
+	srv := httptest.NewUnstartedServer(h)
+	srv.Config.ReadTimeout = 500 * time.Millisecond
+	srv.Start()
+	defer srv.Close()
+	w := &pausedWriter{ResponseRecorder: httptest.NewRecorder(), entered: make(chan struct{}), release: make(chan struct{})}
+	release := sync.OnceFunc(func() { close(w.release) })
+	unblock := sync.OnceFunc(func() { close(finish) })
+	defer release()
+	defer unblock()
+	const path = "/v1/chat/completions"
+	stream := httptest.NewRequest("POST", path, strings.NewReader(`{"model":"gpt-4o","stream":true,"messages":[{"role":"user","content":"start"}]}`))
+	stream.Header.Set("Authorization", "Bearer "+lineSecret)
+	stream.Header.Set("Content-Type", "application/json")
+	delivered := make(chan struct{})
+	go func() { defer close(delivered); h.ServeHTTP(w, stream) }()
+	select {
+	case <-w.entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("no stream")
+	}
+	edit := make(chan int, 1)
+	go func() {
+		edit <- runtimeRequest(h, "PUT", "/internal/vendors/beta", "v1", runtimeSecret, runtimeVendorBody).Code
+	}()
+	select {
+	case <-preparing:
+	case <-time.After(3 * time.Second):
+		t.Fatal("edit waited for existing stream")
+	}
+	body := `{"model":"gpt-4o","messages":[{"role":"user","content":"` + strings.Repeat("x", 32768) + `"}]}`
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, "POST", srv.URL+path, strings.NewReader(body))
+	require.NoError(t, err)
+	req.Header.Set("Authorization", "Bearer "+lineSecret)
+	req.Header.Set("Content-Type", "application/json")
+	response, err := srv.Client().Do(req)
+	require.NoError(t, err)
+	defer response.Body.Close()
+	require.Equal(t, 200, response.StatusCode)
+	unblock()
+	require.Equal(t, 422, <-edit)
+	release()
+	<-delivered
+	require.Equal(t, 200, w.Code)
+	require.Contains(t, w.Body.String(), "[DONE]")
+	signedText(t, h, w.Header().Get("ZG-Res-Key"))
 }

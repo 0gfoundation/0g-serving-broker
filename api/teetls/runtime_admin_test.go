@@ -13,7 +13,7 @@ import (
 )
 
 const runtimeSecret = "runtime-test-operator-0123456789abcdef"
-const runtimeVendorBody = `{"identity":"beta","origin":"https://beta.test","auth_type":"bearer","api_key":"synthetic-beta","enabled":true}`
+const runtimeVendorBody = `{"identity":"beta","origin":"https://beta.test","auth_type":"bearer","api_key":"synthetic-beta-key","enabled":true}`
 const runtimeModelBody = `{"channel":"beta","upstream_model":"model","enabled":true,"pricing":{"ratio":2,"completion":3}}`
 
 func managementFixture(t *testing.T, call controlCall) *Line {
@@ -31,7 +31,7 @@ func TestRuntimeManagement(t *testing.T) {
 		calls = append(calls, op)
 		if socket == configureSocket {
 			b, _ := json.Marshal(body)
-			require.NotContains(t, string(b), "synthetic-beta")
+			require.NotContains(t, string(b), "synthetic-beta-key")
 		}
 		return nil
 	})
@@ -39,7 +39,7 @@ func TestRuntimeManagement(t *testing.T) {
 		t.Helper()
 		r := runtimeRequest(h, method, "/internal/"+path, h.operator.current.Version, runtimeSecret, body)
 		require.Equal(t, code, r.Code, path)
-		require.NotContains(t, r.Body.String(), "synthetic-beta")
+		require.NotContains(t, r.Body.String(), "synthetic-beta-key")
 		if code == 200 {
 			require.Equal(t, `"`+h.operator.current.Version+`"`, r.Header().Get("ETag"))
 		}
@@ -52,20 +52,20 @@ func TestRuntimeManagement(t *testing.T) {
 	send("PUT", "vendors/beta?dry_run=true", runtimeVendorBody, 200)
 	require.Equal(t, []string{"runtime/prepare", "runtime/abort"}, calls)
 	require.Empty(t, h.operator.current.Vendors)
-	for _, bad := range []string{strings.Replace(runtimeVendorBody, "https", "http", 1), strings.Replace(runtimeVendorBody, "true", "null", 1), strings.Replace(runtimeVendorBody, "true", `true,"enabled":false`, 1), strings.Replace(runtimeVendorBody, "api_key", "key_env", 1), strings.Replace(runtimeVendorBody, `"synthetic-beta"`, "null", 1)} {
+	for _, bad := range []string{strings.Replace(runtimeVendorBody, "https", "http", 1), strings.Replace(runtimeVendorBody, "true", "null", 1), strings.Replace(runtimeVendorBody, "true", `true,"enabled":false`, 1), strings.Replace(runtimeVendorBody, "api_key", "key_env", 1), strings.Replace(runtimeVendorBody, `"synthetic-beta-key"`, "null", 1)} {
 		send("PUT", "vendors/beta", bad, 400)
 	}
 	send("PUT", "vendors/beta", runtimeVendorBody, 200)
 	send("GET", "config", "", 200)
 	require.Equal(t, 412, runtimeRequest(h, "DELETE", "/internal/vendors/beta", "v1", runtimeSecret, "").Code)
-	noKey := strings.Replace(runtimeVendorBody, `"api_key":"synthetic-beta",`, "", 1)
+	noKey := strings.Replace(runtimeVendorBody, `"api_key":"synthetic-beta-key",`, "", 1)
 	send("PUT", "vendors/beta", strings.Replace(noKey, "beta.test", "other.test", 1), 400)
 	send("PUT", "models/model@alpha", runtimeModelBody, 400)
 	send("PUT", "models/model@beta", strings.Replace(runtimeModelBody, `"ratio":2`, `"ratio":0`, 1), 400)
 	send("PUT", "models/model@beta", runtimeModelBody, 200)
-	require.Len(t, h.catalog, 1)
+	require.Len(t, h.snapshot().catalog, 1)
 	send("PUT", "vendors/beta", strings.Replace(noKey, "true", "false", 1), 200)
-	require.Empty(t, h.catalog)
+	require.Empty(t, h.snapshot().catalog)
 	send("PUT", "vendors/beta", noKey, 200)
 	send("PUT", "models/model@beta", strings.Replace(runtimeModelBody, "true", "false", 1), 200)
 	send("PUT", "models/model@beta", strings.Replace(strings.Replace(runtimeModelBody, "true", "false", 1), "2", "3", 1), 200)
@@ -73,25 +73,18 @@ func TestRuntimeManagement(t *testing.T) {
 	send("DELETE", "models/model@beta", "", 200)
 	send("DELETE", "vendors/beta", "", 200)
 	require.Empty(t, h.operator.current.Models)
-	require.Empty(t, h.catalog)
+	require.Empty(t, h.snapshot().catalog)
 	send("DELETE", "vendors/beta", "", 404)
 }
 
 func TestRuntimeConcurrentEdits(t *testing.T) {
 	h := managementFixture(t, func(string, string, any, any) error { return nil })
-	h.operator.mu.RLock()
 	done := make(chan int, 2)
 	for i := 0; i < 2; i++ {
 		go func() {
 			done <- runtimeRequest(h, "PUT", "/internal/vendors/beta", "v1", runtimeSecret, runtimeVendorBody).Code
 		}()
 	}
-	select {
-	case <-done:
-		t.Fatal("mutation ran before active read drained")
-	case <-time.After(30 * time.Millisecond):
-	}
-	h.operator.mu.RUnlock()
 	require.ElementsMatch(t, []int{200, 412}, []int{<-done, <-done})
 }
 
@@ -124,9 +117,9 @@ func TestRuntimePriceFailureIsLocal(t *testing.T) {
 	}
 	send("vendors/beta", runtimeVendorBody, 200)
 	send("models/model@beta", runtimeModelBody, 200)
-	oldRevision := h.shell.config.revision
+	oldRevision := h.snapshot().shell.config.revision
 	oldETag := a.current.Version
-	oldShell := h.shell
+	oldShell := h.snapshot().shell
 	ops = nil
 	price := strings.Replace(runtimeModelBody, `"ratio":2`, `"ratio":3`, 1)
 	send("models/model@beta?dry_run=true", price, 200)
@@ -134,10 +127,6 @@ func TestRuntimePriceFailureIsLocal(t *testing.T) {
 	require.Empty(t, ops)
 	send("models/model@beta", strings.Replace(price, "true", "false", 1), 409)
 	fail = true
-	// Hold a read lock like a streaming request. Neither the write nor recovery
-	// may acquire the routing lock or touch Egress.
-	a.mu.RLock()
-	defer a.mu.RUnlock()
 	send("models/model@beta", price, 503)
 	require.Equal(t, []string{"price"}, ops)
 	require.NotEqual(t, oldETag, a.current.Version)
@@ -152,8 +141,8 @@ func TestRuntimePriceFailureIsLocal(t *testing.T) {
 	send("models/model@beta", price, 200)
 	require.Equal(t, 3.0, a.current.Models["model@beta"].Pricing.Ratio)
 	require.Equal(t, []string{"price", "price", "price"}, ops)
-	require.Same(t, oldShell, h.shell)
-	require.Equal(t, oldRevision, h.shell.config.revision)
+	require.Same(t, oldShell, h.snapshot().shell)
+	require.Equal(t, oldRevision, h.snapshot().shell.config.revision)
 }
 
 func TestRuntimeNoRelayForKeysOrVisibility(t *testing.T) {
@@ -171,14 +160,14 @@ func TestRuntimeNoRelayForKeysOrVisibility(t *testing.T) {
 	send("vendors/beta", runtimeVendorBody)
 	send("models/model@beta", runtimeModelBody)
 	require.Equal(t, 1, writes)
-	send("vendors/beta", strings.Replace(runtimeVendorBody, "synthetic-beta", "replacement", 1))
+	send("vendors/beta", strings.Replace(runtimeVendorBody, "synthetic-beta-key", "replacement-beta-key", 1))
 	send("vendors/beta", strings.Replace(runtimeVendorBody, "true", "false", 1))
 	send("vendors/beta", runtimeVendorBody)
 	send("models/model@beta", strings.Replace(runtimeModelBody, "true", "false", 1))
 	routes, err := h.operator.current.RelayRoutes()
 	require.NoError(t, err)
 	require.Contains(t, routes["beta"].Models, "model@beta")
-	require.Empty(t, h.catalog)
+	require.Empty(t, h.snapshot().catalog)
 	send("models/model@beta", runtimeModelBody)
 	require.Equal(t, 1, writes)
 }
@@ -208,9 +197,17 @@ func TestRuntimeRecovery(t *testing.T) {
 				require.Equal(t, version, h.operator.current.Version)
 				return
 			}
-			require.Equal(t, 422, result.Code)
+			if failure == "apply" {
+				require.Equal(t, 503, result.Code)
+				require.JSONEq(t, `{"error":"catalog_update_failed","catalog_repair_pending":true}`, result.Body.String())
+			} else {
+				require.Equal(t, 422, result.Code)
+			}
 			require.Equal(t, "v1", h.operator.current.Version)
-			require.Empty(t, h.catalog)
+			require.Empty(t, h.snapshot().catalog)
+			if failure == "commit" {
+				require.Equal(t, []string{"runtime/prepare", "apply", "runtime/commit", "runtime/abort", "runtime/status", "apply"}, ops)
+			}
 			if failure == "apply" {
 				require.Equal(t, []string{"runtime/prepare", "apply", "runtime/abort", "apply"}, ops)
 			}
@@ -305,7 +302,7 @@ func TestRuntimeEgressRestart(t *testing.T) {
 	require.Len(t, base, 2)
 	h := managementFixture(t, socketCall)
 	h.shell.config.Socket = e.config.Socket
-	h.shell.config.revision = "previous-generation"
+	h.snapshot().shell.config.revision = "previous-generation"
 	watchdog, stop := context.WithTimeout(ctx, 8*time.Second)
 	defer stop()
 	h.WatchRuntime(watchdog, stop)
@@ -316,7 +313,7 @@ func TestRuntimeAdmissionChanges(t *testing.T) {
 	c := RuntimeConfig{Vendors: map[string]RuntimeVendor{"a": {Enabled: true}, "b": {Enabled: true}, "c": {Enabled: true}}, Models: map[string]RuntimeModel{"m": {Channel: "a", Enabled: true}, "n": {Channel: "b"}}}
 	u := routeUpdate{Previous: "old", Config: c.clone(), KeyChannel: "c"}
 	u.Config.Models["n"] = RuntimeModel{Channel: "b", Enabled: true}
-	e := &Egress{config: &Config{grants: c.grants()}, required: u.requiredGrants(c)}
+	e := &Egress{config: &Config{grants: c.grants()}, required: u.bindRoutes(&Config{}, &Config{revision: "old"}, c)}
 	s := &activeRoutes{allowed: map[string]bool{"c": true}}
 	require.Error(t, e.checkAdmission(s))
 	s.allowed["b"] = true
@@ -324,7 +321,7 @@ func TestRuntimeAdmissionChanges(t *testing.T) {
 	delete(s.allowed, "c")
 	require.Error(t, e.checkAdmission(s))
 	u.Config.Models["m"] = RuntimeModel{Channel: "a", Enabled: true, Capabilities: []string{"tools"}}
-	require.True(t, u.requiredGrants(c)["a"])
+	require.True(t, u.bindRoutes(&Config{}, &Config{revision: "old"}, c)["a"])
 }
 
 func TestExactBill(t *testing.T) {
@@ -428,6 +425,8 @@ func TestManagedModelNames(t *testing.T) {
 		alias, wire string
 		valid       bool
 	}{
+		{strings.Repeat("x", 126) + "@a", "wire", true},
+		{strings.Repeat("x", 127) + "@a", "wire", false},
 		{"chat@a", "org/chat@v2", true}, {"chat@a", strings.Repeat("x", 255), true},
 		{"chat@a", strings.Repeat("x", 256), false}, {"chat..v2@a", "wire", false},
 		{"chat//v2@a", "wire", false}, {"Other@a", "wire", false},
@@ -444,4 +443,143 @@ func TestManagedModelNames(t *testing.T) {
 		_, err = c.RuntimeRoutes()
 		require.Equal(t, tc.valid, err == nil, tc.alias)
 	}
+}
+
+func TestRuntimeRejectBeforeWrite(t *testing.T) {
+	h := managementFixture(t, func(socket, op string, in, out any) error {
+		t.Fatalf("unexpected control call %s", op)
+		return nil
+	})
+	h.operator.current.Vendors["beta"] = RuntimeVendor{"beta", "https://beta.test", "bearer", true}
+	var m RuntimeModel
+	require.NoError(t, json.Unmarshal([]byte(runtimeModelBody), &m))
+	m.Upstream = "next@beta"
+	h.operator.current.Models["live@beta"] = m
+	for _, tc := range []struct {
+		path, body, reason string
+		status             int
+	}{
+		{"models/next@beta", runtimeModelBody, "model_mapping_conflict", 400},
+		{"models/next@beta", strings.Replace(runtimeModelBody, "true", "false", 1), "model_mapping_conflict", 400},
+		{"models/next@beta", strings.Replace(runtimeModelBody, `"model"`, `"live@beta"`, 1), "model_mapping_conflict", 400},
+		{"models/" + strings.Repeat("a", 124) + "@beta", runtimeModelBody, "model_alias_too_long", 400},
+		{"vendors/beta", strings.Replace(runtimeVendorBody, "synthetic-beta-key", "sensitive", 1), "invalid_api_key_format", 422},
+	} {
+		for _, q := range []string{"", "?dry_run=true"} {
+			w := runtimeRequest(h, "PUT", "/internal/"+tc.path+q, "v1", runtimeSecret, tc.body)
+			require.Equal(t, tc.status, w.Code)
+			require.JSONEq(t, `{"error":"`+tc.reason+`"}`, w.Body.String())
+			require.Equal(t, "v1", h.operator.current.Version)
+		}
+	}
+	path := chatProfile(t, strings.Replace(chatFile, `"wire-a"`, `"later@a","later@a":"wire"`, 1))
+	_, err := CheckProfile(path)
+	require.ErrorIs(t, err, errMappingConflict)
+	// An identical name in another channel cannot extend the mapping.
+	_, err = CheckProfile(chatProfile(t, strings.Replace(chatFile, "wire-a", "other@a", 1)))
+	require.NoError(t, err)
+}
+
+func TestRuntimeStatusAndBoundedRecovery(t *testing.T) {
+	unreachable := true
+	revision := "live"
+	repairs := 0
+	h := managementFixture(t, func(socket, op string, in, out any) error {
+		switch op {
+		case "runtime/status":
+			if unreachable {
+				return errors.New("temporary socket error")
+			}
+			*out.(*string) = revision
+		case "apply":
+			repairs++
+			return errors.New("unavailable")
+		default:
+			t.Fatalf("unexpected %s", op)
+		}
+		return nil
+	})
+	h.snapshot().shell.config.revision = "live"
+	a := h.operator
+	a.catalogDirty, a.repairsLeft = true, 3
+	require.False(t, h.runtimeLost())
+	require.Zero(t, repairs)
+	unreachable = false
+	for range 5 {
+		require.False(t, h.runtimeLost())
+	}
+	require.Equal(t, 3, repairs)
+	require.Contains(t, runtimeRequest(h, "GET", "/internal/config", "", runtimeSecret, "").Body.String(), `"catalog_repair_pending":true`)
+	revision = "newer"
+	a.repairsLeft = 3
+	require.True(t, h.runtimeLost())
+	require.Equal(t, 3, repairs)
+}
+
+func TestRuntimeRepairBeforePriceConfirmation(t *testing.T) {
+	var ops []string
+	h := managementFixture(t, func(socket, op string, in, out any) error {
+		ops = append(ops, op)
+		if op == "runtime/status" {
+			*out.(*string) = "live"
+		}
+		return nil
+	})
+	h.snapshot().shell.config.revision = "live"
+	a := h.operator
+	a.current.Vendors["beta"] = RuntimeVendor{"beta", "https://beta.test", "bearer", true}
+	var m RuntimeModel
+	require.NoError(t, json.Unmarshal([]byte(runtimeModelBody), &m))
+	a.current.Models["live@beta"] = m
+	a.unconfirmed = map[string]RuntimePrice{"live@beta": m.Pricing}
+	a.catalogDirty = true
+	w := runtimeRequest(h, "PUT", "/internal/models/live@beta", "v1", runtimeSecret, runtimeModelBody)
+	require.Equal(t, 200, w.Code)
+	require.Equal(t, []string{"runtime/status", "apply", "price"}, ops)
+	require.Empty(t, a.unconfirmed)
+	require.False(t, a.catalogDirty)
+}
+
+func TestRuntimeMoveModel(t *testing.T) {
+	h := managementFixture(t, func(string, string, any, any) error { return nil })
+	put := func(path, body string) {
+		t.Helper()
+		w := runtimeRequest(h, "PUT", "/internal/"+path, h.operator.current.Version, runtimeSecret, body)
+		require.Equal(t, 200, w.Code, w.Body.String())
+	}
+	put("vendors/beta", runtimeVendorBody)
+	put("vendors/other", strings.Replace(runtimeVendorBody, "beta.test", "other.test", 1))
+	put("models/model@beta", runtimeModelBody)
+	require.Equal(t, "beta", h.snapshot().catalog["model@beta"].vendor)
+	put("models/model@beta", strings.Replace(runtimeModelBody, "beta", "other", 1))
+	require.Equal(t, "other", h.snapshot().catalog["model@beta"].vendor)
+}
+
+func TestRuntimeVersionsAreScopedToActiveRoutes(t *testing.T) {
+	h := managementFixture(t, func(string, string, any, any) error { return nil })
+	put := func(path, body string) {
+		t.Helper()
+		w := runtimeRequest(h, "PUT", "/internal/"+path, h.operator.current.Version, runtimeSecret, body)
+		require.Equal(t, 200, w.Code, w.Body.String())
+	}
+	put("vendors/beta", runtimeVendorBody)
+	put("models/a@beta", runtimeModelBody)
+	put("models/b@beta", runtimeModelBody)
+	before := h.snapshot()
+	version := func(alias string) string { return h.snapshot().shell.config.routeVersion(alias) }
+	a, b := version("a@beta"), version("b@beta")
+	put("models/b@beta", strings.Replace(runtimeModelBody, `"model"`, `"another"`, 1))
+	require.Equal(t, a, version("a@beta"))
+	require.NotEqual(t, b, version("b@beta"))
+	require.Equal(t, "model", before.shell.config.Vendors["beta"].Models["b@beta"])
+	put("models/b@beta", strings.Replace(runtimeModelBody, "true", "false", 1))
+	require.Contains(t, before.catalog, "b@beta")
+	require.NotContains(t, h.snapshot().catalog, "b@beta")
+	put("models/b@beta", runtimeModelBody)
+	require.NotEqual(t, b, version("b@beta"))
+	require.Equal(t, a, version("a@beta"))
+	b = version("b@beta")
+	put("vendors/beta", strings.Replace(runtimeVendorBody, "synthetic-beta-key", "rotated-beta-key", 1))
+	require.NotEqual(t, a, version("a@beta"))
+	require.NotEqual(t, b, version("b@beta"))
 }

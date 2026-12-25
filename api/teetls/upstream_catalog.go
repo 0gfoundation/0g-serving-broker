@@ -200,6 +200,9 @@ func (cfg *Config) resolveChatModels(role configRole) error {
 				seen[strings.ToLower(model)] {
 				return errors.New("invalid or ambiguous model@identity mapping")
 			}
+			if target, exists := models[wire]; exists && target != wire {
+				return errMappingConflict
+			}
 			seen[strings.ToLower(model)] = true
 			v.identity = id
 		}
