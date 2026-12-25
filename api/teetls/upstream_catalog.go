@@ -190,17 +190,17 @@ func (cfg *Config) resolveChatModels(role configRole) error {
 	cfg.Vendors = map[string]Vendor{}
 	seen := map[string]bool{}
 	for channel, models := range cfg.ChatModels {
-		if !identifier.MatchString(channel) || len(channel) > 64 || len(models) == 0 {
+		if !validChannel(channel) || len(models) == 0 {
 			return errors.New("invalid chat channel")
 		}
 		v := Vendor{Models: models, AllowConversion: true, Operations: map[string]string{chatOperation: chatOperation}}
 		for model, wire := range models {
-			base, id, ok := strings.Cut(model, "@")
-			if !ok || base == "" || (unique[channel] && id != channel) || !identifier.MatchString(id) || len(id) > 64 || (v.identity != "" && v.identity != id) ||
-				seen[model] || len(model) > 256 || strings.ContainsAny(model, ",*") || strings.TrimSpace(model) != model || wire == "" || len(wire) > 255 {
+			_, id, _ := strings.Cut(model, "@")
+			if !validChatMapping(model, id, wire) || (unique[channel] && id != channel) || !identifier.MatchString(id) || len(id) > 64 || (v.identity != "" && v.identity != id) ||
+				seen[strings.ToLower(model)] {
 				return errors.New("invalid or ambiguous model@identity mapping")
 			}
-			seen[model] = true
+			seen[strings.ToLower(model)] = true
 			v.identity = id
 		}
 		switch role {

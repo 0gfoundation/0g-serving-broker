@@ -151,6 +151,9 @@ func TestVendorRegistryAnvil(t *testing.T) {
 		Version: "next", Vendors: map[string]RuntimeVendor{"extra": {"a", "https://a.example/v1", "bearer", true}},
 		Models: map[string]RuntimeModel{"extra@a": {Channel: "extra", Upstream: "wire-a", Enabled: true, Pricing: RuntimePrice{1, &completion}}},
 	}}
+	_, err = ctrl.prepare(ctx, candidate)
+	require.ErrorContains(t, err, "invalid credential")
+	candidate.Key = strings.Repeat("x", 16)
 	next, err := ctrl.prepare(ctx, candidate)
 	require.NoError(t, err)
 	defer next.cancel()

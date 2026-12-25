@@ -57,7 +57,7 @@
 
 聊天模型可在 pricing.json 的 `Capabilities` 中声明 `tools`、`tool_choice` 和 `response_format`。省略时不声明额外能力。`tool_choice` 需同时声明 `tools`。Router 通过 New API 的 `cap:` 标签筛选模型，JSON Mode 与 JSON Schema 共用 `response_format`。按具体渠道的实际支持情况配置，标签不会改变厂商能力或计费倍率。
 
-部署时 configure 会核对已有模型的标签。若与配置不一致，启动检查会失败。修改标签后请使用带独立 New API 数据库的新实例进行蓝绿部署。
+默认模式下 configure provision 检查已有模型的标签，发现不一致时拒绝启动。修改标签后请使用独立数据库进行蓝绿部署。启用 --enable-admin 后，configure manage 在 Shell 启动时按基准配置重新同步目录和标签。通过管理接口临时修改的标签会在重启时重置。
 
 ### 部署门槛
 
@@ -86,8 +86,8 @@ cd ../../../provider-deploy
 python3 tools/check-services.py
 ```
 
-4. 核对候选配置中的节点、磁盘、OS、Secret 名和所有镜像，按 provider-deploy 的非链服务流程提 PR、审核、合入 main。仅在 Owner 确认 workspace、正式映射、可用额度后 apply。只公开 3080 的 dstack HTTPS 入口，TCP 转发器只连 shell:3080。New API、数据库、Egress 不发布端口。独立核验 CVM 度量、签名和厂商 TLS 证据后再接流量。
-5. 上游密钥轮换沿用 refresh-secrets，确认 Egress 重建或重启且实际请求使用新值。启动时读取凭证，无进程内热更新。部署版本或路由变更按新 CVM 处理，切流后等待旧实例的同步请求、流式连接、证明读取和对账完成。内部数据库不会自动迁移。旧版如有异步任务，必须在旧实例处理完毕。
+4. 核对候选配置中的节点、磁盘、OS、Secret 名和所有镜像，按 provider-deploy 的非链服务流程提 PR、审核、合入 main。仅在 Owner 确认 workspace、正式映射、可用额度后 apply。只公开 3080 的 dstack HTTPS 入口，TCP 转发器只连 shell:3080。New API、数据库、Egress 不发布端口。接流量前核对 CVM Quote、获批度量、链上厂商授权，并验证请求摘要、响应摘要、centralized 和厂商身份组成的四段路由签名。密封请求还需验证响应主签名。厂商 TLS 证书由 Egress 在 CVM 内校验，外部证明不包含叶证书指纹。
+5. 持久轮换上游密钥需更新部署源并执行 refresh-secrets，确认 Egress 重建或重启且实际请求使用新值。启用 --enable-admin 后也能通过 PUT /internal/vendors/{channel} 临时换 Key，Shell 或 Egress 重启后恢复部署源配置。部署版本或路由变更按新 CVM 处理，切流后等待旧实例的同步请求、流式连接、证明读取和对账完成。内部数据库不会自动迁移。旧版如有异步任务，必须在旧实例处理完毕。
 
 ## 蓝绿发布和排空
 

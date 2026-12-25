@@ -56,6 +56,7 @@ doc["services"]["runner"] = {
 if runtime:
     configure["volumes"].remove("evidence:/run/teetls:ro")
     configure["command"][1] = "manage"
+    doc["services"]["runner"]["environment"]["TEETLS_UPSTREAM_ALPHA_KEY"] = "runtime-vendor-alpha"
     doc["services"]["runner"]["environment"]["TEETLS_RUNTIME_TEST"] = "1"
     for network in doc["networks"]:
         doc["networks"][network] = {"internal": True}

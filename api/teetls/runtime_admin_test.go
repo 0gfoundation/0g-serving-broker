@@ -319,3 +319,115 @@ func TestExactBill(t *testing.T) {
 	require.False(t, billed(body, "ab", 480))
 	require.True(t, billed(body, "abc", 480))
 }
+
+func TestRuntimeUnknownCommitRepairsBeforeNextEdit(t *testing.T) {
+	var ops []string
+	lost := false
+	h := managementFixture(t, func(socket, op string, in, out any) error {
+		ops = append(ops, op)
+		if lost && (op == "runtime/commit" || op == "runtime/status") {
+			return errors.New("unreachable")
+		}
+		return nil
+	})
+	edit := func(path, body string, status int) {
+		t.Helper()
+		w := runtimeRequest(h, "PUT", "/internal/"+path, h.operator.current.Version, runtimeSecret, body)
+		require.Equal(t, status, w.Code)
+	}
+	edit("vendors/beta", runtimeVendorBody, 200)
+	old := h.operator.current.Version
+	lost = true
+	edit("models/model@beta", runtimeModelBody, 503)
+	require.Equal(t, old, h.operator.current.Version)
+	require.True(t, h.operator.catalogDirty)
+	lost = false
+	ops = nil
+	orig := h.operator.call
+	h.operator.call = func(socket, op string, in, out any) error {
+		if op == "apply" {
+			repair := in.(RelayUpdate)
+			require.Equal(t, old, repair.Version)
+			require.Empty(t, repair.Models)
+			require.Empty(t, repair.NewAlias)
+		}
+		return orig(socket, op, in, out)
+	}
+	edit("vendors/beta", runtimeVendorBody, 200)
+	require.Equal(t, []string{"runtime/prepare", "apply", "runtime/commit"}, ops)
+	require.False(t, h.operator.catalogDirty)
+}
+
+func TestRuntimePendingPricesArePerAlias(t *testing.T) {
+	fail := true
+	h := managementFixture(t, func(socket, op string, in, out any) error {
+		if fail && op == "price" {
+			return errors.New("unconfirmed")
+		}
+		return nil
+	})
+	send := func(method, path, body string, want int) {
+		t.Helper()
+		r := runtimeRequest(h, method, "/internal/"+path, h.operator.current.Version, runtimeSecret, body)
+		require.Equal(t, want, r.Code)
+	}
+	pending := func(want ...string) {
+		t.Helper()
+		w := runtimeRequest(h, "GET", "/internal/config", "", runtimeSecret, "")
+		require.Equal(t, 200, w.Code)
+		var got struct {
+			Prices map[string]RuntimePrice `json:"unconfirmed_prices"`
+		}
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &got))
+		require.Len(t, got.Prices, len(want))
+		for _, alias := range want {
+			require.Equal(t, 4.0, got.Prices[alias].Ratio)
+		}
+	}
+	send("PUT", "vendors/beta", runtimeVendorBody, 200)
+	price := strings.Replace(runtimeModelBody, `"ratio":2`, `"ratio":4`, 1)
+	for _, alias := range []string{"a@beta", "b@beta"} {
+		send("PUT", "models/"+alias, runtimeModelBody, 200)
+		send("PUT", "models/"+alias, price, 503)
+	}
+	pending("a@beta", "b@beta")
+	fail = false
+	send("PUT", "models/a@beta", price, 200)
+	pending("b@beta")
+	send("PUT", "models/b@beta", strings.Replace(runtimeModelBody, "true", "false", 1), 200)
+	pending("b@beta")
+	send("DELETE", "models/b@beta", "", 200)
+	pending()
+}
+
+func TestRuntimeRejectToolChoiceAlone(t *testing.T) {
+	h := managementFixture(t, func(socket, op string, in, out any) error { t.Fatalf("unexpected %s", op); return nil })
+	h.operator.current.Vendors["beta"] = RuntimeVendor{"beta", "https://beta.test", "bearer", true}
+	bad := strings.TrimSuffix(runtimeModelBody, "}") + `,"capabilities":["tool_choice"]}`
+	for _, query := range []string{"", "?dry_run=true"} {
+		require.Equal(t, 400, runtimeRequest(h, "PUT", "/internal/models/m@beta"+query, "v1", runtimeSecret, bad).Code)
+	}
+}
+
+func TestManagedModelNames(t *testing.T) {
+	for _, tc := range []struct {
+		alias, wire string
+		valid       bool
+	}{
+		{"chat@a", "org/chat@v2", true}, {"chat@a", strings.Repeat("x", 255), true},
+		{"chat@a", strings.Repeat("x", 256), false}, {"chat..v2@a", "wire", false},
+		{"chat//v2@a", "wire", false}, {"Other@a", "wire", false},
+	} {
+		path := chatProfile(t, strings.NewReplacer("chat@a", tc.alias, "wire-a", tc.wire).Replace(chatFile))
+		_, err := CheckProfile(path)
+		require.Equal(t, tc.valid, err == nil, tc.alias)
+		var m RuntimeModel
+		require.NoError(t, json.Unmarshal([]byte(runtimeModelBody), &m))
+		m.Channel = "one"
+		c := RuntimeConfig{Vendors: map[string]RuntimeVendor{"one": {"a", "https://a.example", "bearer", true}}, Models: map[string]RuntimeModel{"other@a": m}}
+		m.Upstream = tc.wire
+		c.Models[tc.alias] = m
+		_, err = c.RuntimeRoutes()
+		require.Equal(t, tc.valid, err == nil, tc.alias)
+	}
+}

@@ -43,6 +43,15 @@ type vendorInput struct {
 var errInvalidRuntime = errors.New("invalid runtime configuration")
 var modelLabel = regexp.MustCompile("^[a-zA-Z0-9][a-zA-Z0-9._:/+-]{0,159}$")
 
+// Only the public alias is part of an admin URL. Upstream IDs may
+// contain a version suffix such as org/chat@v2.
+var wireLabel = regexp.MustCompile("^[a-zA-Z0-9][a-zA-Z0-9._:/+@-]{0,254}$")
+
+func validChatMapping(alias, identity, wire string) bool {
+	base, id, ok := strings.Cut(alias, "@")
+	return ok && id == identity && modelLabel.MatchString(base) && validPath("/internal/models/"+alias) && wireLabel.MatchString(wire)
+}
+
 func (c RuntimeConfig) clone() RuntimeConfig {
 	return RuntimeConfig{Version: c.Version, Vendors: maps.Clone(c.Vendors), Models: maps.Clone(c.Models)}
 }
@@ -86,9 +95,9 @@ func (c RuntimeConfig) routes(includeDisabled bool) (map[string]Vendor, error) {
 	seen := map[string]bool{}
 	for alias, m := range c.Models {
 		vendor, ok := c.Vendors[m.Channel]
-		base, id, has := strings.Cut(alias, "@")
+		id := vendor.Identity
 		folded := strings.ToLower(alias)
-		if !ok || !has || seen[folded] || id != vendor.Identity || !modelLabel.MatchString(base) || !modelLabel.MatchString(m.Upstream) || !m.Pricing.valid() {
+		if !ok || seen[folded] || !validChatMapping(alias, id, m.Upstream) || !m.Pricing.valid() {
 			return nil, errInvalidRuntime
 		}
 		seen[folded] = true

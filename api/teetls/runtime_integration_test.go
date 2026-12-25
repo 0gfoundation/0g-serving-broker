@@ -51,8 +51,12 @@ func TestRuntimeNewAPI(t *testing.T) {
 	if os.Getenv("TEETLS_RUNTIME_TEST") != "1" {
 		t.Skip("isolated relay required")
 	}
-	var deny atomic.Bool
+	var deny, offline atomic.Bool
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if offline.Load() {
+			w.WriteHeader(503)
+			return
+		}
 		var in struct {
 			ID     int
 			Method string
@@ -115,19 +119,24 @@ func TestRuntimeNewAPI(t *testing.T) {
 		w := runtimeRequest(h, method, "/internal/"+path, h.operator.current.Version, token, body)
 		require.Equal(t, want, w.Code, path+" "+w.Body.String())
 	}
-	const vendor = `{"identity":"beta","origin":"https://beta.test","auth_type":"bearer","api_key":"vendor-beta","enabled":true}`
+	const vendor = `{"identity":"beta","origin":"https://beta.test","auth_type":"bearer","api_key":"runtime-vendor-beta","enabled":true}`
 	const model = `{"channel":"beta","upstream_model":"gpt-4o","pricing":{"ratio":2,"completion":3},"enabled":true,"capabilities":["tools"]}`
+	offline.Store(true)
+	edit("PUT", "vendors/beta", vendor, 503)
+	require.NotContains(t, h.operator.current.Vendors, "beta")
+	offline.Store(false)
 	deny.Store(true)
 	edit("PUT", "vendors/beta", vendor, 422)
 	require.NotContains(t, h.operator.current.Vendors, "beta")
 	deny.Store(false)
 	edit("PUT", "vendors/beta?dry_run=true", vendor, 200)
 	require.NotContains(t, h.operator.current.Vendors, "beta")
-	edit("PUT", "vendors/beta", strings.Replace(vendor, "vendor-beta", "unpublished", 1), 200)
-	require.Equal(t, "unpublished", lab.e.runtime.Load().upstreamKeys["beta"])
+	edit("PUT", "vendors/beta", strings.Replace(vendor, "runtime-vendor-beta", "unpublished-test-key", 1), 200)
+	require.NotContains(t, lab.e.runtime.Load().upstreamKeys, "beta")
 	edit("PUT", "vendors/beta", vendor, 200)
-	require.Equal(t, "vendor-beta", lab.e.runtime.Load().upstreamKeys["beta"])
+	require.NotContains(t, lab.e.runtime.Load().upstreamKeys, "beta")
 	edit("PUT", "models/gpt-4o@beta", model, 200)
+	require.Equal(t, "runtime-vendor-beta", lab.e.runtime.Load().upstreamKeys["beta"])
 	edit("PUT", "models/gpt-4o@beta", strings.Replace(model, "ratio\":2", "ratio\":3", 1), 200)
 	edit("GET", "config", "", 200)
 	require.Equal(t, 3.0, h.operator.current.Models["gpt-4o@beta"].Pricing.Ratio)
@@ -150,7 +159,15 @@ func TestRuntimeNewAPI(t *testing.T) {
 			return r.Code == 200 && billed(r.Body.Bytes(), id, quota)
 		}, 5*time.Second, 200*time.Millisecond)
 	}
+	noKey := strings.Replace(vendor, `"api_key":"runtime-vendor-beta",`, "", 1)
+	off := strings.Replace(noKey, "true", "false", 1)
+	edit("PUT", "vendors/beta", strings.Replace(strings.Replace(vendor, "true", "false", 1), "runtime-vendor-beta", "json", 1), 422)
+	edit("PUT", "vendors/beta", off, 200)
+	require.NotContains(t, lab.e.runtime.Load().upstreamKeys, "beta")
+	require.False(t, lab.e.runtime.Load().echoed("runtime-vendor-beta"))
 	chat("gpt-4o@alpha", false)
+	edit("PUT", "vendors/beta", noKey, 200)
+	require.True(t, lab.e.runtime.Load().echoed("runtime-vendor-beta"))
 	// Reject commit after a real New API channel replacement. Both mappings
 	// and the previous independent price must survive.
 	relay := h.operator.call
@@ -216,7 +233,7 @@ func TestRuntimeNewAPI(t *testing.T) {
 	edit("PUT", "models/gpt-4o@beta", model, 200)
 	// Two simultaneous revocations must not prevent sequential removal.
 	deny.Store(true)
-	disabled := strings.Replace(strings.Replace(vendor, `"api_key":"vendor-beta",`, "", 1), "true", "false", 1)
+	disabled := strings.Replace(strings.Replace(vendor, `"api_key":"runtime-vendor-beta",`, "", 1), "true", "false", 1)
 	edit("PUT", "vendors/beta", disabled, 200)
 	_, ok := lab.e.runtime.Load().activeVendor("alpha")
 	require.False(t, ok)

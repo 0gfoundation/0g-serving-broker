@@ -145,7 +145,11 @@ func newLabWithTasks(t *testing.T, real bool, dir string) *lab {
 				w.Write([]byte("\x89PNG\r\n\x1a\nmock"))
 				return
 			}
-			if strings.Contains(r.Header.Get("Accept"), "zg-attempt") || r.Header.Get(evidence.Header) != "" || r.Header.Get(taskHeader) != "" || r.Header.Get("Authorization") != "Bearer vendor-"+name {
+			expectedKey := "vendor-" + name
+			if os.Getenv("TEETLS_RUNTIME_TEST") == "1" {
+				expectedKey = "runtime-" + expectedKey
+			}
+			if strings.Contains(r.Header.Get("Accept"), "zg-attempt") || r.Header.Get(evidence.Header) != "" || r.Header.Get(taskHeader) != "" || r.Header.Get("Authorization") != "Bearer "+expectedKey {
 				t.Errorf("%s header isolation", name)
 			}
 			mode := l.mode.Load()

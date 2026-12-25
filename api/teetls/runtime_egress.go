@@ -3,6 +3,7 @@ package teetls
 import (
 	"context"
 	"errors"
+	"log"
 	"net/http"
 	"os"
 	"strings"
@@ -19,9 +20,12 @@ type routeUpdate struct {
 	KeyChannel, Key string
 }
 type routeGeneration struct {
-	config  RuntimeConfig
-	handler *Egress
-	cancel  context.CancelFunc
+	// Retain inactive credentials only for later edits. The serving handler
+	// and its response guard see only channels with enabled models.
+	credentials map[string]string
+	config      RuntimeConfig
+	handler     *Egress
+	cancel      context.CancelFunc
 }
 type routeControl struct {
 	mu            sync.Mutex
@@ -65,6 +69,11 @@ func (e *Egress) runtimeMux(ctx context.Context, mux *http.ServeMux) {
 				return
 			}
 			candidate, err := c.prepare(ctx, u)
+			if errors.Is(err, errRegistryUnavailable) {
+				log.Print("TeeTLS prepare failed: no usable finalized vendor registry snapshot")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
 			if err != nil {
 				w.WriteHeader(422)
 				return
@@ -82,8 +91,12 @@ func (e *Egress) runtimeMux(ctx context.Context, mux *http.ServeMux) {
 			}
 			next := c.pending
 			routes := next.handler.routes.Load()
-			if next.handler.checkAdmission(routes) != nil {
-				w.WriteHeader(409)
+			if err := next.handler.checkAdmission(routes); err != nil {
+				if errors.Is(err, errRegistryUnavailable) {
+					w.WriteHeader(http.StatusServiceUnavailable)
+				} else {
+					w.WriteHeader(http.StatusUnprocessableEntity)
+				}
 				return
 			}
 			if c.live != nil && routes.height < c.live.handler.registryHeight.Load() {
@@ -138,6 +151,7 @@ func (c *routeControl) prepare(ctx context.Context, u routeUpdate) (*routeGenera
 			e.required = u.requiredGrants(c.live.config)
 		}
 	}
+	keys := make(map[string]string, len(u.Config.Vendors))
 	for name, def := range u.Config.Vendors {
 		var key string
 		switch {
@@ -154,13 +168,14 @@ func (c *routeControl) prepare(ctx context.Context, u routeUpdate) (*routeGenera
 			if !ok || old.Identity != def.Identity || old.Origin != def.Origin || old.AuthType != def.AuthType {
 				return nil, errInvalidRuntime
 			}
-			key = c.live.handler.upstreamKeys[name]
+			key = c.live.credentials[name]
 		}
-		if key == "" || len(key) > 8192 || strings.IndexFunc(key, func(r rune) bool { return r < 33 || r > 126 }) >= 0 {
+		if len(key) < 16 || len(key) > 8192 || strings.IndexFunc(key, func(r rune) bool { return r < 33 || r > 126 }) >= 0 {
 			return nil, errors.New("invalid credential")
 		}
-		e.upstreamKeys[name] = key
+		keys[name] = key
 		if v, ok := vendors[name]; ok {
+			e.upstreamKeys[name] = key
 			v.Origin = def.Origin
 			// Credentials are already in memory. Never resolve a caller-supplied env name.
 			v.Auth = &UpstreamAuth{Type: def.AuthType, KeyEnv: "TEETLS_UPSTREAM_" + strings.ToUpper(strings.ReplaceAll(name, "-", "_")) + "_KEY"}
@@ -177,7 +192,7 @@ func (c *routeControl) prepare(ctx context.Context, u routeUpdate) (*routeGenera
 		cancel()
 		return nil, err
 	}
-	return &routeGeneration{u.Config, e, cancel}, nil
+	return &routeGeneration{credentials: keys, config: u.Config, handler: e, cancel: cancel}, nil
 }
 
 func (e *Egress) dispatchRuntime(w http.ResponseWriter, r *http.Request) {

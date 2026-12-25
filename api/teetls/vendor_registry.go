@@ -10,6 +10,8 @@ import (
 	"github.com/0glabs/0g-serving-broker/teetls/internal/allowlist"
 )
 
+var errRegistryUnavailable = errors.New("vendor registry unavailable")
+
 // Only the refresh goroutine writes snapshots. The original configuration
 // stays immutable so an approved route can be restored without reloading keys.
 type activeRoutes struct {
@@ -23,7 +25,7 @@ type activeRoutes struct {
 // expansion, but previously revoked channels can remain suspended.
 func (e *Egress) checkAdmission(s *activeRoutes) error {
 	if s == nil || !time.Now().Before(s.expires) {
-		return errors.New("expired vendor registry snapshot")
+		return fmt.Errorf("%w: expired snapshot", errRegistryUnavailable)
 	}
 	for channel := range e.config.grants {
 		if (e.required == nil || e.required[channel]) && !s.allowed[channel] {
@@ -69,7 +71,7 @@ func (e *Egress) watchRegistry(ctx context.Context, read readRegistry, interval 
 	refresh := func(initial bool) error {
 		s, err := read(ctx, height)
 		if err != nil {
-			return err
+			return fmt.Errorf("%w: %w", errRegistryUnavailable, err)
 		}
 		next := &activeRoutes{allowed: s.Allowed, height: s.Height, expires: s.Expires, vendors: map[string]Vendor{}}
 		if initial {
