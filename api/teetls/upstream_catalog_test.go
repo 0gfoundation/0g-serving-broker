@@ -129,7 +129,7 @@ func TestChatShellHostBinding(t *testing.T) {
 			if expected == "alpha.test" {
 				require.Equal(t, 200, w.Code)
 				text, _ := signedText(t, h, w.Header().Get("ZG-Res-Key"))
-				require.Equal(t, digest([]byte(raw))+":"+digest(w.Body.Bytes())+":centralized:vendor", text)
+				require.Equal(t, "zg-sig-v1/teetls-route:"+digest([]byte(raw))+":"+digest(w.Body.Bytes())+":vendor", text)
 				expired := freshStamp(2)
 				expired.ExpiresAt = expired.ReadAt
 				lab.e.routes.Store(&activeRoutes{stamp: expired, vendors: egressCfg.Vendors})

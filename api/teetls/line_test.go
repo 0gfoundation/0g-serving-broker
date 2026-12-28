@@ -154,12 +154,24 @@ func signedText(t *testing.T, h *Line, id string) (string, string) {
 	w := invoke(h, "/v1/signature/"+id, "", lineSecret, "")
 	require.Equal(t, 200, w.Code)
 	require.NotContains(t, w.Body.String(), "tls_cert_fingerprint")
-	type sig struct{ Text, Signature string }
+	type sig struct {
+		Text, Signature string
+		ProviderType    string `json:"provider_type"`
+		Vendor          string `json:"provider_identity"`
+	}
 	var data struct {
 		sig
 		Route sig `json:"routing_proof"`
 	}
 	must(t, json.Unmarshal(w.Body.Bytes(), &data))
+	route := data.Route
+	if route.Text == "" {
+		route = data.sig
+	}
+	require.Equal(t, "centralized", route.ProviderType)
+	require.NotEmpty(t, route.Vendor)
+	require.True(t, strings.HasPrefix(route.Text, "zg-sig-v1/teetls-route:"))
+	require.True(t, strings.HasSuffix(route.Text, ":"+route.Vendor))
 	for _, v := range []sig{data.sig, data.Route} {
 		if v.Text == "" {
 			continue
@@ -192,7 +204,7 @@ func TestStandaloneLine(t *testing.T) {
 	w := invoke(h, path, req, lineSecret, "alpha")
 	require.Equal(t, 200, w.Code)
 	text, _ := signedText(t, h, w.Header().Get("ZG-Res-Key"))
-	require.Equal(t, digest([]byte(req))+":"+digest(w.Body.Bytes())+":centralized:alpha", text)
+	require.Equal(t, "zg-sig-v1/teetls-route:"+digest([]byte(req))+":"+digest(w.Body.Bytes())+":alpha", text)
 }
 func TestSealedLine(t *testing.T) {
 	h, lab := setupLine(t, false)
@@ -245,7 +257,7 @@ func testSealRoundtrip(t *testing.T, h *Line, lab *lab, model, vendor string) {
 		must(t, err)
 		require.Equal(t, want, text)
 		a := strings.Split(text, ":")
-		require.Equal(t, a[1]+":"+a[2]+":centralized:"+vendor, route)
+		require.Equal(t, "zg-sig-v1/teetls-route:"+a[1]+":"+a[2]+":"+vendor, route)
 	}
 }
 func TestStandaloneAsyncImage(t *testing.T) {
@@ -345,7 +357,7 @@ func TestLineNewAPI(t *testing.T) {
 				require.Contains(t, logs.Body.String(), rid)
 			}
 			text, _ := signedText(t, h, w.Header().Get("ZG-Res-Key"))
-			require.True(t, strings.HasSuffix(text, ":centralized:"+name))
+			require.True(t, strings.HasSuffix(text, ":"+name))
 			if managed && !stream {
 				require.Equal(t, 200, control(h, "DELETE", drainToken).Code)
 			}
@@ -360,7 +372,7 @@ func TestLineNewAPI(t *testing.T) {
 		w := invoke(h, "/v1/chat/completions", req, lineSecret, "")
 		require.Equal(t, 200, w.Code)
 		text, _ := signedText(t, h, w.Header().Get("ZG-Res-Key"))
-		require.Equal(t, digest([]byte(req))+":"+digest(w.Body.Bytes())+":centralized:alpha", text)
+		require.Equal(t, "zg-sig-v1/teetls-route:"+digest([]byte(req))+":"+digest(w.Body.Bytes())+":alpha", text)
 	}
 	if managed {
 		t.Run("reject unsupported tool cache control", func(t *testing.T) { testRejectToolCacheControl(t, h, lab, "gpt-4o@alpha") })
@@ -373,7 +385,7 @@ func TestLineNewAPI(t *testing.T) {
 		require.Equal(t, 260, bytes.Count(w.Body.Bytes(), bytes.Repeat([]byte("a"), 4096)))
 		require.True(t, strings.Contains(w.Body.String(), "[DONE]"))
 		text, _ := signedText(t, h, w.Header().Get("ZG-Res-Key"))
-		require.Equal(t, digest([]byte(req))+":"+digest(w.Body.Bytes())+":centralized:alpha", text)
+		require.Equal(t, "zg-sig-v1/teetls-route:"+digest([]byte(req))+":"+digest(w.Body.Bytes())+":alpha", text)
 	}
 	testLineMedia(t, h)
 	testSealRoundtrip(t, h, lab, "gpt-4o@beta", "beta")
@@ -393,7 +405,7 @@ func TestLineNewAPI(t *testing.T) {
 	status := invoke(h, "/v1/videos/"+id, "", lineSecret, "")
 	require.Equal(t, "completed", strFrom(t, status, "status"))
 	text, _ := signedText(t, h, key)
-	require.Equal(t, digest([]byte(req))+":"+digest(status.Body.Bytes())+":centralized:alpha", text)
+	require.Equal(t, "zg-sig-v1/teetls-route:"+digest([]byte(req))+":"+digest(status.Body.Bytes())+":alpha", text)
 	task := invoke(h, "/api/task?p=1&page_size=20&task_id="+id, "", strings.Repeat("r", 32), "")
 	require.Equal(t, 200, task.Code)
 	require.Contains(t, task.Body.String(), id)
@@ -435,7 +447,7 @@ func TestSealedAsyncLine(t *testing.T) {
 	want, err := proof.SignedTextE2EE(sealed, frame)
 	must(t, err)
 	require.Equal(t, want, text)
-	require.True(t, strings.HasSuffix(route, ":centralized:alpha"))
+	require.True(t, strings.HasSuffix(route, ":alpha"))
 }
 
 func TestLineConfig(t *testing.T) {
@@ -529,7 +541,7 @@ func testLineMedia(t *testing.T, h *Line) {
 			}
 			require.Equal(t, 200, w.Code)
 			text, _ := signedText(t, h, w.Header().Get("ZG-Res-Key"))
-			require.Equal(t, digest(raw)+":"+digest(w.Body.Bytes())+":centralized:alpha", text)
+			require.Equal(t, "zg-sig-v1/teetls-route:"+digest(raw)+":"+digest(w.Body.Bytes())+":alpha", text)
 		})
 	}
 }
@@ -940,7 +952,7 @@ func TestLineSealedDecisions(t *testing.T) {
 	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 	b := w.Body.Bytes()
 	text, route := signedText(t, h, w.Header().Get("ZG-Res-Key"))
-	require.True(t, strings.HasSuffix(route, ":centralized:alpha"))
+	require.True(t, strings.HasSuffix(route, ":alpha"))
 	var frame wire.Response
 	must(t, json.Unmarshal(b, &frame))
 	want, err := proof.SignedTextE2EE(sealed, frame)
@@ -1044,7 +1056,7 @@ func testConvertedHistory(t *testing.T, h *Line, lab *lab) {
 		require.Contains(t, w.Body.String(), `{\"ok\":true}`)
 		require.Equal(t, stream, strings.Contains(w.Body.String(), "[DONE]"))
 		text, _ := signedText(t, h, w.Header().Get("ZG-Res-Key"))
-		require.Equal(t, digest([]byte(req))+":"+digest(w.Body.Bytes())+":centralized:alpha", text)
+		require.Equal(t, "zg-sig-v1/teetls-route:"+digest([]byte(req))+":"+digest(w.Body.Bytes())+":alpha", text)
 	}
 }
 
@@ -1070,7 +1082,7 @@ func TestConvertedChatProofBoundary(t *testing.T) {
 				require.Equal(t, 200, w.Code)
 				require.Contains(t, w.Body.String(), "[DONE]")
 				text, _ := signedText(t, h, id)
-				require.Equal(t, digest([]byte(req))+":"+digest(w.Body.Bytes())+":centralized:alpha", text)
+				require.Equal(t, "zg-sig-v1/teetls-route:"+digest([]byte(req))+":"+digest(w.Body.Bytes())+":alpha", text)
 				return
 			}
 			if !tc.stream {
@@ -1178,5 +1190,5 @@ func TestSyncVendorUsesPublicIdentity(t *testing.T) {
 	require.Equal(t, http.StatusOK, w.Code)
 	require.Equal(t, int32(1), lab.hits["alpha"].Load())
 	_, route := signedText(t, h, w.Header().Get("ZG-Res-Key"))
-	require.True(t, strings.HasSuffix(route, ":centralized:shared"))
+	require.True(t, strings.HasSuffix(route, ":shared"))
 }

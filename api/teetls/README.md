@@ -43,7 +43,7 @@
 | POST `/v1/images/generations`、`/v1/images/edits` | 同步图像请求。密封图片仅支持生成 |
 | POST `/v1/decisions` | 支持密封 state 和 questions。需有实际提供该操作的 New API 渠道或插件和上游 |
 | GET `/v1/quote?legacy=false`、`/v1/e2ee/pubkey` | 只读身份信息。独立验证 Quote 签名、DCAP、部署身份、度量值和公钥绑定。历史兼容参数 legacy 缺省为 true |
-| GET `/v1/signature/{key}` | 凭 ZG-Res-Key 匿名查询。普通响应为四段路由证明 `requestHash:responseHash:centralized:vendor`，密封响应校验主签名和 routing_proof，两者必须绑定相同的密文摘要 |
+| GET `/v1/signature/{key}` | 凭 ZG-Res-Key 匿名查询。普通响应为四段路由证明 `zg-sig-v1/teetls-route:requestHash:responseHash:vendor`，密封响应校验主签名和 routing_proof，两者必须绑定相同的密文摘要 |
 
 普通证据在内存中一次性领取，默认 4096 个槽，完成后保留 30 秒。已发布的普通签名默认缓存 20 分钟。证书指纹仅用于 CVM 内部检查，不对外签发。它只能证明受信程序连接的直接 HTTPS 服务。配置中转站时不能推断其后端真实模型。
 

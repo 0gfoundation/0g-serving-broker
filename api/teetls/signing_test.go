@@ -70,7 +70,7 @@ func TestRouterProof(t *testing.T) {
 	must(t, err)
 	var sig struct{ Text, Signature string }
 	must(t, json.Unmarshal(data, &sig))
-	parts := []string{digest([]byte(raw)), digest(w.Body.Bytes()), "centralized", "alpha"}
+	parts := []string{"zg-sig-v1/teetls-route", digest([]byte(raw)), digest(w.Body.Bytes()), "alpha"}
 	if strings.Join(parts, ":") != sig.Text {
 		t.Fatal(sig.Text)
 	}

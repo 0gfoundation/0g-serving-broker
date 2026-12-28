@@ -49,7 +49,7 @@ func makeProof(t *tee.TeeService, req, res, vendor, fp, sealed string) ([]byte, 
 	if vendor == "" || strings.ContainsAny(vendor, ": \t\r\n") {
 		return nil, errors.New("invalid proof vendor")
 	}
-	route, err := sign(req + ":" + res + ":centralized:" + vendor)
+	route, err := sign("zg-sig-v1/teetls-route:" + req + ":" + res + ":" + vendor)
 	if err != nil {
 		return nil, err
 	}

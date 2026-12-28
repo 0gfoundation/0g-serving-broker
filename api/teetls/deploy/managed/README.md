@@ -28,7 +28,7 @@
 
 1. Ops 在新建或刷新时生成和 `GET /v1/services/teetls/upstreams?schema_version=2` 相同的[完整对象](upstreams.example.json)。CVM 不调用该接口。只向 Egress 注入一次 `TEETLS_UPSTREAMS`，每个渠道的 Key 单独注入。不要混入 v1 的 models、newapi_channel_type 或旧 0G PC Key。
 2. Egress 校验 schema_version=2、正整数 version、service=teetls、scope=text-only-chat 和与本地 UpstreamEnvironment 匹配的环境。当前 candidate 必须全禁用。代码预留 status=active 支持获批渠道，开启前须与 Ops 确认该状态值。仅接受 openai-chat、精确 /chat/completions 映射和 HTTPS origin。base_url 与 origin 同主机，origin 含实际版本路径。auth_type 支持 bearer 和 x-api-key。credential_alias 必须为渠道名转大写、连字符换下划线后加 TEETLS_UPSTREAM_ 前缀和 _KEY 后缀。禁用渠道不取 Key、不探测、不建路由。
-3. 默认模式下，Egress 就绪后，Configure 和 Shell 通过内部 Unix socket 的 GET /catalog 获取模型配置摘要、有效渠道名和期望主机名摘要。仅 Egress 读取注入的厂商配置和密钥。Shell 将签名绑定到请求摘要、响应摘要、centralized 和公开 identity，并核对已验证连接的主机名摘要。叶证书指纹留在 CVM 内部，Gateway 验证路由签名和厂商标识。
+3. 默认模式下，Egress 就绪后，Configure 和 Shell 通过内部 Unix socket 的 GET /catalog 获取模型配置摘要、有效渠道名和期望主机名摘要。仅 Egress 读取注入的厂商配置和密钥。Shell 使用 `zg-sig-v1/teetls-route` 标记签署请求摘要、响应摘要和公开 identity，并核对已验证连接的主机名摘要。叶证书指纹留在 CVM 内部，Gateway 验证路由签名和厂商标识。
 4. 启用 [运行时管理](../../README.md#运行时管理可选仅受管同步-chat-completions) 后，Configure 常驻，只通过令牌卷上的私有 socket 接收目录和价格信息，无法访问 Egress 控制 socket。Shell 可读取渠道地址和认证方式，临时接收管理请求中的新 Key 并交给 Egress 在内存中保管。注入的厂商 Key 不返回 Shell。Shell 经 Egress 查询固定白名单合约。启动校验和目录初始化成功后才开放推理。
 5. 需要持久化的渠道、模型或价格变化使用新 CVM 蓝绿部署。仅轮换原有凭证时使用 refresh-secrets，确保 Egress 重启并验证新密钥。旧实例不能靠刷新增加变量。已运行的 v3 继续使用原镜像和清单。
 
@@ -88,7 +88,7 @@ cd ../../../provider-deploy
 python3 tools/check-services.py
 ```
 
-4. 核对候选配置中的节点、磁盘、OS、Secret 名和所有镜像，按 provider-deploy 的非链服务流程提 PR、审核、合入 main。仅在 Owner 确认 workspace、正式映射、可用额度后 apply。只公开 3080 的 dstack HTTPS 入口，TCP 转发器只连 shell:3080。New API、数据库、Egress 不发布端口。接流量前核对 CVM Quote、获批度量、链上厂商授权，并验证请求摘要、响应摘要、centralized 和厂商身份组成的四段路由签名。密封请求还需验证响应主签名。厂商 TLS 证书由 Egress 在 CVM 内校验，外部证明不包含叶证书指纹。
+4. 核对候选配置中的节点、磁盘、OS、Secret 名和所有镜像，按 provider-deploy 的非链服务流程提 PR、审核、合入 main。仅在 Owner 确认 workspace、正式映射、可用额度后 apply。只公开 3080 的 dstack HTTPS 入口，TCP 转发器只连 shell:3080。New API、数据库、Egress 不发布端口。接流量前核对 CVM Quote、获批度量、链上厂商授权，并验证格式为 `zg-sig-v1/teetls-route:requestHash:responseHash:vendor` 的路由签名。密封请求还需验证响应主签名。厂商 TLS 证书由 Egress 在 CVM 内校验，外部证明不包含叶证书指纹。
 5. 持久轮换上游密钥需更新部署源并执行 refresh-secrets，确认 Egress 重建或重启且实际请求使用新值。启用 --enable-admin 后也能通过 PUT /internal/vendors/{channel} 临时换 Key，Shell 或 Egress 重启后恢复部署源配置。部署版本或路由变更按新 CVM 处理，切流后等待旧实例的同步请求、流式连接、证明读取和对账完成。内部数据库不会自动迁移。旧版如有异步任务，必须在旧实例处理完毕。
 
 ## 蓝绿发布和排空
