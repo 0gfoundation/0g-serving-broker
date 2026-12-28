@@ -261,8 +261,9 @@ const (
 	// (maxFileParseConcurrent): too many files are being parsed at once.
 	RejectionToolConcurrency = "tool_concurrency"
 
-	// RejectionNotWhitelisted is a call to a tool service from an account outside
-	// the whitelist: the router charges for tools, so the broker serves only it.
+	// RejectionNotWhitelisted is a call to a tool service whose session token
+	// claims an account outside the whitelist, unverified: the router charges for
+	// tools, so the broker serves only its whitelist.
 	RejectionNotWhitelisted = "not_whitelisted"
 )
 
@@ -499,7 +500,7 @@ func NewMetrics(serverName, providerAddress string, reg prometheus.Registerer) *
 	m.RequestRejectedTotal = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Name:        "broker_requests_rejected_total",
-			Help:        "Total number of requests rejected before reaching the upstream, labeled by reason (rate_limit, tpm_limit, ipm_limit, concurrency, global_concurrency, backend_overloaded, tool_concurrency, model_mismatch, model_expired, insufficient_balance, not_acknowledged, account_not_exist, upstream_error). global_concurrency (the broker-wide capacity cap) and backend_overloaded (the engine reports itself saturated) are the reasons an UNAUTHENTICATED caller can drive: both abort ahead of session validation, so they carry no user attribution.",
+			Help:        "Total number of requests rejected before reaching the upstream, labeled by reason (rate_limit, tpm_limit, ipm_limit, concurrency, global_concurrency, backend_overloaded, tool_concurrency, not_whitelisted, model_mismatch, model_expired, insufficient_balance, not_acknowledged, account_not_exist, upstream_error). global_concurrency (the broker-wide capacity cap) and backend_overloaded (the engine reports itself saturated) are reasons an UNAUTHENTICATED caller can drive: both abort ahead of session validation, so they carry no user attribution. On a tool service they come after the caller gate, so only a whitelisted caller with a valid session drives them there. On a tool service not_whitelisted is one too: its callers are checked before any slot, by the address their token claims, unverified, so anyone can drive it and it carries no user attribution. A whitelist missing the router's wallet shows here as well, and cannot be told apart from strangers here; the router reports it as 403 tool_caller_not_allowed (error_id=tool_provider_caller_not_allowed).",
 			ConstLabels: constLabels,
 		},
 		[]string{"reason"},

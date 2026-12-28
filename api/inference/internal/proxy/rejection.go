@@ -159,8 +159,10 @@ func (a *rejectionAggregator) flush() {
 		if b.total == 0 {
 			continue
 		}
-		// A gate that rejects before a user address is resolved (the global
-		// concurrency cap aborts ahead of ValidateSession) records none, and
+		// A gate that records no user address (the global concurrency cap, which
+		// aborts ahead of ValidateSession except on a tool service; overloadGuard;
+		// a tool service's file-parse cap and its caller gate, whose address is
+		// unverified) records none, and
 		// "across 0 user(s); top: n/a" reads like an aggregator bug rather than
 		// like "this gate cannot attribute". Say so instead.
 		if len(b.users) == 0 {

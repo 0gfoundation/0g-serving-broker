@@ -13,17 +13,24 @@ A request can be rejected at several points before it ever reaches the upstream 
 ```
 POST /chat/completions
   │
+  ├─ tool service only, in the same middleware, before any slot:
+  │     caller outside the whitelist, by the address its token claims
+  │                                → reject (not_whitelisted), 403 tool_caller_not_allowed,
+  │     no session or an invalid one → 400 validate session (no reason),
+  │     body unread; only a token signed by a whitelisted key goes on
   ├─ global concurrency cap        → reject (global_concurrency)
-  │     runs FIRST, as middleware, before the session is even validated,
-  │     so it resolves no user address and attributes to none. 503, but
-  │     429 tool_busy on a tool service. There a body over 1 MiB takes a
-  │     file-parse slot here instead
+  │     runs FIRST, as middleware, before the session is even validated
+  │     (except on a tool service, above), and attributes to no user. 503,
+  │     but 429 tool_busy on a tool service. There a body over 1 MiB takes
+  │     a file-parse slot here instead
   │     → reject (tool_concurrency), 429 tool_busy, body unread
   ├─ engine saturation (overloadGuard) → reject (backend_overloaded)
-  │     POST only, same pre-session position; reads the engine's own
+  │     POST only, same pre-session position (on a tool service, after the
+  │     caller gate like the cap above); reads the engine's own
   │     queue / KV gauges instead of counting requests
-  ├─ tool service, caller outside the whitelist
-  │                                → reject (not_whitelisted), 403 tool_caller_not_allowed
+  ├─ tool service, caller outside the whitelist: refused above. The
+  │     handler keeps its own check as a second line, which the gate
+  │     leaves nothing to catch → reject (not_whitelisted), 403 tool_caller_not_allowed
   ├─ per-user RPM limit            → reject (rate_limit)
   ├─ per-user TPM limit            → reject (tpm_limit)
   ├─ per-user IPM limit            → reject (ipm_limit)
@@ -61,7 +68,7 @@ broker_requests_rejected_total{reason="concurrency"}        # per-user concurren
 broker_requests_rejected_total{reason="global_concurrency"} # broker-wide maxGlobalConcurrent cap
 broker_requests_rejected_total{reason="backend_overloaded"} # overloadGuard: engine queue / KV saturated
 broker_requests_rejected_total{reason="tool_concurrency"}   # tool service: maxFileParseConcurrent cap (429 tool_busy)
-broker_requests_rejected_total{reason="not_whitelisted"}    # tool service: caller outside the whitelist (403 tool_caller_not_allowed)
+broker_requests_rejected_total{reason="not_whitelisted"}    # tool service: token claiming an address outside the whitelist, unverified (403 tool_caller_not_allowed); anyone can drive it, and so does a whitelist missing the router's wallet: tell them apart by the router's error_id=tool_provider_caller_not_allowed
 broker_requests_rejected_total{reason="model_expired"}      # model past its retirement date
 broker_requests_rejected_total{reason="model_mismatch"}
 broker_requests_rejected_total{reason="insufficient_balance"}

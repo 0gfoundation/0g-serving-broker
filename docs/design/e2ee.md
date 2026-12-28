@@ -219,7 +219,10 @@ check; it was already route-blind before the rule existed, and that is the gap
 supply image's missing one.
 
 **`tool` is sealed-only.** On a tool service the proxy refuses an unsealed request to
-any billed route with 400 `encryption_required`, before the session check. It forwards
+any billed route with 400 `encryption_required`. A caller outside the whitelist, or without
+a valid session, is refused before that, before its body is read or it takes a slot (403
+`tool_caller_not_allowed`, 400 `validate session: …`), so only a caller whose token a
+whitelisted key signed (the router) gets this answer. It forwards
 no free or auth-only route, and takes no async job. Errors reach the router in the
 clear, so before the protocol bounds a sealed tool request's cleartext (16 KiB) no
 error quotes caller input: a stale key_id is named only re-encoded from its 8 bytes,

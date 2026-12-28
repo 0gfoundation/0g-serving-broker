@@ -355,8 +355,9 @@ func TestProxyE2EE_NoEncKey(t *testing.T) {
 	}
 }
 
-// A tool this service does not offer is refused by the broker itself, before the
-// session check and so before anything is stored or forwarded.
+// A tool this service does not offer is refused by the broker itself, before
+// anything is stored or forwarded. This drives the handler alone: in the server
+// the caller gate has validated the session by then.
 func TestProxyRefusesAToolItDoesNotOffer(t *testing.T) {
 	e := newE2EEProxyEnv(t)
 	e.p.serviceType = constant.ServiceTypeTool

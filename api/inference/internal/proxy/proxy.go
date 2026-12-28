@@ -273,14 +273,18 @@ func New(ctrl *ctrl.Ctrl, engine *gin.Engine, allowOrigins []string, concurrency
 // admission gate already uses, so the global cap appears on the same operator
 // panel as the rest.
 //
-// The user address is empty because the cap aborts before ValidateSession
-// resolves one; record() treats "" as "count the total, attribute to no user".
+// The user address is empty: elsewhere the cap aborts before ValidateSession
+// resolves one; on a tool service only a caller whose token a whitelisted key
+// signed gets this far, and its address is not recorded. record() treats "" as
+// "count the total, attribute to no user".
 //
 // On a tool service a full global cap answers 429 tool_busy instead of 503,
 // attributed to the upstream, with no model label, and a signature fetch takes
-// no slot. A body over 1 MiB takes a
-// file-parse slot here instead of a global one; refused, it gets 429 tool_busy
-// under tool_concurrency, labelled file-parse, with its body unread.
+// no slot. Any other request on a tool service must come from a whitelisted
+// caller with a valid session before it may take a slot (admitToolCaller). A
+// body over 1 MiB takes a file-parse slot here instead of a global one; refused,
+// it gets 429 tool_busy under tool_concurrency, labelled file-parse, with its
+// body unread.
 func (p *Proxy) globalConcurrencyMiddleware() gin.HandlerFunc {
 	global := middleware.ConcurrencyLimitMiddleware(p.concurrencyLimiter, func(c *gin.Context) {
 		p.reject(c, monitor.RejectionGlobalConcurrency, "")
@@ -299,6 +303,9 @@ func (p *Proxy) globalConcurrencyMiddleware() gin.HandlerFunc {
 		// forwards it, so it takes no slot.
 		if isSignatureFetch(c.Request) {
 			c.Next()
+			return
+		}
+		if !p.admitToolCaller(c) {
 			return
 		}
 		if !isLargeBody(c.Request) {
@@ -353,11 +360,9 @@ func (p *Proxy) globalConcurrencyMiddleware() gin.HandlerFunc {
 // server lets a body take, and a few such callers stop all file parsing. The
 // router sends from a data centre, far faster than 1 MiB/s.
 //
-// It is a bound, not a defence: the slot is taken before the caller is
-// authenticated (the broker validates the session after it has read and
-// unsealed the body), so a few connections sending slowly can still keep the
-// file-parse slots busy, each for up to that long. A per-IP limit would also
-// limit the router, which sends every sealed call from a few addresses.
+// Only a whitelisted caller with a valid session gets here (admitToolCaller),
+// so this bounds how long the router's own calls may hold a slot; it is not
+// what keeps strangers out of the slots.
 const (
 	largeBodyMinRate   = 1 << 20
 	largeBodyReadGrace = 5 * time.Second
@@ -370,17 +375,88 @@ const (
 // off. If the writer cannot set one (a test recorder), it warns once, and the
 // server's own read timeout, if any, is the only bound.
 func (p *Proxy) limitLargeBodyRead(c *gin.Context) {
-	n := c.Request.ContentLength
-	if n < 0 {
-		n = largeBodyAssumed
-	}
-	deadline := time.Now().Add(p.largeBodyGrace + time.Duration(n)*time.Second/time.Duration(p.largeBodyMinRate))
+	deadline := time.Now().Add(p.largeBodyReadTime(c.Request.ContentLength))
 	if err := http.NewResponseController(c.Writer).SetReadDeadline(deadline); err != nil {
 		p.largeBodyDeadlineFailed.Do(func() {
 			p.logger.Warnf("large tool bodies have no read deadline on this server: %v", err)
 		})
 	}
 }
+
+// largeBodyReadTime is how long a large tool body of declared length n (-1 when
+// unknown) may take to arrive.
+func (p *Proxy) largeBodyReadTime(n int64) time.Duration {
+	if n < 0 {
+		n = largeBodyAssumed
+	}
+	return p.largeBodyGrace + time.Duration(n)*time.Second/time.Duration(p.largeBodyMinRate)
+}
+
+// admitToolCaller lets a request on a tool service go on to take a slot only if
+// it comes from a whitelisted caller with a valid session, and otherwise answers
+// it as the handler would and returns false. A tool service serves only its
+// whitelist (the router), so a request from anyone else is refused whatever its
+// body holds; refusing it here, before its body is read, keeps a stranger from
+// holding a file-parse or global slot the router needs while a slow body
+// arrives. The refusal is the handler's own: 403 tool_caller_not_allowed for an
+// address outside the whitelist, 400 "validate session: …" for a missing or
+// invalid session. It comes before the body's checks (encryption_required,
+// e2ee, invalid_tool_input), which only a whitelisted caller now reaches.
+//
+// The checks run cheapest first, since none of them holds a slot. The address
+// the token claims is looked up in the whitelist (a map lookup), so a caller
+// claiming any other address costs nothing more. One claiming a whitelisted
+// address, which is public, must then have signed its token with that address's
+// key (VerifySessionSignature: one signature recovery, no chain read), so only
+// the router can make the broker read the chain here: ValidateSession reads the
+// account, from its cache unless that has expired. The address it resolves is
+// left in the context for the handler, which does not validate again.
+//
+// The rejection records no address: the claim is unverified, so recording it
+// would let anyone fill the summary's top offenders with addresses of their
+// choosing. A whitelist missing the router's wallet is therefore not visible
+// here as the router's address; the router reports it (403
+// tool_caller_not_allowed, error_id=tool_provider_caller_not_allowed).
+//
+// An Authorization header over maxToolAuthHeader is refused before it is
+// decoded: no slot bounds how many requests are decoded at once here, and the
+// router's is a few hundred bytes.
+func (p *Proxy) admitToolCaller(c *gin.Context) bool {
+	if len(c.GetHeader("Authorization")) > maxToolAuthHeader {
+		c.Set("ignoreError", true)
+		p.handleBrokerError(c, errors.New("Authorization header is too long"), "validate session")
+		c.Abort()
+		return false
+	}
+	whitelisted, err := p.ctrl.SessionClaimsWhitelistedCaller(c)
+	if err == nil && !whitelisted {
+		p.reject(c, monitor.RejectionNotWhitelisted, "")
+		p.ctrl.RefuseNonWhitelistedTool(c)
+		return false
+	}
+	if err == nil {
+		_, err = p.ctrl.VerifySessionSignature(c)
+	}
+	var caller string
+	if err == nil {
+		caller, err = p.ctrl.ValidateSession(c)
+	}
+	if err != nil {
+		c.Set("ignoreError", true)
+		p.handleBrokerError(c, err, "validate session")
+		c.Abort()
+		return false
+	}
+	c.Set(ctxKeyToolCaller, caller)
+	return true
+}
+
+// ctxKeyToolCaller holds the address admitToolCaller validated for a request on
+// a tool service.
+const ctxKeyToolCaller = "toolCaller"
+
+// maxToolAuthHeader is the longest Authorization header a tool service decodes.
+const maxToolAuthHeader = 8 << 10
 
 // isSignatureFetch reports whether r is a bodyless GET of /signature/<id> on a
 // canonical path.
@@ -925,12 +1001,17 @@ func (p *Proxy) proxyHTTPRequest(ctx *gin.Context) {
 		return
 	}
 
-	userAddress, err := p.ctrl.ValidateSession(ctx)
-	if err != nil {
-		// Session validation errors are user-caused (invalid token, expired session, etc.)
-		ctx.Set("ignoreError", true)
-		p.handleBrokerError(ctx, err, "validate session")
-		return
+	// On a tool service the session was validated before the request took a slot
+	// (admitToolCaller); every other service validates it here.
+	userAddress := ctx.GetString(ctxKeyToolCaller)
+	if svcType != constant.ServiceTypeTool || userAddress == "" {
+		userAddress, err = p.ctrl.ValidateSession(ctx)
+		if err != nil {
+			// Session validation errors are user-caused (invalid token, expired session, etc.)
+			ctx.Set("ignoreError", true)
+			p.handleBrokerError(ctx, err, "validate session")
+			return
+		}
 	}
 
 	// Store user address in context for rate limiting

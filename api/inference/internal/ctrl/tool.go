@@ -102,7 +102,8 @@ func (c *Ctrl) RefuseUnsealedTool(ctx *gin.Context) {
 }
 
 // RefuseNonWhitelistedTool answers 403 tool_caller_not_allowed, the caller's fault,
-// to an account outside the whitelist.
+// to a session that names an account outside the whitelist. The proxy's caller
+// gate calls it on the claimed, unverified address.
 func (c *Ctrl) RefuseNonWhitelistedTool(ctx *gin.Context) {
 	writeToolError(ctx, errToolCallerNotAllowed, monitor.FailureSourceClient)
 }

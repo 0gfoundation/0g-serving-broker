@@ -15,8 +15,11 @@ import (
 	constant "github.com/0glabs/0g-serving-broker/inference/const"
 )
 
+// newLargeBodyProxy is a proxy of svcType whose slots hold one call each and
+// whose whitelist holds the test router (routerSession).
 func newLargeBodyProxy(svcType string) *Proxy {
 	return &Proxy{
+		ctrl:               newToolCallerCtrl(),
 		serviceType:        svcType,
 		concurrencyLimiter: middleware.NewConcurrencyLimiter(1),
 		fileParseLimiter:   middleware.NewConcurrencyLimiter(1),
@@ -56,6 +59,9 @@ func TestLargeToolBodyAdmission(t *testing.T) {
 			})
 			req := httptest.NewRequest(tc.method, "/x", nil)
 			req.ContentLength = tc.length
+			if tc.svcType == constant.ServiceTypeTool {
+				req.Header.Set("Authorization", routerSession(t))
+			}
 			w := httptest.NewRecorder()
 			r.ServeHTTP(w, req)
 			if w.Code != http.StatusOK {
@@ -99,7 +105,7 @@ func TestLargeToolBodyReadDeadline(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	_, _ = io.WriteString(conn, "POST /x HTTP/1.1\r\nHost: x\r\nContent-Length: 2000000\r\n\r\nabc")
+	_, _ = io.WriteString(conn, "POST /x HTTP/1.1\r\nHost: x\r\nAuthorization: "+routerSession(t)+"\r\nContent-Length: 2000000\r\n\r\nabc")
 	select {
 	case err := <-readErr:
 		if err == nil {
@@ -122,7 +128,7 @@ func TestLargeToolBodyReadDeadline(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn2.Close()
-	_, _ = io.WriteString(conn2, "POST /x HTTP/1.1\r\nHost: x\r\nContent-Length: 6\r\n\r\nabc")
+	_, _ = io.WriteString(conn2, "POST /x HTTP/1.1\r\nHost: x\r\nAuthorization: "+routerSession(t)+"\r\nContent-Length: 6\r\n\r\nabc")
 	time.Sleep(600 * time.Millisecond)
 	_, _ = io.WriteString(conn2, "def")
 	select {
@@ -146,6 +152,7 @@ func TestLargeToolBodyOverCapRefused(t *testing.T) {
 	r.POST("/x", func(c *gin.Context) { reached = true })
 	req := httptest.NewRequest(http.MethodPost, "/x", nil)
 	req.ContentLength = middleware.MaxRequestSize + 1
+	req.Header.Set("Authorization", routerSession(t))
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, req)
 	if w.Code != http.StatusRequestEntityTooLarge || reached {
@@ -153,6 +160,16 @@ func TestLargeToolBodyOverCapRefused(t *testing.T) {
 	}
 	if p.fileParseLimiter.GetActive() != 0 || p.concurrencyLimiter.GetActive() != 0 {
 		t.Error("a refused body took a slot")
+	}
+
+	// The cap itself is accepted.
+	req = httptest.NewRequest(http.MethodPost, "/x", nil)
+	req.ContentLength = middleware.MaxRequestSize
+	req.Header.Set("Authorization", routerSession(t))
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code == http.StatusRequestEntityTooLarge || !reached {
+		t.Errorf("a body of exactly the cap: status %d, handler reached %v", w.Code, reached)
 	}
 }
 
@@ -180,7 +197,12 @@ func TestLargeToolBodyDeadlineClearedAfterBody(t *testing.T) {
 	})
 	srv := httptest.NewServer(r)
 	t.Cleanup(srv.Close)
-	resp, err := http.Post(srv.URL+"/x", "application/octet-stream", strings.NewReader(strings.Repeat("a", 2<<20)))
+	req, err := http.NewRequest(http.MethodPost, srv.URL+"/x", strings.NewReader(strings.Repeat("a", 2<<20)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", routerSession(t))
+	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -204,6 +226,8 @@ func TestToolSignatureFetchTakesNoSlot(t *testing.T) {
 		{"tool, signature fetch with the router's query", constant.ServiceTypeTool, http.MethodGet, "/v1/proxy/signature/abc?model=web-search", 0, true},
 		{"tool, signature path with a dot segment", constant.ServiceTypeTool, http.MethodGet, "/v1/proxy/signature/..", 0, false},
 		{"tool, signature path with a path parameter", constant.ServiceTypeTool, http.MethodGet, "/v1/proxy/signature/abc;x", 0, false},
+		{"tool, signature path one segment too deep", constant.ServiceTypeTool, http.MethodGet, "/v1/proxy/signature/a/b", 0, false},
+		{"tool, signature path with no id", constant.ServiceTypeTool, http.MethodGet, "/v1/proxy/signature/", 0, false},
 		{"tool, bodyless POST to signature", constant.ServiceTypeTool, http.MethodPost, "/v1/proxy/signature/abc", 0, false},
 		{"tool, signature GET with a body", constant.ServiceTypeTool, http.MethodGet, "/v1/proxy/signature/abc", 5, false},
 		{"tool, chunked signature GET", constant.ServiceTypeTool, http.MethodGet, "/v1/proxy/signature/abc", -1, false},
@@ -219,16 +243,6 @@ func TestToolSignatureFetchTakesNoSlot(t *testing.T) {
 			defer p.fileParseLimiter.Release()
 			reached := false
 			r := gin.New()
-			// A refused tool call is answered through ctrl, which this proxy has
-			// not got: count the panic as the refusal it stands for.
-			r.Use(func(c *gin.Context) {
-				defer func() {
-					if recover() != nil {
-						c.AbortWithStatus(http.StatusServiceUnavailable)
-					}
-				}()
-				c.Next()
-			})
 			r.Use(p.globalConcurrencyMiddleware())
 			r.Any("/v1/proxy/*any", func(c *gin.Context) {
 				reached = true
@@ -236,6 +250,12 @@ func TestToolSignatureFetchTakesNoSlot(t *testing.T) {
 			})
 			req := httptest.NewRequest(tc.method, tc.path, nil)
 			req.ContentLength = tc.length
+			if tc.svcType == constant.ServiceTypeTool && !tc.wantThrough {
+				// The router's session gets past the caller gate, so a request
+				// that is not a signature fetch is stopped by the full caps. A
+				// signature fetch carries none: it passes the gate untouched.
+				req.Header.Set("Authorization", routerSession(t))
+			}
 			r.ServeHTTP(httptest.NewRecorder(), req)
 			if reached != tc.wantThrough {
 				t.Errorf("reached the handler with the cap full = %v, want %v", reached, tc.wantThrough)

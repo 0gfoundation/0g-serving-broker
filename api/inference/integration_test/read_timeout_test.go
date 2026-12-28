@@ -52,11 +52,12 @@ func TestRequestBodyReadTimeoutIs408(t *testing.T) {
 // On a tool service the 408 is in the tool error format, which the router
 // relays as the caller's error instead of counting it against the provider.
 func TestTool_BodyReadTimeoutIs408InToolFormat(t *testing.T) {
-	te := setupToolsEnv(t, false, "web-search", "web-fetch")
+	te := setupToolsEnv(t, true, "web-search", "web-fetch")
 	req := httptest.NewRequest(http.MethodPost, "/v1/proxy/tools/run", nil)
 	req.Body = &timeoutBody{}
 	req.ContentLength = 1000
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", createAuthHeader(t, te.privateKey, te.providerAddr))
 	w := httptest.NewRecorder()
 	te.engine.ServeHTTP(w, req)
 	te.wantError(t, w, http.StatusRequestTimeout, "request_timeout")
@@ -78,13 +79,14 @@ func TestTool_BodyReadTimeoutIs408InToolFormat(t *testing.T) {
 // A large tool body past its read deadline held a file-parse slot: its 408 is
 // labelled file-parse, and the slot comes back.
 func TestTool_LargeBodyReadTimeoutIsFileParse(t *testing.T) {
-	te := setupToolsEnvWith(t, false, func(cfg *config.Config) {
+	te := setupToolsEnvWith(t, true, func(cfg *config.Config) {
 		cfg.ConcurrencyLimit.MaxFileParseConcurrent = 1
 	}, "web-search", "file-parse")
 	req := httptest.NewRequest(http.MethodPost, "/v1/proxy/tools/run", nil)
 	req.Body = &timeoutBody{}
 	req.ContentLength = 2 << 20
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", createAuthHeader(t, te.privateKey, te.providerAddr))
 	w := httptest.NewRecorder()
 	te.engine.ServeHTTP(w, req)
 	te.wantError(t, w, http.StatusRequestTimeout, "request_timeout")
@@ -99,6 +101,7 @@ func TestTool_LargeBodyReadTimeoutIsFileParse(t *testing.T) {
 	req = httptest.NewRequest(http.MethodPost, "/v1/proxy/tools/run", nil)
 	req.Body = &timeoutBody{}
 	req.ContentLength = 2 << 20
+	req.Header.Set("Authorization", createAuthHeader(t, te.privateKey, te.providerAddr))
 	w = httptest.NewRecorder()
 	te.engine.ServeHTTP(w, req)
 	te.wantError(t, w, http.StatusRequestTimeout, "request_timeout")

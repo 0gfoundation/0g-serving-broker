@@ -1,0 +1,497 @@
+package proxy
+
+import (
+	"bufio"
+	"crypto/ecdsa"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"math/big"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/gin-gonic/gin"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+
+	"github.com/0glabs/0g-serving-broker/common/middleware"
+	"github.com/0glabs/0g-serving-broker/inference/config"
+	constant "github.com/0glabs/0g-serving-broker/inference/const"
+	"github.com/0glabs/0g-serving-broker/inference/contract"
+	"github.com/0glabs/0g-serving-broker/inference/internal/ctrl"
+	"github.com/0glabs/0g-serving-broker/inference/monitor"
+)
+
+// The provider the test sessions are for, and the router: the one whitelisted
+// caller of newToolCallerCtrl.
+const testToolProvider = "0x00000000000000000000000000000000000000aa"
+
+var (
+	testRouterKey  = mustKey()
+	testRouterAddr = crypto.PubkeyToAddress(testRouterKey.PublicKey).Hex()
+)
+
+func mustKey() *ecdsa.PrivateKey {
+	k, err := crypto.GenerateKey()
+	if err != nil {
+		panic(err)
+	}
+	return k
+}
+
+// newToolCallerCtrl is a ctrl that validates sessions for testToolProvider and
+// whitelists only the router. It has no chain client, so a session check that
+// read the chain would panic.
+func newToolCallerCtrl() *ctrl.Ctrl {
+	c := ctrl.NewSessionCtrlForTest(testToolProvider, true, testRouterAddr)
+	c.SetLoggerForTest(noopLogger{})
+	return c
+}
+
+// routerSession is a valid Authorization header of the router.
+func routerSession(t *testing.T) string {
+	return sessionHeader(t, testRouterKey, testRouterAddr, false)
+}
+
+// sessionHeader is an Authorization header whose token names addr, signed by
+// key; with badSig the signature is over another token.
+func sessionHeader(t *testing.T, key *ecdsa.PrivateKey, addr string, badSig bool) string {
+	t.Helper()
+	return sessionHeaderWith(t, key, addr, badSig, nil)
+}
+
+// sessionHeaderWith is sessionHeader with the token changed by edit before it
+// is signed.
+func sessionHeaderWith(t *testing.T, key *ecdsa.PrivateKey, addr string, badSig bool, edit func(*ctrl.SessionToken)) string {
+	t.Helper()
+	token := ctrl.SessionToken{
+		Address:   addr,
+		Provider:  testToolProvider,
+		Timestamp: time.Now().UnixMilli(),
+		ExpiresAt: time.Now().Add(time.Hour).UnixMilli(),
+		Nonce:     fmt.Sprintf("n-%d", time.Now().UnixNano()),
+		TokenId:   ctrl.EphemeralTokenId,
+	}
+	if edit != nil {
+		edit(&token)
+	}
+	tokenJSON, err := json.Marshal(token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signed := tokenJSON
+	if badSig {
+		signed = append([]byte("x"), tokenJSON...)
+	}
+	hash := crypto.Keccak256Hash([]byte("\x19Ethereum Signed Message:\n32"), crypto.Keccak256(signed))
+	sig, err := crypto.Sign(hash.Bytes(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig[64] += 27
+	return "Bearer app-sk-" + base64.StdEncoding.EncodeToString([]byte(string(tokenJSON)+"|"+hexutil.Encode(sig)))
+}
+
+// readCounter counts the bytes read from a request body.
+type readCounter struct {
+	r io.Reader
+	n int
+}
+
+func (b *readCounter) Read(p []byte) (int, error) {
+	n, err := b.r.Read(p)
+	b.n += n
+	return n, err
+}
+
+func (b *readCounter) Close() error { return nil }
+
+// On a tool service only a whitelisted caller (here the router), with a valid
+// session, gets past the caller gate, and the handler gets its address. Anyone
+// else is refused without reading a byte of the body or keeping a slot (that the
+// gate comes before the slots is TestToolCallerRefusedWhenSlotsAreFull's), small or large, with the handler's own
+// error, as the caller's fault; a stranger is refused on the address it claims,
+// without a chain read (this ctrl has no chain client), and counted as
+// not_whitelisted under no address, since its claim is unverified.
+func TestToolCallerRefusedBeforeSlot(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	stranger := mustKey()
+	strangerAddr := crypto.PubkeyToAddress(stranger.PublicKey).Hex()
+	longClaim := strings.Repeat("z", 4096)
+	for _, tc := range []struct {
+		name     string
+		auth     func(t *testing.T) string
+		wantCode int
+		wantBody string
+		wantUser string // the address recorded as not_whitelisted, always none; "-" for no rejection
+	}{
+		{"router", routerSession, http.StatusOK, "", "-"},
+		{"no session", func(*testing.T) string { return "" }, http.StatusBadRequest, "validate session: missing or invalid Authorization header", "-"},
+		{"malformed session", func(*testing.T) string { return "Bearer app-sk-!!" }, http.StatusBadRequest, "validate session: invalid base64", "-"},
+		{"header too long", func(*testing.T) string { return "Bearer app-sk-" + strings.Repeat("A", maxToolAuthHeader) }, http.StatusBadRequest, "validate session: Authorization header is too long", "-"},
+		{"stranger", func(t *testing.T) string { return sessionHeader(t, stranger, strangerAddr, false) }, http.StatusForbidden, `"code":"tool_caller_not_allowed"`, ""},
+		{"stranger claiming no address", func(t *testing.T) string { return sessionHeader(t, stranger, longClaim, false) }, http.StatusForbidden, `"code":"tool_caller_not_allowed"`, ""},
+		{"stranger claiming the router", func(t *testing.T) string { return sessionHeader(t, stranger, testRouterAddr, false) }, http.StatusBadRequest, "validate session: signature verification failed", "-"},
+		{"router, bad signature", func(t *testing.T) string { return sessionHeader(t, testRouterKey, testRouterAddr, true) }, http.StatusBadRequest, "validate session: signature verification failed", "-"},
+	} {
+		for _, size := range []int{512, 2 << 20} {
+			t.Run(fmt.Sprintf("%s, %d bytes", tc.name, size), func(t *testing.T) {
+				p := newLargeBodyProxy(constant.ServiceTypeTool)
+				reached, caller := false, ""
+				var ignored bool
+				var reason any
+				r := gin.New()
+				r.Use(func(c *gin.Context) {
+					c.Next()
+					ignored = c.GetBool("ignoreError")
+					reason, _ = c.Get(monitor.CtxKeyRejectionReason)
+				})
+				r.Use(p.globalConcurrencyMiddleware())
+				r.POST("/v1/proxy/tools/run", func(c *gin.Context) {
+					reached, caller = true, c.GetString(ctxKeyToolCaller)
+					c.Status(http.StatusOK)
+				})
+				body := &readCounter{r: strings.NewReader(strings.Repeat("a", size))}
+				req := httptest.NewRequest(http.MethodPost, "/v1/proxy/tools/run", nil)
+				req.Body, req.ContentLength = body, int64(size)
+				if auth := tc.auth(t); auth != "" {
+					req.Header.Set("Authorization", auth)
+				}
+				w := httptest.NewRecorder()
+				r.ServeHTTP(w, req)
+				if w.Code != tc.wantCode || !strings.Contains(w.Body.String(), tc.wantBody) {
+					t.Fatalf("answered %d %s, want %d containing %q", w.Code, w.Body, tc.wantCode, tc.wantBody)
+				}
+				if tc.wantCode == http.StatusOK {
+					if !reached || caller != testRouterAddr {
+						t.Errorf("the handler was reached (%v) with caller %q, want the router's address", reached, caller)
+					}
+					return
+				}
+				if !ignored {
+					t.Error("a refused caller is not marked as its own fault (ignoreError)")
+				}
+				b := p.rejections.buckets[monitor.RejectionNotWhitelisted]
+				if tc.wantUser == "-" {
+					if reason != nil || b != nil {
+						t.Errorf("recorded a rejection (%v) for a session error", reason)
+					}
+				} else {
+					if reason != monitor.RejectionNotWhitelisted || b == nil || b.total != 1 {
+						t.Fatalf("rejection reason %v, want one %s", reason, monitor.RejectionNotWhitelisted)
+					}
+					if _, ok := b.users[tc.wantUser]; tc.wantUser != "" && (!ok || len(b.users) != 1) || tc.wantUser == "" && len(b.users) != 0 {
+						t.Errorf("recorded users %v, want %q", b.users, tc.wantUser)
+					}
+				}
+				if reached || body.n != 0 {
+					t.Errorf("refused, yet the handler was reached (%v) or %d bytes were read", reached, body.n)
+				}
+				if p.concurrencyLimiter.GetActive() != 0 || p.fileParseLimiter.GetActive() != 0 {
+					t.Error("a refused caller holds a slot")
+				}
+			})
+		}
+	}
+}
+
+// The case of the review (PR #819): connections without a session that declare
+// a large body and send none are answered at once and hold no file-parse slot,
+// so the router's file still gets one. Before the gate, the default 8 such
+// connections held all eight slots for up to 37 s each.
+func TestAnonymousConnectionsHoldNoFileParseSlot(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const slots = 8 // the default MaxFileParseConcurrent
+	p := newLargeBodyProxy(constant.ServiceTypeTool)
+	p.fileParseLimiter = middleware.NewConcurrencyLimiter(slots)
+	var held int64
+	r := gin.New()
+	r.Use(p.globalConcurrencyMiddleware())
+	r.POST("/v1/proxy/tools/run", func(c *gin.Context) {
+		held = p.fileParseLimiter.GetActive()
+		if _, err := io.ReadAll(c.Request.Body); err != nil {
+			c.Status(http.StatusBadRequest)
+			return
+		}
+		c.Status(http.StatusOK)
+	})
+	srv := httptest.NewServer(r)
+	t.Cleanup(srv.Close)
+
+	for i := 0; i < slots; i++ {
+		conn, err := net.Dial("tcp", strings.TrimPrefix(srv.URL, "http://"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		_, _ = fmt.Fprintf(conn, "POST /v1/proxy/tools/run HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n", middleware.MaxRequestSize)
+		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		if err != nil {
+			t.Fatalf("connection %d was not answered before sending its body: %v", i, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("connection %d answered %d, want 400", i, resp.StatusCode)
+		}
+	}
+	if got := p.fileParseLimiter.GetActive(); got != 0 {
+		t.Fatalf("%d file-parse slots held by connections without a session", got)
+	}
+
+	req, err := http.NewRequest(http.MethodPost, srv.URL+"/v1/proxy/tools/run", strings.NewReader(strings.Repeat("a", 2<<20)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", routerSession(t))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || held != 1 {
+		t.Errorf("the router's file: %d holding %d file-parse slots, want 200 holding 1", resp.StatusCode, held)
+	}
+}
+
+// The gate is a tool service's alone: on any other service a request without a
+// session still takes its global slot and reaches the handler, which validates
+// the session as before.
+func TestNonToolServiceHasNoCallerGate(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	p := newLargeBodyProxy(constant.ServiceTypeChatbot)
+	var global int64 = -1
+	r := gin.New()
+	r.Use(p.globalConcurrencyMiddleware())
+	r.POST("/v1/proxy/chat/completions", func(c *gin.Context) {
+		global = p.concurrencyLimiter.GetActive()
+		c.Status(http.StatusOK)
+	})
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/proxy/chat/completions", strings.NewReader("{}")))
+	if w.Code != http.StatusOK || global != 1 {
+		t.Errorf("a chatbot request without a session: %d holding %d global slots, want 200 holding 1", w.Code, global)
+	}
+}
+
+// A token that claims the router's address, which is public, but is not signed
+// by its key is refused on its signature before anything reads the chain, even
+// when the router's account is not cached. This ctrl has no chain client, so a
+// read would panic.
+func TestForgedRouterClaimReadsNoChain(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	p := newLargeBodyProxy(constant.ServiceTypeTool)
+	c := ctrl.NewSessionCtrlForTest(testToolProvider, false, testRouterAddr)
+	c.SetLoggerForTest(noopLogger{})
+	p.ctrl = c
+	r := gin.New()
+	r.Use(p.globalConcurrencyMiddleware())
+	r.POST("/v1/proxy/tools/run", func(c *gin.Context) { c.Status(http.StatusOK) })
+	for name, auth := range map[string]string{
+		"another key":   sessionHeader(t, mustKey(), testRouterAddr, false),
+		"bad signature": sessionHeader(t, testRouterKey, testRouterAddr, true),
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/v1/proxy/tools/run", strings.NewReader("{}"))
+		req.Header.Set("Authorization", auth)
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "validate session: signature verification failed") {
+			t.Errorf("%s: answered %d %s, want 400 signature verification failed", name, w.Code, w.Body)
+		}
+	}
+}
+
+// On a tool service the gate is the only place a router-signed token's provider,
+// expiry and revocation are checked: the handler uses the address it resolved.
+// Each is refused there with ValidateSession's error, before any slot.
+func TestToolCallerSessionChecks(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, tc := range []struct {
+		name    string
+		edit    func(*ctrl.SessionToken)
+		revoked bool
+		want    string
+	}{
+		{"expired", func(tok *ctrl.SessionToken) {
+			tok.Timestamp = time.Now().Add(-2 * time.Hour).UnixMilli()
+			tok.ExpiresAt = time.Now().Add(-time.Hour).UnixMilli()
+		}, false, "validate session: session token expired"},
+		{"for another provider", func(tok *ctrl.SessionToken) {
+			tok.Provider = "0x00000000000000000000000000000000000000bb"
+		}, false, "validate session: session token is for different provider"},
+		{"revoked", nil, true, "validate session: session token has been revoked (generation expired)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newLargeBodyProxy(constant.ServiceTypeTool)
+			if tc.revoked {
+				c := ctrl.NewSessionCtrlForTest(testToolProvider, false, testRouterAddr)
+				c.SetLoggerForTest(noopLogger{})
+				c.SeedContractAccountCache(testRouterAddr, &contract.Account{Generation: big.NewInt(1)})
+				p.ctrl = c
+			}
+			reached := false
+			r := gin.New()
+			r.Use(p.globalConcurrencyMiddleware())
+			r.POST("/v1/proxy/tools/run", func(c *gin.Context) {
+				reached = true
+				c.Status(http.StatusOK)
+			})
+			req := httptest.NewRequest(http.MethodPost, "/v1/proxy/tools/run", strings.NewReader("{}"))
+			req.Header.Set("Authorization", sessionHeaderWith(t, testRouterKey, testRouterAddr, false, tc.edit))
+			w := httptest.NewRecorder()
+			r.ServeHTTP(w, req)
+			if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), tc.want) || reached {
+				t.Errorf("answered %d %s, handler reached %v; want 400 %q, not reached", w.Code, w.Body, reached, tc.want)
+			}
+		})
+	}
+}
+
+// The cap is on the header as sent: 8 KiB passes on to be decoded, a byte more is
+// refused unread. The router's header is a few hundred bytes.
+func TestToolAuthHeaderCap(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, tc := range []struct {
+		length  int
+		tooLong bool
+	}{{8192, false}, {8193, true}} {
+		p := newLargeBodyProxy(constant.ServiceTypeTool)
+		r := gin.New()
+		r.Use(p.globalConcurrencyMiddleware())
+		r.POST("/v1/proxy/tools/run", func(c *gin.Context) { c.Status(http.StatusOK) })
+		req := httptest.NewRequest(http.MethodPost, "/v1/proxy/tools/run", strings.NewReader("{}"))
+		prefix := "Bearer app-sk-"
+		req.Header.Set("Authorization", prefix+strings.Repeat("A", tc.length-len(prefix)))
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		refused := strings.Contains(w.Body.String(), "Authorization header is too long")
+		if w.Code != http.StatusBadRequest || refused != tc.tooLong {
+			t.Errorf("%d bytes: answered %d %s, want 400 and too long %t", tc.length, w.Code, w.Body, tc.tooLong)
+		}
+	}
+}
+
+// With every slot taken, a caller the gate refuses still gets the gate's answer,
+// not 429: the gate comes before the slots. Only a whitelisted caller waits for one.
+func TestToolCallerRefusedWhenSlotsAreFull(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	stranger := mustKey()
+	strangerAddr := crypto.PubkeyToAddress(stranger.PublicKey).Hex()
+	for _, size := range []int{512, 2 << 20} {
+		for _, tc := range []struct {
+			name     string
+			auth     func(t *testing.T) string
+			wantCode int
+			wantBody string
+		}{
+			{"no session", func(*testing.T) string { return "" }, http.StatusBadRequest, "validate session:"},
+			{"stranger", func(t *testing.T) string { return sessionHeader(t, stranger, strangerAddr, false) }, http.StatusForbidden, `"code":"tool_caller_not_allowed"`},
+			{"router", routerSession, http.StatusTooManyRequests, `"code":"tool_busy"`},
+		} {
+			p := newLargeBodyProxy(constant.ServiceTypeTool)
+			p.concurrencyLimiter.Acquire()
+			p.fileParseLimiter.Acquire()
+			r := gin.New()
+			r.Use(p.globalConcurrencyMiddleware())
+			r.POST("/v1/proxy/tools/run", func(c *gin.Context) { c.Status(http.StatusOK) })
+			req := httptest.NewRequest(http.MethodPost, "/v1/proxy/tools/run", strings.NewReader(strings.Repeat("a", size)))
+			if auth := tc.auth(t); auth != "" {
+				req.Header.Set("Authorization", auth)
+			}
+			w := httptest.NewRecorder()
+			r.ServeHTTP(w, req)
+			if w.Code != tc.wantCode || !strings.Contains(w.Body.String(), tc.wantBody) {
+				t.Errorf("%s, %d bytes: answered %d %s, want %d containing %q", tc.name, size, w.Code, w.Body, tc.wantCode, tc.wantBody)
+			}
+		}
+	}
+}
+
+// How long a large tool body may take: 5 s, plus a second per MiB declared; a body
+// of unknown length is counted as 16 MiB. The largest the broker takes, 32 MiB,
+// gets 37 s, the slowest a tool may take.
+func TestLargeBodyReadTime(t *testing.T) {
+	p := newLargeBodyProxy(constant.ServiceTypeTool)
+	for n, want := range map[int64]time.Duration{
+		-1:       21 * time.Second,
+		1 << 20:  6 * time.Second,
+		12 << 20: 17 * time.Second,
+		32 << 20: 37 * time.Second,
+		3 << 19:  6500 * time.Millisecond,
+	} {
+		if got := p.largeBodyReadTime(n); got != want {
+			t.Errorf("largeBodyReadTime(%d) = %v, want %v", n, got, want)
+		}
+	}
+}
+
+// The gate as the server runs it, in the chain proxy.New builds: refusals carry
+// the caller's attribution and the rejection reason, and a busy tool is the
+// upstream's, as the router reads them.
+func TestToolCallerGateInTheServerChain(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	stranger := mustKey()
+	strangerAddr := crypto.PubkeyToAddress(stranger.PublicKey).Hex()
+	c := newToolCallerCtrl()
+	c.Service = config.Service{Type: constant.ServiceTypeTool, ModelType: constant.ToolFileParse, TargetURL: "http://127.0.0.1:1"}
+	metrics := monitor.NewMetrics("test", testToolProvider, prometheus.NewRegistry())
+	c.SetMetricsForTest(metrics)
+	engine := gin.New()
+	p := New(c, engine, nil, config.ConcurrencyLimitConfig{MaxGlobalConcurrent: 1}, noopLogger{})
+	if err := p.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if got := p.fileParseLimiter; got == nil {
+		t.Fatal("no file-parse limiter")
+	}
+	for _, tc := range []struct {
+		name       string
+		auth       func(t *testing.T) string
+		fill       bool
+		wantCode   int
+		wantSource string
+		wantReason string
+	}{
+		{"no session", func(*testing.T) string { return "" }, false, http.StatusBadRequest, monitor.FailureSourceClient, ""},
+		{"stranger", func(t *testing.T) string { return sessionHeader(t, stranger, strangerAddr, false) }, false, http.StatusForbidden, monitor.FailureSourceClient, monitor.RejectionNotWhitelisted},
+		{"router, global slots full", routerSession, true, http.StatusTooManyRequests, monitor.FailureSourceUpstream, monitor.RejectionGlobalConcurrency},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.fill {
+				p.concurrencyLimiter.Acquire()
+				defer p.concurrencyLimiter.Release()
+			}
+			before := testutil.ToFloat64(metrics.RequestRejectedTotal.WithLabelValues(tc.wantReason))
+			req := httptest.NewRequest(http.MethodPost, "/v1/proxy/tools/run", strings.NewReader("{}"))
+			if auth := tc.auth(t); auth != "" {
+				req.Header.Set("Authorization", auth)
+			}
+			w := httptest.NewRecorder()
+			engine.ServeHTTP(w, req)
+			if w.Code != tc.wantCode || w.Header().Get(monitor.FailureSourceHeader) != tc.wantSource {
+				t.Errorf("answered %d with %s %q, want %d and %q", w.Code, monitor.FailureSourceHeader, w.Header().Get(monitor.FailureSourceHeader), tc.wantCode, tc.wantSource)
+			}
+			if tc.wantReason != "" {
+				if got := testutil.ToFloat64(metrics.RequestRejectedTotal.WithLabelValues(tc.wantReason)) - before; got != 1 {
+					t.Errorf("%s rejections went up by %v, want 1", tc.wantReason, got)
+				}
+			}
+		})
+	}
+	// The default file-parse cap, when the config sets none.
+	for range 8 {
+		if !p.fileParseLimiter.Acquire() {
+			t.Fatal("fewer than 8 file-parse slots by default")
+		}
+	}
+	if p.fileParseLimiter.Acquire() {
+		t.Error("more than 8 file-parse slots by default")
+	}
+}

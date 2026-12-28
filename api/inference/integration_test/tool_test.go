@@ -185,6 +185,13 @@ func (te *toolEnv) wantNoTrace(t *testing.T) {
 	if logs := te.logs.String(); !strings.Contains(logs, "Proxy: ") || !strings.Contains(logs, "SELECT") {
 		t.Error("the broker's or GORM's log was not captured, so the check proves nothing")
 	}
+	te.wantNoTraceLeft(t)
+}
+
+// wantNoTraceLeft is wantNoTrace without its check that the logs were captured,
+// for requests refused before the broker logs anything.
+func (te *toolEnv) wantNoTraceLeft(t *testing.T) {
+	t.Helper()
 	for _, line := range strings.Split(te.logs.String(), "\n") {
 		if strings.Contains(line, te.marker) {
 			t.Errorf("content in a log line: %s", line)
@@ -470,12 +477,22 @@ func TestTool_UnsealedRequestIsRefused(t *testing.T) {
 		t.Errorf("the tool server was called %d times", len(te.calls))
 	}
 
-	// Routes that are not billed: refused too, without a session.
+	// Routes that are not billed: a tool service proxies none of them, even for a
+	// whitelisted caller with a valid session; without a session the caller gate
+	// refuses them first.
 	for _, path := range []string{"/v1/proxy/attestation/report", "/v1/proxy/videos/x", "/v1/proxy/signature/x"} {
-		w := httptest.NewRecorder()
-		te.engine.ServeHTTP(w, httptest.NewRequest("POST", path, strings.NewReader(`{"input":"`+te.marker+`"}`)))
-		if w.Code < 400 || w.Code >= 500 {
-			t.Errorf("%s answered %d %s, want a refusal", path, w.Code, w.Body)
+		for _, session := range []bool{true, false} {
+			req := httptest.NewRequest("POST", path, strings.NewReader(`{"input":"`+te.marker+`"}`))
+			want := http.StatusBadRequest
+			if session {
+				req.Header.Set("Authorization", createAuthHeader(t, te.privateKey, te.providerAddr))
+				want = http.StatusNotFound
+			}
+			w := httptest.NewRecorder()
+			te.engine.ServeHTTP(w, req)
+			if w.Code != want {
+				t.Errorf("%s (session %t) answered %d %s, want %d", path, session, w.Code, w.Body, want)
+			}
 		}
 	}
 	if len(te.calls) != 0 {
@@ -486,7 +503,8 @@ func TestTool_UnsealedRequestIsRefused(t *testing.T) {
 
 // An account outside the whitelist is refused 403 tool_caller_not_allowed even
 // when funded and acknowledged: a tool is priced 0, so the broker serves only the
-// router. Nothing reaches the tool server, no row is written and nothing is counted.
+// router. It is refused before its body is read, so nothing of it can be logged;
+// nothing reaches the tool server, no row is written and nothing is counted.
 func TestTool_NonWhitelistedAccount(t *testing.T) {
 	for _, tt := range []struct {
 		name    string
@@ -503,8 +521,15 @@ func TestTool_NonWhitelistedAccount(t *testing.T) {
 			beforeReq, beforeUnits := hourlyUnits(t, te.testEnv)
 			before := rejectedTotal(t, te.testEnv, monitor.RejectionNotWhitelisted)
 			for tool, input := range toolInputs {
-				w := postSealed(t, te.testEnv, "/v1/proxy/tools/run", te.sealTool(t, tool, fmt.Sprintf(input, te.marker)))
+				req := sealedRequestTo(t, te.testEnv, "/v1/proxy/tools/run", te.sealTool(t, tool, fmt.Sprintf(input, te.marker)))
+				body := &countingBody{r: req.Body}
+				req.Body = body
+				w := httptest.NewRecorder()
+				te.engine.ServeHTTP(w, req)
 				te.wantError(t, w, http.StatusForbidden, "tool_caller_not_allowed")
+				if body.n != 0 {
+					t.Errorf("%s: %d bytes of the body were read before the refusal", tool, body.n)
+				}
 				if got := w.Header().Get(monitor.FailureSourceHeader); got != monitor.FailureSourceClient {
 					t.Errorf("%s: %s = %q, want %q", tool, monitor.FailureSourceHeader, got, monitor.FailureSourceClient)
 				}
@@ -522,10 +547,24 @@ func TestTool_NonWhitelistedAccount(t *testing.T) {
 			if rows := filterUserRequests(t, te.testEnv); len(rows) != 0 {
 				t.Errorf("request rows written: %+v", rows)
 			}
-			te.wantNoTrace(t)
+			te.wantNoTraceLeft(t)
 		})
 	}
 }
+
+// countingBody counts the bytes read from a request body.
+type countingBody struct {
+	r io.ReadCloser
+	n int
+}
+
+func (b *countingBody) Read(p []byte) (int, error) {
+	n, err := b.r.Read(p)
+	b.n += n
+	return n, err
+}
+
+func (b *countingBody) Close() error { return b.r.Close() }
 
 // The whitelist gate runs before the per-user rate limit: a caller outside it is
 // refused 403 every time, never 429.
@@ -643,8 +682,10 @@ func TestTool_NewToolErrorsAndRefusals(t *testing.T) {
 	te.wantError(t, postSealed(t, te.testEnv, "/v1/proxy/tools/run", te.sealTool(t, "web-fetch", `{"url":"`+te.marker+`"}`)), http.StatusNotFound, "unknown_tool")
 	for _, tool := range []string{"web-fetch", "file-parse"} { // in the clear
 		body := `{"tool":"` + tool + `","input":` + fmt.Sprintf(toolInputs[tool], te.marker) + `}`
+		req := httptest.NewRequest("POST", "/v1/proxy/tools/run", strings.NewReader(body))
+		req.Header.Set("Authorization", createAuthHeader(t, te.privateKey, te.providerAddr))
 		w := httptest.NewRecorder()
-		te.engine.ServeHTTP(w, httptest.NewRequest("POST", "/v1/proxy/tools/run", strings.NewReader(body)))
+		te.engine.ServeHTTP(w, req)
 		te.wantError(t, w, http.StatusBadRequest, "encryption_required")
 	}
 	if len(te.calls) != calls {
