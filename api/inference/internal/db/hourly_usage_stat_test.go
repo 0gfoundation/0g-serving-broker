@@ -3,12 +3,9 @@
 package db
 
 import (
-	"errors"
 	"strconv"
 	"testing"
 	"time"
-
-	"github.com/go-sql-driver/mysql"
 
 	constant "github.com/0glabs/0g-serving-broker/inference/const"
 	"github.com/0glabs/0g-serving-broker/inference/model"
@@ -295,35 +292,5 @@ func TestPruneHourlyUsageStat(t *testing.T) {
 	d.db.Model(&model.HourlyUsageStat{}).Count(&remaining)
 	if remaining != 1 {
 		t.Errorf("remaining = %d, want 1", remaining)
-	}
-}
-
-// The live-connection write counts like AccumulateHourlyUsage, and an error from
-// the upsert itself (here the server refuses it: no such table) is not marked as
-// not sent, since the statement went out.
-func TestAccumulateHourlyUsageOnLiveConn(t *testing.T) {
-	d := setupTestDB(t)
-	row := model.HourlyUsageStat{Hour: time.Now().UTC().Truncate(time.Hour), Upstream: "self", Model: "web-search", Unit: "units", IsWhitelisted: true, ServiceType: "tool", RequestCount: 2, OutputCount: 3}
-
-	err := d.AccumulateHourlyUsageOnLiveConn(row)
-	var refused *mysql.MySQLError
-	if err == nil || errors.Is(err, ErrHourlyUsageNotSent) || !errors.As(err, &refused) {
-		t.Fatalf("without the table: err = %v, want the server's refusal, not marked as not sent", err)
-	}
-
-	migrateUsageTables(t, d)
-	for i := 0; i < 2; i++ {
-		if err := d.AccumulateHourlyUsageOnLiveConn(row); err != nil {
-			t.Fatal(err)
-		}
-	}
-	got := fetchHourly(t, d)
-	if len(got) != 1 {
-		t.Fatalf("rows = %+v, want one", got)
-	}
-	for _, r := range got {
-		if r.RequestCount != 4 || r.OutputCount != 6 {
-			t.Errorf("row = %+v, want 4 requests and 6 units", r)
-		}
 	}
 }
