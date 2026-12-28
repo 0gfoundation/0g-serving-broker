@@ -585,7 +585,7 @@ func (m *Metrics) EnableToolUsageMetrics() {
 	}
 	m.toolUsageWriteFailures = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name:        "broker_tool_usage_write_failures_total",
-		Help:        "Reconciliation rows (hourly_usage_stat) a tool service failed to write, labeled by outcome: retried (refused by the database, kept in memory and written again with the next write) or dropped (not confirmed written: the connection broke mid-write, so it may or may not have been counted, or it was still unwritten when shutdown's bounded wait ended). Each row sums every call of one tool in one hour.",
+		Help:        "Reconciliation rows (hourly_usage_stat) a tool service failed to write, counted per failed write, labeled by outcome: retried (not written, e.g. refused by the database or MySQL unreachable; kept in memory and written again with the next write, so a row failing repeatedly counts each time) or dropped (not confirmed written: the connection broke during the write, so it may or may not have been counted; or still unwritten, or still being written, when shutdown's bounded wait ended; or added after shutdown began). A row sums one tool's calls in one hour since the previous write (normally 5s).",
 		ConstLabels: m.constLabels,
 	}, []string{"outcome"})
 	m.reg.MustRegister(m.toolUsageWriteFailures)

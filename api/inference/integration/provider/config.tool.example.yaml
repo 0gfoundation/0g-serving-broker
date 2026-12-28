@@ -24,7 +24,9 @@
 # A tool broker needs no GPU and no model; it needs the tool server (and its
 # file-parser) as a compose service named tool-server (the tool-server repository's
 # dev-machine/compose.yml has one), with nginx.tool.conf mounted in place of
-# nginx.conf.
+# nginx.conf. Give the broker container stop_grace_period: 40s (Docker's default
+# is 10s): on shutdown it lets calls in flight finish for up to 30s, then writes
+# the reconciliation usage it holds in memory for up to 5s more.
 
 interval:
   autoSettleBufferTime: "60s"

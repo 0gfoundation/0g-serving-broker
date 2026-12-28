@@ -198,21 +198,26 @@ tool service is the router, so every call is whitelisted, and a call that waited
 would hold its slot, and the router's kept-alive connection, for as long as the database is
 slow.
 
-- A row the database refused (a MySQL error), or that was never sent, was not counted: it stays
-  in memory and is added into the next write. The write has no client timeout, so this case is
-  always answered by the database.
-- A row whose write broke off after it was sent (the connection dropped) may or may not have
-  been counted. It is dropped rather than risk counting it twice.
-- At shutdown the writes, the one in progress and a last one, get 5 s in all (with the server's
-  30 s, under the container's 40 s grace period). Rows not confirmed written by then, and usage
-  added after it, are dropped.
+- A row whose write failed stays in memory and is added into the next write: the database
+  refused the statement, or the connection could not be made (MySQL down or restarting) or
+  broke before the statement was sent. In each case the row was not counted.
+- The one exception is the driver's `ErrInvalidConn`: the connection broke during the
+  statement, so the row may or may not have been counted. It is dropped rather than risk
+  counting it twice. The write has no client timeout, which would leave the outcome unknown
+  as well.
+- At shutdown the writes, the one in progress and a last one, get 5 s in all. With the
+  server's 30 s that needs the broker container's `stop_grace_period` at 40 s (Docker's
+  default is 10 s). Rows still summed when that ends were not written; rows a write was still
+  on may or may not have been; usage added after it is not written. All are dropped.
 
-Every dropped row is logged with its hour, tool and counts, and counted in
-`broker_tool_usage_write_failures_total{outcome="dropped"}`; rows kept for another write are
-counted as `outcome="retried"`, the signal of a database that refuses writes. Normally the table
-lags the calls by up to 5 s; while writes fail, the summed rows stay in memory (a handful an
-hour), and a crash or kill in that time loses them. Other service types write each request's
-row as it ends, as before.
+Every dropped row is logged with its hour, upstream, tool and counts, and counted in
+`broker_tool_usage_write_failures_total{outcome="dropped"}`; a write kept for the next one
+counts as `outcome="retried"`, the signal of a database that refuses writes (a row refused
+for good, say the table is missing, is retried every 5 s and counted each time). Normally
+the table lags the calls by up to 5 s. While writes fail or hang (a locked table can hold a
+write for long), the summed rows stay in memory, a handful an hour, and a crash or kill in
+that time loses them unlogged; shutdown's own drops are logged, but the metric dies with the
+process. Other service types write each request's row as it ends, as before.
 
 Reconciliation interprets the counts from `unit`: a `tokens` statement (MiniMax) is compared
 token-for-token, an `images` statement against `output_count`, a `seconds` statement against

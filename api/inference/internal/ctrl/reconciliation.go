@@ -21,7 +21,8 @@ import (
 // time stamped in the proxy) to match the created_at bucketing of billable rows, so a slow
 // request that crosses an hour boundary lands in the same hour on both paths; falls back to
 // now only if unset. Best-effort: a failure is logged, not propagated — the client already
-// received its response.
+// received its response. A tool service only sums the row here and writes it in the
+// background (toolUsage), so a slow database never holds its call.
 func (c *Ctrl) recordWhitelistedUsage(reqModel model.Request, inputCount, outputCount, cachedInputTokens, cacheWriteInputTokens int64, rateClass string) {
 	upstream := reqModel.Upstream
 	if upstream == "" {

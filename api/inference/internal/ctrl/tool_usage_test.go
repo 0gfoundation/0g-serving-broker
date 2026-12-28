@@ -2,9 +2,10 @@ package ctrl
 
 import (
 	"database/sql/driver"
-	"errors"
 	"fmt"
+	"net"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -222,18 +223,21 @@ func TestToolUsageAddAfterCloseIsDropped(t *testing.T) {
 	}
 }
 
-// A write whose outcome is unknown (the connection broke after the statement was
-// sent) is dropped, not written again: writing it again could count it twice. One
-// the server refused, or that never left (ErrBadConn), is kept.
+// Only a write whose outcome is unknown (the connection broke during the
+// statement: the driver's ErrInvalidConn) is dropped; writing it again could count
+// it twice. Every other failure left the row uncounted, so it is written again:
+// the server refused it, the connection could not be made (MySQL down or
+// restarting), or it broke before the statement was sent.
 func TestToolUsageRetriesOnlyWhatWasNotCounted(t *testing.T) {
 	for name, tc := range map[string]struct {
 		err     error
 		retried bool
 	}{
-		"server refused":   {&mysql.MySQLError{Number: 1213, Message: "Deadlock found"}, true},
-		"never sent":       {fmt.Errorf("accumulate: %w", driver.ErrBadConn), true},
-		"connection broke": {fmt.Errorf("accumulate: %w", mysql.ErrInvalidConn), false},
-		"other":            {errors.New("read tcp: i/o timeout"), false},
+		"server refused":     {&mysql.MySQLError{Number: 1213, Message: "Deadlock found"}, true},
+		"never sent":         {fmt.Errorf("accumulate: %w", driver.ErrBadConn), true},
+		"connection refused": {fmt.Errorf("accumulate: %w", &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}), true},
+		"host unknown":       {fmt.Errorf("accumulate: %w", &net.DNSError{Err: "no such host", Name: "mysql", IsNotFound: true}), true},
+		"connection broke":   {fmt.Errorf("accumulate: %w", mysql.ErrInvalidConn), false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			table := &usageTable{}
@@ -258,6 +262,71 @@ func TestToolUsageRetriesOnlyWhatWasNotCounted(t *testing.T) {
 				t.Errorf("written %d, failures %+v; want dropped, not written again", written, failures)
 			}
 		})
+	}
+}
+
+// When close gives up on a write part way through a batch, the rows already
+// written are not counted as dropped, and a stuck write that returns after close
+// is not counted again.
+func TestToolUsageCloseCountsOnlyWhatItCannotConfirm(t *testing.T) {
+	table := &usageTable{}
+	failures := &failureCount{}
+	release := make(chan struct{})
+	stuck := make(chan struct{})
+	var once sync.Once
+	u := newToolUsage(func(r model.HourlyUsageStat) error {
+		if r.Model == "file-parse" {
+			once.Do(func() { close(stuck) })
+			<-release
+			return mysql.ErrInvalidConn // would be counted dropped, again
+		}
+		return table.write(r)
+	}, testLogger(), time.Hour)
+	u.setFailureCounter(failures.count)
+	h := time.Now().UTC().Truncate(time.Hour)
+	for _, tool := range []string{"web-search", "web-fetch", "file-parse"} {
+		u.add(usageRow(h, tool, 1))
+	}
+	u.start()
+	go u.flushOnce() // a batch whose file-parse write gets stuck
+	select {
+	case <-stuck:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the write did not start")
+	}
+	u.close(50 * time.Millisecond)
+	close(release)
+	time.Sleep(50 * time.Millisecond) // let the stuck write return
+	failures.mu.Lock()
+	defer failures.mu.Unlock()
+	if failures.dropped+failures.retried != 3-countWritten(table) {
+		t.Errorf("failures %+v with %d of 3 rows written; want only the unwritten ones counted, once", failures, countWritten(table))
+	}
+}
+
+func countWritten(table *usageTable) int {
+	table.mu.Lock()
+	defer table.mu.Unlock()
+	return len(table.rows)
+}
+
+// A tool service's Ctrl starts its background writer, and shutdown stops it at
+// once when nothing is left to write (a writer never started would hold close for
+// its whole bound).
+func TestToolServiceStartsItsUsageWriter(t *testing.T) {
+	c := New(nil, nil, &config.Config{Service: config.Service{Type: "tool"}}, nil, nil, nil, testLogger())
+	start := time.Now()
+	c.ShutdownToolUsage()
+	if d := time.Since(start); d > time.Second {
+		t.Errorf("shutdown took %v: the background writer was not running", d)
+	}
+}
+
+// Shutdown's budget: the server's 30s and the usage writes' bound fit in the
+// broker container's 40s stop_grace_period.
+func TestToolUsageCloseFitsTheGracePeriod(t *testing.T) {
+	if toolUsageCloseTimeout <= 0 || 30*time.Second+toolUsageCloseTimeout >= 40*time.Second {
+		t.Errorf("toolUsageCloseTimeout = %v, want above 0 and under 10s", toolUsageCloseTimeout)
 	}
 }
 

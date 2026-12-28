@@ -116,8 +116,19 @@ func TestTool_LockedUsageTableHoldsNoConnectionOrSlot(t *testing.T) {
 	case <-time.After(30 * time.Second):
 		t.Fatal("the stuck usage write did not finish once the table was unlocked")
 	}
-	req, units := hourlyUnits(t, te.testEnv)
-	if want := int64(1 + 3 + many); req-beforeReq != want || units-beforeUnits != want {
+	// The background writer may be part way through a write of its own: wait for
+	// the count to settle, then check nothing was counted twice.
+	want := int64(1 + 3 + many)
+	var req, units int64
+	for deadline := time.Now().Add(15 * time.Second); ; time.Sleep(100 * time.Millisecond) {
+		req, units = hourlyUnits(t, te.testEnv)
+		if req-beforeReq >= want || time.Now().After(deadline) {
+			break
+		}
+	}
+	time.Sleep(200 * time.Millisecond)
+	req, units = hourlyUnits(t, te.testEnv)
+	if req-beforeReq != want || units-beforeUnits != want {
 		t.Errorf("counted %d requests and %d units, want %d each", req-beforeReq, units-beforeUnits, want)
 	}
 }
