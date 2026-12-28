@@ -196,13 +196,23 @@ A tool service writes these rows in the background: each call adds its count to 
 memory, and every 5 s the rows are written (one upsert per tool and hour). Every caller of a
 tool service is the router, so every call is whitelisted, and a call that waited on the table
 would hold its slot, and the router's kept-alive connection, for as long as the database is
-slow. A row whose write fails stays in memory and is added into the next write (the database
-answered, so it was not counted, and writing it again cannot count it twice); the write has
-no client timeout for that reason. Rows still unwritten when the last write at shutdown fails
-or takes over 10 s are lost and logged. `broker_tool_usage_write_failures_total{outcome}`
-counts failed rows (`retried`, `dropped`). So the table can lag up to 5 s behind the calls,
-and a crash loses at most the last 5 s. Other service types write each request's row as it
-ends, as before.
+slow.
+
+- A row the database refused (a MySQL error), or that was never sent, was not counted: it stays
+  in memory and is added into the next write. The write has no client timeout, so this case is
+  always answered by the database.
+- A row whose write broke off after it was sent (the connection dropped) may or may not have
+  been counted. It is dropped rather than risk counting it twice.
+- At shutdown the writes, the one in progress and a last one, get 5 s in all (with the server's
+  30 s, under the container's 40 s grace period). Rows not confirmed written by then, and usage
+  added after it, are dropped.
+
+Every dropped row is logged with its hour, tool and counts, and counted in
+`broker_tool_usage_write_failures_total{outcome="dropped"}`; rows kept for another write are
+counted as `outcome="retried"`, the signal of a database that refuses writes. Normally the table
+lags the calls by up to 5 s; while writes fail, the summed rows stay in memory (a handful an
+hour), and a crash or kill in that time loses them. Other service types write each request's
+row as it ends, as before.
 
 Reconciliation interprets the counts from `unit`: a `tokens` statement (MiniMax) is compared
 token-for-token, an `images` statement against `output_count`, a `seconds` statement against

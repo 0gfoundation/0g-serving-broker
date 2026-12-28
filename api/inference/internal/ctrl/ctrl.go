@@ -456,7 +456,6 @@ func New(
 		}
 		p.toolUsage = newToolUsage(
 			func(r model.HourlyUsageStat) error { return p.reconciliationDB.AccumulateHourlyUsage(r) },
-			func(rows int, dropped bool) { p.metrics.CountToolUsageWriteFailures(rows, dropped) },
 			logger, toolUsageFlushInterval)
 		p.toolUsage.start()
 	}
@@ -518,8 +517,9 @@ func (c *Ctrl) GetConcurrencyLimitConfig() config.ConcurrencyLimitConfig {
 // (the default) leaves monitoring off.
 func (c *Ctrl) SetMetrics(m *monitor.Metrics) {
 	c.metrics = m
-	if c.toolUsage != nil {
+	if c.toolUsage != nil && m != nil {
 		m.EnableToolUsageMetrics()
+		c.toolUsage.setFailureCounter(m.CountToolUsageWriteFailures)
 	}
 }
 
@@ -528,7 +528,7 @@ func (c *Ctrl) SetMetrics(m *monitor.Metrics) {
 // No-op on other service types.
 func (c *Ctrl) ShutdownToolUsage() {
 	if c.toolUsage != nil {
-		c.toolUsage.close(toolUsageFinalFlushTimeout)
+		c.toolUsage.close(toolUsageCloseTimeout)
 	}
 }
 

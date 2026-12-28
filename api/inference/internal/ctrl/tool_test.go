@@ -1292,7 +1292,7 @@ func TestToolCallsDoNotWaitOnTheUsageTable(t *testing.T) {
 	f, _ := newToolFixture(t)
 	db := &blockingReconciliationDB{entered: make(chan struct{}), release: make(chan struct{})}
 	f.c.reconciliationDB = db
-	f.c.toolUsage = newToolUsage(db.AccumulateHourlyUsage, nil, testLogger(), time.Hour)
+	f.c.toolUsage = newToolUsage(db.AccumulateHourlyUsage, testLogger(), time.Hour)
 	sealedReq := f.sealToolRequest(t)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ctx, _ := gin.CreateTestContext(w)

@@ -102,6 +102,14 @@ func TestTool_LockedUsageTableHoldsNoConnectionOrSlot(t *testing.T) {
 		}
 	}
 
+	// The write was held by the lock all along, so the calls above really ran
+	// against a locked table.
+	select {
+	case <-stuck:
+		t.Fatal("the usage write finished while the table was locked: the lock did not hold")
+	default:
+	}
+
 	unlock()
 	select {
 	case <-stuck:

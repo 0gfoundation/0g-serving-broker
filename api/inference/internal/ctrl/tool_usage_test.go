@@ -1,10 +1,14 @@
 package ctrl
 
 import (
+	"database/sql/driver"
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/go-sql-driver/mysql"
 
 	"github.com/0glabs/0g-serving-broker/inference/config"
 	"github.com/0glabs/0g-serving-broker/inference/model"
@@ -26,7 +30,7 @@ func (u *usageTable) write(r model.HourlyUsageStat) error {
 	defer u.mu.Unlock()
 	u.writes++
 	if u.failing {
-		return errors.New("lock wait timeout")
+		return &mysql.MySQLError{Number: 1205, Message: "Lock wait timeout exceeded"}
 	}
 	if u.rows == nil {
 		u.rows = map[toolUsageKey]model.HourlyUsageStat{}
@@ -78,7 +82,7 @@ func usageRow(hour time.Time, tool string, units int64) model.HourlyUsageStat {
 // a row of its own.
 func TestToolUsageSumsByKey(t *testing.T) {
 	table := &usageTable{}
-	u := newToolUsage(table.write, nil, testLogger(), time.Hour)
+	u := newToolUsage(table.write, testLogger(), time.Hour)
 	h := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
 	for i := 0; i < 5; i++ {
 		u.add(usageRow(h, "web-search", 1))
@@ -107,7 +111,8 @@ func TestToolUsageSumsByKey(t *testing.T) {
 func TestToolUsageKeepsAFailedWrite(t *testing.T) {
 	table := &usageTable{failing: true}
 	failures := &failureCount{}
-	u := newToolUsage(table.write, failures.count, testLogger(), time.Hour)
+	u := newToolUsage(table.write, testLogger(), time.Hour)
+	u.setFailureCounter(failures.count)
 	h := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
 	u.add(usageRow(h, "web-search", 1))
 	u.flushOnce()
@@ -132,7 +137,7 @@ func TestToolUsageKeepsAFailedWrite(t *testing.T) {
 // The background write runs on its own, and close writes what is left.
 func TestToolUsageWritesInTheBackgroundAndAtClose(t *testing.T) {
 	table := &usageTable{}
-	u := newToolUsage(table.write, nil, testLogger(), 10*time.Millisecond)
+	u := newToolUsage(table.write, testLogger(), 10*time.Millisecond)
 	u.start()
 	h := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
 	u.add(usageRow(h, "web-search", 1))
@@ -154,36 +159,106 @@ func TestToolUsageWritesInTheBackgroundAndAtClose(t *testing.T) {
 	u.close(time.Second) // a second close is harmless
 }
 
-// A last write at shutdown that fails, or does not finish in time, loses its
-// rows: close returns anyway and counts them as dropped.
-func TestToolUsageCloseDropsWhatItCannotWrite(t *testing.T) {
-	t.Run("fails", func(t *testing.T) {
-		table := &usageTable{failing: true}
-		failures := &failureCount{}
-		u := newToolUsage(table.write, failures.count, testLogger(), time.Hour)
-		u.start()
-		u.add(usageRow(time.Now().UTC().Truncate(time.Hour), "web-search", 1))
-		u.close(time.Second)
-		if failures.dropped != 1 {
-			t.Errorf("failures counted %+v, want 1 dropped", failures)
-		}
-	})
-	t.Run("hangs", func(t *testing.T) {
-		release := make(chan struct{})
-		defer close(release)
-		failures := &failureCount{}
-		u := newToolUsage(func(model.HourlyUsageStat) error { <-release; return nil }, failures.count, testLogger(), time.Hour)
-		u.start()
-		u.add(usageRow(time.Now().UTC().Truncate(time.Hour), "web-search", 1))
-		start := time.Now()
-		u.close(50 * time.Millisecond)
-		if d := time.Since(start); d > time.Second {
-			t.Errorf("close waited %v on a hung write", d)
-		}
-		if failures.dropped != 1 {
-			t.Errorf("failures counted %+v, want 1 dropped", failures)
-		}
-	})
+// A last write at shutdown that the database refuses loses its rows: they are
+// counted as dropped, not as retried (there is no next write).
+func TestToolUsageCloseDropsARefusedLastWrite(t *testing.T) {
+	table := &usageTable{failing: true}
+	failures := &failureCount{}
+	u := newToolUsage(table.write, testLogger(), time.Hour)
+	u.setFailureCounter(failures.count)
+	u.start()
+	u.add(usageRow(time.Now().UTC().Truncate(time.Hour), "web-search", 1))
+	u.close(time.Second)
+	if failures.dropped != 1 || failures.retried != 0 {
+		t.Errorf("failures counted %+v, want 1 dropped", failures)
+	}
+}
+
+// A write stuck on the database (a locked table can hold it for a year) does not
+// hold shutdown: close returns within its bound, and counts as dropped both the
+// rows being written and those summed since.
+func TestToolUsageCloseIsBoundedByAStuckWrite(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	defer close(release)
+	var once sync.Once
+	failures := &failureCount{}
+	u := newToolUsage(func(model.HourlyUsageStat) error {
+		once.Do(func() { close(entered) })
+		<-release
+		return nil
+	}, testLogger(), 10*time.Millisecond)
+	u.setFailureCounter(failures.count)
+	u.start()
+	h := time.Now().UTC().Truncate(time.Hour)
+	u.add(usageRow(h, "web-search", 1))
+	select {
+	case <-entered: // the background write holds web-search
+	case <-time.After(2 * time.Second):
+		t.Fatal("the background write did not start")
+	}
+	u.add(usageRow(h, "web-fetch", 1))
+	start := time.Now()
+	u.close(50 * time.Millisecond)
+	if d := time.Since(start); d > time.Second {
+		t.Errorf("close waited %v behind a stuck write", d)
+	}
+	if failures.dropped != 2 {
+		t.Errorf("failures counted %+v, want 2 dropped (the row being written and the one summed)", failures)
+	}
+}
+
+// Usage added after close is dropped and counted, not left where nothing writes it.
+func TestToolUsageAddAfterCloseIsDropped(t *testing.T) {
+	table := &usageTable{}
+	failures := &failureCount{}
+	u := newToolUsage(table.write, testLogger(), time.Hour)
+	u.setFailureCounter(failures.count)
+	u.start()
+	u.close(time.Second)
+	u.add(usageRow(time.Now().UTC().Truncate(time.Hour), "web-search", 1))
+	if failures.dropped != 1 || table.writes != 0 {
+		t.Errorf("after close: failures %+v, %d writes; want 1 dropped, 0 writes", failures, table.writes)
+	}
+}
+
+// A write whose outcome is unknown (the connection broke after the statement was
+// sent) is dropped, not written again: writing it again could count it twice. One
+// the server refused, or that never left (ErrBadConn), is kept.
+func TestToolUsageRetriesOnlyWhatWasNotCounted(t *testing.T) {
+	for name, tc := range map[string]struct {
+		err     error
+		retried bool
+	}{
+		"server refused":   {&mysql.MySQLError{Number: 1213, Message: "Deadlock found"}, true},
+		"never sent":       {fmt.Errorf("accumulate: %w", driver.ErrBadConn), true},
+		"connection broke": {fmt.Errorf("accumulate: %w", mysql.ErrInvalidConn), false},
+		"other":            {errors.New("read tcp: i/o timeout"), false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			table := &usageTable{}
+			failures := &failureCount{}
+			fail := true
+			u := newToolUsage(func(r model.HourlyUsageStat) error {
+				if fail {
+					return tc.err
+				}
+				return table.write(r)
+			}, testLogger(), time.Hour)
+			u.setFailureCounter(failures.count)
+			u.add(usageRow(time.Now().UTC().Truncate(time.Hour), "web-search", 1))
+			u.flushOnce()
+			fail = false
+			u.flushOnce()
+			written, _ := table.get("web-search")
+			if tc.retried && (written != 1 || failures.retried != 1 || failures.dropped != 0) {
+				t.Errorf("written %d, failures %+v; want written once on the retry", written, failures)
+			}
+			if !tc.retried && (written != 0 || failures.dropped != 1 || failures.retried != 0) {
+				t.Errorf("written %d, failures %+v; want dropped, not written again", written, failures)
+			}
+		})
+	}
 }
 
 // A tool service's Ctrl writes usage in the background; other service types keep
@@ -205,8 +280,13 @@ func TestToolUsageMetricOnlyOnAToolService(t *testing.T) {
 		reg := prometheus.NewRegistry()
 		c := New(nil, nil, &config.Config{Service: config.Service{Type: svcType}}, nil, nil, nil, testLogger())
 		c.SetMetrics(monitor.NewMetrics("test", "0x0000000000000000000000000000000000000001", reg))
-		c.Metrics().CountToolUsageWriteFailures(2, false)
-		c.Metrics().CountToolUsageWriteFailures(1, true)
+		if c.toolUsage != nil {
+			// The writer counts its failures into this instance's metrics.
+			c.toolUsage.countFailures(2, false)
+			c.toolUsage.countFailures(1, true)
+		} else {
+			c.Metrics().CountToolUsageWriteFailures(2, false)
+		}
 		c.ShutdownToolUsage()
 		families, err := reg.Gather()
 		if err != nil {
