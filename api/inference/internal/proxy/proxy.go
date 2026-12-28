@@ -380,15 +380,15 @@ const (
 )
 
 // limitLargeBodyRead sets the connection's read deadline to the time c's body
-// may take (a tool body of any size; the name dates from large ones). On HTTP/1, net/http clears it once the handler has read the body to
-// EOF (the proxy reads it whole), so a call then waiting for its tool is not cut
-// off. If the writer cannot set one (a test recorder), it warns once, and the
+// may take (a tool body of any size; the name dates from large ones). On
+// HTTP/1, net/http clears it once the handler has read the body to EOF (the
+// proxy reads it whole), so a call then waiting for its tool is not cut off. If the writer cannot set one (a test recorder), it warns once, and the
 // server's own read timeout, if any, is the only bound.
 func (p *Proxy) limitLargeBodyRead(c *gin.Context) {
 	deadline := time.Now().Add(p.largeBodyReadTime(c.Request.ContentLength))
 	if err := http.NewResponseController(c.Writer).SetReadDeadline(deadline); err != nil {
 		p.largeBodyDeadlineFailed.Do(func() {
-			p.logger.Warnf("large tool bodies have no read deadline on this server: %v", err)
+			p.logger.Warnf("tool bodies have no read deadline on this server: %v", err)
 		})
 	}
 }

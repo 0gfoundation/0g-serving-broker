@@ -178,7 +178,8 @@ func (c *Ctrl) AcceptTool(ctx *gin.Context, reqBody []byte) bool {
 	}
 	if !c.Service.ServesTool(tool) {
 		// Logged: the broker's catalog is out of step with what the router lists,
-		// and the 404 is counted nowhere else on the broker.
+		// and the 404 carries no reason label on the broker, so the log is what
+		// names the tool.
 		c.logger.Warnf("refused a call for tool %.64q, which this broker does not offer", tool)
 		// The router sent it here because this provider lists the tool (contract
 		// 10): a catalog out of step with this broker is the provider's fault.
@@ -316,12 +317,14 @@ func (c *Ctrl) handleToolResponse(ctx *gin.Context, resp *http.Response, reqBody
 
 	fail := func(step string, err error, source string) error {
 		err = errors.Wrap(err, step)
-		if source == monitor.FailureSourceClient {
-			c.logger.Warnf("tool response not sent: %v: caller disconnected", err)
-		} else {
-			c.logger.Errorf("tool response refused: %v", err)
-		}
 		writeToolError(ctx, errToolBackendFailed, source)
+		if source == monitor.FailureSourceClient {
+			// Answered and logged here, once, at Warn; no error for the proxy
+			// to log again, as in failToolTransport.
+			c.logger.Warnf("tool response not sent: %v: caller disconnected", err)
+			return nil
+		}
+		c.logger.Errorf("tool response refused: %v", err)
 		return err
 	}
 

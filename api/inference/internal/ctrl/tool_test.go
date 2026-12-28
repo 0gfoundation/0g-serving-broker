@@ -1140,7 +1140,10 @@ func TestToolReplyReadCanceledIsTheCallers(t *testing.T) {
 			if name == "result" {
 				resp.StatusCode = 200
 			}
-			_ = handle(f, ctx, body, resp)
+			// Answered and logged in place: no error comes back to be logged again.
+			if err := handle(f, ctx, body, resp); err != nil {
+				t.Errorf("err = %v, want nil", err)
+			}
 			wantToolError(t, rec, errToolBackendFailed)
 			if got := rec.Header().Get(monitor.FailureSourceHeader); got != monitor.FailureSourceClient {
 				t.Errorf("%s = %q, want client", monitor.FailureSourceHeader, got)
