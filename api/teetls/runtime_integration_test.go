@@ -53,7 +53,7 @@ func TestRuntimeNewAPI(t *testing.T) {
 	if os.Getenv("TEETLS_RUNTIME_TEST") != "1" {
 		t.Skip("isolated relay required")
 	}
-	var deny, offline atomic.Bool
+	var deny, offline, frozen atomic.Bool
 	var height atomic.Uint64
 	height.Store(1)
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -72,7 +72,11 @@ func TestRuntimeNewAPI(t *testing.T) {
 		case "eth_chainId":
 			result = "0x1"
 		case "eth_getBlockByNumber":
-			result = map[string]string{"number": fmt.Sprintf("0x%x", height.Load()), "timestamp": fmt.Sprintf("0x%x", time.Now().Add(-time.Hour).Unix())}
+			now := time.Now()
+			if frozen.Load() {
+				now = now.Add(-time.Hour)
+			}
+			result = map[string]string{"number": fmt.Sprintf("0x%x", height.Load()), "timestamp": fmt.Sprintf("0x%x", now.Unix())}
 		case "eth_call":
 			var call map[string]string
 			json.Unmarshal(in.Params[0], &call)
@@ -135,10 +139,16 @@ func TestRuntimeNewAPI(t *testing.T) {
 	rejected(503, "registry_unavailable")
 	require.NotContains(t, h.operator.current.Vendors, "beta")
 	h.operator.refresh(h.shell.config)
-	require.True(t, h.operator.authorized()["alpha"])
+	require.True(t, h.operator.grantSnapshot().authorized()["alpha"])
 	_, active := lab.e.runtime.lookup("alpha", cfg.revision)
 	require.True(t, active)
 	offline.Store(false)
+	originalGrant := h.operator.grantSnapshot()["alpha"]
+	frozen.Store(true)
+	rejected(503, "registry_unavailable")
+	h.operator.refresh(cfg)
+	require.Equal(t, originalGrant, h.operator.grantSnapshot()["alpha"])
+	frozen.Store(false)
 	deny.Store(true)
 	height.Store(2)
 	rejected(422, "route_not_admitted")
@@ -265,10 +275,10 @@ func TestRuntimeNewAPI(t *testing.T) {
 		height.Add(1)
 		h.operator.refresh(h.shell.config)
 	}, false)
-	require.False(t, h.operator.authorized()["beta"])
+	require.False(t, h.operator.grantSnapshot().authorized()["beta"])
 	offline.Store(true)
 	h.operator.refresh(h.shell.config)
-	require.False(t, h.operator.authorized()["beta"])
+	require.False(t, h.operator.grantSnapshot().authorized()["beta"])
 	_, active = lab.e.runtime.lookup("beta", cfg.revision)
 	require.False(t, active)
 	offline.Store(false)
@@ -276,6 +286,29 @@ func TestRuntimeNewAPI(t *testing.T) {
 	height.Add(1)
 	h.operator.refresh(h.shell.config)
 	chat("gpt-4o@beta", true)
+	// Simulate a prolonged outage after startup. Shell must reject before
+	// New API, and Egress must enforce the same deadline independently.
+	expired := h.operator.grantSnapshot()["beta"].Stamp
+	expired.ExpiresAt = time.Now().Add(-time.Second)
+	h.operator.publishGrants(allowlist.Snapshot{Stamp: expired, Allowed: map[string]bool{"beta": true}}, true)
+	lab.e.runtime.mu.Lock()
+	entry := lab.e.runtime.entries["beta"]
+	entry.stamp = expired
+	lab.e.runtime.entries["beta"] = entry
+	lab.e.runtime.mu.Unlock()
+	offline.Store(true)
+	h.operator.refresh(cfg)
+	blocked := invoke(h, "/v1/chat/completions", `{"model":"gpt-4o@beta","messages":[{"role":"user","content":"ok"}]}`, lineSecret, "beta")
+	require.Equal(t, 503, blocked.Code)
+	require.Contains(t, blocked.Body.String(), "vendor_unavailable")
+	require.Empty(t, blocked.Header().Get("X-Oneapi-Request-Id"))
+	_, active = lab.e.runtime.lookup("beta", cfg.revision)
+	require.False(t, active)
+	chat("gpt-4o@alpha", false)
+	offline.Store(false)
+	height.Add(1)
+	h.operator.refresh(cfg)
+	chat("gpt-4o@beta", false)
 	// Lose the response after Egress has revoked the route. The next
 	// stale RPC must not re-enable it, even with Shell still one block behind.
 	previousCall := h.operator.call
@@ -295,7 +328,7 @@ func TestRuntimeNewAPI(t *testing.T) {
 	height.Store(revokedAt + 1)
 	// Shell missed the revocation. Re-enable must restore the destination
 	// even when no new Key is supplied and before the next full refresh.
-	require.True(t, h.operator.authorized()["beta"])
+	require.True(t, h.operator.grantSnapshot().authorized()["beta"])
 	edit("PUT", "vendors/beta", off, 200)
 	edit("PUT", "vendors/beta", noKey, 200)
 	chat("gpt-4o@beta", false)

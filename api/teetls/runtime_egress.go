@@ -7,6 +7,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/0glabs/0g-serving-broker/teetls/internal/allowlist"
 )
@@ -31,19 +32,27 @@ type destination struct {
 	vendor  Vendor
 	key     string
 	blocked bool
+	stamp   allowlist.Stamp
 }
 
 type destinations struct {
 	mu      sync.RWMutex
 	session string
 	entries map[string]destination
+	// A credential write may use only the matching Egress-side preflight.
+	pending   registryQuery
+	admission allowlist.Snapshot
 }
 
 func validRuntimeKey(key string) bool {
 	return len(key) >= 16 && len(key) <= 8192 && strings.IndexFunc(key, func(r rune) bool { return r < 33 || r > 126 }) < 0
 }
 
-func (d *destinations) set(u credentialUpdate) bool {
+func (d *destinations) admitted(name string, v RuntimeVendor) bool {
+	return d.admission.Allowed[name] && d.pending.Vendors[name] == (allowlist.Vendor{Identity: v.Identity, Origin: v.Origin})
+}
+
+func (d *destinations) set(u credentialUpdate, stamp allowlist.Stamp) bool {
 	v := u.Vendor
 	if !validChannel(u.Channel) || !v.valid() || !validRuntimeKey(u.Key) {
 		return false
@@ -57,7 +66,7 @@ func (d *destinations) set(u credentialUpdate) bool {
 	}
 	auth := &UpstreamAuth{Type: v.AuthType, KeyEnv: "TEETLS_UPSTREAM_" + strings.ToUpper(strings.ReplaceAll(u.Channel, "-", "_")) + "_KEY"}
 	d.entries[u.Channel] = destination{vendor: Vendor{identity: v.Identity, Origin: v.Origin, Auth: auth, AllowConversion: true,
-		Operations: map[string]string{chatOperation: chatOperation}}, key: u.Key}
+		Operations: map[string]string{chatOperation: chatOperation}}, key: u.Key, stamp: stamp}
 	return true
 }
 
@@ -65,7 +74,7 @@ func (d *destinations) lookup(name, session string) (destination, bool) {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 	dest, ok := d.entries[name]
-	return dest, ok && session != "" && session == d.session && !dest.blocked
+	return dest, ok && session != "" && session == d.session && !dest.blocked && dest.stamp.Fresh(time.Now())
 }
 
 func (e *Egress) runtimeMux(ctx context.Context, mux *http.ServeMux) {
@@ -117,9 +126,12 @@ func (e *Egress) runtimeMux(ctx context.Context, mux *http.ServeMux) {
 					}
 					if dest, ok := d.entries[name]; ok && dest.vendor.Origin == grant.Origin && dest.vendor.identity == grant.Identity {
 						dest.blocked = !s.Allowed[name]
+						dest.stamp = s.Stamp
 						d.entries[name] = dest
 					}
 				}
+			} else {
+				d.pending, d.admission = q, s
 			}
 			d.mu.Unlock()
 			lineJSON(w, s)
@@ -135,7 +147,8 @@ func (e *Egress) runtimeMux(ctx context.Context, mux *http.ServeMux) {
 		action := r.PathValue("action")
 		// Admission and the credential write are separate socket calls.
 		// Compare under the same lock as refresh before replacing any entry.
-		if (action == "reset" || action == "key") && (u.Height == 0 || u.Height != e.registryHeight.Load()) {
+		if (action == "reset" || action == "key") && (u.Height != e.registryHeight.Load() ||
+			u.Height != d.admission.Height || u.Session != d.pending.Session || !d.admission.Fresh(time.Now())) {
 			w.WriteHeader(412)
 			return
 		}
@@ -158,7 +171,11 @@ func (e *Egress) runtimeMux(ctx context.Context, mux *http.ServeMux) {
 			base := destinations{entries: map[string]destination{}}
 			for name, g := range e.config.runtimeGrants {
 				def := RuntimeVendor{g.identity, g.origin, g.auth.Type, true}
-				if u.Base[name] != def || !base.set(credentialUpdate{Channel: name, Vendor: def, Key: os.Getenv(g.auth.KeyEnv)}) {
+				if !d.admitted(name, def) {
+					w.WriteHeader(412)
+					return
+				}
+				if u.Base[name] != def || !base.set(credentialUpdate{Channel: name, Vendor: def, Key: os.Getenv(g.auth.KeyEnv)}, d.admission.Stamp) {
 					w.WriteHeader(422)
 					return
 				}
@@ -173,7 +190,11 @@ func (e *Egress) runtimeMux(ctx context.Context, mux *http.ServeMux) {
 			if u.Key == "" {
 				u.Key = d.entries[u.Channel].key
 			}
-			if !d.set(u) {
+			if !d.admitted(u.Channel, u.Vendor) {
+				w.WriteHeader(412)
+				return
+			}
+			if !d.set(u, d.admission.Stamp) {
 				w.WriteHeader(422)
 				return
 			}
@@ -181,6 +202,7 @@ func (e *Egress) runtimeMux(ctx context.Context, mux *http.ServeMux) {
 			w.WriteHeader(404)
 			return
 		}
+		d.pending, d.admission = registryQuery{}, allowlist.Snapshot{}
 		w.WriteHeader(204)
 	})
 }

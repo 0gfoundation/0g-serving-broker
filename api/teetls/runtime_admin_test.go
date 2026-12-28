@@ -11,6 +11,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/0glabs/0g-serving-broker/teetls/internal/allowlist"
@@ -33,7 +34,7 @@ func managementFixture(t *testing.T, call controlCall) *Line {
 			for ch := range body.(registryQuery).Vendors {
 				allowed[ch] = true
 			}
-			*out.(*allowlist.Snapshot) = allowlist.Snapshot{Allowed: allowed, Height: 1}
+			*out.(*allowlist.Snapshot) = allowlist.Snapshot{Allowed: allowed, Stamp: freshStamp(1)}
 		}
 		return call(socket, op, body, out)
 	}
@@ -450,7 +451,7 @@ func TestRuntimeOperationsAreLocal(t *testing.T) {
 	require.NotContains(t, h.snapshot().catalog, "b@beta")
 	fail = "runtime/registry"
 	put(ch, runtimeVendorBody, 503, "runtime/registry")
-	require.True(t, a.authorized()["beta"])
+	require.True(t, a.grantSnapshot().authorized()["beta"])
 	fail = "runtime/key"
 	old := a.current.Version
 	put(ch, runtimeVendorBody, 503, "runtime/registry", "runtime/key")
@@ -478,19 +479,19 @@ func TestRuntimeRegistryRefreshIsolation(t *testing.T) {
 	require.Equal(t, 200, runtimeRequest(h, "PUT", "/internal/vendors/beta", "v1", runtimeSecret, runtimeVendorBody).Code)
 	failure = allowlist.ErrBehind
 	a.refresh(cfg)
-	require.True(t, a.authorized()["beta"])
+	require.True(t, a.grantSnapshot().authorized()["beta"])
 	failure = context.DeadlineExceeded
 	a.refresh(cfg)
-	require.True(t, a.authorized()["beta"])
+	require.True(t, a.grantSnapshot().authorized()["beta"])
 	failure = errors.New("RPC outage")
 	a.refresh(cfg)
-	require.True(t, a.authorized()["beta"])
+	require.True(t, a.grantSnapshot().authorized()["beta"])
 	failure = nil
 	a.refresh(cfg)
-	require.True(t, a.authorized()["beta"])
+	require.True(t, a.grantSnapshot().authorized()["beta"])
 	allowed = false
 	a.refresh(cfg)
-	require.False(t, a.authorized()["beta"])
+	require.False(t, a.grantSnapshot().authorized()["beta"])
 	require.True(t, a.current.Vendors["beta"].Enabled)
 	require.Equal(t, 422, runtimeRequest(h, "PUT", "/internal/models/model@beta", a.current.Version, runtimeSecret, runtimeModelBody).Code)
 	require.Empty(t, h.snapshot().catalog)
@@ -537,7 +538,7 @@ func TestAdmissionDoesNotForgetDenial(t *testing.T) {
 	height = 100
 	require.Equal(t, 503, put())
 	require.Zero(t, writes)
-	require.Empty(t, a.authorized())
+	require.Empty(t, a.grantSnapshot().authorized())
 	height = 102
 	require.Equal(t, 200, put())
 	require.Equal(t, 1, writes)
@@ -602,7 +603,7 @@ func TestRuntimeSlowRegistryUsesControlTimeout(t *testing.T) {
 			return
 		}
 		time.Sleep(1300 * time.Millisecond)
-		lineJSON(w, allowlist.Snapshot{Height: 1, Allowed: map[string]bool{"beta": true}})
+		lineJSON(w, allowlist.Snapshot{Stamp: freshStamp(1), Allowed: map[string]bool{"beta": true}})
 	})}
 	go srv.Serve(ln)
 	defer srv.Close()
@@ -639,4 +640,37 @@ func TestRuntimeRejectDuplicateContentType(t *testing.T) {
 	require.Equal(t, 400, w.Code)
 	require.Equal(t, "application/json", w.Header().Get("Content-Type"))
 	require.JSONEq(t, `{"error":"invalid_request"}`, w.Body.String())
+}
+
+func TestRuntimeAdmissionDoesNotExtendOtherGrants(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := managementFixture(t, func(_, op string, in, out any) error { return nil })
+		a := h.operator
+		put := func(path, body string) *httptest.ResponseRecorder {
+			return runtimeRequest(h, "PUT", "/internal/"+path, a.current.Version, runtimeSecret, body)
+		}
+		require.Equal(t, 200, put("vendors/beta", runtimeVendorBody).Code)
+		first := a.grantSnapshot()["beta"]
+		time.Sleep(4 * time.Minute)
+		require.Equal(t, 200, put("vendors/alpha", strings.ReplaceAll(runtimeVendorBody, "beta", "alpha")).Code)
+		time.Sleep(time.Minute)
+		config := runtimeRequest(h, "GET", "/internal/config", "", runtimeSecret, "")
+		require.Equal(t, 200, config.Code)
+		var status struct {
+			Registry   channelAccess
+			Authorized map[string]bool
+		}
+		require.NoError(t, json.Unmarshal(config.Body.Bytes(), &status))
+		require.Equal(t, map[string]bool{"beta": false, "alpha": true}, status.Authorized)
+		require.True(t, status.Registry["beta"].ExpiresAt.Equal(first.ExpiresAt))
+		require.True(t, status.Registry["beta"].Allowed)
+		require.EqualValues(t, 1, status.Registry["beta"].Height)
+		require.NotContains(t, config.Body.String(), "synthetic-")
+		w := put("models/model@beta", runtimeModelBody)
+		require.Equal(t, 503, w.Code)
+		require.Contains(t, w.Body.String(), "registry_unavailable")
+		require.Empty(t, a.current.Models)
+		a.refresh(h.shell.config)
+		require.Equal(t, 200, put("models/model@beta", runtimeModelBody).Code)
+	})
 }

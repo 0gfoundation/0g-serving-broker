@@ -103,7 +103,7 @@ Router 的 server 和 worker 使用相同的 TeeTLS 线路名和 HTTPS 地址，
 
 | 方法和路径 | 用途 |
 |---|---|
-| GET /internal/config | 查看厂商、模型、价格、版本和未确认的价格。enabled 为管理设置，authorized 为 Shell 最近应用的渠道授权快照，单次预检失败不会更新此项。不会返回 Key。 |
+| GET /internal/config | 查看厂商、模型、价格、版本和未确认的价格。enabled 为管理设置，authorized 为 Shell 当前未过期的有效授权，registry 含渠道验证高度、区块时间、读取时间和截止时间。不会返回 Key。 |
 | PUT /internal/vendors/{channel} | 新增时必须提供 api_key。已有渠道只可启停或单独换 Key，身份、地址、认证方式不可改。启停时省略 api_key。重新启用需 Egress 确认复用已有 Key 后才会生效。 |
 | PUT /internal/models/{alias}@{identity} | 新增时指定渠道、上游模型、能力和价格。已有模型只可启停或单独调价。切换渠道、上游模型或能力时使用新别名。 |
 

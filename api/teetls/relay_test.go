@@ -298,7 +298,7 @@ func newLabWithTasks(t *testing.T, real bool, dir string) *lab {
 	mux.HandleFunc("GET /video/pending", l.e.pendingVideo)
 	mux.HandleFunc("GET /content/{vendor}/{id}", l.e.videoContent)
 	mux.HandleFunc("POST /image/{id}", l.e.takeImage)
-	store := l.e.store.Handler()
+	store := l.e.store.HandlerWithAdmission(l.e.admitReservation)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if l.mode.Load() == 14 && strings.HasPrefix(r.URL.Path, "/take/") {
 			out := httptest.NewRecorder()

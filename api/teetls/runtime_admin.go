@@ -65,6 +65,13 @@ func (cfg *Config) socketCall(socket, path string, body, out any) error {
 	return nil
 }
 
+type channelGrant struct {
+	allowlist.Stamp
+	Allowed bool `json:"allowed"`
+}
+
+type channelAccess map[string]channelGrant
+
 type runtimeAdmin struct {
 	live               atomic.Pointer[lineSnapshot]
 	token              string
@@ -74,7 +81,7 @@ type runtimeAdmin struct {
 	registryMu         sync.Mutex // Never held for inference or New API calls.
 	grants             map[string]allowlist.Vendor
 	height             uint64
-	access             atomic.Pointer[allowlist.Snapshot]
+	access             atomic.Pointer[channelAccess]
 	unconfirmed        map[string]RuntimePrice
 	unverifiedBaseline map[string]bool // Baseline has never passed public price verification.
 }
@@ -109,7 +116,7 @@ func (a *runtimeAdmin) registry(cfg *Config, grants map[string]allowlist.Vendor,
 	if err := a.call(cfg.Socket, "runtime/registry", q, &s); err != nil {
 		return s, err
 	}
-	if s.Height < a.height || s.Height == 0 || len(s.Allowed) != len(grants) {
+	if s.Height < a.height || !s.Fresh(time.Now()) || len(s.Allowed) != len(grants) {
 		return s, errRegistryUnavailable
 	}
 	for name := range grants {
@@ -130,10 +137,18 @@ func (a *runtimeAdmin) refresh(cfg *Config) {
 	defer a.registryMu.Unlock()
 	s, err := a.registry(cfg, a.grants, true)
 	if err != nil {
-		log.Print("TeeTLS registry refresh failed, retaining verified authorizations")
+		expired := 0
+		now := time.Now()
+		for _, g := range a.grantSnapshot() {
+			if !g.Fresh(now) {
+				expired++
+			}
+		}
+		log.Printf("TeeTLS registry refresh failed height=%d expired_channels=%d", a.height, expired)
 		return
 	}
-	a.access.Store(&s)
+	a.publishGrants(s, false)
+	logRegistry(s.Stamp)
 }
 
 func (a *runtimeAdmin) admit(cfg *Config, u credentialUpdate, dry bool) error {
@@ -160,14 +175,7 @@ func (a *runtimeAdmin) admit(cfg *Config, u credentialUpdate, dry bool) error {
 		a.grants = map[string]allowlist.Vendor{}
 	}
 	a.grants[u.Channel] = v
-	if old := a.access.Load(); old != nil {
-		s.Allowed = maps.Clone(old.Allowed)
-		if s.Allowed == nil {
-			s.Allowed = map[string]bool{}
-		}
-		s.Allowed[u.Channel] = true
-	}
-	a.access.Store(&s)
+	a.publishGrants(s, true)
 	return nil
 }
 
@@ -250,7 +258,8 @@ func BootRuntime(cfg *Config) error {
 			return errInvalidRuntime
 		}
 	}
-	a.access.Store(&s)
+	a.publishGrants(s, false)
+	logRegistry(s.Stamp)
 	if err := a.call(cfg.Socket, "runtime/reset", credentialUpdate{Session: cfg.revision, Base: c.Vendors, Height: s.Height}, nil); err != nil {
 		return err
 	}
@@ -289,12 +298,14 @@ func (l *Line) manage(w http.ResponseWriter, r *http.Request) {
 		a.edits.Lock()
 		defer a.edits.Unlock()
 		w.Header().Set("ETag", `"`+a.current.Version+`"`)
+		grants := a.grantSnapshot()
 		lineJSON(w, struct {
 			RuntimeConfig
+			Registry           channelAccess           `json:"registry,omitempty"`
 			Authorized         map[string]bool         `json:"authorized"`
 			Unconfirmed        map[string]RuntimePrice `json:"unconfirmed_prices,omitempty"`
 			UnverifiedBaseline map[string]bool         `json:"unverified_baseline,omitempty"`
-		}{a.current, a.authorized(), a.unconfirmed, a.unverifiedBaseline})
+		}{a.current, grants, grants.authorized(), a.unconfirmed, a.unverifiedBaseline})
 		return
 	}
 	if r.Method != "PUT" {
@@ -444,9 +455,16 @@ func (l *Line) manage(w http.ResponseWriter, r *http.Request) {
 	}
 	if !isVendor {
 		m := next.Models[alias]
-		if next.active(m) && !a.authorized()[m.Channel] {
-			rejectEdit(w, 422, "route_not_admitted")
-			return
+		if next.active(m) {
+			g := a.grantSnapshot()[m.Channel]
+			if !g.Fresh(time.Now()) {
+				rejectEdit(w, 503, "registry_unavailable")
+				return
+			}
+			if !g.Allowed {
+				rejectEdit(w, 422, "route_not_admitted")
+				return
+			}
 		}
 		if add && !dry {
 			if err := a.call(configureSocket, "add", RelayUpdate{RuntimeConfig: next, NewAlias: alias}, nil); err != nil {
@@ -464,11 +482,33 @@ func (l *Line) manage(w http.ResponseWriter, r *http.Request) {
 	lineJSON(w, map[string]any{"version": a.current.Version, "dry_run": dry})
 }
 
-func (a *runtimeAdmin) authorized() map[string]bool {
+// Writers hold registryMu after startup. A single-channel admission must
+// not renew the authorization of any other destination.
+func (a *runtimeAdmin) publishGrants(s allowlist.Snapshot, partial bool) {
+	next := make(channelAccess, len(s.Allowed))
+	if partial {
+		maps.Copy(next, a.grantSnapshot())
+	}
+	for channel, allowed := range s.Allowed {
+		next[channel] = channelGrant{Stamp: s.Stamp, Allowed: allowed}
+	}
+	a.access.Store(&next)
+}
+
+func (a *runtimeAdmin) grantSnapshot() channelAccess {
 	if s := a.access.Load(); s != nil {
-		return s.Allowed
+		return *s
 	}
 	return nil
+}
+
+func (grants channelAccess) authorized() map[string]bool {
+	now := time.Now()
+	result := make(map[string]bool, len(grants))
+	for name, g := range grants {
+		result[name] = g.Allowed && g.Fresh(now)
+	}
+	return result
 }
 
 // Only an actual Egress restart loses the in-memory keys. Ordinary edits,

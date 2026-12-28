@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"math/big"
 	"net/http"
 	"net/url"
@@ -23,12 +24,26 @@ type Config struct {
 	Address        string
 	RPCs           []string
 	RefreshSeconds int
+	MaxAgeSeconds  int
 }
 
 type Vendor struct{ Identity, Origin string }
 
+// Stamp travels with exactly the grants checked in one finalized read.
+type Stamp struct {
+	Height    uint64    `json:"height"`
+	BlockTime time.Time `json:"block_time"`
+	ReadAt    time.Time `json:"read_at"`
+	ExpiresAt time.Time `json:"expires_at"`
+}
+
+func (s Stamp) Fresh(now time.Time) bool {
+	return s.Height != 0 && !s.BlockTime.IsZero() && !s.ReadAt.IsZero() &&
+		!now.Before(s.ReadAt) && now.Before(s.ExpiresAt)
+}
+
 type Snapshot struct {
-	Height  uint64
+	Stamp
 	Allowed map[string]bool
 }
 
@@ -50,10 +65,43 @@ func (c Config) Interval() time.Duration {
 	return time.Duration(c.RefreshSeconds) * time.Second
 }
 
+const rpcTimeout = 5 * time.Second
+
+func (c Config) maxAge() time.Duration {
+	if c.MaxAgeSeconds == 0 {
+		return 5 * time.Minute
+	}
+	return time.Duration(c.MaxAgeSeconds) * time.Second
+}
+
+// Leave room for the next refresh, including a complete RPC failover.
+// Otherwise a frozen primary could keep winning until the cache expires.
+func (c Config) blockAgeLimit() time.Duration {
+	return min(2*time.Minute, c.maxAge()-c.Interval()-time.Duration(len(c.RPCs))*rpcTimeout)
+}
+
+func (c Config) stamp(height, timestamp uint64, now time.Time) (Stamp, error) {
+	if timestamp == 0 || timestamp > uint64(now.Unix()+30) {
+		return Stamp{}, errors.New("invalid finalized block time")
+	}
+	block := time.Unix(int64(timestamp), 0).UTC()
+	age := now.Sub(block)
+	if age > c.blockAgeLimit() {
+		return Stamp{}, errors.New("stale finalized block")
+	}
+	// A repeated read of a frozen block cannot push its deadline forward.
+	// A slightly fast block clock cannot extend the local read lifetime.
+	return Stamp{Height: height, BlockTime: block, ReadAt: now,
+		ExpiresAt: now.Add(c.maxAge() - max(0, age))}, nil
+}
+
 func New(c Config, vendors map[string]Vendor) (*Reader, error) {
 	if c.ChainID == 0 || !common.IsHexAddress(c.Address) || !strings.HasPrefix(c.Address, "0x") || common.HexToAddress(c.Address) == (common.Address{}) ||
 		len(c.RPCs) == 0 || len(c.RPCs) > 4 || c.RefreshSeconds < 0 || c.RefreshSeconds > 240 {
 		return nil, errors.New("invalid TeeTLS vendor registry configuration")
+	}
+	if c.MaxAgeSeconds < 0 || c.MaxAgeSeconds > 300 || c.blockAgeLimit() < 30*time.Second {
+		return nil, errors.New("invalid registry MaxAgeSeconds: maximum 300s, allow refresh interval plus RPC timeouts and 30s block lag")
 	}
 	for _, endpoint := range c.RPCs {
 		u, err := url.Parse(endpoint)
@@ -94,13 +142,15 @@ func New(c Config, vendors map[string]Vendor) (*Reader, error) {
 func (r *Reader) Read(ctx context.Context, floor uint64) (Snapshot, error) {
 	var last error
 	var behind bool
-	for _, endpoint := range r.cfg.RPCs {
-		deadline, cancel := context.WithTimeout(ctx, 5*time.Second)
+	for i, endpoint := range r.cfg.RPCs {
+		deadline, cancel := context.WithTimeout(ctx, rpcTimeout)
 		s, err := r.read(deadline, endpoint, floor)
 		cancel()
 		if err == nil {
 			return s, nil
 		}
+		// read returns only fixed errors. Never log URLs, credentials or RPC bodies.
+		log.Printf("TeeTLS registry RPC rejected endpoint_index=%d error=%v", i, err)
 		behind = behind || errors.Is(err, ErrBehind)
 		last = err
 		if ctx.Err() != nil {
@@ -130,8 +180,8 @@ func (r *Reader) read(ctx context.Context, endpoint string, floor uint64) (Snaps
 	if c.CallContext(ctx, &block, "eth_getBlockByNumber", "finalized", false) != nil || block.Number == 0 {
 		return Snapshot{}, errors.New("missing finalized block")
 	}
-	if block.Timestamp == 0 || uint64(block.Timestamp) > uint64(time.Now().Unix()+30) {
-		return Snapshot{}, errors.New("invalid finalized block time")
+	if _, err := r.cfg.stamp(uint64(block.Number), uint64(block.Timestamp), time.Now()); err != nil {
+		return Snapshot{}, err
 	}
 	if uint64(block.Number) < floor {
 		return Snapshot{}, ErrBehind
@@ -150,7 +200,11 @@ func (r *Reader) read(ctx context.Context, endpoint string, floor uint64) (Snaps
 		return Snapshot{}, errors.New("invalid registry flags")
 	}
 	flags := out[0].([]bool)
-	s := Snapshot{Height: uint64(block.Number), Allowed: make(map[string]bool)}
+	stamp, err := r.cfg.stamp(uint64(block.Number), uint64(block.Timestamp), time.Now())
+	if err != nil {
+		return Snapshot{}, err
+	}
+	s := Snapshot{Stamp: stamp, Allowed: make(map[string]bool)}
 	for i, channel := range r.channels {
 		s.Allowed[channel] = flags[i]
 	}

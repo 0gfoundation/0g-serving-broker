@@ -412,9 +412,11 @@ func (l *Line) submit(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(403)
 		return
 	}
-	if cfg.operator != nil && !cfg.operator.authorized()[route.vendor] {
-		lineFailure(w, 503, "vendor_unavailable", "", false)
-		return
+	if cfg.operator != nil {
+		if g := cfg.operator.grantSnapshot()[route.vendor]; !g.Allowed || !g.Fresh(time.Now()) {
+			lineFailure(w, 503, "vendor_unavailable", "", false)
+			return
+		}
 	}
 	// The policy names a public vendor, not an internal channel.
 	if seal != nil && seal.route != nil && seal.route.Vendor != identity {

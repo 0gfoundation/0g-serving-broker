@@ -27,6 +27,10 @@ func TestMeasuredConfig(t *testing.T) {
 		func(c *Config) { c.ChainID = 0 },
 		func(c *Config) { c.RefreshSeconds = -1 },
 		func(c *Config) { c.RefreshSeconds = 241 },
+		func(c *Config) { c.MaxAgeSeconds = -1 },
+		func(c *Config) { c.MaxAgeSeconds = 301 },
+		func(c *Config) { c.MaxAgeSeconds = 94 },
+		func(c *Config) { c.MaxAgeSeconds = 95; c.RPCs = append(c.RPCs, "https://backup.example") },
 	} {
 		c := settings()
 		change(&c)
@@ -36,7 +40,7 @@ func TestMeasuredConfig(t *testing.T) {
 }
 
 func TestFinalizedBatch(t *testing.T) {
-	for _, mode := range []string{"allow", "deny", "wrong chain", "stale", "future", "rollback", "missing", "bad flags", "bad length", "bad offset", "fallback", "lag fallback", "redirect"} {
+	for _, mode := range []string{"allow", "deny", "wrong chain", "stale", "stale fallback", "both stale", "restart", "future", "rollback", "missing", "bad flags", "bad length", "bad offset", "fallback", "lag fallback", "redirect"} {
 		t.Run(mode, func(t *testing.T) {
 			cfg := settings()
 			var hits int
@@ -71,10 +75,13 @@ func TestFinalizedBatch(t *testing.T) {
 					}
 					now := time.Now()
 					switch mode {
-					case "stale":
+					case "stale", "restart":
 						now = now.Add(-24 * time.Hour)
 					case "future":
 						now = now.Add(time.Hour)
+					}
+					if r.URL.Path == "/frozen" {
+						now = now.Add(-121 * time.Second)
 					}
 					height := "0x2a"
 					if r.URL.Path == "/lag" {
@@ -82,6 +89,9 @@ func TestFinalizedBatch(t *testing.T) {
 					}
 					result = map[string]string{"number": height, "timestamp": hexutil.EncodeUint64(uint64(now.Unix()))}
 				case "eth_call":
+					if r.URL.Path == "/frozen" {
+						t.Error("stale endpoint used to read registry")
+					}
 					hits++
 					if string(req.Params[1]) != `"0x2a"` {
 						t.Error("wrong block")
@@ -109,6 +119,10 @@ func TestFinalizedBatch(t *testing.T) {
 			defer srv.Close()
 			cfg.RPCs = []string{srv.URL}
 			switch mode {
+			case "both stale":
+				cfg.RPCs = []string{srv.URL + "/frozen", srv.URL + "/frozen"}
+			case "stale fallback":
+				cfg.RPCs = []string{srv.URL + "/frozen", srv.URL}
 			case "lag fallback":
 				cfg.RPCs = []string{srv.URL + "/lag", srv.URL}
 			case "fallback":
@@ -125,13 +139,17 @@ func TestFinalizedBatch(t *testing.T) {
 			if mode == "rollback" {
 				floor++
 			}
+			if mode == "restart" {
+				floor = 0
+			}
 			snapshot, err := reader.Read(t.Context(), floor)
 			srv.Close()
 			if mode == "rollback" {
 				require.ErrorIs(t, err, ErrBehind)
 			}
-			if mode == "stale" || mode == "allow" || mode == "deny" || mode == "fallback" || mode == "lag fallback" {
+			if mode == "stale fallback" || mode == "allow" || mode == "deny" || mode == "fallback" || mode == "lag fallback" {
 				require.NoError(t, err)
+				require.True(t, snapshot.Fresh(time.Now()))
 				require.Equal(t, mode != "deny", snapshot.Allowed["one"])
 				require.Equal(t, 1, hits)
 			} else {
@@ -139,4 +157,35 @@ func TestFinalizedBatch(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRegistryFreshnessBounds(t *testing.T) {
+	cfg := settings()
+	now := time.Unix(1800000000, 0)
+	block := uint64(now.Unix())
+	require.Equal(t, 5*time.Minute, cfg.maxAge())
+	require.Equal(t, 2*time.Minute, cfg.blockAgeLimit())
+	first, err := cfg.stamp(7, block, now)
+	require.NoError(t, err)
+	later, err := cfg.stamp(7, block, now.Add(2*time.Minute))
+	require.NoError(t, err)
+	require.Equal(t, first.ExpiresAt, later.ExpiresAt)
+	require.True(t, later.Fresh(first.ExpiresAt.Add(-time.Nanosecond)))
+	require.False(t, later.Fresh(first.ExpiresAt))
+	require.False(t, later.Fresh(now))
+	require.False(t, Stamp{}.Fresh(now))
+	_, err = cfg.stamp(8, block, now.Add(121*time.Second))
+	require.Error(t, err)
+	fast, err := cfg.stamp(8, block+30, now)
+	require.NoError(t, err)
+	require.Equal(t, now.Add(5*time.Minute), fast.ExpiresAt)
+	cfg.MaxAgeSeconds = 95
+	_, err = New(cfg, nil)
+	require.NoError(t, err)
+	require.Equal(t, 30*time.Second, cfg.blockAgeLimit())
+	custom, err := cfg.stamp(9, block-30, now)
+	require.NoError(t, err)
+	require.Equal(t, now.Add(65*time.Second), custom.ExpiresAt)
+	_, err = cfg.stamp(9, block-31, now)
+	require.Error(t, err)
 }

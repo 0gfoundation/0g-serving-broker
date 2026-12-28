@@ -169,8 +169,6 @@ snapshot() {
         call "$REGISTRY" "$view()((string,string,bool)[])"
     done
 }
-egress_test
-snapshot >"$tmp/before"
 forge create test/Upgrade.t.sol:RegistryV2 --broadcast --unlocked --from "$deployer" \
     --rpc-url "$rpc" --json >"$tmp/candidate.json"
 NEW_IMPLEMENTATION=$(jq -er .deployedTo "$tmp/candidate.json")
@@ -199,8 +197,11 @@ submit "$tmp/schedule"
 refuse upgrade execute
 grep -q 'cast failed' "$tmp/error"
 [[ $(call "$TIMELOCK" 'isOperationReady(bytes32)(bool)' "$op") == false ]]
-cast rpc --rpc-url "$rpc" evm_increaseTime 172801 >/dev/null
-cast rpc --rpc-url "$rpc" anvil_mine 0x1 >/dev/null
+# Advance past the 48h delay into the real freshness window. Exercise
+# Egress immediately before and after the upgrade, without a clock override in Go.
+cast rpc --rpc-url "$rpc" evm_setNextBlockTimestamp "$(( $(date +%s) - 25 ))" >/dev/null
+egress_test
+snapshot >"$tmp/before"
 upgrade execute >"$tmp/execute"
 [[ $(jq -er .operation "$tmp/execute") == "$op" ]]
 submit "$tmp/execute"

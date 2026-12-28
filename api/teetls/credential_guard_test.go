@@ -269,7 +269,7 @@ func TestRuntimeRotationGuardsWithTheKeyActuallySent(t *testing.T) {
 	const old = "runtime-vendor-alpha"
 	u := credentialUpdate{Channel: "alpha", Vendor: RuntimeVendor{"alpha", "https://alpha.test", "bearer", true}, Key: old}
 	e.runtime = &destinations{session: "boot", entries: map[string]destination{}}
-	require.True(t, e.runtime.set(u))
+	require.True(t, e.runtime.set(u, freshStamp(1)))
 	transport := e.client.Transport
 	e.client.Transport = guardTransport(func(r *http.Request) (*http.Response, error) {
 		require.Equal(t, "Bearer "+old, r.Header.Get("Authorization"))
@@ -277,7 +277,7 @@ func TestRuntimeRotationGuardsWithTheKeyActuallySent(t *testing.T) {
 		require.NoError(t, err)
 		resp.Body.Close()
 		u.Key = "replacement-vendor-alpha"
-		require.True(t, e.runtime.set(u))
+		require.True(t, e.runtime.set(u, freshStamp(1)))
 		resp.Body = io.NopCloser(strings.NewReader(`{"choices":[{"message":{"content":"` + old + `"}}]}`))
 		return resp, nil
 	})

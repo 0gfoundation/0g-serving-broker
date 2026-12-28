@@ -16,7 +16,7 @@ var errRegistryUnavailable = errors.New("vendor registry unavailable")
 // stays immutable so an approved route can be restored without reloading keys.
 type activeRoutes struct {
 	allowed map[string]bool
-	height  uint64
+	stamp   allowlist.Stamp
 	vendors map[string]Vendor
 }
 
@@ -39,7 +39,7 @@ func (e *Egress) activeVendor(channel string) (Vendor, bool) {
 		return v, ok
 	}
 	routes := e.routes.Load()
-	if routes == nil {
+	if routes == nil || !routes.stamp.Fresh(time.Now()) {
 		return Vendor{}, false
 	}
 	v, ok := routes.vendors[channel]
@@ -71,7 +71,10 @@ func (e *Egress) watchRegistry(ctx context.Context, read readRegistry, interval 
 		if err != nil {
 			return fmt.Errorf("%w: %w", errRegistryUnavailable, err)
 		}
-		next := &activeRoutes{allowed: s.Allowed, height: s.Height, vendors: map[string]Vendor{}}
+		if !s.Fresh(time.Now()) {
+			return errRegistryUnavailable
+		}
+		next := &activeRoutes{allowed: s.Allowed, stamp: s.Stamp, vendors: map[string]Vendor{}}
 		if initial {
 			if err := e.checkAdmission(next); err != nil {
 				return err
@@ -85,6 +88,7 @@ func (e *Egress) watchRegistry(ctx context.Context, read readRegistry, interval 
 		height = s.Height
 		e.registryHeight.Store(height)
 		e.routes.Store(next)
+		logRegistry(s.Stamp)
 		return nil
 	}
 	if err := refresh(true); err != nil {
@@ -102,15 +106,15 @@ func (e *Egress) watchRegistry(ctx context.Context, read readRegistry, interval 
 					if ctx.Err() != nil {
 						return
 					}
-					// A lagging RPC cannot supersede an already verified snapshot.
-					if errors.Is(err, allowlist.ErrBehind) {
-						log.Print("TeeTLS vendor registry behind, retaining current routes")
-						continue
-					}
-					log.Printf("TeeTLS registry refresh failed, retaining verified routes: %v", err)
+					stamp := e.routes.Load().stamp
+					log.Printf("TeeTLS registry refresh failed height=%d expires_at=%s fresh=%t error=%v", height, stamp.ExpiresAt.UTC().Format(time.RFC3339), stamp.Fresh(time.Now()), err)
 				}
 			}
 		}
 	}()
 	return nil
+}
+
+func logRegistry(s allowlist.Stamp) {
+	log.Printf("TeeTLS registry verified height=%d block_time=%s read_at=%s expires_at=%s", s.Height, s.BlockTime.UTC().Format(time.RFC3339), s.ReadAt.UTC().Format(time.RFC3339), s.ExpiresAt.UTC().Format(time.RFC3339))
 }

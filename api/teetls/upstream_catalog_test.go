@@ -115,7 +115,7 @@ func TestChatShellHostBinding(t *testing.T) {
 			egressCfg.ChatModels = map[string]map[string]string{"alpha": {"gpt-4o": "gpt-4o"}}
 			lab.e.config = &egressCfg
 			// This fixture constructs Egress directly without Run's initial registry read.
-			lab.e.routes.Store(&activeRoutes{vendors: egressCfg.Vendors})
+			lab.e.routes.Store(&activeRoutes{stamp: freshStamp(1), vendors: egressCfg.Vendors})
 			shellCfg := *lab.cfg
 			shellCfg.ChatModels = egressCfg.ChatModels
 			v := shellCfg.Vendors["alpha"]
@@ -130,6 +130,13 @@ func TestChatShellHostBinding(t *testing.T) {
 				require.Equal(t, 200, w.Code)
 				text, _ := signedText(t, h, w.Header().Get("ZG-Res-Key"))
 				require.Equal(t, digest([]byte(raw))+":"+digest(w.Body.Bytes())+":centralized:vendor", text)
+				expired := freshStamp(2)
+				expired.ExpiresAt = expired.ReadAt
+				lab.e.routes.Store(&activeRoutes{stamp: expired, vendors: egressCfg.Vendors})
+				w = invoke(h, "/v1/chat/completions", raw, lineSecret, "vendor")
+				require.Equal(t, 503, w.Code)
+				require.Empty(t, w.Header().Get("X-Oneapi-Request-Id"))
+				require.Empty(t, w.Header().Get("ZG-Res-Key"))
 			} else {
 				require.Equal(t, 502, w.Code)
 				require.Empty(t, w.Header().Get("ZG-Res-Key"))

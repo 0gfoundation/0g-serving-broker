@@ -89,7 +89,16 @@ read_config && jq . <<<"$CFG"
       "capabilities": ["tools"]
     }
   },
-  "authorized": {"example-chat": true}
+  "authorized": {"example-chat": true},
+  "registry": {
+    "example-chat": {
+      "height": 123456,
+      "block_time": "2026-12-01T12:00:00Z",
+      "read_at": "2026-12-01T12:00:20Z",
+      "expires_at": "2026-12-01T12:05:00Z",
+      "allowed": true
+    }
+  }
 }
 ```
 
@@ -97,7 +106,8 @@ read_config && jq . <<<"$CFG"
 | --- | --- |
 | `version` | 全实例配置版本。每次正式写成功都会更新，即使修改的是另一个渠道。重启也会换版本。 |
 | `vendors`、`models` | 分别以渠道名、完整模型别名为键。两个 `enabled` 都为 true 才进入 Shell 的服务目录。 |
-| `authorized` | Shell 最近应用的链上授权快照，按渠道名索引。只有 true 表示已获准。停用渠道仍可能显示 true。授权定期刷新，版本没变也要看该字段。 |
+| `authorized` | Shell 当前有效的渠道授权。链上拒绝或快照到期都会显示 false。停用渠道仍可能显示 true。配置版本不随授权刷新而变化。 |
+| `registry` | 各渠道最近一次已应用的区块高度、区块时间、读取时间、截止时间和当时的链上结果。过期后 `allowed` 可能仍为 true，请以 `authorized` 判断当前授权。 |
 | `unconfirmed_prices` | 可选。按别名列出尚未确认的目标价，结构与 `pricing` 相同。 |
 | `unverified_baseline` | 可选。值为 true 表示启动基准价尚未通过 New API 公开报价验证。详见[失败处理](#失败处理)。 |
 
@@ -181,7 +191,9 @@ jq '.enabled = false' <<<"$VENDOR" | put_config "/internal/vendors/$CHANNEL"
 
 ### 白名单与可用性
 
-新增渠道、换 Key、重新启用渠道时实时查询链上最新可读的 `finalized` 授权。模型操作使用本地授权快照。`VendorRegistry.RefreshSeconds` 默认为 60 秒，可设 1–240 秒。RPC 故障时继续使用上次成功结果，撤销可能延迟，**没有固定的最长等待时间**。
+新增渠道、换 Key、重新启用渠道时实时查询链上最新可读的 `finalized` 授权。模型操作使用本地授权快照。`VendorRegistry.RefreshSeconds` 默认为 60 秒，可设 1–240 秒。默认拒绝超过 120 秒的旧区块并尝试备用 RPC。若所有 RPC 都失败，只有先前验证且未过期的渠道可以继续接收新请求。授权从区块时间和成功读取时间中较早者算起，默认最多 300 秒。详见[授权时效配置](contracts/README.md#接入受管-egress)。
+
+到期后新增或重新上架需要有效授权的模型会返回 503 和 `registry_unavailable`。仍可停用渠道和下架模型。下一轮成功刷新会自动恢复仍获授权的渠道，无需重启。单独更新某个渠道不会延长其他渠道的授权。
 
 撤销授权不会自动删除目录里的模型。Shell 看到撤销后拒绝新请求，返回 503 和 `vendor_unavailable`。Egress 也会拦截尚未通过出站检查的请求。紧急止损时在相关实例上主动停用渠道，同时处理链上授权和凭证。不要只等定时刷新。
 

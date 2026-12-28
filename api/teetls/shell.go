@@ -176,6 +176,9 @@ func (s *Shell) forward(req *http.Request, identity, billedModel string, publish
 		expected.VideoReadySeconds = s.config.VideoReadySeconds
 	}
 	if err := s.control.Reserve(req.Context(), id, expected); err != nil {
+		if errors.Is(err, evidence.ErrRouteUnavailable) {
+			return nil, brokererrors.NewServiceUnavailable("vendor route unavailable")
+		}
 		if errors.Is(err, evidence.ErrFull) {
 			return nil, brokererrors.NewServiceUnavailable("local evidence capacity exhausted")
 		}

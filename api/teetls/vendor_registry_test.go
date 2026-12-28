@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
@@ -16,12 +17,18 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/0glabs/0g-serving-broker/teetls/internal/allowlist"
 	"github.com/0glabs/0g-serving-broker/teetls/internal/evidence"
 	"github.com/stretchr/testify/require"
 )
+
+func freshStamp(height uint64) allowlist.Stamp {
+	now := time.Now()
+	return allowlist.Stamp{Height: height, BlockTime: now, ReadAt: now, ExpiresAt: now.Add(5 * time.Minute)}
+}
 
 func managedEgress(t *testing.T) *Egress {
 	t.Helper()
@@ -34,7 +41,7 @@ func managedEgress(t *testing.T) *Egress {
 func TestStaleRequestCannotReachNewGeneration(t *testing.T) {
 	e := managedEgress(t)
 	e.config.revision = "current"
-	e.routes.Store(&activeRoutes{vendors: e.config.Vendors})
+	e.routes.Store(&activeRoutes{stamp: freshStamp(1), vendors: e.config.Vendors})
 	t.Setenv("TEETLS_UPSTREAM_ONE_KEY", "local-test-key-one")
 	t.Setenv("TEETLS_UPSTREAM_TWO_KEY", "local-test-key-two")
 	require.NoError(t, e.loadAuth())
@@ -60,7 +67,7 @@ func TestRegistryAdmission(t *testing.T) {
 	e := managedEgress(t)
 	require.Error(t, e.startRegistry(t.Context()))
 	read := func(ctx context.Context, floor uint64) (allowlist.Snapshot, error) {
-		return allowlist.Snapshot{Height: 10, Allowed: map[string]bool{"one": true}}, nil
+		return allowlist.Snapshot{Stamp: freshStamp(10), Allowed: map[string]bool{"one": true}}, nil
 	}
 	require.Error(t, e.watchRegistry(t.Context(), read, time.Minute))
 	delete(e.config.Vendors, "two")
@@ -75,10 +82,10 @@ func TestRegistryLagKeepsLastAuthorization(t *testing.T) {
 	var behind atomic.Int32
 	read := func(ctx context.Context, floor uint64) (allowlist.Snapshot, error) {
 		if floor == 0 {
-			return allowlist.Snapshot{Height: 41, Allowed: map[string]bool{"one": true, "two": true}}, nil
+			return allowlist.Snapshot{Stamp: freshStamp(41), Allowed: map[string]bool{"one": true, "two": true}}, nil
 		}
 		if floor == 41 {
-			return allowlist.Snapshot{Height: 42, Allowed: map[string]bool{"two": true}}, nil
+			return allowlist.Snapshot{Stamp: freshStamp(42), Allowed: map[string]bool{"two": true}}, nil
 		}
 		behind.Add(1)
 		return allowlist.Snapshot{}, allowlist.ErrBehind
@@ -102,9 +109,9 @@ func TestRegistryOutageRetainsVerifiedRoutes(t *testing.T) {
 			failures.Add(1)
 			return allowlist.Snapshot{}, context.DeadlineExceeded
 		case 2:
-			return allowlist.Snapshot{Height: 43, Allowed: map[string]bool{"one": false, "two": true}}, nil
+			return allowlist.Snapshot{Stamp: freshStamp(43), Allowed: map[string]bool{"one": false, "two": true}}, nil
 		}
-		return allowlist.Snapshot{Height: 42, Allowed: map[string]bool{"one": true, "two": true}}, nil
+		return allowlist.Snapshot{Stamp: freshStamp(42), Allowed: map[string]bool{"one": true, "two": true}}, nil
 	}
 	stage.Store(1)
 	require.Error(t, e.watchRegistry(t.Context(), read, time.Minute))
@@ -235,7 +242,7 @@ func TestVendorRegistryAnvil(t *testing.T) {
 	require.ErrorIs(t, a.admit(&cfgRuntime, wrong, false), errInvalidRuntime)
 	change("disable", os.Getenv("GUARDIAN"), false)
 	a.refresh(&cfgRuntime)
-	require.False(t, a.authorized()["extra"])
+	require.False(t, a.grantSnapshot().authorized()["extra"])
 	_, allowed = eg.runtime.lookup("extra", "boot")
 	require.False(t, allowed)
 	require.ErrorIs(t, a.admit(&cfgRuntime, candidate, false), errInvalidRuntime)
@@ -252,7 +259,7 @@ func TestRuntimeEgressRequiresOneExactReservation(t *testing.T) {
 	e := managedEgress(t)
 	e.runtime = &destinations{session: "boot", entries: map[string]destination{}}
 	u := credentialUpdate{Session: "boot", Channel: "extra", Vendor: RuntimeVendor{"a", "https://a.example/v1", "bearer", true}, Key: "synthetic-first-key"}
-	require.True(t, e.runtime.set(u))
+	require.True(t, e.runtime.set(u, freshStamp(1)))
 	sent := 0
 	e.client.Transport = guardTransport(func(r *http.Request) (*http.Response, error) {
 		sent++
@@ -287,10 +294,124 @@ func TestRuntimeEgressRequiresOneExactReservation(t *testing.T) {
 		if tc.status == 502 {
 			require.Zero(t, sent)
 			u.Key = "synthetic-rotated-key"
-			require.True(t, e.runtime.set(u))
+			require.True(t, e.runtime.set(u, freshStamp(1)))
 		}
 		require.Equal(t, tc.status, send(id, tc.channel, tc.path, tc.model))
 		require.Equal(t, 409, send(id, "extra", chatOperation, "wire"))
 	}
 	require.Equal(t, 1, sent)
+}
+
+func TestRegistryExpirationWithoutSuccessfulRefresh(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := managedEgress(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var offline atomic.Bool
+		read := func(context.Context, uint64) (allowlist.Snapshot, error) {
+			if offline.Load() {
+				return allowlist.Snapshot{}, context.DeadlineExceeded
+			}
+			return allowlist.Snapshot{Stamp: freshStamp(1), Allowed: map[string]bool{"one": true, "two": true}}, nil
+		}
+		require.NoError(t, e.watchRegistry(ctx, read, time.Minute))
+		synctest.Wait()
+		offline.Store(true)
+		time.Sleep(5*time.Minute - time.Second)
+		synctest.Wait()
+		_, ok := e.activeVendor("one")
+		require.True(t, ok)
+		time.Sleep(time.Second)
+		synctest.Wait()
+		_, ok = e.activeVendor("one")
+		require.False(t, ok)
+		w := httptest.NewRecorder()
+		e.ServeHTTP(w, httptest.NewRequest("POST", "/one/chat/completions", nil))
+		require.Equal(t, 503, w.Code)
+		offline.Store(false)
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		_, ok = e.activeVendor("one")
+		require.True(t, ok)
+		cancel()
+		synctest.Wait()
+		// No tick or management operation is needed to enforce expiration.
+		time.Sleep(5 * time.Minute)
+		_, ok = e.activeVendor("one")
+		require.False(t, ok)
+	})
+}
+
+func TestRegistryExpiresDuringRequestBody(t *testing.T) {
+	for _, runtime := range []bool{false, true} {
+		t.Run(fmt.Sprintf("runtime=%v", runtime), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				e := managedEgress(t)
+				e.config.revision = "boot"
+				stamp := freshStamp(1)
+				if runtime {
+					e.runtime = &destinations{session: "boot", entries: map[string]destination{}}
+					u := credentialUpdate{Channel: "one", Vendor: RuntimeVendor{"a", "https://a.example/v1", "bearer", true}, Key: "synthetic-first-key"}
+					require.True(t, e.runtime.set(u, stamp))
+				} else {
+					e.routes.Store(&activeRoutes{stamp: stamp, vendors: e.config.Vendors})
+				}
+				e.client.Transport = guardTransport(func(*http.Request) (*http.Response, error) {
+					t.Fatal("expired route reached transport")
+					return nil, nil
+				})
+				id := strings.Repeat("1", 32)
+				require.NoError(t, e.store.Reserve(id, evidence.Expectation{Vendor: "one", Revision: "boot", Model: "chat@a", WireModel: "wire-a", Operation: chatOperation}))
+				r, w := io.Pipe()
+				defer r.Close()
+				go func() {
+					defer w.Close()
+					time.Sleep(5 * time.Minute)
+					io.WriteString(w, `{"model":"wire-a","messages":[{"role":"user","content":"test"}]}`)
+				}()
+				req := httptest.NewRequest("POST", "/one/chat/completions", r)
+				req.Header.Set(evidence.Header, id)
+				req.Header.Set("Content-Type", "application/json")
+				reply := httptest.NewRecorder()
+				e.ServeHTTP(reply, req)
+				require.Equal(t, 503, reply.Code)
+				require.Zero(t, e.store.Stats().Active)
+			})
+		})
+	}
+}
+
+func TestCredentialWriteRequiresLiveMatchingAdmission(t *testing.T) {
+	e := managedEgress(t)
+	mux := http.NewServeMux()
+	e.runtimeMux(t.Context(), mux)
+	d := e.runtime
+	d.session = "boot"
+	d.entries = map[string]destination{}
+	e.registryHeight.Store(10)
+	u := credentialUpdate{Channel: "extra", Session: "boot", Height: 10, Vendor: RuntimeVendor{"a", "https://a.example/v1", "bearer", true}, Key: "synthetic-first-key"}
+	d.pending = registryQuery{Session: "boot", Vendors: map[string]allowlist.Vendor{"extra": {Identity: "a", Origin: u.Vendor.Origin}}}
+	d.admission = allowlist.Snapshot{Stamp: freshStamp(10), Allowed: map[string]bool{"extra": true}}
+	write := func(action string, u credentialUpdate) int {
+		b, err := json.Marshal(u)
+		require.NoError(t, err)
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, httptest.NewRequest("POST", "/runtime/"+action, bytes.NewReader(b)))
+		return w.Code
+	}
+	d.admission.ExpiresAt = d.admission.ReadAt
+	require.Equal(t, 412, write("key", u))
+	require.Equal(t, 412, write("reset", u))
+	d.admission.Stamp = freshStamp(10)
+	wrong := u
+	wrong.Vendor.Origin = "https://other.example/v1"
+	require.Equal(t, 412, write("key", wrong))
+	d.admission.Allowed["extra"] = false
+	require.Equal(t, 412, write("key", u))
+	require.Empty(t, d.entries)
+	d.admission.Allowed["extra"] = true
+	require.Equal(t, 204, write("key", u))
+	require.Equal(t, 412, write("key", u), "one preflight cannot be replayed")
+	_, ok := d.lookup("extra", "boot")
+	require.True(t, ok)
 }

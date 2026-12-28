@@ -33,6 +33,16 @@ type Egress struct {
 	client         *http.Client
 }
 
+// In static managed mode only Egress has the registry snapshot. Fail
+// before New API can transform a 503 or record a failed relay attempt.
+func (e *Egress) admitReservation(exp evidence.Expectation) bool {
+	if e.runtime != nil || e.config.ChatModels == nil {
+		return true
+	}
+	_, ok := e.activeVendor(exp.Vendor)
+	return ok
+}
+
 func NewEgress(cfg *Config) *Egress {
 	// HTTP/2 can replay a POST internally, outside the one-shot evidence claim.
 	// Keep HTTP/1.1 pooling, but do not negotiate h2 with vendors.
@@ -161,6 +171,9 @@ func (e *Egress) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		credential = dest.key
+	} else if _, ok := e.activeVendor(vendor); !ok {
+		http.Error(w, "vendor route unavailable", 503)
+		return
 	}
 	if authorizeDestination(request, route, credential) != nil {
 		http.Error(w, "vendor credential unavailable", 502)
@@ -348,7 +361,7 @@ func (e *Egress) Run(ctx context.Context) error {
 	if e.config.ChatModels != nil {
 		mux.HandleFunc("GET /catalog", func(w http.ResponseWriter, r *http.Request) { _ = json.NewEncoder(w).Encode(e.config.projection) })
 	}
-	mux.Handle("/", e.store.Handler())
+	mux.Handle("/", e.store.HandlerWithAdmission(e.admitReservation))
 	control := &http.Server{Handler: mux, ReadTimeout: 3 * time.Second, WriteTimeout: e.config.timeout(), IdleTimeout: time.Minute}
 	if runtimeEnabled {
 		control.WriteTimeout = e.config.controlTimeout()
