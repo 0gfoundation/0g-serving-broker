@@ -204,40 +204,46 @@ func TestEveryCombinationRendersParseableYAML(t *testing.T) {
 			for _, nginx := range []bool{false, true} {
 				for _, monitoring := range []bool{false, true} {
 					for _, fileLog := range []bool{false, true} {
-						data := dataFor(node, controller)
-						data.UseNginx = nginx
-						data.UseMonitoring = monitoring
-						data.EnableFileLog = fileLog
+						for _, tool := range []bool{false, true} {
+							data := dataFor(node, controller)
+							data.UseNginx = nginx
+							data.UseMonitoring = monitoring
+							data.EnableFileLog = fileLog
+							data.ToolService = tool
 
-						name := string(node)
-						for flag, on := range map[string]bool{"nginx": nginx, "monitoring": monitoring, "filelog": fileLog, "controller": controller} {
-							if on {
-								name += "+" + flag
-							}
-						}
-						t.Run(name, func(t *testing.T) {
-							rendered := renderCompose(t, data)
-							var parsed struct {
-								Services map[string]any `yaml:"services"`
-								Volumes  map[string]any `yaml:"volumes"`
-							}
-							if err := yaml.Unmarshal([]byte(rendered), &parsed); err != nil {
-								t.Fatalf("the generated compose is not parseable YAML: %v", err)
-							}
-							if nginx && !strings.Contains(rendered, "client_max_body_size 32m;") {
-								t.Error("nginx keeps its 1m body limit, below what the broker accepts")
-							}
-							if len(parsed.Services) == 0 {
-								t.Fatal("the generated compose defines no services")
-							}
-							// Every volume a service mounts by name must be declared, or compose
-							// refuses the file at startup rather than at parse.
-							if strings.Contains(rendered, "zg-tee:"+attestSocketDir) {
-								if _, ok := parsed.Volumes["zg-tee"]; !ok {
-									t.Error("services mount zg-tee but it is not declared")
+							name := string(node)
+							for flag, on := range map[string]bool{"nginx": nginx, "monitoring": monitoring, "filelog": fileLog, "controller": controller, "tool": tool} {
+								if on {
+									name += "+" + flag
 								}
 							}
-						})
+							t.Run(name, func(t *testing.T) {
+								rendered := renderCompose(t, data)
+								var parsed struct {
+									Services map[string]any `yaml:"services"`
+									Volumes  map[string]any `yaml:"volumes"`
+								}
+								if err := yaml.Unmarshal([]byte(rendered), &parsed); err != nil {
+									t.Fatalf("the generated compose is not parseable YAML: %v", err)
+								}
+								if nginx && tool && (!strings.Contains(rendered, "location = /v1/proxy/tools/run {") || !strings.Contains(rendered, "client_max_body_size 32m;") || !strings.Contains(rendered, "location = /v1/tools {")) {
+									t.Error("a tool broker's nginx lacks its /tools/run limits or /v1/tools")
+								}
+								if !tool && (strings.Contains(rendered, "tools/run") || strings.Contains(rendered, "/v1/tools") || strings.Contains(rendered, "client_max_body_size")) {
+									t.Error("a broker of another service type gets the tool service's nginx locations")
+								}
+								if len(parsed.Services) == 0 {
+									t.Fatal("the generated compose defines no services")
+								}
+								// Every volume a service mounts by name must be declared, or compose
+								// refuses the file at startup rather than at parse.
+								if strings.Contains(rendered, "zg-tee:"+attestSocketDir) {
+									if _, ok := parsed.Volumes["zg-tee"]; !ok {
+										t.Error("services mount zg-tee but it is not declared")
+									}
+								}
+							})
+						}
 					}
 				}
 			}

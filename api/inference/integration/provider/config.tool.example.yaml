@@ -73,7 +73,8 @@ providerHttp:
 # (the tool server runs 4 at a time and queues the rest for up to 5s), so it also has a
 # cap of its own, maxFileParseConcurrent (default 8): a file call over it gets 429
 # tool_busy. A request over 1 MiB counts as a file before its body is read and takes
-# only a file slot, so searches and fetches keep all of maxGlobalConcurrent; it must
+# only a file slot, so large files never take a global slot (a file of 1 MiB or less
+# takes a global slot and, once named, a file slot too); a large one must
 # arrive at 1 MiB/s or faster (plus 5s), unless a buffering proxy in front sends it
 # (see the top). Memory: each file slot can hold a 7 MB file,
 # about 130 MB in flight; a global slot holds at most a 1 MiB tool body.

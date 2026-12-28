@@ -711,20 +711,14 @@ func (p *Proxy) proxyHTTPRequest(ctx *gin.Context) {
 
 	p.logger.Debugf("Proxy: method=%s, url=%s, Content-Type=%s, Content-Length=%s", ctx.Request.Method, ctx.Request.URL.String(), ctx.Request.Header.Get("Content-Type"), ctx.Request.Header.Get("Content-Length"))
 	reqBody, err := io.ReadAll(ctx.Request.Body)
-	if err != nil && isReadTimeout(err) {
-		// The caller sent its body too slowly: its fault, not the broker's.
+	if err != nil && isReadTimeout(err) && svcType == constant.ServiceTypeTool {
+		// The caller sent its body too slowly (only a tool service sets a read
+		// deadline): its fault, not the broker's. Other services answer as below.
 		p.logger.Warnf("Proxy: request body did not arrive in time, method=%s, path=%s, Content-Length=%s", ctx.Request.Method, ctx.Request.URL.Path, ctx.Request.Header.Get("Content-Length"))
-		if svcType == constant.ServiceTypeTool {
-			if ctx.GetBool(ctxKeyLargeToolBody) {
-				ctx.Set(monitor.CtxKeyMetricModel, constant.ToolFileParse)
-			}
-			p.ctrl.RefuseSlowToolBody(ctx)
-			return
+		if ctx.GetBool(ctxKeyLargeToolBody) {
+			ctx.Set(monitor.CtxKeyMetricModel, constant.ToolFileParse)
 		}
-		ctx.Set("ignoreError", true)
-		ctx.AbortWithStatusJSON(http.StatusRequestTimeout, gin.H{
-			"error": "The request body did not arrive in time.",
-		})
+		p.ctrl.RefuseSlowToolBody(ctx)
 		return
 	}
 	if err != nil {
@@ -1293,12 +1287,6 @@ func (p *Proxy) proxyHTTPRequest(ctx *gin.Context) {
 	switch svcType {
 	case "zgStorage", "chatbot", "speech-to-text", "embedding", "decisions":
 		expectedInputFee = "0"
-	case constant.ServiceTypeTool:
-		expectedInputFee = "0"
-		// A tool row is counted when the call ends (ctrl.closeToolRequest), from this
-		// copy and not from the database, so the copy has to carry the receive time.
-		receivedAt := time.Now()
-		req.CreatedAt = &receivedAt
 	case "text-to-image":
 		_, imageNum, err := p.ctrl.GetTextToImageInputFeeAndImageNum(reqBody)
 		if err != nil {

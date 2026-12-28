@@ -358,6 +358,7 @@ type DeploymentConfig struct {
 	TeeNode       TeeNode // TEE node selection (replaces UseTest)
 	UseMonitoring bool
 	UseNginx      bool
+	ToolService   bool   // service.type is tool
 	ConfigFile    string // Local config file name
 	ConfigPath    string // Source path in TEE node (e.g., /dstack/user_config.yml)
 	Ports         PortConfig
@@ -472,8 +473,10 @@ const dockerComposeTemplate = `services:
               resolver 127.0.0.11 valid=30s;
               set $$broker_backend ${BROKER_BACKEND};
       
+{{- if .ToolService}}
               # A tool broker's one route, where a sealed file arrives. Only here
-              # are the limits raised: every other service keeps nginx's defaults.
+              # are the limits raised, and only on a tool broker: every other
+              # service keeps nginx's defaults.
               location = /v1/proxy/tools/run {
                   client_max_body_size 32m;
                   proxy_read_timeout 90s;
@@ -482,6 +485,7 @@ const dockerComposeTemplate = `services:
                   proxy_set_header Host $$host;
                   proxy_set_header X-Real-IP $$remote_addr;
               }
+{{- end}}
 
               location /v1/proxy {
                   proxy_pass http://$$broker_backend;
@@ -495,12 +499,15 @@ const dockerComposeTemplate = `services:
                   proxy_set_header X-Real-IP $$remote_addr;
               }
 
-              # A tool broker's catalog, read by the health monitor (404 on other services).
+{{- if .ToolService}}
+
+              # A tool broker's catalog, read by the health monitor.
               location = /v1/tools {
                   proxy_pass http://$$broker_backend;
                   proxy_set_header Host $$host;
                   proxy_set_header X-Real-IP $$remote_addr;
               }
+{{- end}}
       
               location / {
                   allow 127.0.0.1;
@@ -893,6 +900,9 @@ type TemplateData struct {
 	BrokerImage          string
 	ControllerPort       string
 	ControllerExposePort bool
+	// ToolService is a deployment of service.type tool: only it gets nginx's
+	// locations for /v1/proxy/tools/run and /v1/tools.
+	ToolService bool
 }
 
 var requiredFields = []RequiredField{
@@ -1516,7 +1526,7 @@ func main() {
 
 	// Step 2: Load and configure YAML config (with monitoring setting)
 	fmt.Println("\n📋 Step 2: Configuration File Setup")
-	configFile, configPath, _, err := generateYAMLConfig(originalDir, deployLLM, targetTeeAddress, targetSeparated, verifierUrl, additionalHeaders, useMonitoring, networkType, teeNodeType, revenueTransferConfig.TargetAddress, revenueTransferConfig.ReserveAmount, revenueTransferConfig.Interval, controllerConfig.Enable, controllerConfig.AdminAddress, modelInfoConfig, ownedBy, providerType, providerIdentity)
+	configFile, configPath, generated, err := generateYAMLConfig(originalDir, deployLLM, targetTeeAddress, targetSeparated, verifierUrl, additionalHeaders, useMonitoring, networkType, teeNodeType, revenueTransferConfig.TargetAddress, revenueTransferConfig.ReserveAmount, revenueTransferConfig.Interval, controllerConfig.Enable, controllerConfig.AdminAddress, modelInfoConfig, ownedBy, providerType, providerIdentity)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error generating YAML config: %v\n", err)
 		os.Exit(1)
@@ -1531,6 +1541,7 @@ func main() {
 	}
 	deployConfig.ConfigFile = configFile
 	deployConfig.ConfigPath = configPath
+	deployConfig.ToolService = generated != nil && generated.Service.Type == "tool"
 	deployConfig.DeployLLM = deployLLM
 	deployConfig.LLMModel = llmModel
 	deployConfig.TeeNode = teeNodeType
@@ -1970,6 +1981,7 @@ func generateDeploymentFiles(config *DeploymentConfig) error {
 		ImageDigest:          config.ImageDigest,
 		ControllerPort:       config.ControllerPort,
 		ControllerExposePort: config.ControllerExposePort,
+		ToolService:          config.ToolService,
 	}
 
 	// Generate docker-compose.yml only

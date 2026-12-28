@@ -26,9 +26,10 @@ func (b *timeoutBody) Read(p []byte) (int, error) {
 
 func (b *timeoutBody) Close() error { return nil }
 
-// A body that does not arrive before the connection's read deadline is the
-// caller's fault: 408, attributed to the client, not a broker error.
-func TestRequestBodyReadTimeoutIs408(t *testing.T) {
+// Only a tool service sets a read deadline and answers its passing with 408.
+// Another service answers a body read that times out as it did before the tool
+// service existed: 400 "read request body: …", the broker's error.
+func TestRequestBodyReadTimeoutOffToolServiceIsUnchanged(t *testing.T) {
 	env := setupTestEnv(t, func(cfg *config.Config) {
 		cfg.Service.TargetURL = "http://127.0.0.1:9" // never reached: the body read fails first
 		cfg.Service.Type = "chatbot"
@@ -41,11 +42,11 @@ func TestRequestBodyReadTimeoutIs408(t *testing.T) {
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
 	env.engine.ServeHTTP(w, req)
-	if w.Code != http.StatusRequestTimeout || !strings.Contains(w.Body.String(), "did not arrive in time") {
-		t.Errorf("a body read past its deadline: %d %s, want 408", w.Code, w.Body)
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "read request body:") {
+		t.Errorf("a body read past its deadline: %d %s, want 400 read request body", w.Code, w.Body)
 	}
-	if got := w.Header().Get(monitor.FailureSourceHeader); got != monitor.FailureSourceClient {
-		t.Errorf("%s = %q, want %q", monitor.FailureSourceHeader, got, monitor.FailureSourceClient)
+	if got := w.Header().Get(monitor.FailureSourceHeader); got != monitor.FailureSourceBroker {
+		t.Errorf("%s = %q, want %q", monitor.FailureSourceHeader, got, monitor.FailureSourceBroker)
 	}
 }
 
