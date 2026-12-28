@@ -63,6 +63,8 @@ cast wallet address --account "$ACCOUNT"
 
 ### 准备部署配置
 
+管理已部署的 staging 实例时，请按 [Staging 合约地址](README.md#staging-合约地址) 填写 `REGISTRY`、`CURRENT_IMPLEMENTATION` 和 `TIMELOCK`，核对链 ID 为 `16602`。跳过第 2 节的部署步骤，直接按第 3、4 节初始化或维护白名单。
+
 ```bash
 set +x
 umask 077

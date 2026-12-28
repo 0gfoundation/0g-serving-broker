@@ -4,6 +4,19 @@
 
 每个环境部署独立的 TeeTLSVendorRegistry。合约公开保存 identity、origin 和 enabled。授权键为 `keccak256(abi.encode(identity, origin))`。同一身份可添加多个地址，每个地址独立启停。相同身份和地址的所有渠道共享一条授权。渠道名、模型、价格、认证信息和密钥不参与授权。链上历史永久公开，禁止在地址中包含任何凭证。
 
+## Staging 合约地址
+
+2026-12-28 部署于 **0G Galileo 测试网（Chain ID `16602`）**，使用 [Broker 提交 `a53fcaf2`](https://github.com/0gfoundation/0g-serving-broker/commit/a53fcaf22a48fd72ddbb6061de09fe7ff007d8d5)。以下地址已在最终确认区块 `73354604` 核验，仅供 staging 使用。
+
+| 合约 | 地址（点击查看区块浏览器） | 运维配置与用途 |
+| --- | --- | --- |
+| **TransparentUpgradeableProxy** | [`0x0355B784DaB5FC8bfC6a3FF4372276582419b414`](https://chainscan-galileo.0g.ai/address/0x0355B784DaB5FC8bfC6a3FF4372276582419b414) | `REGISTRY`，白名单读写入口，也是 [staging/line.json](../deploy/profiles/staging/line.json) 中的 `VendorRegistry.Address` |
+| TeeTLSVendorRegistry | [`0x44b85eBb5469CB14c45DEd6a23C184073f2C6dba`](https://chainscan-galileo.0g.ai/address/0x44b85eBb5469CB14c45DEd6a23C184073f2C6dba) | `CURRENT_IMPLEMENTATION`，首次部署的实现合约 |
+| TimelockController | [`0x967B0Bfab74dA544393C614016146b742EeeB472`](https://chainscan-galileo.0g.ai/address/0x967B0Bfab74dA544393C614016146b742EeeB472) | `TIMELOCK`，持有 ProxyAdmin 所有权，初始延迟 48 小时 |
+| ProxyAdmin | [`0x27046Ef6dcB07773dAcfe3417D4a26b74121Be87`](https://chainscan-galileo.0g.ai/address/0x27046Ef6dcB07773dAcfe3417D4a26b74121Be87) | 由代理创建，运维脚本自动读取，无需单独配置 |
+
+升级后代理地址保持不变。请用 `cast implementation "$REGISTRY" --rpc-url "$RPC_URL"` 核对当前实现，更新运维配置中的 `CURRENT_IMPLEMENTATION`，并在此处追加升级记录。
+
 ## 代理与治理
 
 [部署脚本](script/Deploy.s.sol) 使用锁定版本的 OpenZeppelin Contracts 5.6.1。**TeeTLS 和所有业务操作始终使用 TransparentUpgradeableProxy 的地址**。白名单、索引、现任和待接任的角色都保存在代理中。构造代理时一次性调用 `initialize(publisher, guardian)`，实现合约禁止初始化。OpenZeppelin 代理自行创建 ProxyAdmin，只有时间锁可以通过它更换实现。
