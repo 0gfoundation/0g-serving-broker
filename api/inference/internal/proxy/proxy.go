@@ -730,6 +730,9 @@ func (p *Proxy) proxyHTTPRequest(ctx *gin.Context) {
 		// The caller hung up during its upload, a file of several MB as a rule:
 		// its fault, answered as below but not counted as the broker's.
 		p.logger.Warnf("Proxy: the caller hung up before its request body arrived, method=%s, path=%s, Content-Length=%s", ctx.Request.Method, ctx.Request.URL.Path, ctx.Request.Header.Get("Content-Length"))
+		if ctx.GetBool(ctxKeyLargeToolBody) {
+			ctx.Set(monitor.CtxKeyMetricModel, constant.ToolFileParse)
+		}
 		ctx.Set("ignoreError", true)
 		ctx.Set(monitor.CtxKeyFailureSource, monitor.FailureSourceClient)
 		p.handleBrokerError(ctx, err, "read request body")

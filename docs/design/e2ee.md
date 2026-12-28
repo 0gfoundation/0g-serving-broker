@@ -239,7 +239,8 @@ and a tool server's `unknown_tool` (a tool the broker offers) is its fault, answ
 
 One broker can offer several tools, listed in `service.modelPricing`. A tool it does not
 offer is refused with 404 `unknown_tool` by the broker itself (`Ctrl.AcceptTool`), so the
-tool server never sees the arguments. A request whose `tool` is missing, empty or not a
+tool server never sees the arguments; it is attributed to the provider
+(`ZG-Failure-Source: upstream`), since the router chose this broker by its listing. A request whose `tool` is missing, empty or not a
 string is malformed and gets 400 `invalid_tool_input` instead (for a sealed request, checked
 once opening has failed, so a broker without its key still answers 503 and a stale key 409),
 and so does one whose client sent `model` (checked after opening; a `model` added after

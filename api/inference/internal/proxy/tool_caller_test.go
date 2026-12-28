@@ -2,9 +2,11 @@ package proxy
 
 import (
 	"bufio"
+	"context"
 	"crypto/ecdsa"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
@@ -533,6 +535,20 @@ func (b *cutBody) Read(p []byte) (int, error) {
 
 func (b *cutBody) Close() error { return nil }
 
+// resetBody gives some bytes and then the error a reset connection gives, which is
+// not io.ErrUnexpectedEOF: only the request's context tells that the caller left.
+type resetBody struct{ sent bool }
+
+func (b *resetBody) Read(p []byte) (int, error) {
+	if !b.sent {
+		b.sent = true
+		return copy(p, `{"tool":`), nil
+	}
+	return 0, errors.New("read: connection reset by peer")
+}
+
+func (b *resetBody) Close() error { return nil }
+
 // stalledBody gives some bytes and then the error a passed read deadline gives.
 type stalledBody struct{ sent bool }
 
@@ -549,18 +565,27 @@ func (b *stalledBody) Close() error { return nil }
 // newServerChain builds svcType's chain as the server does, with monitoring on
 // or off.
 func newServerChain(t *testing.T, svcType string, monitoring bool) (*gin.Engine, *Proxy) {
+	engine, p, _ := newServerChainMetrics(t, svcType, monitoring)
+	return engine, p
+}
+
+// newServerChainMetrics is newServerChain, and also returns the metrics (nil with
+// monitoring off).
+func newServerChainMetrics(t *testing.T, svcType string, monitoring bool) (*gin.Engine, *Proxy, *monitor.Metrics) {
 	t.Helper()
 	c := newToolCallerCtrl()
 	c.Service = config.Service{Type: svcType, ModelType: constant.ToolFileParse, TargetURL: "http://127.0.0.1:1"}
+	var metrics *monitor.Metrics
 	if monitoring {
-		c.SetMetricsForTest(monitor.NewMetrics("test", testToolProvider, prometheus.NewRegistry()))
+		metrics = monitor.NewMetrics("test", testToolProvider, prometheus.NewRegistry())
+		c.SetMetricsForTest(metrics)
 	}
 	engine := gin.New()
 	p := New(c, engine, nil, config.ConcurrencyLimitConfig{MaxGlobalConcurrent: 1}, noopLogger{})
 	if err := p.Start(); err != nil {
 		t.Fatal(err)
 	}
-	return engine, p
+	return engine, p, metrics
 }
 
 // Every answer a tool service gives says whose fault it was on the response, with
@@ -623,17 +648,69 @@ func TestToolServiceAttributesEveryRefusal(t *testing.T) {
 func TestBodyReadTimeoutIs408OnlyOnToolService(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	for _, monitoring := range []bool{true, false} {
-		engine, _ := newServerChain(t, constant.ServiceTypeChatbot, monitoring)
-		req := httptest.NewRequest(http.MethodPost, "/v1/proxy/chat/completions", nil)
-		req.Body, req.ContentLength = &stalledBody{}, 1000
-		w := httptest.NewRecorder()
-		engine.ServeHTTP(w, req)
-		wantSource := ""
-		if monitoring {
-			wantSource = monitor.FailureSourceBroker
+		for name, body := range map[string]func() io.ReadCloser{
+			"stalls":   func() io.ReadCloser { return &stalledBody{} },
+			"hangs up": func() io.ReadCloser { return &cutBody{} },
+		} {
+			engine, _ := newServerChain(t, constant.ServiceTypeChatbot, monitoring)
+			req := httptest.NewRequest(http.MethodPost, "/v1/proxy/chat/completions", nil)
+			req.Body, req.ContentLength = body(), 1000
+			w := httptest.NewRecorder()
+			engine.ServeHTTP(w, req)
+			wantSource := ""
+			if monitoring {
+				wantSource = monitor.FailureSourceBroker
+			}
+			if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "read request body:") || w.Header().Get(monitor.FailureSourceHeader) != wantSource {
+				t.Errorf("chatbot, body %s, monitoring %t: answered %d %s with %s %q, want 400 read request body and %q", name, monitoring, w.Code, w.Body, monitor.FailureSourceHeader, w.Header().Get(monitor.FailureSourceHeader), wantSource)
+			}
 		}
-		if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "read request body:") || w.Header().Get(monitor.FailureSourceHeader) != wantSource {
-			t.Errorf("chatbot, monitoring %t: answered %d %s with %s %q, want 400 read request body and %q", monitoring, w.Code, w.Body, monitor.FailureSourceHeader, w.Header().Get(monitor.FailureSourceHeader), wantSource)
-		}
+	}
+}
+
+// A tool caller that hangs up mid-upload is the caller's, whether the read says so
+// (io.ErrUnexpectedEOF) or only the request's context does (a reset), and it is
+// not counted as a broker error.
+func TestToolCallerHangUpIsTheCallers(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for name, mk := range map[string]func() (*http.Request, func()){
+		"cut": func() (*http.Request, func()) {
+			req := httptest.NewRequest(http.MethodPost, "/v1/proxy/tools/run", nil)
+			req.Body = &cutBody{}
+			return req, func() {}
+		},
+		"reset, context done": func() (*http.Request, func()) {
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			req := httptest.NewRequest(http.MethodPost, "/v1/proxy/tools/run", nil).WithContext(ctx)
+			req.Body = &resetBody{}
+			return req, func() {}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			engine, _, metrics := newServerChainMetrics(t, constant.ServiceTypeTool, true)
+			req, done := mk()
+			defer done()
+			req.ContentLength = 1000
+			req.Header.Set("Authorization", routerSession(t))
+			w := httptest.NewRecorder()
+			engine.ServeHTTP(w, req)
+			if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "read request body:") || w.Header().Get(monitor.FailureSourceHeader) != monitor.FailureSourceClient {
+				t.Errorf("answered %d %s with %s %q, want 400 read request body and client", w.Code, w.Body, monitor.FailureSourceHeader, w.Header().Get(monitor.FailureSourceHeader))
+			}
+			if n := testutil.CollectAndCount(metrics.ErrorCount); n != 0 {
+				t.Errorf("the hang-up was counted as %d broker error series", n)
+			}
+		})
+	}
+	// A reset the caller did not cause stays the broker's, as on main.
+	engine, _, metrics := newServerChainMetrics(t, constant.ServiceTypeTool, true)
+	req := httptest.NewRequest(http.MethodPost, "/v1/proxy/tools/run", nil)
+	req.Body, req.ContentLength = &resetBody{}, 1000
+	req.Header.Set("Authorization", routerSession(t))
+	w := httptest.NewRecorder()
+	engine.ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest || w.Header().Get(monitor.FailureSourceHeader) != monitor.FailureSourceBroker || testutil.CollectAndCount(metrics.ErrorCount) != 1 {
+		t.Errorf("a read error with the caller still there: answered %d with %q, %d error series; want 400, broker, 1", w.Code, w.Header().Get(monitor.FailureSourceHeader), testutil.CollectAndCount(metrics.ErrorCount))
 	}
 }

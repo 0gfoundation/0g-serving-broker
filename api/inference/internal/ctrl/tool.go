@@ -43,10 +43,10 @@ const maxToolErrorBody = 64 << 10
 
 // maxToolResponseBody bounds a tool server's result, as the tool server bounds the
 // file-parser's reply (contract 10). The largest is a file-parse with pages as
-// pictures (ocr_pages): up to 3.5 MiB of JPEG, about 4.7 MB once base64'd, plus
-// 200,000 bytes of text that JSON escaping can make six times longer, so about
-// 6 MB. 16 MiB leaves room for that and still keeps a broken tool server from
-// filling the broker's memory, several copies a call.
+// pictures (ocr_pages): up to 3.5 MiB of JPEG, 4.9 MB once base64'd, plus
+// 200,000 bytes of text that JSON escaping can make six times longer (1.2 MB), so
+// about 6.1 MB. 16 MiB leaves room for that and bounds what a broken tool server
+// can make the broker hold, several copies a call.
 const maxToolResponseBody = 16 << 20
 
 // toolError is an error as the caller sees it: {"error":{"message","type","code"}}.
@@ -177,7 +177,9 @@ func (c *Ctrl) AcceptTool(ctx *gin.Context, reqBody []byte) bool {
 		return false
 	}
 	if !c.Service.ServesTool(tool) {
-		writeToolError(ctx, errUnknownTool, monitor.FailureSourceClient)
+		// The router sent it here because this provider lists the tool (contract
+		// 10): a catalog out of step with this broker is the provider's fault.
+		writeToolError(ctx, errUnknownTool, monitor.FailureSourceUpstream)
 		return false
 	}
 	ctx.Set(CtxKeyResolvedModel, tool)
@@ -332,7 +334,7 @@ func (c *Ctrl) handleToolResponse(ctx *gin.Context, resp *http.Response, reqBody
 		}
 		return fail("read tool response", errors.New("the body is broken or was cut off"), source)
 	}
-	tool, units, frame, err := checkToolResponse(reqBody, body)
+	tool, units, frame, err := checkToolResponse(ctx.GetString(CtxKeyResolvedModel), body)
 	if err != nil {
 		return fail("check tool response", err, monitor.FailureSourceUpstream)
 	}
@@ -367,24 +369,22 @@ func (c *Ctrl) handleToolResponse(ctx *gin.Context, resp *http.Response, reqBody
 	return nil
 }
 
-// checkToolResponse validates a tool server's response against the request it answers
-// and returns the tool that ran, its billable units, and the plaintext frame to seal.
+// checkToolResponse validates a tool server's response against the tool the request
+// named, as AcceptTool resolved it (not decoding the request again: it may hold a
+// file of several MB), and returns the tool that ran, its billable units, and the
+// plaintext frame to seal.
 //
 // The frame is rebuilt from the three fields of the contract. Whatever else the tool
 // server sent is dropped: everything but `output` travels in the clear.
-func checkToolResponse(reqBody, respBody []byte) (tool string, units int64, frame []byte, err error) {
-	var req, resp, usage map[string]json.RawMessage
-	if json.Unmarshal(reqBody, &req) != nil {
-		return "", 0, nil, errors.New("request is not a JSON object")
+func checkToolResponse(requested string, respBody []byte) (tool string, units int64, frame []byte, err error) {
+	var resp, usage map[string]json.RawMessage
+	if requested == "" {
+		return "", 0, nil, errors.New("request names no tool")
 	}
 	if json.Unmarshal(respBody, &resp) != nil {
 		return "", 0, nil, errors.New("response is not a JSON object")
 	}
 
-	requested, err := wire.ToolName(req)
-	if err != nil {
-		return "", 0, nil, errors.New("request names no tool")
-	}
 	if tool, err = wire.ToolName(resp); err != nil || tool != requested {
 		return "", 0, nil, errors.New("response tool is not the requested tool")
 	}

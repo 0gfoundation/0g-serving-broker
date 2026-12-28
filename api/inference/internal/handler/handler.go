@@ -156,13 +156,17 @@ func (h *Handler) Register(r *gin.Engine) {
 	// (admin_overlay.go). Off unless ZG_ADMIN_ADDRESSES and CONFIG_OVERLAY_FILE are set.
 	h.registerAdminOverlay(group)
 
-	// Async job endpoints (OpenAI-style paths)
-	asyncGroup := group.Group("/async")
-	asyncGroup.Use(corsMiddleware())
-	asyncGroup.Use(middleware.RateLimitMiddleware(h.rateLimiter))
-	asyncGroup.POST("/images/generations", h.SubmitAsyncImageGeneration)
-	asyncGroup.POST("/images/edits", h.SubmitAsyncImageEdit)
-	asyncGroup.GET("/jobs/:jobID", h.GetAsyncJob)
+	// Async job endpoints (OpenAI-style paths). Not on a tool service: it would
+	// refuse every submit, but only after reading the body, and a tool service
+	// reads no body before it knows the caller (contract 7).
+	if h.ctrl.Service.Type != constant.ServiceTypeTool {
+		asyncGroup := group.Group("/async")
+		asyncGroup.Use(corsMiddleware())
+		asyncGroup.Use(middleware.RateLimitMiddleware(h.rateLimiter))
+		asyncGroup.POST("/images/generations", h.SubmitAsyncImageGeneration)
+		asyncGroup.POST("/images/edits", h.SubmitAsyncImageEdit)
+		asyncGroup.GET("/jobs/:jobID", h.GetAsyncJob)
+	}
 
 	// LoRA adapter management API (called by user CLI)
 	loraGroup := group.Group("/lora")

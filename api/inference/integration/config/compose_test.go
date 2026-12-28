@@ -382,6 +382,21 @@ func TestEveryHealthDependencyHasAHealthcheck(t *testing.T) {
 	}
 }
 
+// The wizard refuses a tool service, whose settings it would drop, when it loads the
+// operator's config: the provider example for a tool broker among them.
+func TestWizardLoadRefusesToolService(t *testing.T) {
+	base := t.TempDir() + "/config.testnet.yml"
+	if err := os.WriteFile(base, []byte("service:\n  type: chatbot\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadAndMergeConfigs(base, ""); err != nil {
+		t.Fatalf("a chatbot base config was refused: %v", err)
+	}
+	if _, err := loadAndMergeConfigs(base, "../provider/config.tool.example.yaml"); err == nil || !strings.Contains(err.Error(), "not supported by this wizard") {
+		t.Errorf("err = %v, want the tool service refused", err)
+	}
+}
+
 // The wizard refuses a tool service, whose settings it would drop.
 func TestWizardRefusesToolService(t *testing.T) {
 	for typ, refused := range map[string]bool{"tool": true, "chatbot": false, "": false} {
@@ -416,10 +431,13 @@ func TestNginxToolExamples(t *testing.T) {
 				t.Errorf("%s: /v1/proxy sets %s beyond /tools/run", path, raised)
 			}
 		}
-		_, catalog, found := strings.Cut(string(conf), "location = /v1/tools {")
-		catalog, _, _ = strings.Cut(catalog, "}")
-		if !found || !strings.Contains(catalog, "proxy_pass http://") || strings.Contains(catalog, "deny") {
-			t.Errorf("%s: no public location = /v1/tools passed to the broker", path)
+		// The catalog the health monitor reads, and the key the gateway seals to.
+		for _, public := range []string{"/v1/tools", "/v1/e2ee/pubkey"} {
+			_, loc, found := strings.Cut(string(conf), "location = "+public+" {")
+			loc, _, _ = strings.Cut(loc, "}")
+			if !found || !strings.Contains(loc, "proxy_pass http://") || strings.Contains(loc, "deny") {
+				t.Errorf("%s: no public location = %s passed to the broker", path, public)
+			}
 		}
 	}
 	for _, path := range []string{"../provider/nginx.conf", "../all-in-one/nginx.conf", "main.go"} {

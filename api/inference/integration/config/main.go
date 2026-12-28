@@ -1661,9 +1661,6 @@ func generateYAMLConfig(originalDir string, deployLLM bool, targetTeeAddress str
 	if err != nil {
 		return "", "", nil, fmt.Errorf("failed to load configs: %v", err)
 	}
-	if err := refuseToolService(config); err != nil {
-		return "", "", nil, err
-	}
 
 	// Set the new TEE-related fields
 	config.Service.TargetTeeAddress = targetTeeAddress
@@ -2159,6 +2156,9 @@ func loadAndMergeConfigs(baseConfigPath, userConfigPath string) (*Config, error)
 		} else {
 			fmt.Printf("⚠️  File not found: %s (using base configuration only)\n", userConfigPath)
 		}
+	}
+	if err := refuseToolService(baseConfig); err != nil {
+		return nil, err
 	}
 
 	return baseConfig, nil

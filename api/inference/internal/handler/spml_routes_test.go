@@ -41,3 +41,31 @@ func TestSpmlRoutesOnlyForSPML(t *testing.T) {
 		}
 	}
 }
+
+// A tool service has /v1/tools and no async routes; every other service type keeps
+// the async routes and has no /v1/tools, as on main.
+func TestToolServiceRoutes(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	async := []string{"/v1/async/images/generations", "/v1/async/images/edits", "/v1/async/jobs/:jobID"}
+	for _, svcType := range []string{constant.ServiceTypeTool, constant.ServiceTypeChatbot, constant.ServiceTypeTextToImage, constant.ServiceTypeSpeechToText} {
+		h := &Handler{
+			ctrl:        &ctrl.Ctrl{Service: config.Service{Type: svcType}},
+			rateLimiter: middleware.NewRateLimiter(rate.Limit(10), 20),
+		}
+		r := gin.New()
+		h.Register(r)
+		have := map[string]bool{}
+		for _, rt := range r.Routes() {
+			have[rt.Path] = true
+		}
+		tool := svcType == constant.ServiceTypeTool
+		for _, p := range async {
+			if have[p] == tool {
+				t.Errorf("%s: route %s registered = %v, want %v", svcType, p, have[p], !tool)
+			}
+		}
+		if have["/v1/tools"] != tool || !have["/v1/e2ee/pubkey"] {
+			t.Errorf("%s: /v1/tools registered = %v, /v1/e2ee/pubkey %v", svcType, have["/v1/tools"], have["/v1/e2ee/pubkey"])
+		}
+	}
+}

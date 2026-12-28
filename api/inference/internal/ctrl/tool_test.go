@@ -71,6 +71,9 @@ func (f *e2eeTestFixture) sealedToolCtx(t *testing.T) (*gin.Context, *httptest.R
 	if err != nil {
 		t.Fatalf("unseal: %v", err)
 	}
+	if !f.c.AcceptTool(ctx, body) {
+		t.Fatalf("the sealed request was refused: %s", rec.Body)
+	}
 	return ctx, rec, body
 }
 
@@ -185,7 +188,7 @@ func TestCheckToolResponse(t *testing.T) {
 		{"units a string", `{"tool":"web-search","output":{},"usage":{"units":"1"}}`, -1},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			tool, units, frame, err := checkToolResponse([]byte(toolPlainRequest), []byte(tt.resp))
+			tool, units, frame, err := checkToolResponse("web-search", []byte(tt.resp))
 			if tt.units < 0 {
 				if err == nil {
 					t.Fatalf("accepted: %s", frame)
@@ -209,10 +212,13 @@ func TestCheckToolResponse(t *testing.T) {
 	}
 
 	// A known tool, but not the one requested.
-	if _, _, _, err := checkToolResponse([]byte(`{"tool":"file-parse"}`), []byte(toolPlainResult)); err == nil {
+	if _, _, _, err := checkToolResponse("file-parse", []byte(toolPlainResult)); err == nil {
 		t.Error("a result of another tool was accepted")
 	}
-	if _, _, _, err := checkToolResponse([]byte(`{"tool":"other"}`), []byte(`{"tool":"other","output":{},"usage":{"units":1}}`)); err == nil {
+	if _, _, _, err := checkToolResponse("", []byte(toolPlainResult)); err == nil {
+		t.Error("a result for a request that named no tool was accepted")
+	}
+	if _, _, _, err := checkToolResponse("other", []byte(`{"tool":"other","output":{},"usage":{"units":1}}`)); err == nil {
 		t.Error("a tool with no known unit limit was accepted")
 	}
 }
@@ -221,7 +227,7 @@ func TestCheckToolResponseUnitLimits(t *testing.T) {
 	for tool, limit := range map[string]int64{"web-search": 1, "web-fetch": 1, "file-parse": 200} {
 		for units, ok := range map[int64]bool{0: true, limit: true, limit + 1: false} {
 			resp := fmt.Sprintf(`{"tool":%q,"output":{},"usage":{"units":%d}}`, tool, units)
-			if _, got, _, err := checkToolResponse([]byte(fmt.Sprintf(`{"tool":%q}`, tool)), []byte(resp)); ok != (err == nil) || ok && got != units {
+			if _, got, _, err := checkToolResponse(tool, []byte(resp)); ok != (err == nil) || ok && got != units {
 				t.Errorf("%s, %d units: got %d, %v; want accepted = %t", tool, units, got, err, ok)
 			}
 		}
@@ -278,8 +284,14 @@ func TestAcceptTool(t *testing.T) {
 			}
 			if tt.tool == "" {
 				wantToolError(t, rec, tt.refusal)
-				if got := ctx.GetString(monitor.CtxKeyFailureSource); got != monitor.FailureSourceClient {
-					t.Errorf("failure source = %q, want the client", got)
+				// An unknown tool is the provider's: the router chose it by its
+				// listing (contract 10). A malformed name is the caller's.
+				want := monitor.FailureSourceClient
+				if tt.refusal == errUnknownTool {
+					want = monitor.FailureSourceUpstream
+				}
+				if got := ctx.GetString(monitor.CtxKeyFailureSource); got != want || rec.Header().Get(monitor.FailureSourceHeader) != want {
+					t.Errorf("failure source = %q, header %q, want %q", got, rec.Header().Get(monitor.FailureSourceHeader), want)
 				}
 			}
 		})

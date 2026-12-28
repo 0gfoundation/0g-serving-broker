@@ -78,15 +78,17 @@ providerHttp:
 # only a file slot, so large files never take a global slot (a file of 1 MiB or less
 # takes a global slot and, once named, a file slot too); a large one must
 # arrive at 1 MiB/s or faster (plus 5s), unless a buffering proxy in front sends it
-# (see the top). Memory: each file slot can hold a 7 MB file,
-# about 130 MB in flight; a global slot holds at most a 1 MiB tool body.
+# (see the top). Memory: a file call holds several copies of its body and its
+# result at once: 8 concurrent files of about 11 MiB sealed measured about 900 MiB
+# of memory without GOMEMLIMIT, about 500 MiB with GOMEMLIMIT=700MiB. Size the CVM
+# for that, and set GOMEMLIMIT; a global slot holds at most a 1 MiB tool body.
 concurrencyLimit:
   maxGlobalConcurrent: 20
   maxFileParseConcurrent: 8
 
-# Needed for the ZG-Failure-Source header on every error, which the router reads to tell
-# whose fault a failure is: the caller's, the broker's or the tool server's. It also turns
-# on the broker's /metrics, which only metricsReader may read (unset: nobody can), and, if
+# Optional: a tool service sets the ZG-Failure-Source header on every error with or
+# without it. It turns on the broker's /metrics, which only metricsReader may read
+# (unset: nobody can), and, if
 # an event process runs with this config, that process's /metrics on eventAddress (default
 # 0g-serving-provider-event:3081), which is unauthenticated and carries settlement metrics,
 # nothing from tool calls.
