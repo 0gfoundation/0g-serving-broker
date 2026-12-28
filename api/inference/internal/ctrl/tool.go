@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -31,6 +32,12 @@ import (
 // ToolRoute is the one route a sealed tool request is accepted on (see
 // MaybeUnsealRequest).
 const ToolRoute = "/tools/run"
+
+// toolServerTimeout is the longest the broker waits for a tool server, as the
+// contract's budget sets it: above the slowest tool (file-parse, 37 s) and below
+// the router's wait for the broker. A longer providerHttp timeout does not raise
+// it; a shorter one still applies.
+const toolServerTimeout = 50 * time.Second
 
 // maxToolErrorBody bounds how much of a tool server's error body is read for its code.
 const maxToolErrorBody = 64 << 10
@@ -231,7 +238,7 @@ func (c *Ctrl) failToolTransport(ctx *gin.Context, err error) error {
 	cause := "request failed"
 	var op *net.OpError
 	switch {
-	case errors.Is(err, context.Canceled): // only the caller can cancel a tool call
+	case errors.Is(err, context.Canceled): // only the caller hanging up cancels a tool call (ProcessHTTPRequest)
 		c.logger.Warnf("call tool server failed: caller disconnected")
 		writeToolError(ctx, errToolBackendFailed, monitor.FailureSourceClient)
 		return errors.New("call tool server: caller disconnected")

@@ -332,7 +332,8 @@ func (c *Ctrl) PrepareHTTPRequest(ctx *gin.Context, targetURL string, reqBody []
 	}
 	// Use a server-side context decoupled from the client connection.
 	// This prevents client disconnection from canceling backend GPU computation,
-	// ensuring we always receive the response for accurate billing.
+	// ensuring we always receive the response for accurate billing. A tool call
+	// is the exception: ProcessHTTPRequest ties it to the caller's request.
 	// The HTTP client's own Timeout (10min) and ResponseHeaderTimeout (5min)
 	// still apply as safety bounds. Rate limiting (RPM/TPM) is the primary
 	// defense against cancel-retry abuse.
@@ -443,6 +444,20 @@ func (c *Ctrl) ProcessHTTPRequest(ctx *gin.Context, svcType string, req *http.Re
 	// A tool call's errors and headers are the broker's own, see tool.go.
 	toolCall := svcType == constant.ServiceTypeTool
 
+	if toolCall {
+		// A tool call follows the caller's request, so a router that hangs up frees
+		// the broker's slot at once; and it waits for the tool server no longer than
+		// toolServerTimeout, whatever providerHttp says. Nothing is billed here, so
+		// there is no answer to wait for once the caller is gone.
+		timeout := toolServerTimeout
+		if c.toolTimeout > 0 {
+			timeout = c.toolTimeout
+		}
+		callCtx, cancel := context.WithTimeout(ctx.Request.Context(), timeout)
+		defer cancel()
+		req = req.WithContext(callCtx)
+	}
+
 	resp, err := c.httpClient.Do(req)
 	if err != nil && toolCall {
 		return c.failToolTransport(ctx, err)
@@ -461,7 +476,8 @@ func (c *Ctrl) ProcessHTTPRequest(ctx *gin.Context, svcType string, req *http.Re
 		// provider: a dial/TLS failure, connection refused, EOF in flight, or the
 		// broker's own Client.Timeout firing against a slow provider. The client
 		// cannot cause this — the outbound request uses context.Background()
-		// (above), so a client disconnect never cancels it.
+		// (above), so a client disconnect never cancels it. (A tool call, tied
+		// to the caller's request, returned above.)
 		//
 		// Surface it as a 5xx GATEWAY status, NOT the 400 errors.Response defaults
 		// to. A 400 here misleads every consumer: the 0G router classifies a

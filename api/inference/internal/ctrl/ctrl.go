@@ -236,6 +236,9 @@ type Ctrl struct {
 	// Whitelist for users that bypass billing
 	whitelistUsers map[string]struct{}
 
+	// toolTimeout overrides toolServerTimeout in tests.
+	toolTimeout time.Duration
+
 	// userUsageStats gates the per-wallet daily usage feature (settlement-time
 	// upsert into user_daily_stat + the /v1/admin/usage/daily read endpoint).
 	userUsageStats config.UserUsageStatsConfig

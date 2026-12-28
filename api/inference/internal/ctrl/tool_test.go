@@ -1015,3 +1015,66 @@ func TestMaybeUnsealRequest_ToolOffRouteEchoesNoPath(t *testing.T) {
 		t.Fatalf("err = %.300v", err)
 	}
 }
+
+// A tool call waits for the tool server no longer than the broker's own bound, even
+// when providerHttp allows more, and ends as soon as the caller hangs up. Either way
+// the slot the call holds is freed.
+func TestToolCallIsBoundedAndFollowsTheCaller(t *testing.T) {
+	release := make(chan struct{})
+	toolServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	defer toolServer.Close()
+	defer close(release)
+
+	for _, tt := range []struct {
+		name    string
+		hangUp  bool
+		source  string
+		timeout time.Duration
+	}{
+		{"tool server hangs", false, monitor.FailureSourceUpstream, 100 * time.Millisecond},
+		{"caller hangs up", true, monitor.FailureSourceClient, time.Hour},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f, _ := newToolFixture(t)
+			// As providerHttp would set it: longer than the call may take.
+			f.c.SetHTTPClient(&http.Client{Timeout: 5 * time.Second})
+			f.c.toolTimeout = tt.timeout
+			ctx, rec, body := f.sealedToolCtx(t)
+			reqCtx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			ctx.Request = ctx.Request.WithContext(reqCtx)
+			if tt.hangUp {
+				time.AfterFunc(100*time.Millisecond, cancel)
+			}
+			upReq, err := http.NewRequestWithContext(context.Background(), http.MethodPost, toolServer.URL+ToolRoute, bytes.NewReader(body))
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			start := time.Now()
+			err = f.c.ProcessHTTPRequest(ctx, constant.ServiceTypeTool, upReq, model.Request{IsWhitelisted: true}, "0", false)
+			if took := time.Since(start); took > 2*time.Second {
+				t.Fatalf("the call took %v", took)
+			}
+			if err == nil {
+				t.Fatal("a call the tool server never answered succeeded")
+			}
+			wantToolError(t, rec, errToolBackendFailed)
+			if got := ctx.GetString(monitor.CtxKeyFailureSource); got != tt.source {
+				t.Errorf("failure source = %q, want %q", got, tt.source)
+			}
+		})
+	}
+}
+
+// The bound is the contract's: above the slowest tool, below the router's wait.
+func TestToolServerTimeout(t *testing.T) {
+	if toolServerTimeout != 50*time.Second {
+		t.Errorf("toolServerTimeout = %v, want 50s", toolServerTimeout)
+	}
+}
