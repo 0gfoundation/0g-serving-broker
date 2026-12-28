@@ -1129,8 +1129,9 @@ func TestHandleToolResponseRefusesAnOversizedResult(t *testing.T) {
 	result := strings.Replace(toolPlainResult, `"results":[]`, `"results":[],"pad":"`+strings.Repeat("a", 2*maxToolResponseBody)+`"`, 1)
 	read := &countingReader{r: strings.NewReader(result)}
 	resp := &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(read)}
-	if err := f.c.handleToolResponse(ctx, resp, body, model.Request{IsWhitelisted: true}); err == nil {
-		t.Fatal("an oversized result was accepted")
+	err := f.c.handleToolResponse(ctx, resp, body, model.Request{IsWhitelisted: true})
+	if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("over %d bytes", maxToolResponseBody)) {
+		t.Fatalf("err = %v, want the size refusal", err)
 	}
 	if read.n > maxToolResponseBody+1 {
 		t.Errorf("read %d bytes of the result, past the bound %d", read.n, maxToolResponseBody)
@@ -1144,9 +1145,27 @@ func TestHandleToolResponseRefusesAnOversizedResult(t *testing.T) {
 	}
 }
 
+// A valid result of exactly the bound is accepted: the bound is on the size, not
+// one byte short of it.
+func TestHandleToolResponseAcceptsAResultAtTheBound(t *testing.T) {
+	f, recon := newToolFixture(t)
+	ctx, _, body := f.sealedToolCtx(t)
+	pad := maxToolResponseBody - len(toolPlainResult) - len(`,"pad":""`)
+	result := strings.Replace(toolPlainResult, `"results":[]`, `"results":[],"pad":"`+strings.Repeat("a", pad)+`"`, 1)
+	if len(result) != maxToolResponseBody {
+		t.Fatalf("result is %d bytes", len(result))
+	}
+	if err := f.c.handleToolResponse(ctx, toolHTTPResponse(200, result), body, model.Request{IsWhitelisted: true}); err != nil {
+		t.Fatalf("a result of exactly the bound was refused: %v", err)
+	}
+	if len(recon.calls) != 1 {
+		t.Errorf("recorded %d usage rows, want 1", len(recon.calls))
+	}
+}
+
 func TestMaxToolResponseBody(t *testing.T) {
-	if maxToolResponseBody != 4<<20 {
-		t.Errorf("maxToolResponseBody = %d, want 4 MiB", maxToolResponseBody)
+	if maxToolResponseBody != 16<<20 {
+		t.Errorf("maxToolResponseBody = %d, want 16 MiB", maxToolResponseBody)
 	}
 }
 

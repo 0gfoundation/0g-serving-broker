@@ -240,6 +240,11 @@ func New(ctrl *ctrl.Ctrl, engine *gin.Engine, allowOrigins []string, concurrency
 	// Monitoring is on exactly when the controller holds this instance's metrics.
 	if p.metrics != nil {
 		p.serviceGroup.Use(p.metrics.TrackMetrics())
+	} else if ctrl.Service.Type == constant.ServiceTypeTool {
+		// Without monitoring a tool service still attributes every error on the
+		// response: the router reads ZG-Failure-Source, for the broker's own
+		// errors (validate session, e2ee, 413, ...) as for the tool errors.
+		p.serviceGroup.Use(monitor.StampFailureSource())
 	}
 
 	// Apply rate limiting middleware
@@ -719,6 +724,15 @@ func (p *Proxy) proxyHTTPRequest(ctx *gin.Context) {
 			ctx.Set(monitor.CtxKeyMetricModel, constant.ToolFileParse)
 		}
 		p.ctrl.RefuseSlowToolBody(ctx)
+		return
+	}
+	if err != nil && svcType == constant.ServiceTypeTool && (errors.Is(err, io.ErrUnexpectedEOF) || ctx.Request.Context().Err() != nil) {
+		// The caller hung up during its upload, a file of several MB as a rule:
+		// its fault, answered as below but not counted as the broker's.
+		p.logger.Warnf("Proxy: the caller hung up before its request body arrived, method=%s, path=%s, Content-Length=%s", ctx.Request.Method, ctx.Request.URL.Path, ctx.Request.Header.Get("Content-Length"))
+		ctx.Set("ignoreError", true)
+		ctx.Set(monitor.CtxKeyFailureSource, monitor.FailureSourceClient)
+		p.handleBrokerError(ctx, err, "read request body")
 		return
 	}
 	if err != nil {

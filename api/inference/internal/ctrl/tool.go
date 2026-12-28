@@ -41,11 +41,13 @@ const toolServerTimeout = 50 * time.Second
 // maxToolErrorBody bounds how much of a tool server's error body is read for its code.
 const maxToolErrorBody = 64 << 10
 
-// maxToolResponseBody bounds a tool server's result. The largest a contract allows
-// is file-parse's 200,000 bytes of text (web-fetch's is smaller); JSON escaping can
-// make that six times longer, so 4 MiB leaves room and still keeps a broken tool
-// server from filling the broker's memory, several copies a call.
-const maxToolResponseBody = 4 << 20
+// maxToolResponseBody bounds a tool server's result, as the tool server bounds the
+// file-parser's reply (contract 10). The largest is a file-parse with pages as
+// pictures (ocr_pages): up to 3.5 MiB of JPEG, about 4.7 MB once base64'd, plus
+// 200,000 bytes of text that JSON escaping can make six times longer, so about
+// 6 MB. 16 MiB leaves room for that and still keeps a broken tool server from
+// filling the broker's memory, several copies a call.
+const maxToolResponseBody = 16 << 20
 
 // toolError is an error as the caller sees it: {"error":{"message","type","code"}}.
 type toolError struct {

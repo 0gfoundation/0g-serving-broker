@@ -780,6 +780,17 @@ func failureCodeFromGinContext(c *gin.Context) string {
 	return ""
 }
 
+// StampFailureSource stamps FailureSourceHeader on every error response, as
+// TrackMetrics does, and records nothing. A tool service registers it when
+// monitoring is off: the router reads the header to tell a provider fault from
+// the caller's, so it cannot depend on monitor.enable.
+func StampFailureSource() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		c.Writer = &failureSourceWriter{ResponseWriter: c.Writer, ctx: c}
+		c.Next()
+	}
+}
+
 // failureSourceWriter wraps the gin ResponseWriter to stamp FailureSourceHeader
 // on the first write of a response, deriving the value exactly as the failure
 // metric does. Wrapping (rather than setting the header in each handler) means

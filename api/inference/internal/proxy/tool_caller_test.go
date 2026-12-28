@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -516,5 +517,123 @@ func TestToolCallerGateInTheServerChain(t *testing.T) {
 	}
 	if p.fileParseLimiter.Acquire() {
 		t.Error("more than 8 file-parse slots by default")
+	}
+}
+
+// cutBody gives some bytes and then ends early, as a caller that hangs up does.
+type cutBody struct{ sent bool }
+
+func (b *cutBody) Read(p []byte) (int, error) {
+	if !b.sent {
+		b.sent = true
+		return copy(p, `{"tool":`), nil
+	}
+	return 0, io.ErrUnexpectedEOF
+}
+
+func (b *cutBody) Close() error { return nil }
+
+// stalledBody gives some bytes and then the error a passed read deadline gives.
+type stalledBody struct{ sent bool }
+
+func (b *stalledBody) Read(p []byte) (int, error) {
+	if !b.sent {
+		b.sent = true
+		return copy(p, `{"tool":`), nil
+	}
+	return 0, os.ErrDeadlineExceeded
+}
+
+func (b *stalledBody) Close() error { return nil }
+
+// newServerChain builds svcType's chain as the server does, with monitoring on
+// or off.
+func newServerChain(t *testing.T, svcType string, monitoring bool) (*gin.Engine, *Proxy) {
+	t.Helper()
+	c := newToolCallerCtrl()
+	c.Service = config.Service{Type: svcType, ModelType: constant.ToolFileParse, TargetURL: "http://127.0.0.1:1"}
+	if monitoring {
+		c.SetMetricsForTest(monitor.NewMetrics("test", testToolProvider, prometheus.NewRegistry()))
+	}
+	engine := gin.New()
+	p := New(c, engine, nil, config.ConcurrencyLimitConfig{MaxGlobalConcurrent: 1}, noopLogger{})
+	if err := p.Start(); err != nil {
+		t.Fatal(err)
+	}
+	return engine, p
+}
+
+// Every answer a tool service gives says whose fault it was on the response, with
+// monitoring on or off: the broker's own errors (validate session, 413, 404) as
+// well as the tool errors. The router reads it from there.
+func TestToolServiceAttributesEveryRefusal(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	stranger := mustKey()
+	strangerAddr := crypto.PubkeyToAddress(stranger.PublicKey).Hex()
+	for _, monitoring := range []bool{true, false} {
+		for _, tc := range []struct {
+			name       string
+			path       string
+			auth       func(t *testing.T) string
+			length     int64
+			stall      bool
+			cut        bool
+			fill       bool
+			wantCode   int
+			wantSource string
+		}{
+			{"no session", "/v1/proxy/tools/run", func(*testing.T) string { return "" }, 2, false, false, false, http.StatusBadRequest, monitor.FailureSourceClient},
+			{"header too long", "/v1/proxy/tools/run", func(*testing.T) string { return "Bearer app-sk-" + strings.Repeat("A", 8192) }, 2, false, false, false, http.StatusBadRequest, monitor.FailureSourceClient},
+			{"stranger", "/v1/proxy/tools/run", func(t *testing.T) string { return sessionHeader(t, stranger, strangerAddr, false) }, 2, false, false, false, http.StatusForbidden, monitor.FailureSourceClient},
+			{"router, global slots full", "/v1/proxy/tools/run", routerSession, 2, false, false, true, http.StatusTooManyRequests, monitor.FailureSourceUpstream},
+			{"router, body over the cap", "/v1/proxy/tools/run", routerSession, 32<<20 + 1, false, false, false, http.StatusRequestEntityTooLarge, monitor.FailureSourceClient},
+			{"router, a route a tool service does not serve", "/v1/proxy/attestation/report", routerSession, 2, false, false, false, http.StatusNotFound, monitor.FailureSourceClient},
+			{"router, body too slow", "/v1/proxy/tools/run", routerSession, 1000, true, false, false, http.StatusRequestTimeout, monitor.FailureSourceClient},
+			{"router, hangs up mid-body", "/v1/proxy/tools/run", routerSession, 1000, false, true, false, http.StatusBadRequest, monitor.FailureSourceClient},
+		} {
+			t.Run(fmt.Sprintf("%s, monitoring %t", tc.name, monitoring), func(t *testing.T) {
+				engine, p := newServerChain(t, constant.ServiceTypeTool, monitoring)
+				if tc.fill {
+					p.concurrencyLimiter.Acquire()
+				}
+				req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader("{}"))
+				req.ContentLength = tc.length
+				if tc.stall {
+					req.Body = &stalledBody{}
+				}
+				if tc.cut {
+					req.Body = &cutBody{}
+				}
+				if auth := tc.auth(t); auth != "" {
+					req.Header.Set("Authorization", auth)
+				}
+				w := httptest.NewRecorder()
+				engine.ServeHTTP(w, req)
+				if w.Code != tc.wantCode || w.Header().Get(monitor.FailureSourceHeader) != tc.wantSource {
+					t.Errorf("answered %d %s with %s %q, want %d and %q", w.Code, w.Body, monitor.FailureSourceHeader, w.Header().Get(monitor.FailureSourceHeader), tc.wantCode, tc.wantSource)
+				}
+			})
+		}
+	}
+}
+
+// A body that stalls past its read deadline is the caller's 408 on a tool service
+// only. Another service answers it as main does: 400 "read request body", the
+// broker's error, and with monitoring off no attribution header at all.
+func TestBodyReadTimeoutIs408OnlyOnToolService(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, monitoring := range []bool{true, false} {
+		engine, _ := newServerChain(t, constant.ServiceTypeChatbot, monitoring)
+		req := httptest.NewRequest(http.MethodPost, "/v1/proxy/chat/completions", nil)
+		req.Body, req.ContentLength = &stalledBody{}, 1000
+		w := httptest.NewRecorder()
+		engine.ServeHTTP(w, req)
+		wantSource := ""
+		if monitoring {
+			wantSource = monitor.FailureSourceBroker
+		}
+		if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "read request body:") || w.Header().Get(monitor.FailureSourceHeader) != wantSource {
+			t.Errorf("chatbot, monitoring %t: answered %d %s with %s %q, want 400 read request body and %q", monitoring, w.Code, w.Body, monitor.FailureSourceHeader, w.Header().Get(monitor.FailureSourceHeader), wantSource)
+		}
 	}
 }
