@@ -378,6 +378,11 @@ func TestHandleToolServiceError(t *testing.T) {
 		{"unknown code", 400, body(toolMarker), errToolBackendFailed, monitor.FailureSourceUpstream},
 		{"not JSON", 500, toolMarker, errToolBackendFailed, monitor.FailureSourceUpstream},
 		{"empty", 503, "", errToolBackendFailed, monitor.FailureSourceUpstream},
+		// A code is taken only under the status the tool server reports it with.
+		{"500 with a caller's code", 500, body("invalid_tool_input"), errToolBackendFailed, monitor.FailureSourceUpstream},
+		{"400 with tool_busy", 400, body("tool_busy"), errToolBackendFailed, monitor.FailureSourceUpstream},
+		// Only the first 64 KiB is read for the code; past that the body is not JSON.
+		{"code past the read bound", 400, `{"error":{"pad":"` + strings.Repeat("a", maxToolErrorBody) + `","code":"invalid_tool_input"}}`, errToolBackendFailed, monitor.FailureSourceUpstream},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			f, _ := newToolFixture(t)
@@ -388,6 +393,10 @@ func TestHandleToolServiceError(t *testing.T) {
 			wantToolError(t, rec, tt.want)
 			if got := ctx.GetString(monitor.CtxKeyFailureSource); got != tt.source {
 				t.Errorf("failure source = %q, want %q", got, tt.source)
+			}
+			// On the response itself, with no metrics middleware in the chain.
+			if got := rec.Header().Get(monitor.FailureSourceHeader); got != tt.source {
+				t.Errorf("%s = %q, want %q", monitor.FailureSourceHeader, got, tt.source)
 			}
 			if got := ctx.GetBool("ignoreError"); got != (tt.want.status < 500) {
 				t.Errorf("ignoreError = %t for status %d", got, tt.want.status)
@@ -1077,4 +1086,118 @@ func TestToolServerTimeout(t *testing.T) {
 	if toolServerTimeout != 50*time.Second {
 		t.Errorf("toolServerTimeout = %v, want 50s", toolServerTimeout)
 	}
+}
+
+// canceledBody is a reply body whose read ends because the caller hung up.
+type canceledBody struct{}
+
+func (canceledBody) Read([]byte) (int, error) { return 0, context.Canceled }
+func (canceledBody) Close() error             { return nil }
+
+// A router that hangs up while a reply is read is the caller's fault, whether the
+// reply is an error or a result.
+func TestToolReplyReadCanceledIsTheCallers(t *testing.T) {
+	for name, handle := range map[string]func(f *e2eeTestFixture, ctx *gin.Context, body []byte, resp *http.Response) error{
+		"error reply": func(f *e2eeTestFixture, ctx *gin.Context, _ []byte, resp *http.Response) error {
+			return f.c.handleToolServiceError(ctx, resp)
+		},
+		"result": func(f *e2eeTestFixture, ctx *gin.Context, body []byte, resp *http.Response) error {
+			return f.c.handleToolResponse(ctx, resp, body, model.Request{IsWhitelisted: true})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f, _ := newToolFixture(t)
+			ctx, rec, body := f.sealedToolCtx(t)
+			resp := &http.Response{StatusCode: 429, Header: http.Header{}, Body: canceledBody{}}
+			if name == "result" {
+				resp.StatusCode = 200
+			}
+			_ = handle(f, ctx, body, resp)
+			wantToolError(t, rec, errToolBackendFailed)
+			if got := rec.Header().Get(monitor.FailureSourceHeader); got != monitor.FailureSourceClient {
+				t.Errorf("%s = %q, want client", monitor.FailureSourceHeader, got)
+			}
+		})
+	}
+}
+
+// A result over maxToolResponseBody is refused as the tool server's fault, without
+// being read past the bound.
+func TestHandleToolResponseRefusesAnOversizedResult(t *testing.T) {
+	f, recon := newToolFixture(t)
+	ctx, rec, body := f.sealedToolCtx(t)
+	result := strings.Replace(toolPlainResult, `"results":[]`, `"results":[],"pad":"`+strings.Repeat("a", 2*maxToolResponseBody)+`"`, 1)
+	read := &countingReader{r: strings.NewReader(result)}
+	resp := &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(read)}
+	if err := f.c.handleToolResponse(ctx, resp, body, model.Request{IsWhitelisted: true}); err == nil {
+		t.Fatal("an oversized result was accepted")
+	}
+	if read.n > maxToolResponseBody+1 {
+		t.Errorf("read %d bytes of the result, past the bound %d", read.n, maxToolResponseBody)
+	}
+	wantToolError(t, rec, errToolBackendFailed)
+	if got := rec.Header().Get(monitor.FailureSourceHeader); got != monitor.FailureSourceUpstream {
+		t.Errorf("%s = %q, want upstream", monitor.FailureSourceHeader, got)
+	}
+	if len(recon.calls) != 0 {
+		t.Errorf("recorded %d usage rows", len(recon.calls))
+	}
+}
+
+func TestMaxToolResponseBody(t *testing.T) {
+	if maxToolResponseBody != 4<<20 {
+		t.Errorf("maxToolResponseBody = %d, want 4 MiB", maxToolResponseBody)
+	}
+}
+
+// deadlineRecorder answers every request at once and notes its context's deadline.
+type deadlineRecorder struct{ left time.Duration }
+
+func (d *deadlineRecorder) RoundTrip(r *http.Request) (*http.Response, error) {
+	if deadline, ok := r.Context().Deadline(); ok {
+		d.left = time.Until(deadline)
+	}
+	return toolHTTPResponse(503, ""), nil
+}
+
+// With no override, a tool call carries toolServerTimeout as its deadline.
+func TestToolCallCarriesTheDefaultBound(t *testing.T) {
+	f, _ := newToolFixture(t)
+	rt := &deadlineRecorder{}
+	f.c.SetHTTPClient(&http.Client{Transport: rt})
+	ctx, _, body := f.sealedToolCtx(t)
+	upReq, err := http.NewRequest(http.MethodPost, "http://tool-server"+ToolRoute, bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = f.c.ProcessHTTPRequest(ctx, constant.ServiceTypeTool, upReq, model.Request{IsWhitelisted: true}, "0", false)
+	if rt.left <= toolServerTimeout-5*time.Second || rt.left > toolServerTimeout {
+		t.Errorf("the call had %v left, want about %v", rt.left, toolServerTimeout)
+	}
+}
+
+// The tool server is sent tool and input, and nothing else the request carried.
+func TestToolServerRequestKeepsOnlyToolAndInput(t *testing.T) {
+	got, err := toolServerRequest([]byte(`{"tool":"web-search","input":{"query":"q"},"model":"m","user":"u","x_0g_trace":{"a":1},"_e2ee":{}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(got, &fields); err != nil {
+		t.Fatal(err)
+	}
+	if len(fields) != 2 || fields["tool"] == nil || fields["input"] == nil {
+		t.Errorf("tool server request = %s, want only tool and input", got)
+	}
+}
+
+type countingReader struct {
+	r io.Reader
+	n int
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += n
+	return n, err
 }

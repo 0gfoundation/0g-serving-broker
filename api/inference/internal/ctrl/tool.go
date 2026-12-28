@@ -16,7 +16,6 @@ import (
 	"github.com/0gfoundation/0g-pc-e2ee/protocol/wire"
 	"github.com/0glabs/0g-serving-broker/common/errors"
 	constant "github.com/0glabs/0g-serving-broker/inference/const"
-	"github.com/0glabs/0g-serving-broker/inference/internal/db"
 	"github.com/0glabs/0g-serving-broker/inference/model"
 	"github.com/0glabs/0g-serving-broker/inference/monitor"
 )
@@ -41,6 +40,12 @@ const toolServerTimeout = 50 * time.Second
 
 // maxToolErrorBody bounds how much of a tool server's error body is read for its code.
 const maxToolErrorBody = 64 << 10
+
+// maxToolResponseBody bounds a tool server's result. The largest a contract allows
+// is file-parse's 200,000 bytes of text (web-fetch's is smaller); JSON escaping can
+// make that six times longer, so 4 MiB leaves room and still keeps a broken tool
+// server from filling the broker's memory, several copies a call.
+const maxToolResponseBody = 4 << 20
 
 // toolError is an error as the caller sees it: {"error":{"message","type","code"}}.
 type toolError struct {
@@ -85,12 +90,15 @@ var (
 )
 
 // writeToolError answers with e and attributes the failure to source, one of the
-// monitor.FailureSource* values.
+// monitor.FailureSource* values. The router reads that attribution from the
+// ZG-Failure-Source header (contract 10), so it is set here and not left to the
+// metrics middleware, which is not in the chain when monitoring is off.
 func writeToolError(ctx *gin.Context, e toolError, source string) {
 	if source == monitor.FailureSourceClient || e.status < http.StatusInternalServerError {
 		ctx.Set("ignoreError", true)
 	}
 	ctx.Set(monitor.CtxKeyFailureSource, source)
+	ctx.Header(monitor.FailureSourceHeader, source)
 	ctx.JSON(e.status, gin.H{"error": e})
 	ctx.Abort()
 }
@@ -262,12 +270,20 @@ func (c *Ctrl) handleToolServiceError(ctx *gin.Context, resp *http.Response) err
 		} `json:"error"`
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxToolErrorBody))
+	if errors.Is(err, context.Canceled) {
+		// The caller hung up while the reply was read (the call follows its request).
+		c.logger.Warnf("call tool server failed: caller disconnected")
+		writeToolError(ctx, errToolBackendFailed, monitor.FailureSourceClient)
+		return nil
+	}
 	if err == nil {
 		_ = json.Unmarshal(raw, &body) // an unreadable body has no known code
 	}
+	// A code is taken only with the status the tool server reports it under: a 500
+	// carrying a 4xx code is the tool server failing, not the caller's input.
 	e, known := toolServerErrors[body.Error.Code]
-	if !known {
-		e = errToolBackendFailed
+	if !known || e.status != resp.StatusCode {
+		e, known = errToolBackendFailed, false
 	}
 	// A 429 is the tool server short of capacity, not the caller's fault (as in
 	// handleServiceError).
@@ -302,7 +318,10 @@ func (c *Ctrl) handleToolResponse(ctx *gin.Context, resp *http.Response, reqBody
 		return errors.New("tool response for a request that was not sealed")
 	}
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxToolResponseBody+1))
+	if err == nil && len(body) > maxToolResponseBody {
+		return fail("read tool response", fmt.Errorf("the body is over %d bytes", maxToolResponseBody), monitor.FailureSourceUpstream)
+	}
 	if err != nil {
 		// Not err: net/http quotes the bytes of a malformed trailer in it.
 		source := monitor.FailureSourceUpstream
@@ -337,26 +356,13 @@ func (c *Ctrl) handleToolResponse(ctx *gin.Context, resp *http.Response, reqBody
 		c.logger.Warnf("write tool response (%d bytes): %v", len(sealed), err)
 	}
 
+	// Only a whitelisted caller is served (the proxy refuses anyone else before the
+	// body is read), and its calls are not billed here: they are counted in the
+	// hourly rollup, never written as request rows.
 	reqModel.ModelName = tool
 	reqModel.Unit = constant.BillingUnitUnits
-	if reqModel.IsWhitelisted {
-		c.recordWhitelistedUsage(reqModel, 0, units, 0, 0, "")
-		return nil
-	}
-	return c.closeToolRequest(reqModel, units)
-}
-
-// closeToolRequest counts a finished call and removes its request row, as settlement
-// does for other service types. The price is 0 (config.validateToolService), so there
-// is nothing to settle: left to settlement, the row would stay below minSettlementFee
-// for good, and one with 0 units would be pruned as unfinished and never counted.
-func (c *Ctrl) closeToolRequest(reqModel model.Request, units int64) error {
-	reqModel.OutputCount = units
-	return errors.Wrap(c.db.AccumulateAndDeleteRequests([]*model.Request{&reqModel}, db.AccumulateOptions{
-		ServiceType:     c.Service.Type,
-		RecordPerWallet: c.userUsageStats.Enabled,
-		FallbackModel:   c.Service.ModelType,
-	}), "record tool usage")
+	c.recordWhitelistedUsage(reqModel, 0, units, 0, 0, "")
+	return nil
 }
 
 // checkToolResponse validates a tool server's response against the request it answers

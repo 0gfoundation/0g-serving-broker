@@ -178,6 +178,10 @@ func TestToolCallerRefusedBeforeSlot(t *testing.T) {
 				if !ignored {
 					t.Error("a refused caller is not marked as its own fault (ignoreError)")
 				}
+				// The 403 says so on the response even without the metrics middleware.
+				if got := w.Header().Get(monitor.FailureSourceHeader); tc.wantCode == http.StatusForbidden && got != monitor.FailureSourceClient {
+					t.Errorf("%s = %q on the 403, want client", monitor.FailureSourceHeader, got)
+				}
 				b := p.rejections.buckets[monitor.RejectionNotWhitelisted]
 				if tc.wantUser == "-" {
 					if reason != nil || b != nil {
@@ -398,7 +402,12 @@ func TestToolCallerRefusedWhenSlotsAreFull(t *testing.T) {
 			p := newLargeBodyProxy(constant.ServiceTypeTool)
 			p.concurrencyLimiter.Acquire()
 			p.fileParseLimiter.Acquire()
+			var metricModel any
 			r := gin.New()
+			r.Use(func(c *gin.Context) {
+				c.Next()
+				metricModel, _ = c.Get(monitor.CtxKeyMetricModel)
+			})
 			r.Use(p.globalConcurrencyMiddleware())
 			r.POST("/v1/proxy/tools/run", func(c *gin.Context) { c.Status(http.StatusOK) })
 			req := httptest.NewRequest(http.MethodPost, "/v1/proxy/tools/run", strings.NewReader(strings.Repeat("a", size)))
@@ -409,6 +418,20 @@ func TestToolCallerRefusedWhenSlotsAreFull(t *testing.T) {
 			r.ServeHTTP(w, req)
 			if w.Code != tc.wantCode || !strings.Contains(w.Body.String(), tc.wantBody) {
 				t.Errorf("%s, %d bytes: answered %d %s, want %d containing %q", tc.name, size, w.Code, w.Body, tc.wantCode, tc.wantBody)
+			}
+			// A busy tool is the upstream's to the router, read from the header
+			// (no metrics middleware here); a full file cap is labelled file-parse.
+			if tc.wantCode == http.StatusTooManyRequests {
+				if got := w.Header().Get(monitor.FailureSourceHeader); got != monitor.FailureSourceUpstream {
+					t.Errorf("%s, %d bytes: %s = %q, want upstream", tc.name, size, monitor.FailureSourceHeader, got)
+				}
+				wantModel := any(nil)
+				if size > int(largeToolBodyBytes) {
+					wantModel = constant.ToolFileParse
+				}
+				if metricModel != wantModel {
+					t.Errorf("%s, %d bytes: metric model %v, want %v", tc.name, size, metricModel, wantModel)
+				}
 			}
 		}
 	}
