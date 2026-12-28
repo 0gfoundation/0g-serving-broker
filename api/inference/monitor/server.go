@@ -175,6 +175,10 @@ type Metrics struct {
 
 	overloadGuardUp, overloadGuardShedding prometheus.Gauge
 
+	// toolUsageWriteFailures counts a tool service's reconciliation rows not
+	// written, registered only on a tool service (EnableToolUsageMetrics).
+	toolUsageWriteFailures *prometheus.CounterVec
+
 	constLabels prometheus.Labels
 	reg         prometheus.Registerer
 
@@ -570,6 +574,34 @@ func (m *Metrics) EnableOverloadGuardMetrics() {
 		ConstLabels: m.constLabels,
 	})
 	m.reg.MustRegister(m.overloadGuardUp, m.overloadGuardShedding)
+}
+
+// EnableToolUsageMetrics registers broker_tool_usage_write_failures_total, once,
+// and only on a tool service, so other service types export the metrics they
+// always did. No-op when monitoring is disabled.
+func (m *Metrics) EnableToolUsageMetrics() {
+	if m == nil || m.toolUsageWriteFailures != nil {
+		return
+	}
+	m.toolUsageWriteFailures = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name:        "broker_tool_usage_write_failures_total",
+		Help:        "Reconciliation rows (hourly_usage_stat) a tool service failed to write, labeled by outcome: retried (kept in memory and written again with the next write) or dropped (still unwritten when the last write at shutdown failed or timed out; lost). Each row sums every call of one tool in one hour.",
+		ConstLabels: m.constLabels,
+	}, []string{"outcome"})
+	m.reg.MustRegister(m.toolUsageWriteFailures)
+}
+
+// CountToolUsageWriteFailures adds rows to broker_tool_usage_write_failures_total.
+// Safe to call when EnableToolUsageMetrics was not (no-op).
+func (m *Metrics) CountToolUsageWriteFailures(rows int, dropped bool) {
+	if m == nil || m.toolUsageWriteFailures == nil {
+		return
+	}
+	outcome := "retried"
+	if dropped {
+		outcome = "dropped"
+	}
+	m.toolUsageWriteFailures.WithLabelValues(outcome).Add(float64(rows))
 }
 
 // SetOverloadGuardState records the guard's state after a scrape. Safe to call

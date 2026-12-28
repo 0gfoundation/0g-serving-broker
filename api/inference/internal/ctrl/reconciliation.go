@@ -59,6 +59,10 @@ func (c *Ctrl) recordWhitelistedUsage(reqModel model.Request, inputCount, output
 		CachedInputTokens:     cachedInputTokens,
 		CacheWriteInputTokens: cacheWriteInputTokens,
 	}
+	if c.toolUsage != nil {
+		c.toolUsage.add(row)
+		return
+	}
 	if err := c.reconciliationDB.AccumulateHourlyUsage(row); err != nil {
 		c.logger.Warnf("failed to record whitelisted usage for reconciliation (upstream=%s model=%s): %v", upstream, modelName, err)
 	}

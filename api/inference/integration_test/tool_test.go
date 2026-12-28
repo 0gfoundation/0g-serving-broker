@@ -133,6 +133,7 @@ func setupToolsEnvWith(t *testing.T, whitelisted bool, opt func(*config.Config),
 		te.privateKey, te.userAddr = routerKey, routerAddr
 	}
 	te.logger.InnerLogger().SetOutput(te.logs)
+	t.Cleanup(te.ctrl.ShutdownToolUsage) // before the database goes
 	return te
 }
 
@@ -161,6 +162,7 @@ func hourlyUnits(t *testing.T, env *testEnv) (requests, units int64) {
 
 func hourlyToolUnits(t *testing.T, env *testEnv, tool string) (requests, units int64) {
 	t.Helper()
+	env.ctrl.FlushToolUsageForTest() // a tool service writes its usage in the background
 	rows, err := env.db.SumHourlyUsageByModel("", time.Now().UTC().Add(-2*time.Hour), time.Now().UTC().Add(2*time.Hour))
 	if err != nil {
 		t.Fatal(err)

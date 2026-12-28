@@ -192,6 +192,18 @@ lossy token-column skip `daily_stat` makes for STT (#530):
 | decisions | `tokens` | input tokens | output tokens |
 | tool | `units` | 0 | the tool's own count (`usage.units`), 0 included |
 
+A tool service writes these rows in the background: each call adds its count to a row in
+memory, and every 5 s the rows are written (one upsert per tool and hour). Every caller of a
+tool service is the router, so every call is whitelisted, and a call that waited on the table
+would hold its slot, and the router's kept-alive connection, for as long as the database is
+slow. A row whose write fails stays in memory and is added into the next write (the database
+answered, so it was not counted, and writing it again cannot count it twice); the write has
+no client timeout for that reason. Rows still unwritten when the last write at shutdown fails
+or takes over 10 s are lost and logged. `broker_tool_usage_write_failures_total{outcome}`
+counts failed rows (`retried`, `dropped`). So the table can lag up to 5 s behind the calls,
+and a crash loses at most the last 5 s. Other service types write each request's row as it
+ends, as before.
+
 Reconciliation interprets the counts from `unit`: a `tokens` statement (MiniMax) is compared
 token-for-token, an `images` statement against `output_count`, a `seconds` statement against
 `input_count` (converted to the vendor's unit, e.g. minutes). The "compare only the fields

@@ -35,6 +35,14 @@ func (c *Ctrl) SeedServiceCache(service model.Service) {
 	c.serviceCache.Set("current_service", service, cache.DefaultExpiration)
 }
 
+// FlushToolUsageForTest writes a tool service's reconciliation usage summed in
+// memory now, as the background write would. No-op on other service types.
+func (c *Ctrl) FlushToolUsageForTest() {
+	if c.toolUsage != nil {
+		c.toolUsage.flushOnce()
+	}
+}
+
 // SetHTTPClient replaces the internal HTTP client for integration testing.
 // Use this to inject a client that trusts httptest.NewTLSServer certificates.
 func (c *Ctrl) SetHTTPClient(client *http.Client) {

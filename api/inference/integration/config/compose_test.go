@@ -431,6 +431,15 @@ func TestNginxToolExamples(t *testing.T) {
 				t.Errorf("%s: /v1/proxy sets %s beyond /tools/run", path, raised)
 			}
 		}
+		// nginx's connection counts are for this host only.
+		_, status, found := strings.Cut(string(conf), "location = /stub_status {")
+		status, _, _ = strings.Cut(status, "}")
+		if !found || !strings.Contains(status, "allow 127.0.0.1;") || !strings.Contains(status, "deny all;") {
+			t.Errorf("%s: /stub_status is not limited to this host", path)
+		}
+		if strings.Contains(string(conf), "location /stub_status") {
+			t.Errorf("%s: a prefix /stub_status location is left", path)
+		}
 		// The catalog the health monitor reads, and the key the gateway seals to.
 		for _, public := range []string{"/v1/tools", "/v1/e2ee/pubkey"} {
 			_, loc, found := strings.Cut(string(conf), "location = "+public+" {")

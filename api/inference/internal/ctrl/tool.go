@@ -376,20 +376,20 @@ func (c *Ctrl) handleToolResponse(ctx *gin.Context, resp *http.Response, reqBody
 
 	ctx.Writer.Header().Set("ZG-Res-Key", chatKey)
 	ctx.Writer.Header().Set("Content-Type", "application/json")
-	// With its length declared the answer is complete once written and flushed;
-	// a chunked one would end only when the handler returns, after the usage.
+	// With its length declared the answer is complete once written and flushed,
+	// not only when the handler returns.
 	ctx.Writer.Header().Set("Content-Length", strconv.Itoa(len(sealed)))
 	if _, err := ctx.Writer.Write(sealed); err != nil {
 		// The tool ran, so the usage below still counts.
 		c.logger.Warnf("write tool response (%d bytes): %v", len(sealed), err)
 	}
-	// Sent before the usage is recorded, so a slow database does not hold the
-	// answer back (the router reads it to its end).
 	ctx.Writer.Flush()
 
 	// Only a whitelisted caller is served (the proxy refuses anyone else before the
 	// body is read), and its calls are not billed here: they are counted in the
-	// hourly rollup, never written as request rows.
+	// hourly rollup, never written as request rows. On a tool service the count is
+	// summed in memory and written in the background (toolUsage), so a slow
+	// database holds neither this call's slot nor its connection.
 	reqModel.ModelName = tool
 	reqModel.Unit = constant.BillingUnitUnits
 	c.recordWhitelistedUsage(reqModel, 0, units, 0, 0, "")

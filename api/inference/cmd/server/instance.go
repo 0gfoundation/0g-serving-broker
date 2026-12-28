@@ -415,6 +415,8 @@ func startInstance(ctx context.Context, name string, config *cfg.Config, teeServ
 				eventWatcher.Stop()
 			}
 		},
+		// Write a tool service's reconciliation usage still in memory
+		ctrl.ShutdownToolUsage,
 		// Shutdown async processing (drain queue, wait for workers)
 		ctrl.ShutdownAsync,
 		// Shutdown the video poll scheduler (wait for any in-flight poll to finish)

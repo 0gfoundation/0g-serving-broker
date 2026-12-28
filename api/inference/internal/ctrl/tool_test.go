@@ -10,12 +10,14 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"net/url"
 	"runtime"
 	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1270,24 +1272,27 @@ func (c *countingReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// blockingReconciliationDB holds the usage record until released.
+// blockingReconciliationDB holds the usage write until released.
 type blockingReconciliationDB struct {
 	entered chan struct{}
+	once    sync.Once
 	release chan struct{}
 }
 
 func (d *blockingReconciliationDB) AccumulateHourlyUsage(model.HourlyUsageStat) error {
-	close(d.entered)
+	d.once.Do(func() { close(d.entered) })
 	<-d.release
 	return nil
 }
 
-// The answer reaches the caller, to its end, while the usage is still being
-// recorded: a slow database must not hold back a result the tool already produced.
-func TestToolResultIsSentBeforeTheUsageIsRecorded(t *testing.T) {
+// While the usage table is stuck, calls on one kept-alive connection are answered
+// one after another without waiting on it: the handler only sums the usage, so it
+// returns at once and net/http reads the next request.
+func TestToolCallsDoNotWaitOnTheUsageTable(t *testing.T) {
 	f, _ := newToolFixture(t)
 	db := &blockingReconciliationDB{entered: make(chan struct{}), release: make(chan struct{})}
 	f.c.reconciliationDB = db
+	f.c.toolUsage = newToolUsage(db.AccumulateHourlyUsage, nil, testLogger(), time.Hour)
 	sealedReq := f.sealToolRequest(t)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ctx, _ := gin.CreateTestContext(w)
@@ -1302,32 +1307,37 @@ func TestToolResultIsSentBeforeTheUsageIsRecorded(t *testing.T) {
 		}
 	}))
 	defer srv.Close()
-	defer close(db.release) // before srv.Close, which waits for the handler
+	defer close(db.release) // before srv.Close, which waits for the handlers
 
-	done := make(chan error, 1)
-	go func() {
-		resp, err := http.Post(srv.URL+constant.ServicePrefix+ToolRoute, "application/json", nil)
-		if err == nil {
-			_, err = io.ReadAll(resp.Body)
-			resp.Body.Close()
-			if err == nil && resp.StatusCode != http.StatusOK {
-				err = fmt.Errorf("status %d", resp.StatusCode)
-			}
-		}
-		done <- err
-	}()
-	select {
-	case err := <-done:
+	client := &http.Client{Transport: &http.Transport{MaxConnsPerHost: 1}, Timeout: 3 * time.Second}
+	defer client.CloseIdleConnections()
+	call := func() (reused bool) {
+		t.Helper()
+		trace := &httptrace.ClientTrace{GotConn: func(i httptrace.GotConnInfo) { reused = i.Reused }}
+		req, _ := http.NewRequestWithContext(httptrace.WithClientTrace(context.Background(), trace), "POST", srv.URL+constant.ServicePrefix+ToolRoute, nil)
+		resp, err := client.Do(req)
 		if err != nil {
-			t.Fatal(err)
+			t.Fatalf("a call waited on the usage table: %v", err)
 		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("the answer did not end while the usage was being recorded")
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status %d", resp.StatusCode)
+		}
+		return reused
 	}
+
+	call()
+	go f.c.toolUsage.flushOnce() // the write of the first call's usage gets stuck
 	select {
 	case <-db.entered:
 	case <-time.After(time.Second):
-		t.Error("the usage was not recorded")
+		t.Fatal("the usage was not written")
+	}
+	for i := 0; i < 3; i++ {
+		if !call() {
+			t.Error("the call did not reuse the connection, so the test proves nothing")
+		}
 	}
 }
 

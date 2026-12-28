@@ -106,6 +106,9 @@ type Ctrl struct {
 	logger           log.Logger
 	// metrics is this instance's broker metrics; nil when monitoring is off.
 	metrics *monitor.Metrics
+	// toolUsage writes a tool service's reconciliation usage in the background;
+	// nil on other service types, which write it as each request ends.
+	toolUsage *toolUsage
 	// mismatchLimiter blocks callers repeatedly requesting a model this instance
 	// does not serve; see MismatchLimiter.
 	mismatchLimiter     *ModelMismatchLimiter
@@ -451,6 +454,11 @@ func New(
 		if t, ok := p.httpClient.Transport.(*http.Transport); ok {
 			t.IdleConnTimeout = toolIdleConnTimeout
 		}
+		p.toolUsage = newToolUsage(
+			func(r model.HourlyUsageStat) error { return p.reconciliationDB.AccumulateHourlyUsage(r) },
+			func(rows int, dropped bool) { p.metrics.CountToolUsageWriteFailures(rows, dropped) },
+			logger, toolUsageFlushInterval)
+		p.toolUsage.start()
 	}
 
 	// Initialize whitelist from config
@@ -510,6 +518,18 @@ func (c *Ctrl) GetConcurrencyLimitConfig() config.ConcurrencyLimitConfig {
 // (the default) leaves monitoring off.
 func (c *Ctrl) SetMetrics(m *monitor.Metrics) {
 	c.metrics = m
+	if c.toolUsage != nil {
+		m.EnableToolUsageMetrics()
+	}
+}
+
+// ShutdownToolUsage writes a tool service's reconciliation usage still in memory
+// and stops its background writes. Call it after the server has stopped serving.
+// No-op on other service types.
+func (c *Ctrl) ShutdownToolUsage() {
+	if c.toolUsage != nil {
+		c.toolUsage.close(toolUsageFinalFlushTimeout)
+	}
 }
 
 // Metrics returns this instance's broker metrics, nil when monitoring is off.
