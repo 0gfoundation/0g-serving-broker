@@ -26,7 +26,10 @@ import (
 // A tool's arguments and results are the caller's content. Errors can pass the router
 // in the clear and logs are readable by the operator, so neither may quote anything the
 // caller, the tool server or its backend sent. Every message below is fixed text, and
-// an error returned from here is safe to log.
+// an error returned from here is safe to log. Two lines quote what is bounded and
+// carries no content: AcceptTool logs the tool name a refused call asked for (quoted,
+// at most 64 characters), and checkToolResponse's error gives the tool server's
+// integer units.
 
 // ToolRoute is the one route a sealed tool request is accepted on (see
 // MaybeUnsealRequest).
@@ -37,6 +40,10 @@ const ToolRoute = "/tools/run"
 // the router's wait for the broker. A longer providerHttp timeout does not raise
 // it; a shorter one still applies.
 const toolServerTimeout = 50 * time.Second
+
+// toolIdleConnTimeout is how long a tool service keeps an idle connection to the
+// tool server: under the tool server's own IdleTimeout of a minute.
+const toolIdleConnTimeout = 30 * time.Second
 
 // maxToolErrorBody bounds how much of a tool server's error body is read for its code.
 const maxToolErrorBody = 64 << 10
@@ -93,8 +100,9 @@ var (
 
 // writeToolError answers with e and attributes the failure to source, one of the
 // monitor.FailureSource* values. The router reads that attribution from the
-// ZG-Failure-Source header (contract 10), so it is set here and not left to the
-// metrics middleware, which is not in the chain when monitoring is off.
+// ZG-Failure-Source header (contract 10), so it is set here as well as by the
+// middleware: a failure written after ProcessHTTPRequest's ctx.Status(200) has
+// already been stamped there would otherwise keep the 200's attribution.
 func writeToolError(ctx *gin.Context, e toolError, source string) {
 	if source == monitor.FailureSourceClient || e.status < http.StatusInternalServerError {
 		ctx.Set("ignoreError", true)
@@ -371,6 +379,9 @@ func (c *Ctrl) handleToolResponse(ctx *gin.Context, resp *http.Response, reqBody
 		// The tool ran, so the usage below still counts.
 		c.logger.Warnf("write tool response (%d bytes): %v", len(sealed), err)
 	}
+	// Sent before the usage is recorded, so a slow database does not hold the
+	// answer back.
+	ctx.Writer.Flush()
 
 	// Only a whitelisted caller is served (the proxy refuses anyone else before the
 	// body is read), and its calls are not billed here: they are counted in the

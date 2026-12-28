@@ -505,7 +505,8 @@ func NewMetrics(serverName, providerAddress string, reg prometheus.Registerer) *
 			// session drives it; not_whitelisted is checked before any slot by the
 			// address the token claims, unverified, so anyone can drive it and it
 			// carries no user attribution (a whitelist missing the router's wallet
-			// shows here too; the router reports it as 403 tool_caller_not_allowed).
+			// shows here too; the router relays the 403 as 502 tool_backend_failed
+			// and logs error_id=tool_provider_caller_not_allowed).
 			Name:        "broker_requests_rejected_total",
 			Help:        "Total number of requests rejected before reaching the upstream, labeled by reason (rate_limit, tpm_limit, ipm_limit, concurrency, global_concurrency, backend_overloaded, model_mismatch, model_expired, insufficient_balance, not_acknowledged, account_not_exist, upstream_error). global_concurrency (the broker-wide capacity cap) and backend_overloaded (the engine reports itself saturated) are the reasons an UNAUTHENTICATED caller can drive: both abort ahead of session validation, so they carry no user attribution.",
 			ConstLabels: constLabels,

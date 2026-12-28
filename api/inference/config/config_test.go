@@ -4033,7 +4033,8 @@ func TestLoadConfig_ToolExampleLoads(t *testing.T) {
 			t.Errorf("the example does not offer %s", tool)
 		}
 	}
-	// The broker has to wait longer than 40s, and nginx gives up after 60s.
+	// The broker has to wait longer than 40s (file-parse takes up to 37s), and less
+	// than the 60s a proxy in front waits by default (nginx.tool.conf sets 90s).
 	if d := cfg.ProviderHttp.TotalTimeout; d <= 40*time.Second || d >= 60*time.Second || cfg.ProviderHttp.ResponseHeaderTimeout != d {
 		t.Errorf("providerHttp = %+v", cfg.ProviderHttp)
 	}

@@ -1740,8 +1740,9 @@ type ConcurrencyLimitConfig struct {
 	// call over it gets 429 tool_busy at once, like a full tool server. A tool
 	// request with a body over 1 MiB (or of unknown length) is taken for a file
 	// before its body is read: it takes one of these slots instead of a
-	// MaxGlobalConcurrent one, so files never crowd out searches and fetches, and
-	// is refused unread when they are full. A smaller file call holds both.
+	// MaxGlobalConcurrent one, so large files never crowd out searches and fetches,
+	// and is refused unread when they are full. A smaller file call holds both, so
+	// keep this below MaxGlobalConcurrent.
 	MaxFileParseConcurrent int `yaml:"maxFileParseConcurrent"`
 
 	// PerUserOverrides grants specific addresses different per-user limits than

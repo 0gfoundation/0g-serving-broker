@@ -443,6 +443,16 @@ func New(
 		imageStore:     imgStore,
 	}
 
+	// A tool service's one upstream is the tool server, which closes a connection
+	// idle for a minute: let the broker drop it first, so a call is never sent on
+	// one the tool server is closing (a POST is not retried; it would be a 502
+	// counted against the provider).
+	if cfg.Service.Type == constant.ServiceTypeTool {
+		if t, ok := p.httpClient.Transport.(*http.Transport); ok {
+			t.IdleConnTimeout = toolIdleConnTimeout
+		}
+	}
+
 	// Initialize whitelist from config
 	if cfg.Whitelist.Enabled {
 		validCount := 0

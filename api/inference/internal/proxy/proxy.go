@@ -425,8 +425,8 @@ func (p *Proxy) largeBodyReadTime(n int64) time.Duration {
 // The rejection records no address: the claim is unverified, so recording it
 // would let anyone fill the summary's top offenders with addresses of their
 // choosing. A whitelist missing the router's wallet is therefore not visible
-// here as the router's address; the router reports it (403
-// tool_caller_not_allowed, error_id=tool_provider_caller_not_allowed).
+// here as the router's address; the router relays the 403 as 502
+// tool_backend_failed and logs error_id=tool_provider_caller_not_allowed.
 //
 // An Authorization header over maxToolAuthHeader is refused before it is
 // decoded: no slot bounds how many requests are decoded at once here, and the

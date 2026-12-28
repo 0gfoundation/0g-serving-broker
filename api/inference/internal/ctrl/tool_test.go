@@ -1269,3 +1269,50 @@ func (c *countingReader) Read(p []byte) (int, error) {
 	c.n += n
 	return n, err
 }
+
+// flushCheckingDB records whether the answer had been flushed when the usage was
+// recorded.
+type flushCheckingDB struct {
+	rec          *httptest.ResponseRecorder
+	flushedFirst bool
+	recorded     bool
+}
+
+func (d *flushCheckingDB) AccumulateHourlyUsage(model.HourlyUsageStat) error {
+	d.flushedFirst = d.rec.Flushed
+	d.recorded = true
+	return nil
+}
+
+// The answer is sent before the usage is recorded: a slow database must not hold
+// back a result the tool already produced.
+func TestToolResultIsSentBeforeTheUsageIsRecorded(t *testing.T) {
+	f, _ := newToolFixture(t)
+	ctx, rec, body := f.sealedToolCtx(t)
+	db := &flushCheckingDB{rec: rec}
+	f.c.reconciliationDB = db
+	if err := f.c.handleToolResponse(ctx, toolHTTPResponse(200, toolPlainResult), body, model.Request{IsWhitelisted: true}); err != nil {
+		t.Fatal(err)
+	}
+	if !db.recorded || !db.flushedFirst {
+		t.Errorf("usage recorded %t, with the answer flushed first %t; want both", db.recorded, db.flushedFirst)
+	}
+}
+
+// A tool service drops an idle connection to the tool server before the tool
+// server does (a minute); other service types keep main's 90s.
+func TestToolServiceIdleConnTimeout(t *testing.T) {
+	for svcType, want := range map[string]time.Duration{
+		constant.ServiceTypeTool:    toolIdleConnTimeout,
+		constant.ServiceTypeChatbot: 90 * time.Second,
+	} {
+		c := New(nil, nil, &config.Config{Service: config.Service{Type: svcType}}, nil, nil, nil, testLogger())
+		tr, ok := c.httpClient.Transport.(*http.Transport)
+		if !ok || tr.IdleConnTimeout != want {
+			t.Errorf("%s: idle connection timeout %v, want %v", svcType, tr.IdleConnTimeout, want)
+		}
+	}
+	if toolIdleConnTimeout >= time.Minute {
+		t.Errorf("toolIdleConnTimeout = %v, want under the tool server's minute", toolIdleConnTimeout)
+	}
+}

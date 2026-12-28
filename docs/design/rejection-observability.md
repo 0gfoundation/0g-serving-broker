@@ -137,8 +137,8 @@ look at the engine's running/queue/KV panels, not at the broker's concurrency ca
 `tool_concurrency` (a tool service with `maxFileParseConcurrent` file-parse calls
 already in flight; a body over 1 MiB counts as one before it is read, and is
 refused unread with no user attribution, labelled `file-parse` even on a tool
-service that does not offer file parsing; such a body must arrive within 5s plus
-its length at 1 MiB/s, else 408, charged to the caller) is likewise a 429 under `source="upstream"`: it answers exactly
+service that does not offer file parsing; every tool body, large or not, must
+arrive within 5s plus its length at 1 MiB/s, else 408, charged to the caller) is likewise a 429 under `source="upstream"`: it answers exactly
 as a full tool server does, so the router cannot tell the two apart. The metrics
 can: the broker's own refusal has `code="tool_concurrency"`, a `tool_busy` relayed
 from the tool server has none. It is deliberate shedding (searches and fetches
