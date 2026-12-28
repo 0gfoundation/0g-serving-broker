@@ -1270,32 +1270,64 @@ func (c *countingReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// flushCheckingDB records whether the answer had been flushed when the usage was
-// recorded.
-type flushCheckingDB struct {
-	rec          *httptest.ResponseRecorder
-	flushedFirst bool
-	recorded     bool
+// blockingReconciliationDB holds the usage record until released.
+type blockingReconciliationDB struct {
+	entered chan struct{}
+	release chan struct{}
 }
 
-func (d *flushCheckingDB) AccumulateHourlyUsage(model.HourlyUsageStat) error {
-	d.flushedFirst = d.rec.Flushed
-	d.recorded = true
+func (d *blockingReconciliationDB) AccumulateHourlyUsage(model.HourlyUsageStat) error {
+	close(d.entered)
+	<-d.release
 	return nil
 }
 
-// The answer is sent before the usage is recorded: a slow database must not hold
-// back a result the tool already produced.
+// The answer reaches the caller, to its end, while the usage is still being
+// recorded: a slow database must not hold back a result the tool already produced.
 func TestToolResultIsSentBeforeTheUsageIsRecorded(t *testing.T) {
 	f, _ := newToolFixture(t)
-	ctx, rec, body := f.sealedToolCtx(t)
-	db := &flushCheckingDB{rec: rec}
+	db := &blockingReconciliationDB{entered: make(chan struct{}), release: make(chan struct{})}
 	f.c.reconciliationDB = db
-	if err := f.c.handleToolResponse(ctx, toolHTTPResponse(200, toolPlainResult), body, model.Request{IsWhitelisted: true}); err != nil {
-		t.Fatal(err)
+	sealedReq := f.sealToolRequest(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx, _ := gin.CreateTestContext(w)
+		ctx.Request = r
+		body, err := unsealOn(f.c, ctx, sealedReq)
+		if err != nil || !f.c.AcceptTool(ctx, body) {
+			t.Errorf("the sealed request was refused: %v", err)
+			return
+		}
+		if err := f.c.handleToolResponse(ctx, toolHTTPResponse(200, toolPlainResult), body, model.Request{IsWhitelisted: true}); err != nil {
+			t.Error(err)
+		}
+	}))
+	defer srv.Close()
+	defer close(db.release) // before srv.Close, which waits for the handler
+
+	done := make(chan error, 1)
+	go func() {
+		resp, err := http.Post(srv.URL+constant.ServicePrefix+ToolRoute, "application/json", nil)
+		if err == nil {
+			_, err = io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if err == nil && resp.StatusCode != http.StatusOK {
+				err = fmt.Errorf("status %d", resp.StatusCode)
+			}
+		}
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the answer did not end while the usage was being recorded")
 	}
-	if !db.recorded || !db.flushedFirst {
-		t.Errorf("usage recorded %t, with the answer flushed first %t; want both", db.recorded, db.flushedFirst)
+	select {
+	case <-db.entered:
+	case <-time.After(time.Second):
+		t.Error("the usage was not recorded")
 	}
 }
 
@@ -1303,16 +1335,20 @@ func TestToolResultIsSentBeforeTheUsageIsRecorded(t *testing.T) {
 // server does (a minute); other service types keep main's 90s.
 func TestToolServiceIdleConnTimeout(t *testing.T) {
 	for svcType, want := range map[string]time.Duration{
-		constant.ServiceTypeTool:    toolIdleConnTimeout,
+		constant.ServiceTypeTool:    30 * time.Second,
 		constant.ServiceTypeChatbot: 90 * time.Second,
 	} {
 		c := New(nil, nil, &config.Config{Service: config.Service{Type: svcType}}, nil, nil, nil, testLogger())
 		tr, ok := c.httpClient.Transport.(*http.Transport)
-		if !ok || tr.IdleConnTimeout != want {
+		if !ok {
+			t.Fatalf("%s: the transport is %T", svcType, c.httpClient.Transport)
+		}
+		if tr.IdleConnTimeout != want {
 			t.Errorf("%s: idle connection timeout %v, want %v", svcType, tr.IdleConnTimeout, want)
 		}
 	}
-	if toolIdleConnTimeout >= time.Minute {
-		t.Errorf("toolIdleConnTimeout = %v, want under the tool server's minute", toolIdleConnTimeout)
+	// 0 would keep idle connections for ever.
+	if toolIdleConnTimeout <= 0 || toolIdleConnTimeout >= time.Minute {
+		t.Errorf("toolIdleConnTimeout = %v, want above 0 and under the tool server's minute", toolIdleConnTimeout)
 	}
 }

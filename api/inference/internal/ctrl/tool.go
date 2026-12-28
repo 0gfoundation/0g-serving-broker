@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -28,7 +29,7 @@ import (
 // caller, the tool server or its backend sent. Every message below is fixed text, and
 // an error returned from here is safe to log. Two lines quote what is bounded and
 // carries no content: AcceptTool logs the tool name a refused call asked for (quoted,
-// at most 64 characters), and checkToolResponse's error gives the tool server's
+// its first 64 characters), and checkToolResponse's error gives the tool server's
 // integer units.
 
 // ToolRoute is the one route a sealed tool request is accepted on (see
@@ -375,12 +376,15 @@ func (c *Ctrl) handleToolResponse(ctx *gin.Context, resp *http.Response, reqBody
 
 	ctx.Writer.Header().Set("ZG-Res-Key", chatKey)
 	ctx.Writer.Header().Set("Content-Type", "application/json")
+	// With its length declared the answer is complete once written and flushed;
+	// a chunked one would end only when the handler returns, after the usage.
+	ctx.Writer.Header().Set("Content-Length", strconv.Itoa(len(sealed)))
 	if _, err := ctx.Writer.Write(sealed); err != nil {
 		// The tool ran, so the usage below still counts.
 		c.logger.Warnf("write tool response (%d bytes): %v", len(sealed), err)
 	}
 	// Sent before the usage is recorded, so a slow database does not hold the
-	// answer back.
+	// answer back (the router reads it to its end).
 	ctx.Writer.Flush()
 
 	// Only a whitelisted caller is served (the proxy refuses anyone else before the

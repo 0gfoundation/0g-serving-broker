@@ -48,8 +48,8 @@ type Proxy struct {
 
 	// fileParseLimiter caps the file-parse calls in flight on a tool service.
 	fileParseLimiter *middleware.ConcurrencyLimiter
-	// A large tool body must arrive within largeBodyGrace plus its length at
-	// largeBodyMinRate bytes a second; see limitLargeBodyRead.
+	// A tool body (of any size) must arrive within largeBodyGrace plus its length
+	// at largeBodyMinRate bytes a second; see limitLargeBodyRead.
 	largeBodyMinRate        int64
 	largeBodyGrace          time.Duration
 	largeBodyDeadlineFailed sync.Once
@@ -362,12 +362,13 @@ func (p *Proxy) globalConcurrencyMiddleware() gin.HandlerFunc {
 	}
 }
 
-// A large tool body must have arrived within largeBodyReadGrace plus its length
-// at largeBodyMinRate bytes a second, as on the router: a 7 MB file is a 12.4 MB
-// body, so 17s; a body of unknown length is given largeBodyAssumed's, and one
-// declared over the size cap never gets here, so no deadline passes 37s.
-// Otherwise a caller sending slowly holds a file-parse slot for as long as the
-// server lets a body take, and a few such callers stop all file parsing. The
+// A tool body (of any size) must have arrived within largeBodyReadGrace plus its
+// length at largeBodyMinRate bytes a second, as on the router: a 7 MB file is a
+// 12.4 MB body, so 17s; a body of unknown length is given largeBodyAssumed's, and
+// one declared over the size cap never gets here, so no deadline passes 37s.
+// Otherwise a caller sending slowly holds the global or file-parse slot it took
+// for as long as the server lets a body take, and a few such callers stop the
+// service. The
 // router sends from a data centre, far faster than 1 MiB/s.
 //
 // Only a whitelisted caller with a valid session gets here (admitToolCaller),
@@ -393,7 +394,7 @@ func (p *Proxy) limitLargeBodyRead(c *gin.Context) {
 	}
 }
 
-// largeBodyReadTime is how long a large tool body of declared length n (-1 when
+// largeBodyReadTime is how long a tool body of declared length n (-1 when
 // unknown) may take to arrive.
 func (p *Proxy) largeBodyReadTime(n int64) time.Duration {
 	if n < 0 {
