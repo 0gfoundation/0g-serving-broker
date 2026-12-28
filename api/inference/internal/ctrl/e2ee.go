@@ -493,9 +493,9 @@ func (c *Ctrl) MaybeUnsealRequest(ctx *gin.Context, targetPath string, reqBody [
 		return nil, fmt.Errorf("a sealed %s request is only accepted on %s, not %q (SPEC §7.7)", profile, decisionsRoute, ctx.Request.URL.Path)
 	}
 	// And tool (SPEC §7.8).
-	if profile == wire.ProfileTool && targetPath != toolRoute {
+	if profile == wire.ProfileTool && targetPath != ToolRoute {
 		// The path is not echoed: the caller chose it, at up to a megabyte.
-		return nil, fmt.Errorf("a sealed %s request is only accepted on %s (SPEC §7.8)", profile, toolRoute)
+		return nil, fmt.Errorf("a sealed %s request is only accepted on %s (SPEC §7.8)", profile, ToolRoute)
 	}
 
 	reconstructed, clientEphPub, reqBindHash, err := c.openSealedEnvelope(profile, env, e2ee)

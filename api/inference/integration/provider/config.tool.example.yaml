@@ -2,7 +2,7 @@
 # POST /v1/proxy/tools/run, opens them, calls the tool server in the same CVM, and
 # seals and signs the answer.
 #
-# A proxy in front of the broker (nginx, a load balancer) must, on /v1/proxy:
+# A proxy in front of the broker (nginx, a load balancer) must, on /v1/proxy/tools/run:
 #   - take bodies of at least 16 MiB, the largest the router sends (a 7 MB file is
 #     about 12.4 MB sealed), and at most 32 MiB, the broker's own limit. nginx's
 #     default, client_max_body_size 1m, refuses every file with 413;
@@ -12,7 +12,8 @@
 #   - not give up on a body still arriving (nginx: client_body_timeout, default
 #     60s between two reads, not for the whole body).
 # provider/nginx.conf, all-in-one/nginx.conf and the one integration/config
-# generates set all three. They also buffer the whole body before calling the
+# generates set all three, on that location only, so a chatbot or other broker
+# behind the same files keeps nginx's defaults. They also buffer the whole body before calling the
 # broker (nginx's default), so nginx, not the broker, holds a slow upload: the
 # broker's read deadline for large tool bodies (below) never fires behind them,
 # and a body that stalls for client_body_timeout ends with nginx closing the

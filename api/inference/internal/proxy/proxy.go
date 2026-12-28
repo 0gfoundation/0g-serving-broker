@@ -780,7 +780,9 @@ func (p *Proxy) proxyHTTPRequest(ctx *gin.Context) {
 	reqBody = unsealed
 
 	// handle endpoints not need to be charged
-	if _, ok := constant.TargetRoute[targetPath]; !ok {
+	// /tools/run is a route of the tool service only: elsewhere it stays the
+	// unsupported endpoint it was before that service existed.
+	if _, ok := constant.TargetRoute[targetPath]; !ok || (targetPath == ctrl.ToolRoute && svcType != constant.ServiceTypeTool) {
 		// Check if this is a signature endpoint with special handling (targetSeparated=false)
 		// handleSignatureRoute returns true if it handled the request from broker cache
 		// returns false if it should be forwarded to backend (targetSeparated=true)

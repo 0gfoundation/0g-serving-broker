@@ -472,10 +472,18 @@ const dockerComposeTemplate = `services:
               resolver 127.0.0.11 valid=30s;
               set $$broker_backend ${BROKER_BACKEND};
       
-              location /v1/proxy {
+              # A tool broker's one route, where a sealed file arrives. Only here
+              # are the limits raised: every other service keeps nginx's defaults.
+              location = /v1/proxy/tools/run {
                   client_max_body_size 32m;
                   proxy_read_timeout 90s;
                   client_body_timeout 60s;
+                  proxy_pass http://$$broker_backend;
+                  proxy_set_header Host $$host;
+                  proxy_set_header X-Real-IP $$remote_addr;
+              }
+
+              location /v1/proxy {
                   proxy_pass http://$$broker_backend;
                   proxy_set_header Host $$host;
                   proxy_set_header X-Real-IP $$remote_addr;

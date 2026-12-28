@@ -66,7 +66,7 @@ func (f *e2eeTestFixture) sealedToolCtx(t *testing.T) (*gin.Context, *httptest.R
 	gin.SetMode(gin.TestMode)
 	rec := httptest.NewRecorder()
 	ctx, _ := gin.CreateTestContext(rec)
-	ctx.Request = httptest.NewRequest("POST", constant.ServicePrefix+toolRoute, nil)
+	ctx.Request = httptest.NewRequest("POST", constant.ServicePrefix+ToolRoute, nil)
 	body, err := unsealOn(f.c, ctx, f.sealToolRequest(t))
 	if err != nil {
 		t.Fatalf("unseal: %v", err)
@@ -266,7 +266,7 @@ func TestAcceptTool(t *testing.T) {
 			gin.SetMode(gin.TestMode)
 			rec := httptest.NewRecorder()
 			ctx, _ := gin.CreateTestContext(rec)
-			ctx.Request = httptest.NewRequest("POST", constant.ServicePrefix+toolRoute, nil)
+			ctx.Request = httptest.NewRequest("POST", constant.ServicePrefix+ToolRoute, nil)
 			if got := f.c.AcceptTool(ctx, []byte(tt.body)); got != (tt.tool != "") {
 				t.Fatalf("accepted = %t", got)
 			}
@@ -345,7 +345,7 @@ func TestHandleToolResponseFailsClosed(t *testing.T) {
 		f, recon := newToolFixture(t)
 		rec := httptest.NewRecorder()
 		ctx, _ := gin.CreateTestContext(rec)
-		ctx.Request = httptest.NewRequest("POST", constant.ServicePrefix+toolRoute, nil)
+		ctx.Request = httptest.NewRequest("POST", constant.ServicePrefix+ToolRoute, nil)
 		if err := f.c.handleToolResponse(ctx, toolHTTPResponse(200, toolPlainResult), []byte(toolPlainRequest), model.Request{IsWhitelisted: true}); err == nil {
 			t.Error("want an error")
 		}
@@ -472,18 +472,18 @@ func TestRefuseUnnamedSealedTool(t *testing.T) {
 		want             toolError
 		message          string // the literal text the caller reads
 	}{
-		{"named", toolRoute, `{"tool":"web-search","input":"x","_e2ee":{}}`, false, toolError{}, ""},
+		{"named", ToolRoute, `{"tool":"web-search","input":"x","_e2ee":{}}`, false, toolError{}, ""},
 		// A `model` added to an envelope that names its tool is what makes it
 		// fail to open: an e2ee error, not the caller's format (contract 3.1).
-		{"named, with model too", toolRoute, `{"tool":"web-search","model":"web-search","input":"x","_e2ee":{}}`, false, toolError{}, ""},
-		{"missing", toolRoute, unnamed, true, errToolNameInvalid, "The tool field must name a tool."},
-		{"null", toolRoute, `{"tool":null,"_e2ee":{}}`, true, errToolNameInvalid, "The tool field must name a tool."},
-		{"empty", toolRoute, `{"tool":"","_e2ee":{}}`, true, errToolNameInvalid, "The tool field must name a tool."},
-		{"not a string", toolRoute, `{"tool":1,"_e2ee":{}}`, true, errToolNameInvalid, "The tool field must name a tool."},
-		{"named by model, as before v2", toolRoute, `{"model":"web-search","_e2ee":{}}`, true, errToolModelField, "Name the tool with the tool field, not model."},
-		{"not sealed", toolRoute, `{"input":"_e2ee"}`, false, toolError{}, ""},
+		{"named, with model too", ToolRoute, `{"tool":"web-search","model":"web-search","input":"x","_e2ee":{}}`, false, toolError{}, ""},
+		{"missing", ToolRoute, unnamed, true, errToolNameInvalid, "The tool field must name a tool."},
+		{"null", ToolRoute, `{"tool":null,"_e2ee":{}}`, true, errToolNameInvalid, "The tool field must name a tool."},
+		{"empty", ToolRoute, `{"tool":"","_e2ee":{}}`, true, errToolNameInvalid, "The tool field must name a tool."},
+		{"not a string", ToolRoute, `{"tool":1,"_e2ee":{}}`, true, errToolNameInvalid, "The tool field must name a tool."},
+		{"named by model, as before v2", ToolRoute, `{"model":"web-search","_e2ee":{}}`, true, errToolModelField, "Name the tool with the tool field, not model."},
+		{"not sealed", ToolRoute, `{"input":"_e2ee"}`, false, toolError{}, ""},
 		// Not JSON (a multipart form with an _e2ee part): the e2ee error answers it.
-		{"not JSON", toolRoute, "--b\r\nContent-Disposition: form-data; name=\"_e2ee\"\r\n\r\n{}\r\n--b--\r\n", false, toolError{}, ""},
+		{"not JSON", ToolRoute, "--b\r\nContent-Disposition: form-data; name=\"_e2ee\"\r\n\r\n{}\r\n--b--\r\n", false, toolError{}, ""},
 		{"another route", "/chat/completions", unnamed, false, toolError{}, ""},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -712,7 +712,7 @@ func TestUnsealToolRequest_AllocationCap(t *testing.T) {
 	}
 	gin.SetMode(gin.TestMode)
 	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
-	ctx.Request = httptest.NewRequest("POST", constant.ServicePrefix+toolRoute, nil)
+	ctx.Request = httptest.NewRequest("POST", constant.ServicePrefix+ToolRoute, nil)
 
 	allocated := func(fn func() error) uint64 {
 		t.Helper()
@@ -783,7 +783,7 @@ func TestUnsealToolRequest_HugeSealedFieldsIsRefusedCheaply(t *testing.T) {
 
 	gin.SetMode(gin.TestMode)
 	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
-	ctx.Request = httptest.NewRequest("POST", constant.ServicePrefix+toolRoute, nil)
+	ctx.Request = httptest.NewRequest("POST", constant.ServicePrefix+ToolRoute, nil)
 	runtime.GC()
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
@@ -853,7 +853,7 @@ func TestUnsealToolRequest_ManyMembersNotAnObject(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
-			ctx.Request = httptest.NewRequest("POST", constant.ServicePrefix+toolRoute, nil)
+			ctx.Request = httptest.NewRequest("POST", constant.ServicePrefix+ToolRoute, nil)
 			got, err := unsealOn(f.c, ctx, []byte(tt.body))
 			if tt.sealed {
 				if err == nil || !strings.Contains(err.Error(), "top-level members") {
@@ -903,12 +903,12 @@ func TestUnsealToolRequest_ManyMembersIsRefusedCheaply(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	rec := httptest.NewRecorder()
 	ctx, _ := gin.CreateTestContext(rec)
-	ctx.Request = httptest.NewRequest("POST", constant.ServicePrefix+toolRoute, nil)
+	ctx.Request = httptest.NewRequest("POST", constant.ServicePrefix+ToolRoute, nil)
 	runtime.GC()
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
 	_, err := unsealOn(f.c, ctx, body)
-	refused := f.c.RefuseUnnamedSealedTool(ctx, toolRoute, body)
+	refused := f.c.RefuseUnnamedSealedTool(ctx, ToolRoute, body)
 	runtime.ReadMemStats(&after)
 	if err == nil || !strings.Contains(err.Error(), "top-level members") {
 		t.Fatalf("err = %v, want the member-count refusal", err)
@@ -960,7 +960,7 @@ func TestCheckSealedEnvelope_ToolEchoesNothing(t *testing.T) {
 						t.Fatalf("checkSealedEnvelope: %v, want v left to the protocol", err)
 					}
 					ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
-					ctx.Request = httptest.NewRequest("POST", constant.ServicePrefix+toolRoute, nil)
+					ctx.Request = httptest.NewRequest("POST", constant.ServicePrefix+ToolRoute, nil)
 					_, err = unsealOn(f.c, ctx, mustRaw(t, env))
 					if err == nil || !strings.Contains(err.Error(), "outside its ciphertext") {
 						t.Fatalf("err = %v, want the protocol's size refusal", err)
@@ -1011,7 +1011,7 @@ func TestMaybeUnsealRequest_ToolOffRouteEchoesNoPath(t *testing.T) {
 	path := constant.ServicePrefix + "/chat/completions" + strings.Repeat("/x", 4096)
 	ctx.Request = httptest.NewRequest("POST", path, nil)
 	_, err := f.c.MaybeUnsealRequest(ctx, "/chat/completions", f.sealToolRequest(t))
-	if err == nil || !strings.Contains(err.Error(), "only accepted on "+toolRoute) || strings.Contains(err.Error(), "/x/x") {
+	if err == nil || !strings.Contains(err.Error(), "only accepted on "+ToolRoute) || strings.Contains(err.Error(), "/x/x") {
 		t.Fatalf("err = %.300v", err)
 	}
 }

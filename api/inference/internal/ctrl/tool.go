@@ -28,9 +28,9 @@ import (
 // caller, the tool server or its backend sent. Every message below is fixed text, and
 // an error returned from here is safe to log.
 
-// toolRoute is the one route a sealed tool request is accepted on (see
+// ToolRoute is the one route a sealed tool request is accepted on (see
 // MaybeUnsealRequest).
-const toolRoute = "/tools/run"
+const ToolRoute = "/tools/run"
 
 // maxToolErrorBody bounds how much of a tool server's error body is read for its code.
 const maxToolErrorBody = 64 << 10
@@ -178,7 +178,7 @@ func (c *Ctrl) AcceptTool(ctx *gin.Context, reqBody []byte) bool {
 // error, as is a request with more top-level members than the protocol's bound
 // can hold (toolMembersOverBound), which is refused without being decoded.
 func (c *Ctrl) RefuseUnnamedSealedTool(ctx *gin.Context, targetPath string, reqBody []byte) bool {
-	if targetPath != toolRoute || !hasE2EEMarker(reqBody) || toolMembersOverBound(reqBody) {
+	if targetPath != ToolRoute || !hasE2EEMarker(reqBody) || toolMembersOverBound(reqBody) {
 		return false
 	}
 	var env map[string]json.RawMessage
