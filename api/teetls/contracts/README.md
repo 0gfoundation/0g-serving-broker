@@ -1,5 +1,7 @@
 # TeeTLS 厂商白名单
 
+首次部署、自动验收、批量初始化、添加或移除授权及权限交接见 [操作手册](OPERATIONS.md)。配套文件包括 [环境变量示例](script/registry.env.example)、[厂商清单示例](script/vendors.example.json) 和 [管理脚本](script/registry.py)。
+
 每个环境部署独立的 TeeTLSVendorRegistry。合约公开保存 identity、origin 和 enabled。授权键为 `keccak256(abi.encode(identity, origin))`。同一身份可添加多个地址，每个地址独立启停。相同身份和地址的所有渠道共享一条授权。渠道名、模型、价格、认证信息和密钥不参与授权。链上历史永久公开，禁止在地址中包含任何凭证。
 
 ## 代理与治理
@@ -18,23 +20,23 @@
 
 ## 本地验证
 
-在 `api/teetls/contracts` 下使用 Foundry（forge、cast、anvil）、Solidity 0.8.30、npm、Python 3、jq 和 Broker 使用的 Go 工具链。
+在 `api/teetls/contracts` 下使用 Foundry（forge、cast、anvil）、Solidity 0.8.30、npm、Python 3.9+、jq 和 Broker 使用的 Go 工具链。
 
 ```sh
 npm ci --ignore-scripts
 ./script/test-local.sh
 ```
 
-脚本运行 Solidity 单测、模糊测试和升级校验器测试，在回环地址启动独立 Anvil，用实际部署脚本初始化代理。它验证拒绝越权、取消提案和到期前执行失败，推进本地链时间后升级到带追加存储字段的测试 V2。升级前后对比角色、厂商、批量授权和管理权，执行两遍已有 TeeTLS Go 读链与 Egress 测试，最后验证待接任角色仍可接受提名。只使用 Anvil 本地账户和模拟上游。测试 V2 仅在 `test/` 中，禁止用于正式部署。
+脚本演练部署验收、厂商批量初始化和启停、三种角色交接与旧权限撤销。它还运行 Solidity 单测、模糊测试和升级校验器测试，在回环地址启动独立 Anvil，用实际部署脚本初始化代理。它验证拒绝越权、取消提案和到期前执行失败，推进本地链时间后升级到带追加存储字段的测试 V2。升级前后对比角色、厂商、批量授权和管理权，执行两遍已有 TeeTLS Go 读链与 Egress 测试，最后验证待接任角色仍可接受提名。只使用 Anvil 本地账户和模拟上游。测试 V2 仅在 `test/` 中，禁止用于正式部署。
 
 ## 首次部署
 
-导出 `RPC_URL`、`EXPECTED_CHAIN_ID`、`DEPLOYER_ACCOUNT` 和上表三个变量。使用可信 RPC 和 Foundry 加密账户。先在相同提交完成本地验证，保留编译产物。
+导出 `RPC_URL`、`EXPECTED_CHAIN_ID`、`DEPLOYER_ACCOUNT`、`DEPLOYER`（部署地址）和上表三个变量。使用可信 RPC 和 Foundry 加密账户。先在相同提交完成本地验证，保留编译产物。
 
 ```sh
 forge build
 # 先模拟，确认链、角色和费用后，才在同一命令末尾追加 --broadcast
-forge script script/Deploy.s.sol:Deploy --rpc-url "$RPC_URL" --account "$DEPLOYER_ACCOUNT"
+forge script script/Deploy.s.sol:Deploy --rpc-url "$RPC_URL" --sender "$DEPLOYER" --account "$DEPLOYER_ACCOUNT"
 ```
 
 核对广播回执和返回值。将 `registry`、`implementation` 和 `timelock` 分别导出为 `REGISTRY`、`CURRENT_IMPLEMENTATION`、`TIMELOCK`。部署有多笔交易，不能把第一笔合约创建地址当成代理。记录链、地址、构建提交、编译器版本、锁文件、实现字节码及完整的 `out/TeeTLSVendorRegistry.sol/TeeTLSVendorRegistry.json`。把这份实现产物归档到构建目录外，供下次升级使用。

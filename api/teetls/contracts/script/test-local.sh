@@ -66,12 +66,81 @@ read_address() { call "$1" "$2()(address)" | tr '[:upper:]' '[:lower:]'; }
 [[ $(read_address "$REGISTRY" guardian) == "$GUARDIAN" ]]
 [[ $(read_address "$admin" owner) == "$TIMELOCK" ]]
 [[ $(call "$TIMELOCK" 'getMinDelay()(uint256)' | cut -d' ' -f1) == 172800 ]]
+# Exercise the production unsigned transaction generator with local signers only.
+export DEPLOYER="$deployer"
+ops() { python3 script/registry.py "$@"; }
+transact() {
+    local signer="$1"
+    shift
+    ops "$@" >"$tmp/tx"
+    jq -e --arg who "$signer" '.sender==$who and .chainId==31337 and .value==0' "$tmp/tx" >/dev/null
+    send "$signer" "$(jq -er .to "$tmp/tx")" "$(jq -er .data "$tmp/tx")"
+}
+ops verify --initial >"$tmp/verified"
+jq -e '.verified and .vendorCount==0' "$tmp/verified" >/dev/null
+EXPECTED_CHAIN_ID=1 refuse ops list
+CURRENT_IMPLEMENTATION="$TIMELOCK" refuse ops verify
+TIMELOCK="$deployer" refuse ops verify
+DEPLOYER="$PUBLISHER" refuse ops verify
+GUARDIAN="$deployer" refuse ops verify
+UPGRADE_GOVERNOR="$(account 7)" refuse ops verify
+refuse ops verify --artifact out/Upgrade.t.sol/RegistryV2.json
+refuse ops add a 'https://example.org/v1?secret'
+refuse ops add a https://127.0.0.1/v1
+refuse ops add a https://a.example/../v1
+refuse ops add A https://a.example/v1
+refuse ops add a https://a.example/v1/
+refuse ops disable a https://unknown.example/v1
+printf '%s\n' '[{"identity":"a","origin":"https://a.example/v1","key":"forbidden"}]' >"$tmp/bad"
+refuse ops init "$tmp/bad"
+printf '%s\n' '[{"identity":"a","identity":"b","origin":"https://a.example/v1"}]' >"$tmp/bad"
+refuse ops init "$tmp/bad"
+jq '.[0:1]+.[0:1]' script/vendors.example.json >"$tmp/bad"
+refuse ops init "$tmp/bad"
+refuse ops check script/vendors.example.json
+ops init script/vendors.example.json >"$tmp/batch"
+jq -e --arg who "$PUBLISHER" --arg to "$REGISTRY" '
+  (.transactions|length)==2 and all(.transactions[]; .sender==$who and .to==$to and .value==0)
+' "$tmp/batch" >/dev/null
+for i in 0 1; do
+    send "$PUBLISHER" "$REGISTRY" "$(jq -er ".transactions[$i].data" "$tmp/batch")"
+done
+refuse ops verify --initial
+ops init script/vendors.example.json | jq -e '.skipped==2 and .transactions==[]' >/dev/null
+cast rpc --rpc-url "$rpc" anvil_mine 0x4 >/dev/null
+ops check --finalized script/vendors.example.json | jq -e '.authorized==2' >/dev/null
+ops list --finalized | jq -e '.vendors|length==2' >/dev/null
+origin=https://api.example.com/v1
+refuse ops add demo "$origin"
+refuse ops enable demo "$origin"
+PUBLISHER="$deployer" refuse ops disable demo "$origin"
+transact "$GUARDIAN" remove demo "$origin" --guardian
+refuse ops check script/vendors.example.json
+refuse ops init script/vendors.example.json
+refuse ops disable demo "$origin"
+ops list | jq -e '(.vendors[0].enabled|not) and .vendors[1].enabled' >/dev/null
+transact "$PUBLISHER" enable demo "$origin"
+ops check script/vendors.example.json >/dev/null
+transact "$PUBLISHER" disable demo "$origin"
+transact "$PUBLISHER" disable demo https://second.example.com/v1
+refuse ops propose guardian "$UPGRADE_GOVERNOR"
+UPGRADE_GOVERNOR="$(account 7)" refuse ops propose guardian "$(account 3)"
+refuse ops propose publisher "$REGISTRY"
+refuse ops propose guardian "$TIMELOCK"
+refuse ops propose guardian "$GUARDIAN"
+refuse ops propose publisher "$DEPLOYER"
+transact "$PUBLISHER" propose guardian "$(account 5)"
+refuse ops verify
+refuse ops accept guardian "$(account 6)"
+transact "$PUBLISHER" cancel guardian
+refuse ops accept guardian "$(account 5)"
+echo "PASS: deployment audit, batch init, vendor lifecycle, invalid changes and cancellation"
 for origin in https://a.example/v1 https://b.example/v2 https://retired.example/v3; do
     send "$PUBLISHER" "$REGISTRY" 'addVendor(string,string)' a "$origin"
 done
 send "$GUARDIAN" "$REGISTRY" 'disableVendor(string,string)' a https://retired.example/v3
-send "$PUBLISHER" "$REGISTRY" 'proposePublisher(address)' "$(account 4)"
-send "$PUBLISHER" "$REGISTRY" 'proposeGuardian(address)' "$(account 5)"
+transact "$PUBLISHER" propose publisher "$(account 4)"
+transact "$PUBLISHER" propose guardian "$(account 5)"
 egress_test() (
     cast rpc --rpc-url "$rpc" anvil_mine 0x4 >/dev/null
     cd ..
@@ -145,8 +214,39 @@ send "$PUBLISHER" "$REGISTRY" 'setRevision(uint256)' 2
 snapshot >"$tmp/after"
 diff -u "$tmp/before" "$tmp/after"
 egress_test
-send "$(account 5)" "$REGISTRY" 'acceptGuardian()'
-send "$(account 4)" "$REGISTRY" 'acceptPublisher()'
+export CURRENT_IMPLEMENTATION="$NEW_IMPLEMENTATION"
+transact "$(account 5)" accept guardian "$(account 5)"
+transact "$(account 4)" accept publisher "$(account 4)"
 [[ $(read_address "$REGISTRY" publisher) == "$(account 4)" ]]
 [[ $(read_address "$REGISTRY" guardian) == "$(account 5)" ]]
 echo "PASS: proxy upgrade, timelock, registry data, pending roles and TeeTLS before/after"
+oldpub="$PUBLISHER"
+oldguard="$GUARDIAN"
+oldgov="$UPGRADE_GOVERNOR"
+refuse ops add a https://old.example/v1
+refuse call "$REGISTRY" --from "$oldpub" 'addVendor(string,string)' a https://old.example/v1
+refuse call "$REGISTRY" --from "$oldguard" 'disableVendor(string,string)' a https://a.example/v1
+export PUBLISHER="$(account 4)" GUARDIAN="$(account 5)"
+transact "$PUBLISHER" add a https://after.example/v1
+transact "$GUARDIAN" disable a https://after.example/v1 --guardian
+next=$(account 6)
+salt=$(cast keccak 'local handover')
+refuse ops schedule-governor "$PUBLISHER" "$salt"
+refuse ops schedule-governor "$admin" "$salt"
+transact "$oldgov" schedule-governor "$next" "$salt"
+transfer=$(jq -er .operation "$tmp/tx")
+refuse ops execute-governor "$next" "$salt" "$transfer"
+transact "$oldgov" cancel-operation "$transfer"
+transact "$oldgov" schedule-governor "$next" "$salt"
+cast rpc --rpc-url "$rpc" evm_increaseTime 172801 >/dev/null
+cast rpc --rpc-url "$rpc" anvil_mine 0x1 >/dev/null
+refuse ops execute-governor "$next" "$salt" "$op"
+transact "$oldgov" execute-governor "$next" "$salt" "$transfer"
+refuse ops schedule-governor "$(account 7)" "$salt"
+export UPGRADE_GOVERNOR="$next"
+cast rpc --rpc-url "$rpc" anvil_mine 0x4 >/dev/null
+ops verify --finalized --artifact out/Upgrade.t.sol/RegistryV2.json \
+    --former "$oldpub" --former "$oldguard" --former "$oldgov" | jq -e '.verified' >/dev/null
+transact "$next" schedule-governor "$(account 7)" "$salt"
+transact "$next" cancel-operation "$(jq -er .operation "$tmp/tx")"
+echo "PASS: all three handovers, old role revocation and new role exercise"

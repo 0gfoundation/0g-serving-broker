@@ -44,7 +44,8 @@ def compatible(old, new):
 
 
 def cast(*args):
-    return subprocess.check_output(["cast", *args], text=True).strip()
+    # An RPC diagnostic may include the URL with its access token.
+    return subprocess.check_output(["cast", *args], text=True, stderr=subprocess.PIPE).strip()
 
 
 def rpc(*args):

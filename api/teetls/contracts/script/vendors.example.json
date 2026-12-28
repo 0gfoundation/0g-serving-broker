@@ -1,0 +1,4 @@
+[
+  {"identity": "demo", "origin": "https://api.example.com/v1"},
+  {"identity": "demo", "origin": "https://second.example.com/v1"}
+]
