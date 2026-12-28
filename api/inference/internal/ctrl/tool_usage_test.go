@@ -337,24 +337,25 @@ func TestToolUsageCloseCountsOnlyWhatItCannotConfirm(t *testing.T) {
 	}
 }
 
-// A write that waits on the database longer than slowAfter is logged and counted
-// as stalled, once; a quick one is not.
+// A write is counted as stalled for every slowAfter it waits on the database, so
+// the counter keeps rising while it is stuck, and stops when it ends; a quick one
+// is not counted.
 func TestToolUsageReportsAStalledWrite(t *testing.T) {
-	for name, wait := range map[string]time.Duration{"stalled": 200 * time.Millisecond, "quick": 0} {
+	for name, tc := range map[string]struct {
+		wait     time.Duration
+		min, max int
+	}{"stuck": {wait: 230 * time.Millisecond, min: 3, max: 5}, "quick": {wait: 0, min: 0, max: 0}} {
 		t.Run(name, func(t *testing.T) {
 			failures := &failureCount{}
-			u := newToolUsage(func(model.HourlyUsageStat) error { time.Sleep(wait); return nil }, testLogger(), time.Hour)
+			u := newToolUsage(func(model.HourlyUsageStat) error { time.Sleep(tc.wait); return nil }, testLogger(), time.Hour)
 			u.slowAfter = 50 * time.Millisecond
 			u.setFailureCounter(failures.count)
 			u.add(usageRow(time.Now().UTC().Truncate(time.Hour), "web-search", 1))
 			u.flushOnce()
-			time.Sleep(100 * time.Millisecond) // a timer left running would fire now
-			want := 0
-			if wait > 0 {
-				want = 1
-			}
-			if _, _, stalled := failures.get(); stalled != want {
-				t.Errorf("stalled %d, want %d", stalled, want)
+			_, _, atEnd := failures.get()
+			time.Sleep(150 * time.Millisecond) // a watcher left running would count on
+			if _, _, stalled := failures.get(); stalled < tc.min || stalled > tc.max || stalled != atEnd {
+				t.Errorf("stalled %d (at the write's end %d), want %d to %d and nothing after it ended", stalled, atEnd, tc.min, tc.max)
 			}
 		})
 	}

@@ -14,15 +14,11 @@
 # provider/nginx.tool.conf and all-in-one/nginx.tool.conf set all three, on that
 # location only; mount one of them in place of nginx.conf, which is for the other
 # service types and keeps nginx's defaults. (The integration/config wizard does not
-# set up a tool broker.) They also pass the body on as it arrives
-# (proxy_request_buffering off), so the broker refuses a caller it does not know
-# before any of the body is taken, and its read deadline for tool bodies (below)
-# applies as without nginx. (nginx's default buffers the whole body, up to 32 MiB
-# on disk, for anyone, before the broker sees the request.)
-#
-# Production providers (provider-deploy) put dstack-ingress in front instead:
-# haproxy in TCP mode, straight to the broker's port, with no body limit or
-# buffering of its own; the broker's 32 MiB limit and read deadline apply.
+# set up a tool broker.) They also buffer the whole body before calling the
+# broker (nginx's default), so nginx, not the broker, holds a slow upload: the
+# broker's read deadline for tool bodies (below) never fires behind them,
+# and a body that stalls for client_body_timeout ends with nginx closing the
+# connection, with no response, instead of the broker's 408 request_timeout.
 #
 # To run it: the compose files here run a chatbot broker beside a model on a GPU.
 # A tool broker needs no GPU and no model; it needs the tool server (and its

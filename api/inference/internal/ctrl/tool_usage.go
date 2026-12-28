@@ -32,7 +32,7 @@ const toolUsageSlowWrite = 30 * time.Second
 const (
 	toolUsageRetried = "retried" // not written; kept and written again with the next write
 	toolUsageDropped = "dropped" // not confirmed written; logged with its counts
-	toolUsageStalled = "stalled" // a write still waiting after toolUsageSlowWrite
+	toolUsageStalled = "stalled" // once for every toolUsageSlowWrite a write waits
 )
 
 // toolUsageKey is a reconciliation row's key: rows with the same key add up.
@@ -60,10 +60,10 @@ func keyOfUsage(r model.HourlyUsageStat) toolUsageKey {
 // one autocommit upsert, so nothing of it applied), or it was never sent
 // (driver.ErrBadConn). Any other failure leaves unknown whether the row counted,
 // and the row is dropped rather than risk counting it twice. The write has no
-// client timeout, which would leave the outcome unknown as well; a write waiting
-// longer than toolUsageSlowWrite is logged and counted as stalled.
+// client timeout, which would leave the outcome unknown as well; a write is
+// logged and counted as stalled for every toolUsageSlowWrite it waits.
 //
-// close bounds the whole shutdown. Rows not yet tried when it gives up were not
+// close bounds its own wait at shutdown. Rows not yet tried when it gives up were not
 // written; the row a write was still on may or may not have been. Both, and usage
 // added after close, are logged and counted as dropped.
 type toolUsage struct {
@@ -173,15 +173,35 @@ func retryable(err error) bool {
 	return errors.Is(err, db.ErrHourlyUsageNotSent) || errors.As(err, &refused) || errors.Is(err, driver.ErrBadConn)
 }
 
-// writeWatched writes r, reporting the write as stalled if it waits on the
-// database longer than slowAfter.
+// writeWatched writes r. Every slowAfter the write is still waiting on the
+// database, it is logged and counted as stalled, so the counter keeps rising for
+// as long as the write is stuck; when a stalled write ends, that is logged too.
 func (u *toolUsage) writeWatched(r model.HourlyUsageStat) error {
-	slow := time.AfterFunc(u.slowAfter, func() {
-		u.logger.Errorf("tool usage: a reconciliation write has waited over %v on the database (a locked table?); usage is kept in memory meanwhile", u.slowAfter)
-		u.countFailures(1, toolUsageStalled)
-	})
-	defer slow.Stop()
-	return u.write(r)
+	ended := make(chan struct{})
+	watched := make(chan struct{})
+	go func() {
+		defer close(watched)
+		t := time.NewTicker(u.slowAfter)
+		defer t.Stop()
+		var waited time.Duration
+		for {
+			select {
+			case <-ended:
+				if waited > 0 {
+					u.logger.Infof("tool usage: a reconciliation write stalled over %v has ended", waited)
+				}
+				return
+			case <-t.C:
+				waited += u.slowAfter
+				u.logger.Errorf("tool usage: a reconciliation write has waited over %v on the database (a locked table?); usage is kept in memory meanwhile", waited)
+				u.countFailures(1, toolUsageStalled)
+			}
+		}
+	}()
+	err := u.write(r)
+	close(ended)
+	<-watched
+	return err
 }
 
 // flushOnce writes what has been summed. A row whose write certainly did not
@@ -222,11 +242,12 @@ func (u *toolUsage) flushOnce() {
 	u.mu.Lock()
 	closing := u.closed
 	u.mu.Unlock()
-	if retried > 0 {
+	switch {
+	case retried > 0 && closing: // there is no next write: close logs and counts them as dropped
+		u.logger.Errorf("tool usage: %d reconciliation rows not written at shutdown: %v", retried, retryErr)
+	case retried > 0:
 		u.logger.Errorf("tool usage: %d reconciliation rows not written, kept for the next write: %v", retried, retryErr)
-		if !closing { // at shutdown there is no next write: close counts them as dropped
-			u.countFailures(retried, toolUsageRetried)
-		}
+		u.countFailures(retried, toolUsageRetried)
 	}
 	if unknown > 0 {
 		u.logger.Errorf("tool usage: %d reconciliation rows dropped, their write failed after it was sent: %v", unknown, unknownErr)

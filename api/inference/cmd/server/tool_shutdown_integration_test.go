@@ -45,17 +45,20 @@ network:
   chainID: %d
   privateKeys: [%q]
 `, instancetest.ContractAddress, chain.URL, instancetest.ChainID, hexutil.Encode(crypto.FromECDSA(wallet))[2:]))
-	t.Setenv("CONFIG_FILE", path)
-	t.Setenv(cfg.InstancesDirEnvVar, filepath.Join(dir, "none"))
+	// Loaded fresh (cfg.GetConfig keeps the first config a test in this package
+	// loaded), as an extra instance: its own database, on the shared server.
 	t.Setenv("DATABASE_DSN", sharedDSN)
-	config := cfg.GetConfig()
+	config, err := cfg.LoadInstanceConfig(path, "tool")
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	teeKey, teeAddr := newKey(t)
 	logger, err := brokerlog.GetLogger(&commonconfig.LoggerConfig{Format: "text", Level: "info"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	inst := startInstance(context.Background(), "", config, &tee.TeeService{ProviderSigner: teeKey, Address: teeAddr}, logger)
+	inst := startInstance(context.Background(), "tool", config, &tee.TeeService{ProviderSigner: teeKey, Address: teeAddr}, logger)
 
 	hour := time.Now().UTC().Truncate(time.Hour)
 	inst.ctrl.AddToolUsageForTest(model.HourlyUsageStat{Hour: hour, Upstream: "self", Model: "web-search", Unit: "units", IsWhitelisted: true, ServiceType: "tool", RequestCount: 1, OutputCount: 1})
