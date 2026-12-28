@@ -419,7 +419,7 @@ func TestNginxToolExamples(t *testing.T) {
 		}
 		_, tool, found := strings.Cut(string(conf), "location = /v1/proxy/tools/run {")
 		tool, _, _ = strings.Cut(tool, "}")
-		for _, want := range []string{"proxy_pass http://", "client_max_body_size 32m;", "proxy_read_timeout 90s;", "client_body_timeout 60s;"} {
+		for _, want := range []string{"proxy_pass http://", "client_max_body_size 32m;", "proxy_read_timeout 90s;", "client_body_timeout 60s;", "proxy_request_buffering off;"} {
 			if !found || !strings.Contains(tool, want) {
 				t.Errorf("%s: location = /v1/proxy/tools/run lacks %q", path, want)
 			}

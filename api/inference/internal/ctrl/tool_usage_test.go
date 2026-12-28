@@ -12,6 +12,7 @@ import (
 	"github.com/go-sql-driver/mysql"
 
 	"github.com/0glabs/0g-serving-broker/inference/config"
+	"github.com/0glabs/0g-serving-broker/inference/internal/db"
 	"github.com/0glabs/0g-serving-broker/inference/model"
 	"github.com/0glabs/0g-serving-broker/inference/monitor"
 	"github.com/prometheus/client_golang/prometheus"
@@ -61,18 +62,36 @@ func (u *usageTable) get(tool string) (requests, units int64) {
 }
 
 type failureCount struct {
-	mu               sync.Mutex
-	retried, dropped int
+	mu                        sync.Mutex
+	retried, dropped, stalled int
 }
 
-func (f *failureCount) count(rows int, dropped bool) {
+func (f *failureCount) count(rows int, outcome string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if dropped {
-		f.dropped += rows
-	} else {
+	switch outcome {
+	case toolUsageRetried:
 		f.retried += rows
+	case toolUsageDropped:
+		f.dropped += rows
+	case toolUsageStalled:
+		f.stalled += rows
+	default:
+		panic("unknown outcome " + outcome)
 	}
+}
+
+func (f *failureCount) get() (retried, dropped, stalled int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.retried, f.dropped, f.stalled
+}
+
+// pendingRows is how many rows are summed and not yet taken by a write.
+func (u *toolUsage) pendingRows() int {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return len(u.pending)
 }
 
 func usageRow(hour time.Time, tool string, units int64) model.HourlyUsageStat {
@@ -223,21 +242,25 @@ func TestToolUsageAddAfterCloseIsDropped(t *testing.T) {
 	}
 }
 
-// Only a write whose outcome is unknown (the connection broke during the
-// statement: the driver's ErrInvalidConn) is dropped; writing it again could count
-// it twice. Every other failure left the row uncounted, so it is written again:
-// the server refused it, the connection could not be made (MySQL down or
-// restarting), or it broke before the statement was sent.
+// A row is written again only when its write certainly did not count: no live
+// connection could be had (MySQL down or restarting, a connection broken during
+// its handshake), the server refused the statement, or it was never sent. Any
+// other failure came after the statement was sent, so the row may have counted:
+// it is dropped rather than counted twice.
 func TestToolUsageRetriesOnlyWhatWasNotCounted(t *testing.T) {
+	notSent := func(err error) error { return fmt.Errorf("%w: %w", db.ErrHourlyUsageNotSent, err) }
 	for name, tc := range map[string]struct {
 		err     error
 		retried bool
 	}{
-		"server refused":     {&mysql.MySQLError{Number: 1213, Message: "Deadlock found"}, true},
-		"never sent":         {fmt.Errorf("accumulate: %w", driver.ErrBadConn), true},
-		"connection refused": {fmt.Errorf("accumulate: %w", &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}), true},
-		"host unknown":       {fmt.Errorf("accumulate: %w", &net.DNSError{Err: "no such host", Name: "mysql", IsNotFound: true}), true},
-		"connection broke":   {fmt.Errorf("accumulate: %w", mysql.ErrInvalidConn), false},
+		"connection refused":      {notSent(&net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}), true},
+		"host unknown":            {notSent(&net.DNSError{Err: "no such host", Name: "mysql", IsNotFound: true}), true},
+		"broke in handshake":      {notSent(mysql.ErrInvalidConn), true},
+		"server refused":          {fmt.Errorf("accumulate: %w", &mysql.MySQLError{Number: 1213, Message: "Deadlock found"}), true},
+		"never sent":              {fmt.Errorf("accumulate: %w", driver.ErrBadConn), true},
+		"broke after it was sent": {fmt.Errorf("accumulate: %w", mysql.ErrInvalidConn), false},
+		"out of sync":             {fmt.Errorf("accumulate: %w", mysql.ErrPktSync), false},
+		"anything else":           {fmt.Errorf("accumulate: %w", &net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET}), false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			table := &usageTable{}
@@ -255,70 +278,106 @@ func TestToolUsageRetriesOnlyWhatWasNotCounted(t *testing.T) {
 			fail = false
 			u.flushOnce()
 			written, _ := table.get("web-search")
-			if tc.retried && (written != 1 || failures.retried != 1 || failures.dropped != 0) {
-				t.Errorf("written %d, failures %+v; want written once on the retry", written, failures)
+			retried, dropped, _ := failures.get()
+			if tc.retried && (written != 1 || retried != 1 || dropped != 0) {
+				t.Errorf("written %d, retried %d, dropped %d; want written once on the retry", written, retried, dropped)
 			}
-			if !tc.retried && (written != 0 || failures.dropped != 1 || failures.retried != 0) {
-				t.Errorf("written %d, failures %+v; want dropped, not written again", written, failures)
+			if !tc.retried && (written != 0 || dropped != 1 || retried != 0) {
+				t.Errorf("written %d, retried %d, dropped %d; want dropped, not written again", written, retried, dropped)
 			}
 		})
 	}
 }
 
-// When close gives up on a write part way through a batch, the rows already
-// written are not counted as dropped, and a stuck write that returns after close
-// is not counted again.
+// When close gives up on a write stuck part way through a batch, it counts the
+// stuck row and the rows not yet tried as dropped, writes none of them after, and
+// a stuck write that returns later is not counted again.
 func TestToolUsageCloseCountsOnlyWhatItCannotConfirm(t *testing.T) {
-	table := &usageTable{}
-	failures := &failureCount{}
 	release := make(chan struct{})
 	stuck := make(chan struct{})
-	var once sync.Once
-	u := newToolUsage(func(r model.HourlyUsageStat) error {
-		if r.Model == "file-parse" {
-			once.Do(func() { close(stuck) })
+	var mu sync.Mutex
+	writes := 0
+	failures := &failureCount{}
+	u := newToolUsage(func(model.HourlyUsageStat) error {
+		mu.Lock()
+		writes++
+		first := writes == 1
+		mu.Unlock()
+		if first {
+			close(stuck)
 			<-release
-			return mysql.ErrInvalidConn // would be counted dropped, again
+			return mysql.ErrInvalidConn // would be counted dropped, a second time
 		}
-		return table.write(r)
-	}, testLogger(), time.Hour)
+		return nil
+	}, testLogger(), 10*time.Millisecond)
 	u.setFailureCounter(failures.count)
 	h := time.Now().UTC().Truncate(time.Hour)
 	for _, tool := range []string{"web-search", "web-fetch", "file-parse"} {
 		u.add(usageRow(h, tool, 1))
 	}
-	u.start()
-	go u.flushOnce() // a batch whose file-parse write gets stuck
+	u.start() // the background write of the first row gets stuck
 	select {
 	case <-stuck:
 	case <-time.After(2 * time.Second):
 		t.Fatal("the write did not start")
 	}
 	u.close(50 * time.Millisecond)
+	if retried, dropped, _ := failures.get(); dropped != 3 || retried != 0 {
+		t.Errorf("at close: retried %d, dropped %d; want 3 dropped (the stuck row and the 2 not tried)", retried, dropped)
+	}
 	close(release)
 	time.Sleep(50 * time.Millisecond) // let the stuck write return
-	failures.mu.Lock()
-	defer failures.mu.Unlock()
-	if failures.dropped+failures.retried != 3-countWritten(table) {
-		t.Errorf("failures %+v with %d of 3 rows written; want only the unwritten ones counted, once", failures, countWritten(table))
+	mu.Lock()
+	defer mu.Unlock()
+	if writes != 1 {
+		t.Errorf("%d writes; want only the stuck one: close counted the rest as dropped", writes)
+	}
+	if retried, dropped, _ := failures.get(); dropped != 3 || retried != 0 {
+		t.Errorf("after the stuck write returned: retried %d, dropped %d; want still 3 dropped", retried, dropped)
 	}
 }
 
-func countWritten(table *usageTable) int {
-	table.mu.Lock()
-	defer table.mu.Unlock()
-	return len(table.rows)
+// A write that waits on the database longer than slowAfter is logged and counted
+// as stalled, once; a quick one is not.
+func TestToolUsageReportsAStalledWrite(t *testing.T) {
+	for name, wait := range map[string]time.Duration{"stalled": 200 * time.Millisecond, "quick": 0} {
+		t.Run(name, func(t *testing.T) {
+			failures := &failureCount{}
+			u := newToolUsage(func(model.HourlyUsageStat) error { time.Sleep(wait); return nil }, testLogger(), time.Hour)
+			u.slowAfter = 50 * time.Millisecond
+			u.setFailureCounter(failures.count)
+			u.add(usageRow(time.Now().UTC().Truncate(time.Hour), "web-search", 1))
+			u.flushOnce()
+			time.Sleep(100 * time.Millisecond) // a timer left running would fire now
+			want := 0
+			if wait > 0 {
+				want = 1
+			}
+			if _, _, stalled := failures.get(); stalled != want {
+				t.Errorf("stalled %d, want %d", stalled, want)
+			}
+		})
+	}
 }
 
-// A tool service's Ctrl starts its background writer, and shutdown stops it at
-// once when nothing is left to write (a writer never started would hold close for
-// its whole bound).
+// A tool service's Ctrl starts its background writer: at shutdown the writer
+// stops at once and the last write reaches the database through the live-
+// connection write. A writer never started would hold close for its whole bound
+// and write nothing.
 func TestToolServiceStartsItsUsageWriter(t *testing.T) {
 	c := New(nil, nil, &config.Config{Service: config.Service{Type: "tool"}}, nil, nil, nil, testLogger())
+	table := &mockReconciliationDB{}
+	c.reconciliationDB = table
+	c.toolUsage.add(usageRow(time.Now().UTC().Truncate(time.Hour), "web-search", 1))
 	start := time.Now()
 	c.ShutdownToolUsage()
 	if d := time.Since(start); d > time.Second {
 		t.Errorf("shutdown took %v: the background writer was not running", d)
+	}
+	table.mu.Lock()
+	defer table.mu.Unlock()
+	if len(table.calls) != 1 {
+		t.Errorf("%d rows written at shutdown, want 1", len(table.calls))
 	}
 }
 
@@ -351,10 +410,10 @@ func TestToolUsageMetricOnlyOnAToolService(t *testing.T) {
 		c.SetMetrics(monitor.NewMetrics("test", "0x0000000000000000000000000000000000000001", reg))
 		if c.toolUsage != nil {
 			// The writer counts its failures into this instance's metrics.
-			c.toolUsage.countFailures(2, false)
-			c.toolUsage.countFailures(1, true)
+			c.toolUsage.countFailures(2, toolUsageRetried)
+			c.toolUsage.countFailures(1, toolUsageDropped)
 		} else {
-			c.Metrics().CountToolUsageWriteFailures(2, false)
+			c.Metrics().CountToolUsageWriteFailures(2, toolUsageRetried)
 		}
 		c.ShutdownToolUsage()
 		families, err := reg.Gather()
@@ -375,7 +434,8 @@ func TestToolUsageMetricOnlyOnAToolService(t *testing.T) {
 				}
 			}
 		}
-		if (got != nil) != want || (want && (got["retried"] != 2 || got["dropped"] != 1)) {
+		// stalled is exported at 0 before any stall, so its first one is an increase.
+		if st, ok := got["stalled"]; (got != nil) != want || (want && (got["retried"] != 2 || got["dropped"] != 1 || !ok || st != 0)) {
 			t.Errorf("%s: broker_tool_usage_write_failures_total = %v, exported want %t", svcType, got, want)
 		}
 	}

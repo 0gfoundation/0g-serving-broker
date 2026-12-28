@@ -1285,6 +1285,10 @@ func (d *blockingReconciliationDB) AccumulateHourlyUsage(model.HourlyUsageStat) 
 	return nil
 }
 
+func (d *blockingReconciliationDB) AccumulateHourlyUsageOnLiveConn(r model.HourlyUsageStat) error {
+	return d.AccumulateHourlyUsage(r)
+}
+
 // While the usage table is stuck, calls on one kept-alive connection are answered
 // one after another without waiting on it: the handler only sums the usage, so it
 // returns at once and net/http reads the next request.
@@ -1328,6 +1332,12 @@ func TestToolCallsDoNotWaitOnTheUsageTable(t *testing.T) {
 	}
 
 	call()
+	// The response is sent before the handler adds the row: wait for it.
+	for deadline := time.Now().Add(time.Second); f.c.toolUsage.pendingRows() == 0; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the first call's usage was not added")
+		}
+	}
 	go f.c.toolUsage.flushOnce() // the write of the first call's usage gets stuck
 	select {
 	case <-db.entered:

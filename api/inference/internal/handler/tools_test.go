@@ -5,6 +5,8 @@ import (
 	"net/http"
 	"testing"
 
+	commonconfig "github.com/0glabs/0g-serving-broker/common/config"
+	"github.com/0glabs/0g-serving-broker/common/log"
 	"github.com/0glabs/0g-serving-broker/inference/config"
 	"github.com/0glabs/0g-serving-broker/inference/model"
 )
@@ -53,14 +55,20 @@ func TestGetTools_NotAcknowledged(t *testing.T) {
 	}
 }
 
-// A chain read that fails is answered as on GET /v1/models.
+// A chain read that fails is a fixed 503: the error, which can carry the RPC URL,
+// is logged and not sent on this public route.
 func TestGetTools_ChainError(t *testing.T) {
+	logger, err := log.GetLogger(&commonconfig.LoggerConfig{Format: "text", Level: "error"})
+	if err != nil {
+		t.Fatal(err)
+	}
 	h := newModelsTestHandler(&mockModelsCtrl{
-		serviceErr:    errors.New("rpc down"),
+		serviceErr:    errors.New(`Post "https://rpc.example/v1/SECRETKEY": dial tcp: i/o timeout`),
 		serviceConfig: config.Service{Type: "tool", OwnedBy: "0G Foundation", ModelType: "web-search"},
 	})
-	want := `{"error":"get service for tools: rpc down"}`
-	if w := performRequest(h.GetTools, "GET", "/v1/tools", "", nil); w.Code != http.StatusBadRequest || w.Body.String() != want {
-		t.Errorf("answered %d %s, want 400 %s", w.Code, w.Body, want)
+	h.logger = logger
+	want := `{"error":"tool list unavailable: the service could not be read from chain"}`
+	if w := performRequest(h.GetTools, "GET", "/v1/tools", "", nil); w.Code != http.StatusServiceUnavailable || w.Body.String() != want {
+		t.Errorf("answered %d %s, want 503 %s", w.Code, w.Body, want)
 	}
 }

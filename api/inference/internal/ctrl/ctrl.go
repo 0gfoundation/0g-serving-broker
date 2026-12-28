@@ -82,6 +82,9 @@ type videoPollDB interface {
 // interface. Tests can inject a mock implementation.
 type reconciliationDB interface {
 	AccumulateHourlyUsage(row model.HourlyUsageStat) error
+	// AccumulateHourlyUsageOnLiveConn is used by a tool service's background
+	// writer, which must tell a row not sent from one that may have counted.
+	AccumulateHourlyUsageOnLiveConn(row model.HourlyUsageStat) error
 }
 
 // videoJobOwnerDB is the interface for persisting and looking up the (provider job id ->
@@ -455,7 +458,7 @@ func New(
 			t.IdleConnTimeout = toolIdleConnTimeout
 		}
 		p.toolUsage = newToolUsage(
-			func(r model.HourlyUsageStat) error { return p.reconciliationDB.AccumulateHourlyUsage(r) },
+			func(r model.HourlyUsageStat) error { return p.reconciliationDB.AccumulateHourlyUsageOnLiveConn(r) },
 			logger, toolUsageFlushInterval)
 		p.toolUsage.start()
 	}

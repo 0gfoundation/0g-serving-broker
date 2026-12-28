@@ -43,6 +43,14 @@ func (c *Ctrl) FlushToolUsageForTest() {
 	}
 }
 
+// AddToolUsageForTest sums row into a tool service's reconciliation usage, as a
+// call's response does. No-op on other service types.
+func (c *Ctrl) AddToolUsageForTest(row model.HourlyUsageStat) {
+	if c.toolUsage != nil {
+		c.toolUsage.add(row)
+	}
+}
+
 // SetHTTPClient replaces the internal HTTP client for integration testing.
 // Use this to inject a client that trusts httptest.NewTLSServer certificates.
 func (c *Ctrl) SetHTTPClient(client *http.Client) {

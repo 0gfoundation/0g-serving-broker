@@ -244,6 +244,10 @@ type mockReconciliationDB struct {
 	err   error
 }
 
+func (m *mockReconciliationDB) AccumulateHourlyUsageOnLiveConn(row model.HourlyUsageStat) error {
+	return m.AccumulateHourlyUsage(row)
+}
+
 func (m *mockReconciliationDB) AccumulateHourlyUsage(row model.HourlyUsageStat) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()

@@ -1,6 +1,7 @@
 package ctrl
 
 import (
+	"database/sql/driver"
 	"errors"
 	"sync"
 	"time"
@@ -8,6 +9,7 @@ import (
 	"github.com/go-sql-driver/mysql"
 
 	"github.com/0glabs/0g-serving-broker/common/log"
+	"github.com/0glabs/0g-serving-broker/inference/internal/db"
 	"github.com/0glabs/0g-serving-broker/inference/model"
 )
 
@@ -17,8 +19,21 @@ const toolUsageFlushInterval = 5 * time.Second
 
 // toolUsageCloseTimeout bounds shutdown's wait for the usage writes: the one in
 // progress and a last one. With the server's own 30s it stays under the 40s
-// stop_grace_period the broker container needs.
+// stop_grace_period the broker container needs (one tool service per process).
 const toolUsageCloseTimeout = 5 * time.Second
+
+// toolUsageSlowWrite is how long a usage write may wait on the database before it
+// is reported as stalled. A locked table holds a write for as long as the lock is
+// held (lock_wait_timeout, a year by default), and the write has no client
+// timeout, so without this nothing would show it until shutdown.
+const toolUsageSlowWrite = 30 * time.Second
+
+// Outcomes counted by the failure counter.
+const (
+	toolUsageRetried = "retried" // not written; kept and written again with the next write
+	toolUsageDropped = "dropped" // not confirmed written; logged with its counts
+	toolUsageStalled = "stalled" // a write still waiting after toolUsageSlowWrite
+)
 
 // toolUsageKey is a reconciliation row's key: rows with the same key add up.
 type toolUsageKey struct {
@@ -38,28 +53,32 @@ func keyOfUsage(r model.HourlyUsageStat) toolUsageKey {
 // the database is slow.
 //
 // It holds one row per key, a handful an hour however many calls there are, so
-// it needs no bound. A row whose write failed is kept and added into the next
-// write, with one exception: the driver's ErrInvalidConn, which it returns when
-// the connection broke during the statement, so the row may have been counted.
-// That row is dropped rather than risk counting it twice. Every other failure
-// (the server refused the statement, or the connection could not be made or
-// broke before it was sent) left the row uncounted. The write has no client
-// timeout, which would leave the outcome unknown as well.
+// it needs no bound. A row whose write certainly did not count is kept and added
+// into the next write: no live connection could be had (db.ErrHourlyUsageNotSent:
+// MySQL down or restarting, a connection broken during its handshake or dead in
+// the pool), the server refused the statement (a MySQL error; the statement is
+// one autocommit upsert, so nothing of it applied), or it was never sent
+// (driver.ErrBadConn). Any other failure leaves unknown whether the row counted,
+// and the row is dropped rather than risk counting it twice. The write has no
+// client timeout, which would leave the outcome unknown as well; a write waiting
+// longer than toolUsageSlowWrite is logged and counted as stalled.
 //
-// close bounds the whole shutdown. Rows still summed when it gives up were not
-// written; rows a write was still on may or may not have been. Both, and usage
+// close bounds the whole shutdown. Rows not yet tried when it gives up were not
+// written; the row a write was still on may or may not have been. Both, and usage
 // added after close, are logged and counted as dropped.
 type toolUsage struct {
-	mu       sync.Mutex
-	pending  map[toolUsageKey]model.HourlyUsageStat
-	inflight map[toolUsageKey]model.HourlyUsageStat // taken by a write, not yet written
-	closed   bool                                   // close has begun: no new usage
-	gaveUp   bool                                   // close has accounted for everything
-	failed   func(rows int, dropped bool)           // nil until setFailureCounter
+	mu      sync.Mutex
+	pending map[toolUsageKey]model.HourlyUsageStat // summed since the last take
+	queued  []model.HourlyUsageStat                // taken by a flush, not yet tried
+	writing *model.HourlyUsageStat                 // the row a write is on
+	closed  bool                                   // close has begun: no new usage
+	gaveUp  bool                                   // close has accounted for everything
+	failed  func(rows int, outcome string)         // nil until setFailureCounter
 
-	write    func(model.HourlyUsageStat) error
-	logger   log.Logger
-	interval time.Duration
+	write     func(model.HourlyUsageStat) error
+	logger    log.Logger
+	interval  time.Duration
+	slowAfter time.Duration
 
 	stop     chan struct{}
 	done     chan struct{}
@@ -68,30 +87,29 @@ type toolUsage struct {
 
 func newToolUsage(write func(model.HourlyUsageStat) error, logger log.Logger, interval time.Duration) *toolUsage {
 	return &toolUsage{
-		pending:  map[toolUsageKey]model.HourlyUsageStat{},
-		inflight: map[toolUsageKey]model.HourlyUsageStat{},
-		write:    write,
-		logger:   logger,
-		interval: interval,
-		stop:     make(chan struct{}),
-		done:     make(chan struct{}),
+		pending:   map[toolUsageKey]model.HourlyUsageStat{},
+		write:     write,
+		logger:    logger,
+		interval:  interval,
+		slowAfter: toolUsageSlowWrite,
+		stop:      make(chan struct{}),
+		done:      make(chan struct{}),
 	}
 }
 
-// setFailureCounter sets what counts rows not written: retried ones, and dropped
-// ones (not confirmed written).
-func (u *toolUsage) setFailureCounter(f func(rows int, dropped bool)) {
+// setFailureCounter sets what counts rows not written, by outcome.
+func (u *toolUsage) setFailureCounter(f func(rows int, outcome string)) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	u.failed = f
 }
 
-func (u *toolUsage) countFailures(rows int, dropped bool) {
+func (u *toolUsage) countFailures(rows int, outcome string) {
 	u.mu.Lock()
 	f := u.failed
 	u.mu.Unlock()
 	if f != nil && rows > 0 {
-		f(rows, dropped)
+		f(rows, outcome)
 	}
 }
 
@@ -102,7 +120,7 @@ func (u *toolUsage) add(row model.HourlyUsageStat) {
 	if u.closed {
 		u.mu.Unlock()
 		u.logDropped("added after shutdown, not written", []model.HourlyUsageStat{row})
-		u.countFailures(1, true)
+		u.countFailures(1, toolUsageDropped)
 		return
 	}
 	defer u.mu.Unlock()
@@ -125,70 +143,94 @@ func merge(rows map[toolUsageKey]model.HourlyUsageStat, row model.HourlyUsageSta
 	rows[k] = sum
 }
 
-// take moves the usage still to be written to inflight and returns it.
-func (u *toolUsage) take() []model.HourlyUsageStat {
+// take moves the usage summed so far to queued.
+func (u *toolUsage) take() {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	rows := make([]model.HourlyUsageStat, 0, len(u.pending))
-	for k, r := range u.pending {
-		rows = append(rows, r)
-		u.inflight[k] = r
+	for _, r := range u.pending {
+		u.queued = append(u.queued, r)
 	}
 	u.pending = map[toolUsageKey]model.HourlyUsageStat{}
-	return rows
 }
 
-// outcomeUnknown reports whether a failed write may have been counted: the
-// connection broke while the statement was running.
-func outcomeUnknown(err error) bool {
-	return errors.Is(err, mysql.ErrInvalidConn)
+// next moves the first queued row to writing and returns it; false when none is
+// left (none is once close has given up: it takes them all).
+func (u *toolUsage) next() (model.HourlyUsageStat, bool) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if len(u.queued) == 0 {
+		return model.HourlyUsageStat{}, false
+	}
+	r := u.queued[0]
+	u.queued = u.queued[1:]
+	u.writing = &r
+	return r, true
 }
 
-// flushOnce writes what has been summed. A failed row is added back for the next
-// write, unless its outcome is unknown: then it is dropped. Once close has given
-// up, whatever a write still returns is already accounted for.
+// retryable reports whether a failed write certainly did not count.
+func retryable(err error) bool {
+	var refused *mysql.MySQLError
+	return errors.Is(err, db.ErrHourlyUsageNotSent) || errors.As(err, &refused) || errors.Is(err, driver.ErrBadConn)
+}
+
+// writeWatched writes r, reporting the write as stalled if it waits on the
+// database longer than slowAfter.
+func (u *toolUsage) writeWatched(r model.HourlyUsageStat) error {
+	slow := time.AfterFunc(u.slowAfter, func() {
+		u.logger.Errorf("tool usage: a reconciliation write has waited over %v on the database (a locked table?); usage is kept in memory meanwhile", u.slowAfter)
+		u.countFailures(1, toolUsageStalled)
+	})
+	defer slow.Stop()
+	return u.write(r)
+}
+
+// flushOnce writes what has been summed. A row whose write certainly did not
+// count is added back for the next write; one whose outcome is unknown is
+// dropped. Once close has given up, it writes nothing more, and what a write
+// still returns is already accounted for.
 func (u *toolUsage) flushOnce() {
+	u.take()
 	var retried, unknown int
 	var retryErr, unknownErr error
-	for _, r := range u.take() {
-		u.mu.Lock()
-		gaveUp := u.gaveUp
-		u.mu.Unlock()
-		if gaveUp {
-			break // close has counted the rest as dropped: do not write them now
+	for {
+		r, ok := u.next()
+		if !ok {
+			break
 		}
-		err := u.write(r)
+		err := u.writeWatched(r)
 		u.mu.Lock()
 		if u.gaveUp {
 			u.mu.Unlock()
-			continue
+			break
 		}
-		delete(u.inflight, keyOfUsage(r))
+		u.writing = nil
 		switch {
 		case err == nil:
-		case outcomeUnknown(err):
-			unknown++
-			unknownErr = err
-		default:
+		case retryable(err):
 			merge(u.pending, r) // after close begins too: close takes what is left
 			retried++
 			retryErr = err
+		default:
+			unknown++
+			unknownErr = err
 		}
 		u.mu.Unlock()
-		if err != nil && outcomeUnknown(err) {
-			u.logDropped("the connection broke during the write: it may or may not have been written", []model.HourlyUsageStat{r})
+		if err != nil && !retryable(err) {
+			u.logDropped("its write failed after it was sent: it may or may not have been written", []model.HourlyUsageStat{r})
 		}
 	}
 	u.mu.Lock()
 	closing := u.closed
 	u.mu.Unlock()
-	if retried > 0 && !closing {
+	if retried > 0 {
 		u.logger.Errorf("tool usage: %d reconciliation rows not written, kept for the next write: %v", retried, retryErr)
-		u.countFailures(retried, false)
+		if !closing { // at shutdown there is no next write: close counts them as dropped
+			u.countFailures(retried, toolUsageRetried)
+		}
 	}
 	if unknown > 0 {
-		u.logger.Errorf("tool usage: %d reconciliation rows dropped, the connection broke during their write: %v", unknown, unknownErr)
-		u.countFailures(unknown, true)
+		u.logger.Errorf("tool usage: %d reconciliation rows dropped, their write failed after it was sent: %v", unknown, unknownErr)
+		u.countFailures(unknown, toolUsageDropped)
 	}
 }
 
@@ -217,8 +259,8 @@ func (u *toolUsage) start() {
 }
 
 // close stops the background writes and writes what is left, all within timeout.
-// What is not written by then is logged and counted as dropped: rows still
-// summed (not written) and rows a write is still on (may or may not be written).
+// What is not written by then is logged and counted as dropped: rows not yet
+// tried (not written) and the row a write is still on (may or may not be).
 // Call it after the server has stopped serving, once start has been called.
 func (u *toolUsage) close(timeout time.Duration) {
 	u.stopOnce.Do(func() {
@@ -241,17 +283,18 @@ func (u *toolUsage) close(timeout time.Duration) {
 
 		u.mu.Lock()
 		u.gaveUp = true
-		var notWritten, maybeWritten []model.HourlyUsageStat
+		notWritten := append([]model.HourlyUsageStat(nil), u.queued...)
 		for _, r := range u.pending {
 			notWritten = append(notWritten, r)
 		}
-		for _, r := range u.inflight {
-			maybeWritten = append(maybeWritten, r)
+		var maybeWritten []model.HourlyUsageStat
+		if u.writing != nil {
+			maybeWritten = append(maybeWritten, *u.writing)
 		}
-		u.pending, u.inflight = nil, nil
+		u.pending, u.queued, u.writing = nil, nil, nil
 		u.mu.Unlock()
 		u.logDropped("shutdown, not written", notWritten)
 		u.logDropped("shutdown, its write had not finished: it may or may not be written", maybeWritten)
-		u.countFailures(len(notWritten)+len(maybeWritten), true)
+		u.countFailures(len(notWritten)+len(maybeWritten), toolUsageDropped)
 	})
 }

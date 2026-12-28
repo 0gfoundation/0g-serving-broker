@@ -585,21 +585,23 @@ func (m *Metrics) EnableToolUsageMetrics() {
 	}
 	m.toolUsageWriteFailures = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name:        "broker_tool_usage_write_failures_total",
-		Help:        "Reconciliation rows (hourly_usage_stat) a tool service failed to write, counted per failed write, labeled by outcome: retried (not written, e.g. refused by the database or MySQL unreachable; kept in memory and written again with the next write, so a row failing repeatedly counts each time) or dropped (not confirmed written: the connection broke during the write, so it may or may not have been counted; or still unwritten, or still being written, when shutdown's bounded wait ended; or added after shutdown began). A row sums one tool's calls in one hour since the previous write (normally 5s).",
+		Help:        "Reconciliation rows (hourly_usage_stat) a tool service did not write, by outcome: retried (the write certainly did not count, e.g. MySQL unreachable or the statement refused; kept in memory and written again with the next write, counted at each failed write); dropped (not confirmed written: the write failed after it was sent, so it may or may not have counted; or not written, or still being written, when shutdown's bounded wait ended; or added after shutdown began; each is logged with its counts); stalled (a write has waited over 30s on the database, e.g. a locked table; its rows stay in memory). A row sums one tool's calls in one hour not yet written.",
 		ConstLabels: m.constLabels,
 	}, []string{"outcome"})
 	m.reg.MustRegister(m.toolUsageWriteFailures)
+	// Every outcome exported from the start, at 0, so the first failure is an
+	// increase an alert sees, not a new series.
+	for _, outcome := range []string{"retried", "dropped", "stalled"} {
+		m.toolUsageWriteFailures.WithLabelValues(outcome)
+	}
 }
 
-// CountToolUsageWriteFailures adds rows to broker_tool_usage_write_failures_total.
-// Safe to call when EnableToolUsageMetrics was not (no-op).
-func (m *Metrics) CountToolUsageWriteFailures(rows int, dropped bool) {
+// CountToolUsageWriteFailures adds rows to broker_tool_usage_write_failures_total
+// under outcome (retried, dropped or stalled). Safe to call when
+// EnableToolUsageMetrics was not (no-op).
+func (m *Metrics) CountToolUsageWriteFailures(rows int, outcome string) {
 	if m == nil || m.toolUsageWriteFailures == nil {
 		return
-	}
-	outcome := "retried"
-	if dropped {
-		outcome = "dropped"
 	}
 	m.toolUsageWriteFailures.WithLabelValues(outcome).Add(float64(rows))
 }

@@ -5,6 +5,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/0glabs/0g-serving-broker/common/errors"
 	constant "github.com/0glabs/0g-serving-broker/inference/const"
 )
 
@@ -41,7 +42,10 @@ type ToolListResponse struct {
 func (h *Handler) GetTools(ctx *gin.Context) {
 	svc, err := h.modelsCtrl.GetCachedService(ctx)
 	if err != nil {
-		handleBrokerError(ctx, err, "get service for tools")
+		// The route is public, and a chain read's error can carry the RPC URL (with
+		// any key in it): log it, answer a fixed 503.
+		h.logger.Errorf("get service for tools: %v", err)
+		handleBrokerError(ctx, errors.ServiceUnavailable(errors.New("tool list unavailable: the service could not be read from chain")), "")
 		return
 	}
 	cfg := h.modelsCtrl.GetServiceConfig()
