@@ -23,6 +23,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	dto "github.com/prometheus/client_model/go"
 
 	"github.com/0glabs/0g-serving-broker/common/middleware"
 	"github.com/0glabs/0g-serving-broker/inference/config"
@@ -703,14 +704,45 @@ func TestToolCallerHangUpIsTheCallers(t *testing.T) {
 			}
 		})
 	}
-	// A reset the caller did not cause stays the broker's, as on main.
+	// A large upload cut off is counted under file-parse, as a slow one is.
 	engine, _, metrics := newServerChainMetrics(t, constant.ServiceTypeTool, true)
 	req := httptest.NewRequest(http.MethodPost, "/v1/proxy/tools/run", nil)
-	req.Body, req.ContentLength = &resetBody{}, 1000
+	req.Body, req.ContentLength = &cutBody{}, 2<<20
 	req.Header.Set("Authorization", routerSession(t))
 	w := httptest.NewRecorder()
+	engine.ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest || !hasModelLabel(t, metrics.RequestCount, constant.ToolFileParse) {
+		t.Errorf("a large upload cut off: answered %d, counted under file-parse %t; want 400 and true", w.Code, hasModelLabel(t, metrics.RequestCount, constant.ToolFileParse))
+	}
+
+	// A reset the caller did not cause stays the broker's, as on main.
+	engine, _, metrics = newServerChainMetrics(t, constant.ServiceTypeTool, true)
+	req = httptest.NewRequest(http.MethodPost, "/v1/proxy/tools/run", nil)
+	req.Body, req.ContentLength = &resetBody{}, 1000
+	req.Header.Set("Authorization", routerSession(t))
+	w = httptest.NewRecorder()
 	engine.ServeHTTP(w, req)
 	if w.Code != http.StatusBadRequest || w.Header().Get(monitor.FailureSourceHeader) != monitor.FailureSourceBroker || testutil.CollectAndCount(metrics.ErrorCount) != 1 {
 		t.Errorf("a read error with the caller still there: answered %d with %q, %d error series; want 400, broker, 1", w.Code, w.Header().Get(monitor.FailureSourceHeader), testutil.CollectAndCount(metrics.ErrorCount))
 	}
+}
+
+// hasModelLabel reports whether vec has a series whose model label is model.
+func hasModelLabel(t *testing.T, vec *prometheus.CounterVec, model string) bool {
+	t.Helper()
+	ch := make(chan prometheus.Metric, 64)
+	vec.Collect(ch)
+	close(ch)
+	for m := range ch {
+		var pb dto.Metric
+		if err := m.Write(&pb); err != nil {
+			t.Fatal(err)
+		}
+		for _, l := range pb.GetLabel() {
+			if l.GetName() == "model" && l.GetValue() == model {
+				return true
+			}
+		}
+	}
+	return false
 }

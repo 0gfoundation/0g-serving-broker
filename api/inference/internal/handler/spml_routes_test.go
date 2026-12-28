@@ -42,11 +42,12 @@ func TestSpmlRoutesOnlyForSPML(t *testing.T) {
 	}
 }
 
-// A tool service has /v1/tools and no async routes; every other service type keeps
-// the async routes and has no /v1/tools, as on main.
+// A tool service has /v1/tools and no async or LoRA routes, which read a body
+// before they know the caller; every other service type keeps them and has no
+// /v1/tools, as on main.
 func TestToolServiceRoutes(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	async := []string{"/v1/async/images/generations", "/v1/async/images/edits", "/v1/async/jobs/:jobID"}
+	async := []string{"/v1/async/images/generations", "/v1/async/images/edits", "/v1/async/jobs/:jobID", "/v1/lora/adapters/deploy", "/v1/lora/adapters", "/v1/lora/adapters/:name"}
 	for _, svcType := range []string{constant.ServiceTypeTool, constant.ServiceTypeChatbot, constant.ServiceTypeTextToImage, constant.ServiceTypeSpeechToText} {
 		h := &Handler{
 			ctrl:        &ctrl.Ctrl{Service: config.Service{Type: svcType}},

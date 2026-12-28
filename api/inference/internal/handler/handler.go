@@ -168,13 +168,16 @@ func (h *Handler) Register(r *gin.Engine) {
 		asyncGroup.GET("/jobs/:jobID", h.GetAsyncJob)
 	}
 
-	// LoRA adapter management API (called by user CLI)
-	loraGroup := group.Group("/lora")
-	loraGroup.Use(corsMiddleware())
-	loraGroup.Use(middleware.RateLimitMiddleware(h.rateLimiter))
-	loraGroup.POST("/adapters/deploy", h.DeployAdapter)
-	loraGroup.GET("/adapters", h.ListAdapters)
-	loraGroup.GET("/adapters/:name", h.GetAdapterStatus)
+	// LoRA adapter management API (called by user CLI). Not on a tool service,
+	// which serves no adapters, for the same reason as the async routes.
+	if h.ctrl.Service.Type != constant.ServiceTypeTool {
+		loraGroup := group.Group("/lora")
+		loraGroup.Use(corsMiddleware())
+		loraGroup.Use(middleware.RateLimitMiddleware(h.rateLimiter))
+		loraGroup.POST("/adapters/deploy", h.DeployAdapter)
+		loraGroup.GET("/adapters", h.ListAdapters)
+		loraGroup.GET("/adapters/:name", h.GetAdapterStatus)
+	}
 
 	// Internal API: fine-tuning broker pushes adapter keys here
 	internal := r.Group("/internal/v1")

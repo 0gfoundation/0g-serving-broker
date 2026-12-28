@@ -328,6 +328,11 @@ func (p *Proxy) globalConcurrencyMiddleware() gin.HandlerFunc {
 				return
 			}
 			defer p.concurrencyLimiter.Release()
+			// A small body is held to the same deadline (the grace, in effect),
+			// so a stalled upload cannot keep a global slot either.
+			if c.Request.ContentLength > 0 {
+				p.limitLargeBodyRead(c)
+			}
 			c.Next()
 			return
 		}
@@ -375,7 +380,7 @@ const (
 )
 
 // limitLargeBodyRead sets the connection's read deadline to the time c's body
-// may take. On HTTP/1, net/http clears it once the handler has read the body to
+// may take (a tool body of any size; the name dates from large ones). On HTTP/1, net/http clears it once the handler has read the body to
 // EOF (the proxy reads it whole), so a call then waiting for its tool is not cut
 // off. If the writer cannot set one (a test recorder), it warns once, and the
 // server's own read timeout, if any, is the only bound.

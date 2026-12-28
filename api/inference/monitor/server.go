@@ -499,8 +499,15 @@ func NewMetrics(serverName, providerAddress string, reg prometheus.Registerer) *
 
 	m.RequestRejectedTotal = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
+			// The HELP text is main's, unchanged for every service type. On a tool
+			// service: tool_concurrency is its file-parse cap; global_concurrency
+			// comes after the caller gate, so only a whitelisted caller with a valid
+			// session drives it; not_whitelisted is checked before any slot by the
+			// address the token claims, unverified, so anyone can drive it and it
+			// carries no user attribution (a whitelist missing the router's wallet
+			// shows here too; the router reports it as 403 tool_caller_not_allowed).
 			Name:        "broker_requests_rejected_total",
-			Help:        "Total number of requests rejected before reaching the upstream, labeled by reason (rate_limit, tpm_limit, ipm_limit, concurrency, global_concurrency, backend_overloaded, tool_concurrency, not_whitelisted, model_mismatch, model_expired, insufficient_balance, not_acknowledged, account_not_exist, upstream_error). global_concurrency (the broker-wide capacity cap) and backend_overloaded (the engine reports itself saturated) are reasons an UNAUTHENTICATED caller can drive: both abort ahead of session validation, so they carry no user attribution. On a tool service they come after the caller gate, so only a whitelisted caller with a valid session drives them there. On a tool service not_whitelisted is one too: its callers are checked before any slot, by the address their token claims, unverified, so anyone can drive it and it carries no user attribution. A whitelist missing the router's wallet shows here as well, and cannot be told apart from strangers here; the router reports it as 403 tool_caller_not_allowed (error_id=tool_provider_caller_not_allowed).",
+			Help:        "Total number of requests rejected before reaching the upstream, labeled by reason (rate_limit, tpm_limit, ipm_limit, concurrency, global_concurrency, backend_overloaded, model_mismatch, model_expired, insufficient_balance, not_acknowledged, account_not_exist, upstream_error). global_concurrency (the broker-wide capacity cap) and backend_overloaded (the engine reports itself saturated) are the reasons an UNAUTHENTICATED caller can drive: both abort ahead of session validation, so they carry no user attribution.",
 			ConstLabels: constLabels,
 		},
 		[]string{"reason"},

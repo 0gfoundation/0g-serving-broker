@@ -16,9 +16,15 @@
 # service types and keeps nginx's defaults. (The integration/config wizard does not
 # set up a tool broker.) They also buffer the whole body before calling the
 # broker (nginx's default), so nginx, not the broker, holds a slow upload: the
-# broker's read deadline for large tool bodies (below) never fires behind them,
+# broker's read deadline for tool bodies (below) never fires behind them,
 # and a body that stalls for client_body_timeout ends with nginx closing the
 # connection, with no response, instead of the broker's 408 request_timeout.
+#
+# To run it: the compose files here run a chatbot broker beside a model on a GPU.
+# A tool broker needs no GPU and no model; it needs the tool server (and its
+# file-parser) as a compose service named tool-server (the tool-server repository's
+# dev-machine/compose.yml has one), with nginx.tool.conf mounted in place of
+# nginx.conf.
 
 interval:
   autoSettleBufferTime: "60s"
@@ -79,9 +85,15 @@ providerHttp:
 # takes a global slot and, once named, a file slot too); a large one must
 # arrive at 1 MiB/s or faster (plus 5s), unless a buffering proxy in front sends it
 # (see the top). Memory: a file call holds several copies of its body and its
-# result at once: 8 concurrent files of about 11 MiB sealed measured about 900 MiB
-# of memory without GOMEMLIMIT, about 500 MiB with GOMEMLIMIT=700MiB. Size the CVM
-# for that, and set GOMEMLIMIT; a global slot holds at most a 1 MiB tool body.
+# result at once. 8 concurrent files of about 11 MiB sealed, with small results,
+# measured about 900 MiB without GOMEMLIMIT and 500 MiB with GOMEMLIMIT=700MiB
+# (2026-12-23, before ocr_pages); a file-parse with pages as pictures returns up to
+# about 6 MB more per call, not yet measured. Leave room above that, and set
+# GOMEMLIMIT; a global slot holds at most a 1 MiB tool body.
+# Only these two limits apply: a tool service serves only its whitelist, and
+# whitelisted callers skip the per-user limits (perUserRPM, perUserBurst,
+# maxPerUserConcurrent, perUserTPM, perUserIPM, perUserOverrides), so setting
+# them throttles nothing.
 concurrencyLimit:
   maxGlobalConcurrent: 20
   maxFileParseConcurrent: 8

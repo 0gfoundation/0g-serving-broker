@@ -49,8 +49,13 @@ func newToolFixture(t *testing.T) (*e2eeTestFixture, *mockReconciliationDB) {
 
 func (f *e2eeTestFixture) sealToolRequest(t *testing.T) []byte {
 	t.Helper()
+	return f.sealToolRequestOf(t, toolPlainRequest)
+}
+
+func (f *e2eeTestFixture) sealToolRequestOf(t *testing.T, plain string) []byte {
+	t.Helper()
 	var req wire.Request
-	if err := json.Unmarshal([]byte(toolPlainRequest), &req); err != nil {
+	if err := json.Unmarshal([]byte(plain), &req); err != nil {
 		t.Fatal(err)
 	}
 	sealed, err := wire.SealRequestFor(wire.ProfileTool, f.encPub, req, nil, f.signerAddr, f.clientEphPub)
@@ -63,11 +68,16 @@ func (f *e2eeTestFixture) sealToolRequest(t *testing.T) []byte {
 // sealedToolCtx is a context as it stands after the proxy opened a sealed request.
 func (f *e2eeTestFixture) sealedToolCtx(t *testing.T) (*gin.Context, *httptest.ResponseRecorder, []byte) {
 	t.Helper()
+	return f.sealedToolCtxOf(t, toolPlainRequest)
+}
+
+func (f *e2eeTestFixture) sealedToolCtxOf(t *testing.T, plain string) (*gin.Context, *httptest.ResponseRecorder, []byte) {
+	t.Helper()
 	gin.SetMode(gin.TestMode)
 	rec := httptest.NewRecorder()
 	ctx, _ := gin.CreateTestContext(rec)
 	ctx.Request = httptest.NewRequest("POST", constant.ServicePrefix+ToolRoute, nil)
-	body, err := unsealOn(f.c, ctx, f.sealToolRequest(t))
+	body, err := unsealOn(f.c, ctx, f.sealToolRequestOf(t, plain))
 	if err != nil {
 		t.Fatalf("unseal: %v", err)
 	}
@@ -434,7 +444,11 @@ func TestFailToolTransportAttributesACallerHangUpToTheCaller(t *testing.T) {
 	} {
 		f, _ := newToolFixture(t)
 		ctx, _, _ := f.sealedToolCtx(t)
-		_ = f.c.failToolTransport(ctx, &url.Error{Op: "Post", Err: cause})
+		// A hang-up is answered and logged once, at Warn, so no error comes back
+		// for the proxy to log again.
+		if err := f.c.failToolTransport(ctx, &url.Error{Op: "Post", Err: cause}); (err == nil) != (want == monitor.FailureSourceClient) {
+			t.Errorf("%v: err = %v", cause, err)
+		}
 		if got := ctx.GetString(monitor.CtxKeyFailureSource); got != want {
 			t.Errorf("%v: failure source = %q, want %q", cause, got, want)
 		}
@@ -1082,8 +1096,10 @@ func TestToolCallIsBoundedAndFollowsTheCaller(t *testing.T) {
 			if took := time.Since(start); took > 2*time.Second {
 				t.Fatalf("the call took %v", took)
 			}
-			if err == nil {
-				t.Fatal("a call the tool server never answered succeeded")
+			// A hang-up is answered and logged in place, so it returns no error
+			// for the proxy to log again; a timeout returns one.
+			if (err == nil) != tt.hangUp {
+				t.Fatalf("err = %v", err)
 			}
 			wantToolError(t, rec, errToolBackendFailed)
 			if got := ctx.GetString(monitor.CtxKeyFailureSource); got != tt.source {
@@ -1154,6 +1170,24 @@ func TestHandleToolResponseRefusesAnOversizedResult(t *testing.T) {
 	}
 	if len(recon.calls) != 0 {
 		t.Errorf("recorded %d usage rows", len(recon.calls))
+	}
+}
+
+// On a broker offering several tools, a call for one that is not service.model is
+// checked against the tool it named, and answered.
+func TestHandleToolResponseForASecondTool(t *testing.T) {
+	f, recon := newToolFixture(t)
+	f.c.Service.ModelPricing = []config.ModelPricingEntry{{Model: "web-search"}, {Model: "web-fetch"}}
+	if err := f.c.Service.BuildModelPricingMap(); err != nil {
+		t.Fatal(err)
+	}
+	ctx, rec, body := f.sealedToolCtxOf(t, `{"tool":"web-fetch","input":{"url":"https://example.com/`+toolMarker+`"}}`)
+	result := `{"tool":"web-fetch","output":{"text":"` + toolMarker + `"},"usage":{"units":1}}`
+	if err := f.c.handleToolResponse(ctx, toolHTTPResponse(200, result), body, model.Request{IsWhitelisted: true}); err != nil {
+		t.Fatalf("a web-fetch result on a web-search broker was refused: %v (%s)", err, rec.Body)
+	}
+	if rec.Code != http.StatusOK || len(recon.calls) != 1 {
+		t.Errorf("answered %d with %d usage rows, want 200 and 1", rec.Code, len(recon.calls))
 	}
 }
 

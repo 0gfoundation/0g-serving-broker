@@ -82,8 +82,8 @@ func TestLargeToolBodyAdmission(t *testing.T) {
 }
 
 // On a real connection a large tool body that stops arriving is cut off at its
-// read deadline, and its file-parse slot comes back; a small body is not held
-// to it.
+// read deadline, and its file-parse slot comes back; so is a small body, which
+// would otherwise hold a global slot.
 func TestLargeToolBodyReadDeadline(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	p := newLargeBodyProxy(constant.ServiceTypeTool)
@@ -122,19 +122,43 @@ func TestLargeToolBodyReadDeadline(t *testing.T) {
 		t.Errorf("file-parse slots after the cut-off = %d, want 0", got)
 	}
 
-	// A small body sent slower than the grace is not held to it.
+	// A small body that stops arriving is cut off too, and its global slot
+	// comes back.
 	conn2, err := net.Dial("tcp", strings.TrimPrefix(srv.URL, "http://"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer conn2.Close()
 	_, _ = io.WriteString(conn2, "POST /x HTTP/1.1\r\nHost: x\r\nAuthorization: "+routerSession(t)+"\r\nContent-Length: 6\r\n\r\nabc")
-	time.Sleep(600 * time.Millisecond)
-	_, _ = io.WriteString(conn2, "def")
+	select {
+	case err := <-readErr:
+		if err == nil {
+			t.Error("a small body that stopped arriving was read without error")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a small body that stopped arriving was not cut off at its read deadline")
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for p.concurrencyLimiter.GetActive() != 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := p.concurrencyLimiter.GetActive(); got != 0 {
+		t.Errorf("global slots after the cut-off = %d, want 0", got)
+	}
+
+	// A small body that arrives within the grace is read whole.
+	conn3, err := net.Dial("tcp", strings.TrimPrefix(srv.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn3.Close()
+	_, _ = io.WriteString(conn3, "POST /x HTTP/1.1\r\nHost: x\r\nAuthorization: "+routerSession(t)+"\r\nContent-Length: 6\r\n\r\nabc")
+	time.Sleep(100 * time.Millisecond)
+	_, _ = io.WriteString(conn3, "def")
 	select {
 	case err := <-readErr:
 		if err != nil {
-			t.Errorf("a small body sent over 600ms: %v", err)
+			t.Errorf("a small body sent within the grace: %v", err)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("a small body was never read")
@@ -197,19 +221,21 @@ func TestLargeToolBodyDeadlineClearedAfterBody(t *testing.T) {
 	})
 	srv := httptest.NewServer(r)
 	t.Cleanup(srv.Close)
-	req, err := http.NewRequest(http.MethodPost, srv.URL+"/x", strings.NewReader(strings.Repeat("a", 2<<20)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	req.Header.Set("Authorization", routerSession(t))
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	body, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK || string(body) != "done" {
-		t.Errorf("a call waiting past the read deadline after its body: %d %q, want 200 done", resp.StatusCode, body)
+	for _, size := range []int{2 << 20, 100} {
+		req, err := http.NewRequest(http.MethodPost, srv.URL+"/x", strings.NewReader(strings.Repeat("a", size)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", routerSession(t))
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || string(body) != "done" {
+			t.Errorf("a %d-byte call waiting past the read deadline after its body: %d %q, want 200 done", size, resp.StatusCode, body)
+		}
 	}
 }
 
