@@ -11,9 +11,10 @@
 #     the default is 60s);
 #   - not give up on a body still arriving (nginx: client_body_timeout, default
 #     60s between two reads, not for the whole body).
-# provider/nginx.conf, all-in-one/nginx.conf and the one integration/config
-# generates set all three, on that location only, so a chatbot or other broker
-# behind the same files keeps nginx's defaults. They also buffer the whole body before calling the
+# provider/nginx.tool.conf and all-in-one/nginx.tool.conf set all three, on that
+# location only; mount one of them in place of nginx.conf, which is for the other
+# service types and keeps nginx's defaults. (The integration/config wizard does not
+# set up a tool broker.) They also buffer the whole body before calling the
 # broker (nginx's default), so nginx, not the broker, holds a slow upload: the
 # broker's read deadline for large tool bodies (below) never fires behind them,
 # and a body that stalls for client_body_timeout ends with nginx closing the
@@ -61,7 +62,8 @@ service:
   outputPrice: "0"
 
 # Longer than the slowest tool (file-parse: 37s in the tool server), and shorter than
-# nginx's default of 60s where nginx is in front. The router has to wait longer than this.
+# the proxy in front waits for the broker (90s in nginx.tool.conf). The router has to
+# wait longer than this.
 # The broker never waits for a tool server longer than 50s, whatever is set here; a
 # shorter value still applies.
 providerHttp:

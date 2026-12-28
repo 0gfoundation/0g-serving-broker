@@ -358,7 +358,6 @@ type DeploymentConfig struct {
 	TeeNode       TeeNode // TEE node selection (replaces UseTest)
 	UseMonitoring bool
 	UseNginx      bool
-	ToolService   bool   // service.type is tool
 	ConfigFile    string // Local config file name
 	ConfigPath    string // Source path in TEE node (e.g., /dstack/user_config.yml)
 	Ports         PortConfig
@@ -473,20 +472,6 @@ const dockerComposeTemplate = `services:
               resolver 127.0.0.11 valid=30s;
               set $$broker_backend ${BROKER_BACKEND};
       
-{{- if .ToolService}}
-              # A tool broker's one route, where a sealed file arrives. Only here
-              # are the limits raised, and only on a tool broker: every other
-              # service keeps nginx's defaults.
-              location = /v1/proxy/tools/run {
-                  client_max_body_size 32m;
-                  proxy_read_timeout 90s;
-                  client_body_timeout 60s;
-                  proxy_pass http://$$broker_backend;
-                  proxy_set_header Host $$host;
-                  proxy_set_header X-Real-IP $$remote_addr;
-              }
-{{- end}}
-
               location /v1/proxy {
                   proxy_pass http://$$broker_backend;
                   proxy_set_header Host $$host;
@@ -498,16 +483,6 @@ const dockerComposeTemplate = `services:
                   proxy_set_header Host $$host;
                   proxy_set_header X-Real-IP $$remote_addr;
               }
-
-{{- if .ToolService}}
-
-              # A tool broker's catalog, read by the health monitor.
-              location = /v1/tools {
-                  proxy_pass http://$$broker_backend;
-                  proxy_set_header Host $$host;
-                  proxy_set_header X-Real-IP $$remote_addr;
-              }
-{{- end}}
       
               location / {
                   allow 127.0.0.1;
@@ -900,9 +875,6 @@ type TemplateData struct {
 	BrokerImage          string
 	ControllerPort       string
 	ControllerExposePort bool
-	// ToolService is a deployment of service.type tool: only it gets nginx's
-	// locations for /v1/proxy/tools/run and /v1/tools.
-	ToolService bool
 }
 
 var requiredFields = []RequiredField{
@@ -1526,7 +1498,7 @@ func main() {
 
 	// Step 2: Load and configure YAML config (with monitoring setting)
 	fmt.Println("\n📋 Step 2: Configuration File Setup")
-	configFile, configPath, generated, err := generateYAMLConfig(originalDir, deployLLM, targetTeeAddress, targetSeparated, verifierUrl, additionalHeaders, useMonitoring, networkType, teeNodeType, revenueTransferConfig.TargetAddress, revenueTransferConfig.ReserveAmount, revenueTransferConfig.Interval, controllerConfig.Enable, controllerConfig.AdminAddress, modelInfoConfig, ownedBy, providerType, providerIdentity)
+	configFile, configPath, _, err := generateYAMLConfig(originalDir, deployLLM, targetTeeAddress, targetSeparated, verifierUrl, additionalHeaders, useMonitoring, networkType, teeNodeType, revenueTransferConfig.TargetAddress, revenueTransferConfig.ReserveAmount, revenueTransferConfig.Interval, controllerConfig.Enable, controllerConfig.AdminAddress, modelInfoConfig, ownedBy, providerType, providerIdentity)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error generating YAML config: %v\n", err)
 		os.Exit(1)
@@ -1541,7 +1513,6 @@ func main() {
 	}
 	deployConfig.ConfigFile = configFile
 	deployConfig.ConfigPath = configPath
-	deployConfig.ToolService = generated != nil && generated.Service.Type == "tool"
 	deployConfig.DeployLLM = deployLLM
 	deployConfig.LLMModel = llmModel
 	deployConfig.TeeNode = teeNodeType
@@ -1623,6 +1594,19 @@ func promptOutputDirectory() (string, error) {
 	return outputDir, nil
 }
 
+// refuseToolService stops the wizard on a tool service (service.type tool). The
+// wizard's config has none of the settings a tool broker needs (modelPricing,
+// priceDenomination, providerHttp, concurrencyLimit.maxFileParseConcurrent,
+// monitor.metricsReader) and would drop them without a word, and its nginx keeps
+// the limits that refuse a sealed file. A tool broker starts from
+// provider/config.tool.example.yaml and provider/nginx.tool.conf instead.
+func refuseToolService(c *Config) error {
+	if c != nil && c.Service.Type == "tool" {
+		return fmt.Errorf("service.type tool is not supported by this wizard: start from provider/config.tool.example.yaml and provider/nginx.tool.conf")
+	}
+	return nil
+}
+
 func generateYAMLConfig(originalDir string, deployLLM bool, targetTeeAddress string, targetSeparated bool, verifierUrl string, additionalHeaders map[string]string, useMonitoring bool, networkType string, teeNode TeeNode, revenueTargetAddress string, revenueReserveAmount string, revenueInterval durationYAML, controllerEnable bool, controllerAdminAddress string, modelInfo *ModelInfo, ownedBy string, providerType string, providerIdentity string) (string, string, *Config, error) {
 	reader := bufio.NewReader(os.Stdin)
 
@@ -1676,6 +1660,9 @@ func generateYAMLConfig(originalDir string, deployLLM bool, targetTeeAddress str
 	config, err := loadAndMergeConfigs(baseConfigPath, userConfigPath)
 	if err != nil {
 		return "", "", nil, fmt.Errorf("failed to load configs: %v", err)
+	}
+	if err := refuseToolService(config); err != nil {
+		return "", "", nil, err
 	}
 
 	// Set the new TEE-related fields
@@ -1981,7 +1968,6 @@ func generateDeploymentFiles(config *DeploymentConfig) error {
 		ImageDigest:          config.ImageDigest,
 		ControllerPort:       config.ControllerPort,
 		ControllerExposePort: config.ControllerExposePort,
-		ToolService:          config.ToolService,
 	}
 
 	// Generate docker-compose.yml only

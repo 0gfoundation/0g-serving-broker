@@ -204,46 +204,37 @@ func TestEveryCombinationRendersParseableYAML(t *testing.T) {
 			for _, nginx := range []bool{false, true} {
 				for _, monitoring := range []bool{false, true} {
 					for _, fileLog := range []bool{false, true} {
-						for _, tool := range []bool{false, true} {
-							data := dataFor(node, controller)
-							data.UseNginx = nginx
-							data.UseMonitoring = monitoring
-							data.EnableFileLog = fileLog
-							data.ToolService = tool
+						data := dataFor(node, controller)
+						data.UseNginx = nginx
+						data.UseMonitoring = monitoring
+						data.EnableFileLog = fileLog
 
-							name := string(node)
-							for flag, on := range map[string]bool{"nginx": nginx, "monitoring": monitoring, "filelog": fileLog, "controller": controller, "tool": tool} {
-								if on {
-									name += "+" + flag
+						name := string(node)
+						for flag, on := range map[string]bool{"nginx": nginx, "monitoring": monitoring, "filelog": fileLog, "controller": controller} {
+							if on {
+								name += "+" + flag
+							}
+						}
+						t.Run(name, func(t *testing.T) {
+							rendered := renderCompose(t, data)
+							var parsed struct {
+								Services map[string]any `yaml:"services"`
+								Volumes  map[string]any `yaml:"volumes"`
+							}
+							if err := yaml.Unmarshal([]byte(rendered), &parsed); err != nil {
+								t.Fatalf("the generated compose is not parseable YAML: %v", err)
+							}
+							if len(parsed.Services) == 0 {
+								t.Fatal("the generated compose defines no services")
+							}
+							// Every volume a service mounts by name must be declared, or compose
+							// refuses the file at startup rather than at parse.
+							if strings.Contains(rendered, "zg-tee:"+attestSocketDir) {
+								if _, ok := parsed.Volumes["zg-tee"]; !ok {
+									t.Error("services mount zg-tee but it is not declared")
 								}
 							}
-							t.Run(name, func(t *testing.T) {
-								rendered := renderCompose(t, data)
-								var parsed struct {
-									Services map[string]any `yaml:"services"`
-									Volumes  map[string]any `yaml:"volumes"`
-								}
-								if err := yaml.Unmarshal([]byte(rendered), &parsed); err != nil {
-									t.Fatalf("the generated compose is not parseable YAML: %v", err)
-								}
-								if nginx && tool && (!strings.Contains(rendered, "location = /v1/proxy/tools/run {") || !strings.Contains(rendered, "client_max_body_size 32m;") || !strings.Contains(rendered, "location = /v1/tools {")) {
-									t.Error("a tool broker's nginx lacks its /tools/run limits or /v1/tools")
-								}
-								if !tool && (strings.Contains(rendered, "tools/run") || strings.Contains(rendered, "/v1/tools") || strings.Contains(rendered, "client_max_body_size")) {
-									t.Error("a broker of another service type gets the tool service's nginx locations")
-								}
-								if len(parsed.Services) == 0 {
-									t.Fatal("the generated compose defines no services")
-								}
-								// Every volume a service mounts by name must be declared, or compose
-								// refuses the file at startup rather than at parse.
-								if strings.Contains(rendered, "zg-tee:"+attestSocketDir) {
-									if _, ok := parsed.Volumes["zg-tee"]; !ok {
-										t.Error("services mount zg-tee but it is not declared")
-									}
-								}
-							})
-						}
+						})
 					}
 				}
 			}
@@ -391,51 +382,55 @@ func TestEveryHealthDependencyHasAHealthcheck(t *testing.T) {
 	}
 }
 
-// Every nginx config lets a sealed file through on /tools/run, and only there:
-// the other services keep nginx's defaults.
-func TestNginxConfigsTakeWhatTheBrokerTakes(t *testing.T) {
-	for _, path := range []string{"../provider/nginx.conf", "../all-in-one/nginx.conf", "main.go"} {
+// The wizard refuses a tool service, whose settings it would drop.
+func TestWizardRefusesToolService(t *testing.T) {
+	for typ, refused := range map[string]bool{"tool": true, "chatbot": false, "": false} {
+		c := &Config{}
+		c.Service.Type = typ
+		if err := refuseToolService(c); (err != nil) != refused {
+			t.Errorf("service.type %q: err = %v, want refused %t", typ, err, refused)
+		}
+	}
+}
+
+// The tool broker's nginx examples let a sealed file through on /tools/run, and
+// only there, and pass /v1/tools; every other nginx config, the generated one
+// included, is as on main, with neither location.
+func TestNginxToolExamples(t *testing.T) {
+	for _, path := range []string{"../provider/nginx.tool.conf", "../all-in-one/nginx.tool.conf"} {
 		conf, err := os.ReadFile(path)
 		if err != nil {
 			t.Fatal(err)
 		}
 		_, tool, found := strings.Cut(string(conf), "location = /v1/proxy/tools/run {")
 		tool, _, _ = strings.Cut(tool, "}")
-		if !found || !strings.Contains(tool, "proxy_pass http://") {
-			t.Errorf("%s: no location = /v1/proxy/tools/run passed to the broker", path)
+		for _, want := range []string{"proxy_pass http://", "client_max_body_size 32m;", "proxy_read_timeout 90s;", "client_body_timeout 60s;"} {
+			if !found || !strings.Contains(tool, want) {
+				t.Errorf("%s: location = /v1/proxy/tools/run lacks %q", path, want)
+			}
 		}
-		checkNginxToolLocation(t, path, tool)
 		_, proxy, _ := strings.Cut(string(conf), "location /v1/proxy {")
 		proxy, _, _ = strings.Cut(proxy, "}")
 		for _, raised := range []string{"client_max_body_size", "proxy_read_timeout", "client_body_timeout"} {
 			if strings.Contains(proxy, raised) {
-				t.Errorf("%s: /v1/proxy sets %s for every service", path, raised)
+				t.Errorf("%s: /v1/proxy sets %s beyond /tools/run", path, raised)
 			}
 		}
+		_, catalog, found := strings.Cut(string(conf), "location = /v1/tools {")
+		catalog, _, _ = strings.Cut(catalog, "}")
+		if !found || !strings.Contains(catalog, "proxy_pass http://") || strings.Contains(catalog, "deny") {
+			t.Errorf("%s: no public location = /v1/tools passed to the broker", path)
+		}
 	}
-}
-
-func TestNginxConfigsPassTheToolCatalog(t *testing.T) {
 	for _, path := range []string{"../provider/nginx.conf", "../all-in-one/nginx.conf", "main.go"} {
 		conf, err := os.ReadFile(path)
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, block, found := strings.Cut(string(conf), "location = /v1/tools {")
-		block, _, _ = strings.Cut(block, "}")
-		if !found || !strings.Contains(block, "proxy_pass http://") || strings.Contains(block, "deny") {
-			t.Errorf("%s: no public location = /v1/tools passed to the broker", path)
-		}
-	}
-}
-
-// checkNginxToolLocation checks that an nginx /v1/proxy/tools/run block takes a
-// sealed file and outlasts a tool call.
-func checkNginxToolLocation(t *testing.T, name, block string) {
-	t.Helper()
-	for _, want := range []string{"client_max_body_size 32m;", "proxy_read_timeout 90s;", "client_body_timeout 60s;"} {
-		if !strings.Contains(block, want) {
-			t.Errorf("%s: /v1/proxy/tools/run lacks %q", name, want)
+		for _, tool := range []string{"tools/run", "/v1/tools", "client_max_body_size"} {
+			if strings.Contains(string(conf), tool) {
+				t.Errorf("%s mentions %q: it serves every service type", path, tool)
+			}
 		}
 	}
 }
