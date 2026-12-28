@@ -17,6 +17,52 @@
 
 准备 Foundry（本地验证版本 1.7.1）、Solidity 0.8.30、Python 3.9+、jq、OpenSSL、npm 和项目所需 Go。以下示例用加密 Foundry 账户。多签只需在钱包中提交生成的交易。RPC 需要支持 `finalized` 和指定区块的读取。避免在开启命令跟踪的终端使用带凭证的 RPC。
 
+### 准备 Foundry 加密钱包
+
+仅在本机用 Foundry 签名的部署者或单签操作员需要此步骤。只查询、验收或生成未签名交易时无需钱包。使用多签或硬件钱包时，由持有人在各自设备上签名，切勿把签名人的私钥或助记词导入部署机。
+
+在可信终端执行以下准备命令。示例使用 staging 部署账户名，每个环境和角色使用独立的钱包。若账户已存在，直接核对地址或选择新名称，不要覆盖旧文件。
+
+```bash
+set +x
+umask 077
+ACCOUNT=teetls-staging-deployer
+KEYSTORE_DIR="$HOME/.foundry/keystores"
+mkdir -p "$KEYSTORE_DIR"
+```
+
+**新建和导入二选一。** Foundry 会交互式提示设置加密密码。请使用独立强密码。
+
+- **新建专用部署钱包（推荐）**。务必同时提供目录和账户名。直接运行不带路径的 `cast wallet new` 会把明文私钥打印到终端。Foundry 1.7.1 新建时的 `Enter secret` 提示要求设置钱包加密密码，私钥由工具生成。
+
+```bash
+cast wallet new "$KEYSTORE_DIR" "$ACCOUNT"
+```
+
+- **导入已有单签钱包**。在 `Enter private key` 的隐藏提示中输入本人保管的私钥，再在 `Enter password` 提示中设置本地加密密码。不要将私钥拼进命令。导入不会撤销其他设备或备份中原有的私钥副本。
+
+```bash
+cast wallet import "$ACCOUNT" --interactive
+```
+
+确认文件存在，限制读取权限，再用密码解锁并核对公开地址。
+
+```bash
+chmod 600 "$KEYSTORE_DIR/$ACCOUNT"
+cast wallet address --account "$ACCOUNT"
+```
+
+部署时在下节的 `registry.env` 中将 `DEPLOYER_ACCOUNT` 填为账户名（如 `teetls-staging-deployer`），将 `DEPLOYER` 填为上一步输出的完整地址。导入钱包时应与事先确认的地址一致。单签运维时将第 3 节的 `SIGNER_ACCOUNT` 指向相应角色的本地账户名。签名时由 Forge 或 Cast 在本机解锁，**配置文件只填账户名和公开地址，不填私钥或解锁密码**。
+
+### 私钥保管与交接
+
+- 不要把私钥、助记词或密码放入命令行参数、环境变量、脚本、Git、聊天或日志。不要在录屏、共享终端或开启调试跟踪的会话中导入。加密文件只能保护静态存储，不能防止已被入侵的主机在解锁时窃取密钥。
+- 按团队规范将加密钱包文件和密码分开保管，使用隔离环境验证备份能恢复到同一公开地址，再充值或授予权限。没有其他有效备份时，丢失文件或忘记密码可能导致永久失去控制权。
+- 部署钱包只保留必要的 Gas。不要在公共网络使用 Anvil 测试私钥。生产环境优先使用硬件钱包和多签，参考 [Foundry 密钥管理建议](https://www.getfoundry.sh/best-practices#key-management)。
+- 交接时按第 5 节转移链上角色，不交付钱包文件或密码。怀疑泄露时立即暂停使用并通知安全负责人，从可信设备迁移资金、替换受影响的角色并检查待执行提案。更改本地密码无法使已泄露的私钥失效。
+
+### 准备部署配置
+
 ```bash
 set +x
 umask 077

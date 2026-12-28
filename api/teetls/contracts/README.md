@@ -31,6 +31,8 @@ npm ci --ignore-scripts
 
 ## 首次部署
 
+第一次使用 Foundry 时，请先阅读 [创建或导入加密钱包](OPERATIONS.md#准备-foundry-加密钱包) 和 [私钥保管与交接](OPERATIONS.md#私钥保管与交接)，核对账户地址并验证备份。
+
 导出 `RPC_URL`、`EXPECTED_CHAIN_ID`、`DEPLOYER_ACCOUNT`、`DEPLOYER`（部署地址）和上表三个变量。使用可信 RPC 和 Foundry 加密账户。先在相同提交完成本地验证，保留编译产物。
 
 ```sh
