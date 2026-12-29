@@ -11,7 +11,7 @@
                 └── 证据 socket ──────────────┘
 ```
 
-运维入口见[运行时管理接口使用指南](ADMIN.md)，涵盖渠道和模型管理、换 Key、调价、Router 生效验证和失败恢复。蓝绿发布另见[排空接口及停机检查](deploy/managed/README.md#蓝绿发布和排空)。
+[发布与日常运维](OPERATIONS.md)从操作选择、人员分工讲到建机、信任登记、切流和回退。直接操作单个实例请看[管理接口指南](ADMIN.md)，链上授权请看[白名单操作手册](contracts/OPERATIONS.md)。
 
 ## 当前发布范围
 
@@ -78,7 +78,7 @@
 
 ## provider-ops 非链服务部署
 
-新建 Staging CVM 使用[受管部署说明](deploy/managed/README.md)，包括 Owner 变量映射、自动初始化、镜像发布和密钥轮换。原有手动初始化流程不变。
+新建或更新 staging 请按[发布新版本](OPERATIONS.md#发布新版本)执行。清单模板和启动逻辑见[受管部署说明](deploy/managed/README.md)。上面的独立手动初始化步骤不适用于 provider-ops。
 
 ## 本地验证
 
