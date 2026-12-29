@@ -316,24 +316,13 @@ func (c *Ctrl) PrepareHTTPRequest(ctx *gin.Context, targetURL string, reqBody []
 		reqBody = ensureMultipartWaitField(reqBody)
 	}
 
-	// A tool request takes no query parameters, and a URL ends up in transport errors.
-	if svcType == constant.ServiceTypeTool {
-		targetURL, _, _ = strings.Cut(targetURL, "?")
-		toolBody, err := toolServerRequest(reqBody)
-		if err != nil {
-			return nil, err
-		}
-		reqBody = toolBody
-	}
-
 	var body io.Reader
 	if len(reqBody) > 0 {
 		body = bytes.NewBuffer(reqBody)
 	}
 	// Use a server-side context decoupled from the client connection.
 	// This prevents client disconnection from canceling backend GPU computation,
-	// ensuring we always receive the response for accurate billing. A tool call
-	// is the exception: ProcessHTTPRequest ties it to the caller's request.
+	// ensuring we always receive the response for accurate billing.
 	// The HTTP client's own Timeout (10min) and ResponseHeaderTimeout (5min)
 	// still apply as safety bounds. Rate limiting (RPM/TPM) is the primary
 	// defense against cancel-retry abuse.
@@ -347,11 +336,6 @@ func (c *Ctrl) PrepareHTTPRequest(ctx *gin.Context, targetURL string, reqBody []
 	}
 
 	for k, v := range ctx.Request.Header {
-		if svcType == constant.ServiceTypeTool {
-			if _, ok := constant.ToolRequestHeaders[k]; !ok {
-				continue
-			}
-		}
 		if _, ok := constant.RequestMetaDataDuplicate[k]; !ok {
 			req.Header.Set(k, v[0])
 		}
@@ -441,27 +425,7 @@ func (c *Ctrl) ProcessHTTPRequest(ctx *gin.Context, svcType string, req *http.Re
 		return err
 	}
 
-	// A tool call's errors and headers are the broker's own, see tool.go.
-	toolCall := svcType == constant.ServiceTypeTool
-
-	if toolCall {
-		// A tool call follows the caller's request, so a router that hangs up frees
-		// the broker's slot at once; and it waits for the tool server no longer than
-		// toolServerTimeout, whatever providerHttp says. Nothing is billed here, so
-		// there is no answer to wait for once the caller is gone.
-		timeout := toolServerTimeout
-		if c.toolTimeout > 0 {
-			timeout = c.toolTimeout
-		}
-		callCtx, cancel := context.WithTimeout(ctx.Request.Context(), timeout)
-		defer cancel()
-		req = req.WithContext(callCtx)
-	}
-
 	resp, err := c.httpClient.Do(req)
-	if err != nil && toolCall {
-		return c.failToolTransport(ctx, err)
-	}
 	if err != nil {
 		if strings.Contains(ctx.Request.RequestURI, "/api/event_logging/batch") {
 			// Telemetry-sink forwarding failures are fire-and-forget noise, not a
@@ -476,8 +440,7 @@ func (c *Ctrl) ProcessHTTPRequest(ctx *gin.Context, svcType string, req *http.Re
 		// provider: a dial/TLS failure, connection refused, EOF in flight, or the
 		// broker's own Client.Timeout firing against a slow provider. The client
 		// cannot cause this — the outbound request uses context.Background()
-		// (above), so a client disconnect never cancels it. (A tool call, tied
-		// to the caller's request, returned above.)
+		// (above), so a client disconnect never cancels it.
 		//
 		// Surface it as a 5xx GATEWAY status, NOT the 400 errors.Response defaults
 		// to. A 400 here misleads every consumer: the 0G router classifies a
@@ -523,18 +486,10 @@ func (c *Ctrl) ProcessHTTPRequest(ctx *gin.Context, svcType string, req *http.Re
 		if isUpstreamLeakHeader(k) {
 			continue
 		}
-		// Headers travel in the clear and outside the signature, so a tool server
-		// gets to set none; the handler writes the ones a sealed reply needs.
-		if toolCall {
-			continue
-		}
 		ctx.Writer.Header()[k] = v
 	}
 	c.addNoCacheHeaders(ctx)
 
-	if resp.StatusCode != http.StatusOK && toolCall {
-		return c.handleToolServiceError(ctx, resp)
-	}
 	if resp.StatusCode != http.StatusOK {
 		c.handleServiceError(ctx, resp)
 		return err
@@ -594,8 +549,6 @@ func (c *Ctrl) ProcessHTTPRequest(ctx *gin.Context, svcType string, req *http.Re
 		return c.handleEmbeddingResponse(ctx, resp, account, outputPrice, body, reqModel)
 	case "decisions":
 		return c.handleDecisionsResponse(ctx, resp, account, outputPrice, body, reqModel)
-	case constant.ServiceTypeTool:
-		return c.handleToolResponse(ctx, resp, body, reqModel)
 	case "video-generation":
 		return c.handleVideoGenerationResponse(ctx, resp, account, outputPrice, body, reqModel)
 	default:

@@ -127,7 +127,7 @@ multi-upstream routing lands. **No schema or query change is needed when that ha
 ### `Request.Unit` (new field)
 
 A new column on `model.Request` recording the authoritative billing unit (`tokens` /
-`seconds` / `images` / `units`) for that request's `InputCount`/`OutputCount`. Stamped at the point the
+`seconds` / `images`) for that request's `InputCount`/`OutputCount`. Stamped at the point the
 response processor decides the unit and sets the counts — in particular the `isDurationBilled`
 branch in `ctrl/speech_to_text.go`, since STT splits between seconds (whisper) and tokens
 (gpt-4o-transcribe) by response shape, so the unit cannot be inferred from `service_type`
@@ -144,7 +144,7 @@ and with the `upstream`, `model`, and `unit` dimensions added:
 | `hour` | DATETIME (UTC, truncated to the hour) | Part of primary key; bucketed by the request's `created_at`, **not** settlement time (see below) |
 | `upstream` | VARCHAR | Part of primary key; vendor label from `Request.Upstream` |
 | `model` | VARCHAR | Part of primary key; the served model |
-| `unit` | VARCHAR | Part of primary key; the authoritative billing unit for the count columns (`tokens` / `seconds` / `images` / `units`) |
+| `unit` | VARCHAR | Part of primary key; the authoritative billing unit for the count columns (`tokens` / `seconds` / `images`) |
 | `rate_class` | VARCHAR | Part of primary key; the mutually-exclusive, whole-request price class within a `unit` (chatbot input-length tier `tier:<=32000`, video resolution `res:1080p`). Populated in Phase 2 (was reserved-empty in Phase 1); `""` when the request carries no price class (untiered chatbot, per-image, whisper seconds). Being in the PK from the start avoided a primary-key-altering migration. See [the cost dimension](#cost-dimension-reconciliation-a-generic-rate_class-dimension--raw-base-unit). |
 | `is_whitelisted` | BOOL | Part of primary key; whitelisted traffic is counted here (it hits the upstream) but tagged so settlement-side views still exclude it — see [Definitional alignment](#whitelisted-traffic-must-be-counted-even-though-it-is-not-billed) |
 | `service_type` | VARCHAR | Informational context (`chatbot` / `speech-to-text` / `text-to-image` / …) |
@@ -190,42 +190,6 @@ lossy token-column skip `daily_stat` makes for STT (#530):
 | video-generation | `seconds` | 0 | raw output seconds (resolution carried in `rate_class`) |
 | embedding | `tokens` | input tokens | 0 |
 | decisions | `tokens` | input tokens | output tokens |
-| tool | `units` | 0 | the tool's own count (`usage.units`), 0 included |
-
-A tool service writes these rows in the background: each call adds its count to a row in
-memory, and every 5 s the rows are written (one upsert per tool and hour). Every caller of a
-tool service is the router, so every call is whitelisted, and a call that waited on the table
-would hold its slot, and the router's kept-alive connection, for as long as the database is
-slow.
-
-- Each write takes one connection and pings it before it sends the upsert. A row whose write
-  certainly did not count stays in memory and is added into the next write: no connection
-  could be had or the one taken did not answer the ping (MySQL down or restarting, a
-  connection broken during its handshake or dead in the pool), the server refused the
-  upsert (a MySQL error: it is one autocommit statement, so nothing of it applied), or the
-  driver never sent it (`driver.ErrBadConn`).
-- Any other failure came after the upsert was sent (the connection broke during it, or the
-  protocol went out of step), so the row may or may not have been counted. It is dropped
-  rather than risk counting it twice. The write has no client timeout, which would leave the
-  outcome unknown as well.
-- A write waiting over 30 s on the database (a locked table holds it for as long as the lock
-  is held) is logged and counted as `outcome="stalled"`; its rows stay in memory.
-- At shutdown the writes, the one in progress and a last one, get 5 s in all. With the
-  server's 30 s that needs the broker container's `stop_grace_period` at 40 s (Docker's
-  default is 10 s), for one tool service per process: instances shut down one after another,
-  so each further tool service adds 5 s. Rows not yet tried when that ends were not written;
-  the row a write was still on may or may not have been; usage added after it is not written.
-  All are dropped.
-
-Every dropped row is logged with its hour, upstream, tool and counts. With `monitor.enable`
-(and a `metricsReader` to read it), `broker_tool_usage_write_failures_total` counts them as
-`outcome="dropped"`, writes kept for the next one as `outcome="retried"` (the signal of a
-database that refuses writes; a row refused for good, say the table is missing, is retried
-every 5 s and counted each time) and stalled writes as `outcome="stalled"`; all three are
-exported at 0 from the start. Normally the table lags the calls by up to 5 s. While writes
-fail or wait, the summed rows stay in memory, a handful an hour, and a crash or kill in that
-time loses them unlogged; shutdown's own drops are logged, but the metric dies with the
-process. Other service types write each request's row as it ends, as before.
 
 Reconciliation interprets the counts from `unit`: a `tokens` statement (MiniMax) is compared
 token-for-token, an `images` statement against `output_count`, a `seconds` statement against

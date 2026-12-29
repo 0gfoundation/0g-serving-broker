@@ -82,9 +82,6 @@ type videoPollDB interface {
 // interface. Tests can inject a mock implementation.
 type reconciliationDB interface {
 	AccumulateHourlyUsage(row model.HourlyUsageStat) error
-	// AccumulateHourlyUsageOnLiveConn is used by a tool service's background
-	// writer, which must tell a row not sent from one that may have counted.
-	AccumulateHourlyUsageOnLiveConn(row model.HourlyUsageStat) error
 }
 
 // videoJobOwnerDB is the interface for persisting and looking up the (provider job id ->
@@ -109,9 +106,6 @@ type Ctrl struct {
 	logger           log.Logger
 	// metrics is this instance's broker metrics; nil when monitoring is off.
 	metrics *monitor.Metrics
-	// toolUsage writes a tool service's reconciliation usage in the background;
-	// nil on other service types, which write it as each request ends.
-	toolUsage *toolUsage
 	// mismatchLimiter blocks callers repeatedly requesting a model this instance
 	// does not serve; see MismatchLimiter.
 	mismatchLimiter     *ModelMismatchLimiter
@@ -241,9 +235,6 @@ type Ctrl struct {
 
 	// Whitelist for users that bypass billing
 	whitelistUsers map[string]struct{}
-
-	// toolTimeout overrides toolServerTimeout in tests.
-	toolTimeout time.Duration
 
 	// userUsageStats gates the per-wallet daily usage feature (settlement-time
 	// upsert into user_daily_stat + the /v1/admin/usage/daily read endpoint).
@@ -449,20 +440,6 @@ func New(
 		imageStore:     imgStore,
 	}
 
-	// A tool service's one upstream is the tool server, which closes a connection
-	// idle for a minute: let the broker drop it first, so the tool server's idle
-	// close never races a call (a POST is not retried; it would be a 502 counted
-	// against the provider).
-	if cfg.Service.Type == constant.ServiceTypeTool {
-		if t, ok := p.httpClient.Transport.(*http.Transport); ok {
-			t.IdleConnTimeout = toolIdleConnTimeout
-		}
-		p.toolUsage = newToolUsage(
-			func(r model.HourlyUsageStat) error { return p.reconciliationDB.AccumulateHourlyUsageOnLiveConn(r) },
-			logger, toolUsageFlushInterval)
-		p.toolUsage.start()
-	}
-
 	// Initialize whitelist from config
 	if cfg.Whitelist.Enabled {
 		validCount := 0
@@ -520,19 +497,6 @@ func (c *Ctrl) GetConcurrencyLimitConfig() config.ConcurrencyLimitConfig {
 // (the default) leaves monitoring off.
 func (c *Ctrl) SetMetrics(m *monitor.Metrics) {
 	c.metrics = m
-	if c.toolUsage != nil && m != nil {
-		m.EnableToolUsageMetrics()
-		c.toolUsage.setFailureCounter(m.CountToolUsageWriteFailures)
-	}
-}
-
-// ShutdownToolUsage writes a tool service's reconciliation usage still in memory
-// and stops its background writes. Call it after the server has stopped serving.
-// No-op on other service types.
-func (c *Ctrl) ShutdownToolUsage() {
-	if c.toolUsage != nil {
-		c.toolUsage.close(toolUsageCloseTimeout)
-	}
 }
 
 // Metrics returns this instance's broker metrics, nil when monitoring is off.
