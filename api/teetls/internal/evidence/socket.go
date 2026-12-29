@@ -12,6 +12,7 @@ import (
 	"time"
 )
 
+var ErrRouteUnavailable = errors.New("route unavailable")
 var ErrReceiptGone = errors.New("video proof permanently unavailable")
 
 var validID = regexp.MustCompile("^[0-9a-f]{32}$")
@@ -19,6 +20,12 @@ var validID = regexp.MustCompile("^[0-9a-f]{32}$")
 // Handler is served only over a Unix socket shared with the shell, never
 // on the New API network. There is deliberately no RPC for writing a proof.
 func (s *Store) Handler() http.Handler {
+	return s.HandlerWithAdmission(nil)
+}
+
+// HandlerWithAdmission can reject a reservation before the relay is called.
+// This is only a preflight. Egress still checks at dispatch.
+func (s *Store) HandlerWithAdmission(admit func(Expectation) bool) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /stats", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -30,6 +37,10 @@ func (s *Store) Handler() http.Handler {
 		if !validID.MatchString(id) || json.NewDecoder(http.MaxBytesReader(w, r.Body, 2048)).Decode(&exp) != nil ||
 			exp.Model == "" || exp.Vendor == "" || exp.Operation == "" {
 			w.WriteHeader(400)
+			return
+		}
+		if admit != nil && !admit(exp) {
+			w.WriteHeader(http.StatusPreconditionFailed)
 			return
 		}
 		err := s.Reserve(id, exp)
@@ -86,6 +97,9 @@ func (c Client) call(ctx context.Context, op, id string, payload []byte, result 
 		return err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusPreconditionFailed && op == "reserve" {
+		return ErrRouteUnavailable
+	}
 	if resp.StatusCode == 503 {
 		return ErrFull
 	}

@@ -16,6 +16,7 @@ var endpointOps = map[string]string{
 }
 
 func (l *Line) meta(w http.ResponseWriter, r *http.Request) {
+	// All channels use the same immutable New API tenant and token.
 	cfg := l.shell.config
 	path := r.URL.Path
 	token := l.shell.tokens[l.tokenVendor]
@@ -24,7 +25,7 @@ func (l *Line) meta(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(400)
 		return
 	}
-	if cfg.ChatModels != nil && len(l.catalog) == 0 {
+	if cfg.ChatModels != nil && len(l.snapshot().catalog) == 0 {
 		switch path {
 		case "/v1/models":
 			lineJSON(w, map[string]any{"object": "list", "data": []string{}})
@@ -156,10 +157,11 @@ func (l *Line) filter(path string, raw []byte, name string, q url.Values) (any, 
 	if json.Unmarshal(obj["data"], &rows) != nil || rows == nil {
 		return nil, bad
 	}
+	snapshot := l.snapshot()
 	out := make([]fields, 0, len(rows))
 	if path == "/v1/models" {
 		for _, row := range rows {
-			if _, ok := l.catalog[str(row["id"])]; ok {
+			if _, ok := snapshot.catalog[str(row["id"])]; ok {
 				out = append(out, only(row, "id object created"))
 			}
 		}
@@ -176,7 +178,7 @@ func (l *Line) filter(path string, raw []byte, name string, q url.Values) (any, 
 	}
 	visible := map[string]fields{}
 	for _, item := range rows {
-		route, ok := l.catalog[str(item["model_name"])]
+		route, ok := snapshot.catalog[str(item["model_name"])]
 		if !ok {
 			continue
 		}
@@ -191,7 +193,7 @@ func (l *Line) filter(path string, raw []byte, name string, q url.Values) (any, 
 		for _, kind := range types {
 			op := endpointOps[kind]
 			endpoint := endpoints[kind]
-			plugin := l.shell.config.Vendors[route.vendor].PluginPaths["/audio/speech"]
+			plugin := snapshot.shell.config.Vendors[route.vendor].PluginPaths["/audio/speech"]
 			// Router dispatches speech to the advertised path. A named
 			// endpoint alone cannot authorize a different plugin prefix.
 			path, method := str(endpoint["path"]), str(endpoint["method"])

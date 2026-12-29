@@ -171,11 +171,14 @@ func (s *Shell) forward(req *http.Request, identity, billedModel string, publish
 	if chat && !validChatMessages(body) {
 		return nil, brokererrors.NewBadRequest("invalid chat payload")
 	}
-	expected := evidence.Expectation{BrokerRequestHash: originalHash, WireModel: wireModel, SpeechHash: audioHash, Vendor: identity, Model: model, Operation: operation}
+	expected := evidence.Expectation{Revision: s.config.revision, BrokerRequestHash: originalHash, WireModel: wireModel, SpeechHash: audioHash, Vendor: identity, Model: model, Operation: operation}
 	if operation == "/videos" {
 		expected.VideoReadySeconds = s.config.VideoReadySeconds
 	}
 	if err := s.control.Reserve(req.Context(), id, expected); err != nil {
+		if errors.Is(err, evidence.ErrRouteUnavailable) {
+			return nil, brokererrors.NewServiceUnavailable("vendor route unavailable")
+		}
 		if errors.Is(err, evidence.ErrFull) {
 			return nil, brokererrors.NewServiceUnavailable("local evidence capacity exhausted")
 		}

@@ -15,19 +15,17 @@ import (
 var chatMedia = regexp.MustCompile(`(?i)^(application/json|text/event-stream)[ \t]*(;[ \t]*charset[ \t]*=[ \t]*(utf-8|"utf-8")[ \t]*)?$`)
 var errUnsafeReply = errors.New("vendor response rejected")
 
-func (e *Egress) echoed(s string) bool {
-	for _, key := range e.upstreamKeys {
-		if key != "" && strings.Contains(s, key) {
-			return true
-		}
-	}
-	return false
+// Match only the credential sent on this request, never unrelated channels.
+type replyGuard string
+
+func (key replyGuard) echoed(s string) bool {
+	return key != "" && strings.Contains(s, string(key))
 }
 
 // Check both the wire form and every JSON string, including escaped keys
 // and duplicate fields. Successful replies are never re-encoded.
-func (e *Egress) safeJSON(data []byte) bool {
-	if e.echoed(string(data)) || !json.Valid(data) {
+func (key replyGuard) safeJSON(data []byte) bool {
+	if key.echoed(string(data)) || !json.Valid(data) {
 		return false
 	}
 	if bytes.IndexByte(data, '\\') < 0 {
@@ -43,19 +41,19 @@ func (e *Egress) safeJSON(data []byte) bool {
 		if err != nil {
 			return false
 		}
-		if s, ok := t.(string); ok && e.echoed(s) {
+		if s, ok := t.(string); ok && key.echoed(s) {
 			return false
 		}
 	}
 }
 
-func (e *Egress) guardChat(resp *http.Response) error {
+func (key replyGuard) guardChat(resp *http.Response) error {
 	for name, values := range resp.Header {
-		if e.echoed(name) {
+		if key.echoed(name) {
 			return errUnsafeReply
 		}
 		for _, v := range values {
-			if e.echoed(v) {
+			if key.echoed(v) {
 				return errUnsafeReply
 			}
 		}
@@ -83,9 +81,8 @@ type deltaField struct {
 // continuation can expose a prefix, but the completing frame is rejected.
 // A stalled name or ID must not hold an entire stream of tool arguments.
 type streamGuard struct {
-	e       *Egress
+	key     replyGuard
 	partial map[deltaField]string
-	window  int
 	decoded int64
 	matched bool
 	held    []byte
@@ -104,19 +101,18 @@ func (g *streamGuard) appendDelta(field deltaField, text string) error {
 	g.decoded += int64(len(text))
 	s := g.partial[field] + text
 	delete(g.partial, field)
-	if g.e.echoed(s) {
+	if g.key.echoed(s) {
 		return errUnsafeReply
 	}
-	for _, key := range g.e.upstreamKeys {
-		for i := min(len(key)-1, len(s)); i > len(g.partial[field]); i-- {
-			if strings.HasSuffix(s, key[:i]) {
-				if len(g.partial) >= 256 {
-					return errUnsafeReply
-				}
-				g.partial[field] = strings.Clone(key[:i])
-				g.matched = true
-				break
+	key := string(g.key)
+	for i := min(len(key)-1, len(s)); i > 0; i-- {
+		if strings.HasSuffix(s, key[:i]) {
+			if len(g.partial) >= 256 {
+				return errUnsafeReply
 			}
+			g.partial[field] = strings.Clone(key[:i])
+			g.matched = true
+			break
 		}
 	}
 	return nil
@@ -132,12 +128,7 @@ func (g *streamGuard) release(line []byte) ([]byte, error) {
 		g.pending = g.pending[1:]
 	}
 	if g.matched && len(g.partial) > 0 {
-		if g.window == 0 {
-			for _, key := range g.e.upstreamKeys {
-				g.window = max(g.window, len(key))
-			}
-		}
-		g.pending = append(g.pending, holdPoint{len(g.held), g.decoded + int64(g.window)})
+		g.pending = append(g.pending, holdPoint{len(g.held), g.decoded + int64(len(g.key))})
 	}
 	if len(g.pending) == 0 {
 		if len(g.held) == 0 {
@@ -164,7 +155,7 @@ func (g *streamGuard) release(line []byte) ([]byte, error) {
 
 func (g *streamGuard) check(line []byte) error {
 	g.matched = false
-	if g.e.echoed(string(line)) {
+	if g.key.echoed(string(line)) {
 		return errUnsafeReply
 	}
 	raw, ok := bytes.CutPrefix(line, []byte("data:"))
@@ -190,7 +181,7 @@ func (g *streamGuard) check(line []byte) error {
 			}
 		}
 	}
-	if !g.e.safeJSON(raw) || json.Unmarshal(raw, &chunk) != nil {
+	if !g.key.safeJSON(raw) || json.Unmarshal(raw, &chunk) != nil {
 		return errUnsafeReply
 	}
 	for _, choice := range chunk.Choices {

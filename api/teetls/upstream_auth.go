@@ -41,14 +41,16 @@ func (e *Egress) loadAuth() error {
 
 // Never call this for a vendor-provided asset URL, even a same-host URL.
 func (e *Egress) authorizeVendor(req *http.Request, name string) error {
-	v := e.config.Vendors[name]
+	return authorizeDestination(req, e.config.Vendors[name], e.upstreamKeys[name])
+}
+
+func authorizeDestination(req *http.Request, v Vendor, key string) error {
 	if v.Auth == nil {
 		return nil
 	}
 	req.Header.Del("Authorization")
 	req.Header.Del("X-Api-Key")
 	u, err := url.Parse(v.Origin)
-	key := e.upstreamKeys[name]
 	if err != nil || !v.Auth.valid() || key == "" || req.URL.Scheme != "https" || req.URL.User != nil || req.URL.Host != u.Host || !strings.HasPrefix(req.URL.Path, u.Path+"/") {
 		return errors.New("invalid authenticated upstream")
 	}

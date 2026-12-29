@@ -9,6 +9,7 @@ import (
 	"path"
 	"strings"
 
+	"github.com/0glabs/0g-serving-broker/teetls/internal/allowlist"
 	"github.com/0glabs/0g-serving-broker/teetls/internal/evidence"
 )
 
@@ -119,6 +120,9 @@ func chatGrants(raw, environment string, unique map[string]bool) (map[string]cha
 		if !*row.Enabled {
 			continue
 		}
+		if len(row.Identity) > maxIdentityBytes {
+			return nil, errors.New("chat identity exceeds Router limit")
+		}
 		if p.Status != "active" {
 			return nil, errors.New("candidate policy cannot enable inference")
 		}
@@ -140,7 +144,7 @@ const (
 func (cfg *Config) resolveChatModels(role configRole) error {
 	_, injected := os.LookupEnv(UpstreamsEnv)
 	if cfg.ChatModels == nil && cfg.UpstreamEnvironment == "" && len(cfg.UniqueIdentities) == 0 {
-		if role != offlineCheck && injected {
+		if cfg.VendorRegistry != nil || (role != offlineCheck && injected) {
 			return errors.New("cannot combine upstream policy with static vendors")
 		}
 		return nil
@@ -170,6 +174,12 @@ func (cfg *Config) resolveChatModels(role configRole) error {
 		if err != nil {
 			return err
 		}
+		// Include enabled grants without a local model in the startup check.
+		cfg.runtimeGrants = grants
+		cfg.grants = make(map[string]allowlist.Vendor, len(grants))
+		for channel, grant := range grants {
+			cfg.grants[channel] = allowlist.Vendor{Identity: grant.identity, Origin: grant.origin}
+		}
 	case consumer:
 		if injected {
 			return errors.New("upstream policy restricted to Egress")
@@ -183,17 +193,20 @@ func (cfg *Config) resolveChatModels(role configRole) error {
 	cfg.Vendors = map[string]Vendor{}
 	seen := map[string]bool{}
 	for channel, models := range cfg.ChatModels {
-		if !identifier.MatchString(channel) || len(channel) > 64 || len(models) == 0 {
+		if !validChannel(channel) || len(models) == 0 {
 			return errors.New("invalid chat channel")
 		}
 		v := Vendor{Models: models, AllowConversion: true, Operations: map[string]string{chatOperation: chatOperation}}
 		for model, wire := range models {
-			base, id, ok := strings.Cut(model, "@")
-			if !ok || base == "" || (unique[channel] && id != channel) || !identifier.MatchString(id) || len(id) > 64 || (v.identity != "" && v.identity != id) ||
-				seen[model] || len(model) > 256 || strings.ContainsAny(model, ",*") || strings.TrimSpace(model) != model || wire == "" || len(wire) > 255 {
+			_, id, _ := strings.Cut(model, "@")
+			if !validChatMapping(model, id, wire) || (unique[channel] && id != channel) || !identifier.MatchString(id) || (v.identity != "" && v.identity != id) ||
+				seen[strings.ToLower(model)] {
 				return errors.New("invalid or ambiguous model@identity mapping")
 			}
-			seen[model] = true
+			if target, exists := models[wire]; exists && target != wire {
+				return errMappingConflict
+			}
+			seen[strings.ToLower(model)] = true
 			v.identity = id
 		}
 		switch role {

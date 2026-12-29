@@ -8,6 +8,13 @@
     "Group": "teetls"
   },
   "UpstreamEnvironment": "staging",
+  "VendorRegistry": {
+    "ChainID": 16602,
+    "Address": "0x0355B784DaB5FC8bfC6a3FF4372276582419b414",
+    "RPCs": ["https://evmrpc-testnet.0g.ai"],
+    "RefreshSeconds": 60,
+    "MaxAgeSeconds": 300
+  },
   "ChatModels": {
     "anonymous2": {
       "glm-5@anonymous2": "glm-5"

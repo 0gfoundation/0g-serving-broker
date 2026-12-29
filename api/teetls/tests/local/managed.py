@@ -23,8 +23,15 @@ for name in ("alpha", "beta"):
     }
     for alias in caps:
         pricing[alias] = {"Ratio": 1, "Completion": 1}
+runtime = "--runtime" in sys.argv
+if runtime:
+    del routes["Vendors"]
+    routes["UpstreamEnvironment"] = "staging"
+    routes["ChatModels"] = {"alpha": {"gpt-4o@alpha": "gpt-4o"}}
+    pricing = {"gpt-4o@alpha": {"Ratio": 1, "Completion": 1}}
 (root / "config").mkdir(exist_ok=True)
-pricing["tts-1"] = {"SpeechRatio": 0.1}
+if not runtime:
+    pricing["tts-1"] = {"SpeechRatio": 0.1}
 (root / "config/line.json").write_text(json.dumps(routes))
 (root / "config/pricing.json").write_text(json.dumps(pricing))
 doc = yaml.safe_load((base / "managed/compose.yaml.in").read_text().replace("@IMAGE@", "python:3.12-alpine"))
@@ -46,4 +53,11 @@ doc["services"]["runner"] = {
     "environment": {"TEETLS_LINE_TEST": "1", "TEETLS_MANAGED_TEST": "1",
                     "TEETLS_UPSTREAM_ALPHA_KEY": "vendor-alpha", "TEETLS_UPSTREAM_BETA_KEY": "vendor-beta"}
 }
+if runtime:
+    configure["volumes"].remove("evidence:/run/teetls:ro")
+    configure["command"][1] = "manage"
+    doc["services"]["runner"]["environment"]["TEETLS_UPSTREAM_ALPHA_KEY"] = "runtime-vendor-alpha"
+    doc["services"]["runner"]["environment"]["TEETLS_RUNTIME_TEST"] = "1"
+    for network in doc["networks"]:
+        doc["networks"][network] = {"internal": True}
 (root / "lab.yaml").write_text(yaml.safe_dump(doc))

@@ -24,7 +24,7 @@ func (a *adminClient) provision(p *plan) (err error) {
 			err = logout
 		}
 	}()
-	if err = ensureOptions(p); err != nil {
+	if err = a.syncOptions(p, true); err != nil {
 		return err
 	}
 	for plugin := range p.Plugins {
@@ -48,8 +48,8 @@ func (a *adminClient) provision(p *plan) (err error) {
 	return credentials.Write("/tokens/NEWAPI_LINE_TOKEN", token)
 }
 
-func ensureOptions(p *plan) error {
-	values, err := options("GET")
+func (a *adminClient) syncOptions(p *plan, enforceRetries bool) error {
+	values, err := a.options()
 	if err != nil {
 		return err
 	}
@@ -59,7 +59,7 @@ func ensureOptions(p *plan) error {
 			current[v.Key] = v.Value
 		}
 		updates := []option{}
-		if current["RetryTimes"] != "0" {
+		if enforceRetries && current["RetryTimes"] != "0" {
 			updates = append(updates, option{"RetryTimes", "0"})
 		}
 		for key, changes := range p.Options {
@@ -92,7 +92,7 @@ func ensureOptions(p *plan) error {
 		}
 		if len(updates) == 0 {
 			if len(p.Speech) > 0 {
-				return configureSpeech(values, encode(p.Speech))
+				return a.configureSpeech(values, encode(p.Speech))
 			}
 			return nil
 		}
@@ -100,11 +100,11 @@ func ensureOptions(p *plan) error {
 			return fmt.Errorf("New API option mismatch: %s", updates[0].Key)
 		}
 		for _, update := range updates {
-			if _, err = requestOptions("PUT", update); err != nil {
+			if err = a.setOption(update); err != nil {
 				return fmt.Errorf("update %s: %w", update.Key, err)
 			}
 		}
-		values, err = options("GET")
+		values, err = a.options()
 		if err != nil {
 			return err
 		}
@@ -158,6 +158,13 @@ func sameJSON(x, y string) bool {
 // Only add missing resources. Drift on the dedicated relay is a deployment
 // error, never silently adopt an extra route or fall back to another channel.
 func (a *adminClient) catalog(p *plan, create bool) error {
+	if err := a.catalogChannels(p, create); err != nil {
+		return err
+	}
+	return a.catalogModels(p, create)
+}
+
+func (a *adminClient) catalogChannels(p *plan, create bool) error {
 	var channels struct {
 		Total int
 		Items []channel
@@ -171,6 +178,9 @@ func (a *adminClient) catalog(p *plan, create bool) error {
 	seen := map[string]bool{}
 	for _, c := range channels.Items {
 		want, ok := p.Channels[c.Name]
+		if !ok && p.adding != "" {
+			continue
+		}
 		if !ok || seen[c.Name] || c.Status != 1 || c.Type != want.Type || c.Group != want.Group || c.URL != want.URL || c.Models != want.Models || !sameJSON(c.Mapping, want.Mapping) || !sameJSON(c.Header, want.Header) || !sameJSON(c.Setting, want.Setting) {
 			return errors.New("unexpected channel configuration")
 		}
@@ -183,11 +193,19 @@ func (a *adminClient) catalog(p *plan, create bool) error {
 		if !create {
 			return errors.New("missing channel")
 		}
-		c.Key = "egress-managed"
-		if err := a.call("POST", "channel/", object{"mode": "single", "channel": c}, nil); err != nil {
+		if err := a.createChannel(c); err != nil {
 			return err
 		}
 	}
+	return nil
+}
+
+func (a *adminClient) createChannel(c channel) error {
+	c.Key = "egress-managed"
+	return a.call("POST", "channel/", object{"mode": "single", "channel": c}, nil)
+}
+
+func (a *adminClient) catalogModels(p *plan, create bool) error {
 	var models struct {
 		Total int
 		Items []struct {
@@ -206,6 +224,9 @@ func (a *adminClient) catalog(p *plan, create bool) error {
 	known := map[string]bool{}
 	for _, m := range models.Items {
 		target, ok := p.Metadata[m.Name]
+		if !ok && p.adding != "" {
+			continue
+		}
 		if !ok || known[m.Name] || m.Status != 1 || m.Tags != target.Tags || !sameJSON(m.Endpoints, target.Endpoints) {
 			return errors.New("unexpected model metadata")
 		}
