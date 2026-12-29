@@ -1111,6 +1111,50 @@ func sealSyncTestRequest(h *Line, profile wire.Profile, msg wire.Request, vendor
 	return wire.SealRequestFor(profile, h.signer.EncPublicKey, msg, fields, h.signer.Address.Hex(), pub, wire.DefaultUnboundFields()...)
 }
 
+// A line makes no content signature, so it refuses a request that asks for one,
+// before the vendor is called: `_proof` must not reach the vendor, and an answer
+// without the signature would break the promise made to the sender.
+func TestLineRefusesAContentProofRequest(t *testing.T) {
+	h, lab := setupLine(t, false)
+	for _, profile := range []wire.Profile{wire.ProfileChat, wire.ProfileAnthropic} {
+		priv, pub, err := pc.GenerateRecipientKey()
+		must(t, err)
+		salt, err := wire.NewContentSalt()
+		must(t, err)
+		send := func(salt string) *httptest.ResponseRecorder {
+			msg := wire.Request{"model": json.RawMessage(`"gpt-4o"`), "max_tokens": json.RawMessage(`16`), "messages": json.RawMessage(`[{"role":"user","content":"private-message"}]`)}
+			msg, err := wire.AttachResponseBind(profile, msg, priv)
+			must(t, err)
+			if salt != "" {
+				msg, err = wire.AttachContentProof(profile, msg, salt)
+				must(t, err)
+			}
+			policy, err := json.Marshal(sealedRoutePolicy{Vendor: "alpha"})
+			must(t, err)
+			msg["_teetls_route"] = policy
+			fields := []string{"_teetls_route", "_bind", "messages"}
+			if salt != "" {
+				fields = append(fields, "_proof")
+			}
+			sealed, err := wire.SealRequestFor(profile, h.signer.EncPublicKey, msg, fields, h.signer.Address.Hex(), pub, wire.DefaultUnboundFields()...)
+			must(t, err)
+			b, err := json.Marshal(sealed)
+			must(t, err)
+			path := "/v1/chat/completions"
+			if profile == wire.ProfileAnthropic {
+				path = "/v1/messages"
+			}
+			return invoke(h, path, string(b), lineSecret, "alpha")
+		}
+		before := lab.hits["alpha"].Load()
+		require.Equal(t, 400, send(salt).Code, profile)
+		require.Equal(t, before, lab.hits["alpha"].Load(), "the vendor was called")
+		if profile == wire.ProfileChat {
+			require.Equal(t, 200, send("").Code, "the same request without it")
+		}
+	}
+}
+
 // Exercise an otherwise valid Router rewrite, including the matching clear header.
 func testWrongVendor(t *testing.T, h *Line, lab *lab, alias, actual, expected string) {
 	t.Helper()

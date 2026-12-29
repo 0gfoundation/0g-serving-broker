@@ -244,7 +244,7 @@ func TestSealedRoutingProofRefusesAMalformedE2EEText(t *testing.T) {
 		// entirely (plaintext, not aad‖ciphertext). Arity alone cannot tell them
 		// apart, so accepting this would attest on-wire bytes over plaintext
 		// hashes — the exact confusion this whole change exists to end.
-		{"foreign scheme, same arity", proof.SchemePlaintext + ":" + onWireReqHash + ":" + onWireRespHash},
+		{"foreign scheme, same arity", proof.SchemeContent + ":" + onWireReqHash + ":" + onWireRespHash},
 		{"empty scheme", ":" + onWireReqHash + ":" + onWireRespHash},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -290,7 +290,7 @@ func TestSealedRoutingProofIsNotBuiltUntilTheE2EESignatureSucceeds(t *testing.T)
 
 	built := false
 	err := f.c.signChatE2EE(proof.SchemeE2EECiphertext+":"+onWireReqHash+":"+onWireRespHash,
-		"ck-order", func() *RoutingProof {
+		"", "ck-order", func() *RoutingProof {
 			built = true
 			return nil
 		})

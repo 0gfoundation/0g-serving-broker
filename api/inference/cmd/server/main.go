@@ -57,6 +57,11 @@ func Main() {
 	// Advertised in the quote reply, which is where a gateway learns it may bind
 	// responses to their requests (0g-pc SPEC §7.6, see ctrl.MaybeUnsealRequest).
 	teeService.E2EEFeatures = []string{wire.FeatureResponseBind}
+	if cfg.OffersContentProof(config, extras) {
+		// Content signatures on request (§8.3, see ctrl.takeContentProof).
+		teeService.E2EEFeatures = append(teeService.E2EEFeatures, wire.FeatureContentProof)
+	}
+	logger.Infof("e2ee features: %v", teeService.E2EEFeatures)
 
 	ctx := context.Background()
 	if err := teeService.SyncQuote(ctx, config.NvGPU); err != nil {

@@ -234,7 +234,7 @@ func (c *Ctrl) signSealedAsyncResult(jobID string, req *SealedAsyncRequest, res 
 		}
 	}
 	chatKey := uuid.NewString()
-	if err := c.signChatE2EE(text, chatKey, buildRouting); err != nil {
+	if err := c.signChatE2EE(text, "", chatKey, buildRouting); err != nil {
 		c.logger.Warnf("Async job %s: §8 signature not created: %v", jobID, err)
 		return ""
 	}

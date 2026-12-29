@@ -472,6 +472,12 @@ func (c *Ctrl) MaybeUnsealRequest(ctx *gin.Context, targetPath string, reqBody [
 	if err != nil {
 		return nil, fmt.Errorf("take the response binding: %w", err)
 	}
+	// The content signature (SPEC §8.3), likewise. It is hashed here because the
+	// next steps start changing the request.
+	content, reconstructed, err := c.takeContentProof(profile, reconstructed)
+	if err != nil {
+		return nil, fmt.Errorf("take the content proof request: %w", err)
+	}
 
 	plaintext, err := json.Marshal(reconstructed)
 	if err != nil {
@@ -507,7 +513,10 @@ func (c *Ctrl) MaybeUnsealRequest(ctx *gin.Context, targetPath string, reqBody [
 	if respBind != nil {
 		ctx.Set(CtxKeyE2EERespBind, respBind)
 	}
-	c.logger.Debugf("E2EE: unsealed request (sealed_fields=%v, key_id=%s, bound=%t)", e2ee.SealedFields, e2ee.KeyID, respBind != nil)
+	if content != nil {
+		ctx.Set(CtxKeyE2EEContentProof, content)
+	}
+	c.logger.Debugf("E2EE: unsealed request (sealed_fields=%v, key_id=%s, bound=%t, content_proof=%t)", e2ee.SealedFields, e2ee.KeyID, respBind != nil, content != nil)
 	return forward, nil
 }
 
@@ -871,6 +880,14 @@ func (c *Ctrl) maybeSealNonStreamResponse(ctx *gin.Context, body []byte) (out []
 	if err != nil {
 		return nil, true, respBindHash, fmt.Errorf("seal response binding: %w", err)
 	}
+	// Over resp as sealed, placeholders included: that is what the client opens.
+	if content := e2eeContentProof(ctx); content != nil {
+		respHash, herr := proof.ContentResponseHash(content.salt, []map[string]json.RawMessage{resp})
+		if herr != nil {
+			return nil, true, respBindHash, fmt.Errorf("hash response content: %w", herr)
+		}
+		content.complete(respHash)
+	}
 	out, err = json.Marshal(frame)
 	if err != nil {
 		return nil, true, respBindHash, fmt.Errorf("encode sealed response: %w", err)
@@ -884,6 +901,11 @@ func (c *Ctrl) maybeSealNonStreamResponse(ctx *gin.Context, body []byte) (out []
 type responseFrameSealer struct {
 	sealer *wire.ResponseSealer
 	binder *proof.StreamBinder
+	// content is the content signature this request asked for (SPEC §8.3) and
+	// contentResp its response half, fed every frame as it is before sealing. Both
+	// nil when it asked for none.
+	content     *contentProof
+	contentResp *proof.ContentResponseHasher
 	// profile is the one the REQUEST was opened under (read off the context, not
 	// re-derived), so the stream cannot be sealed under rules that were never
 	// applied to the request. What each frame must seal is then resolved from the
@@ -964,13 +986,19 @@ func (c *Ctrl) newResponseFrameSealer(ctx *gin.Context) (*responseFrameSealer, e
 	if err := dryRunSealFinalFrame(profile, ephPub, synthFinal); err != nil {
 		return nil, fmt.Errorf("e2ee stream: profile %q cannot seal the synthetic terminal frame that would cap a truncated stream: %w", profile, err)
 	}
-	return &responseFrameSealer{
+	rs := &responseFrameSealer{
 		sealer:     s,
 		binder:     proof.NewStreamBinderFromReqHash(reqBindHash),
 		profile:    profile,
 		synthFinal: synthFinal,
 		logger:     c.logger,
-	}, nil
+	}
+	if rs.content = e2eeContentProof(ctx); rs.content != nil {
+		if rs.contentResp, err = proof.NewContentResponseHasher(rs.content.salt); err != nil {
+			return nil, fmt.Errorf("e2ee stream: %w", err)
+		}
+	}
+	return rs, nil
 }
 
 // dryRunSealFinalFrame seals a copy of frame as a FINAL frame through a
@@ -1548,6 +1576,12 @@ func (rs *responseFrameSealer) sealFrame(frame wire.Response, final bool) (strin
 	if err := rs.binder.AddFrame(out); err != nil {
 		return "", fmt.Errorf("bind sealed frame: %w", err)
 	}
+	if rs.contentResp != nil {
+		// The error is dropped here because the hasher keeps it and completeContent
+		// reports it. Losing the content signature is no reason to cut an answer
+		// that is already going out.
+		_ = rs.contentResp.Add(frame)
+	}
 	rs.frameCount++
 	b, err := json.Marshal(out)
 	if err != nil {
@@ -1569,6 +1603,21 @@ func (rs *responseFrameSealer) signedText() (text string, ok bool, err error) {
 	}
 	text, err = rs.binder.Text()
 	return text, err == nil, err
+}
+
+// completeContent makes the content signature this stream was asked for ready to
+// sign. Call it only when the whole answer reached the client: a response cut
+// short is not content-signed (SPEC §8.3), while its §8 signature still is made.
+func (rs *responseFrameSealer) completeContent() {
+	if rs.content == nil {
+		return
+	}
+	respHash, err := rs.contentResp.Sum()
+	if err != nil {
+		rs.logger.Errorf("e2ee stream: no content signature: %v", err)
+		return
+	}
+	rs.content.complete(respHash)
 }
 
 // placeholderSealedFields are, PER PROFILE, the sealed fields a legitimate frame

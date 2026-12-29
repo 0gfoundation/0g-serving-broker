@@ -1,0 +1,424 @@
+package ctrl
+
+import (
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/0gfoundation/0g-pc-e2ee/protocol/proof"
+	"github.com/0gfoundation/0g-pc-e2ee/protocol/wire"
+	"github.com/gin-gonic/gin"
+	"github.com/patrickmn/go-cache"
+
+	"github.com/0glabs/0g-serving-broker/inference/model"
+)
+
+const contentSalt = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+
+// contentTurn is one sealed turn driven through the real unseal and response
+// handlers, with what each side ends up holding.
+type contentTurn struct {
+	f *e2eeTestFixture
+	// sent is the request the person wrote; forwarded is what goes on to the
+	// upstream; received is the response text the person ends up with.
+	sent, forwarded, received string
+	sig                       *ChatSignature
+	expires                   time.Time
+	// err is what the response handler returned; status is the HTTP status.
+	err    error
+	status int
+}
+
+type contentCase struct {
+	path     string
+	request  string
+	upstream string
+	stream   bool
+	// noProof leaves the content proof out of the request.
+	noProof bool
+	// body replaces upstream, for a body that fails while being read.
+	body io.Reader
+	// writes, when positive, is how many writes reach the client before it leaves.
+	writes int
+}
+
+// leavingWriter is a client that disconnects after a number of writes.
+type leavingWriter struct {
+	*closeNotifyRecorder
+	left int
+}
+
+func (w *leavingWriter) Write(b []byte) (int, error) {
+	if w.left == 0 {
+		return 0, syscall.EPIPE
+	}
+	w.left--
+	return w.closeNotifyRecorder.Write(b)
+}
+
+func (w *leavingWriter) WriteString(s string) (int, error) { return w.Write([]byte(s)) }
+
+func runContentCase(t *testing.T, tc contentCase) contentTurn {
+	t.Helper()
+	f := newE2EEFixture(t)
+	f.c.reconciliationDB = &mockReconciliationDB{}
+	f.c.serviceCache = cache.New(time.Minute, time.Minute)
+	f.c.serviceCache.Set("current_service", model.Service{InputPrice: "1", OutputPrice: "1"}, cache.DefaultExpiration)
+	f.c.teeService.E2EEFeatures = []string{wire.FeatureResponseBind, wire.FeatureContentProof}
+	profile := wire.ProfileChat
+	if strings.HasSuffix(tc.path, "/messages") {
+		profile = wire.ProfileAnthropic
+	}
+
+	// The gateway: resolve the model, turn usage reporting on, bind the response,
+	// ask for the content proof, seal.
+	var req wire.Request
+	if err := json.Unmarshal([]byte(tc.request), &req); err != nil {
+		t.Fatal(err)
+	}
+	req["model"] = mustRaw(t, "served-model")
+	if tc.stream && profile == wire.ProfileChat {
+		req["stream_options"] = json.RawMessage(`{"include_usage":true}`)
+	}
+	req, err := wire.AttachResponseBind(profile, req, f.clientEphSk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !tc.noProof {
+		if req, err = wire.AttachContentProof(profile, req, contentSalt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sealed, err := wire.SealRequestFor(profile, f.encPub, req, nil, f.signerAddr, f.clientEphPub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env, err := json.Marshal(sealed)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	gin.SetMode(gin.TestMode)
+	rec := httptest.NewRecorder()
+	left := -1
+	if tc.writes > 0 {
+		left = tc.writes
+	}
+	ctx, _ := gin.CreateTestContext(&leavingWriter{&closeNotifyRecorder{ResponseRecorder: rec, closed: make(chan bool, 1)}, left})
+	ctx.Request = httptest.NewRequest(http.MethodPost, tc.path, nil)
+	forwarded, err := unsealOn(f.c, ctx, env)
+	if err != nil {
+		t.Fatalf("MaybeUnsealRequest: %v", err)
+	}
+
+	body := tc.body
+	if body == nil {
+		body = strings.NewReader(tc.upstream)
+	}
+	resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(body)}
+	handle := f.c.handleChargingResponse
+	if tc.stream {
+		handle = f.c.handleChargingStreamResponse
+	}
+	turn := contentTurn{f: f, sent: tc.request, forwarded: string(forwarded)}
+	turn.err = handle(ctx, resp, model.User{}, "0", forwarded, whitelistReq())
+	turn.status = rec.Code
+	chatKey := rec.Header().Get("ZG-Res-Key")
+	if turn.sig, err = f.c.GetChatSignature(chatKey); err != nil {
+		return turn // the turn failed before signing; the test looks at err
+	}
+	_, turn.expires, _ = f.c.svcCache.GetWithExpiration(f.c.chatCacheKey(chatKey))
+
+	// The router puts the caller's model name back and adds its trace. The gateway
+	// then opens each frame and hands it on as an event of the same stream.
+	var out strings.Builder
+	var opener *wire.ResponseOpener
+	var frames []map[string]json.RawMessage
+	events := []string{rec.Body.String()}
+	if tc.stream {
+		events = nil
+		for _, line := range strings.Split(rec.Body.String(), "\n") {
+			if data, ok := strings.CutPrefix(line, "data: "); ok {
+				events = append(events, data)
+			}
+		}
+	}
+	for _, ev := range events {
+		if ev == doneSentinel {
+			out.WriteString("data: [DONE]\n\n")
+			continue
+		}
+		var frame wire.Response
+		if err := json.Unmarshal([]byte(ev), &frame); err != nil {
+			t.Fatalf("frame %q: %v", ev, err)
+		}
+		if _, sealed := frame["_e2ee"]; !sealed {
+			continue // a broker error written behind the answer
+		}
+		frame["model"] = json.RawMessage(`"0g/auto"`)
+		frame["x_0g_trace"] = json.RawMessage(`{"request_id":"r-1"}`)
+		if opener == nil {
+			if opener, err = wire.NewBoundResponseOpenerFor(profile, f.clientEphSk, frame); err != nil {
+				t.Fatal(err)
+			}
+		}
+		opened, err := opener.OpenFrame(frame)
+		if err != nil {
+			t.Fatalf("OpenFrame: %v", err)
+		}
+		frames = append(frames, frame)
+		plain, err := json.Marshal(opened)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tc.stream {
+			out.WriteString("data: " + string(plain) + "\n\n")
+		} else {
+			out.Write(plain)
+		}
+	}
+	turn.received = out.String()
+
+	// The ciphertext signature is the gateway's own check, content proof or not.
+	// A client that left early never got all the frames it covers.
+	if tc.writes == 0 {
+		cs := brokerChatSig(turn.sig)
+		if tc.stream {
+			err = cs.VerifyE2EEStream(sealed, frames, f.signerAddr, ethRecover)
+		} else {
+			err = cs.VerifyE2EE(sealed, frames[0], f.signerAddr, ethRecover)
+		}
+		if err != nil {
+			t.Errorf("the ciphertext signature does not verify: %v", err)
+		}
+	}
+	return turn
+}
+
+// verify is what an outside party does with the person's copy of the turn. The
+// signature goes through its JSON, as served by the signature endpoint.
+func (turn contentTurn) verify(t *testing.T) error {
+	t.Helper()
+	b, err := json.Marshal(turn.sig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var served proof.ChatSignature
+	if err := json.Unmarshal(b, &served); err != nil {
+		t.Fatal(err)
+	}
+	if served.ContentProof == nil {
+		return errors.New("no content_proof")
+	}
+	req, err := proof.ParseContentRequest([]byte(turn.sent))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := proof.ParseContentResponse([]byte(turn.received))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return served.ContentProof.Verify(contentSalt, req, resp, turn.f.signerAddr, ethRecover)
+}
+
+const (
+	openAIRequest = `{"model":"my-alias","messages":[{"role":"user","content":"1+1=?"}],"temperature":0.70,"seed":12345678901234567890,"verify_tee":true}`
+	openAIStream  = `{"model":"my-alias","messages":[{"role":"user","content":"1+1=?"}],"stream":true}`
+	claudeRequest = `{"model":"my-alias","max_tokens":64,"system":"be short","messages":[{"role":"user","content":"1+1=?"}]}`
+	claudeStream  = `{"model":"my-alias","max_tokens":64,"messages":[{"role":"user","content":"1+1=?"}],"stream":true}`
+
+	openAIAnswer = `{"id":"up-1","object":"chat.completion","created":1767000000,"model":"served-model","choices":[{"index":0,"message":{"role":"assistant","content":"2 < 3"},"logprobs":{"content":[{"token":"2","logprob":-1.1e-7}]},"finish_reason":"stop"}],"usage":{"prompt_tokens":9,"completion_tokens":1,"total_tokens":10}}`
+	claudeAnswer = `{"id":"msg_1","type":"message","role":"assistant","model":"served-model","content":[{"type":"text","text":"2"}],"stop_reason":"end_turn","usage":{"input_tokens":9,"output_tokens":1}}`
+
+	openAIEvents = "data: {\"id\":\"up-1\",\"model\":\"served-model\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"2\"}}]}\n\n" +
+		"data: {\"id\":\"up-1\",\"model\":\"served-model\",\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":1,\"total_tokens\":10}}\n\n"
+	claudeEvents = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"model\":\"served-model\",\"content\":[],\"usage\":{\"input_tokens\":9,\"output_tokens\":0}}}\n\n" +
+		"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" +
+		"event: ping\ndata: {\"type\":\"ping\"}\n\n" +
+		"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"2\"}}\n\n" +
+		"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n" +
+		"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n"
+	claudeEnd = "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+	openAIEnd = "data: [DONE]\n\n"
+
+	chatPath     = "/v1/chat/completions"
+	messagesPath = "/v1/messages"
+)
+
+// A request that asks for a content signature gets one that an outside party can
+// check with only the person's request, response and salt, in both formats,
+// streaming or not. The upstream never sees the protocol fields.
+func TestContentSignature(t *testing.T) {
+	for name, tc := range map[string]contentCase{
+		"openai":           {path: chatPath, request: openAIRequest, upstream: openAIAnswer},
+		"openai stream":    {path: chatPath, request: openAIStream, upstream: openAIEvents + openAIEnd, stream: true},
+		"anthropic":        {path: messagesPath, request: claudeRequest, upstream: claudeAnswer},
+		"anthropic stream": {path: messagesPath, request: claudeStream, upstream: claudeEvents + claudeEnd, stream: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			turn := runContentCase(t, tc)
+			if turn.err != nil {
+				t.Fatal(turn.err)
+			}
+			for _, f := range []string{"_proof", "_bind", contentSalt} {
+				if strings.Contains(turn.forwarded, f) {
+					t.Errorf("%s reached the upstream request: %s", f, turn.forwarded)
+				}
+			}
+			if err := turn.verify(t); err != nil {
+				t.Fatalf("the content signature does not verify: %v\nreceived: %s", err, turn.received)
+			}
+			if left := time.Until(turn.expires); left < 23*time.Hour {
+				t.Errorf("the signature is kept for %v, want about 24h", left)
+			}
+
+			changed := turn
+			changed.sent = strings.Replace(turn.sent, "1+1=?", "1+2=?", 1)
+			if err := changed.verify(t); !errors.Is(err, proof.ErrContentRequest) || errors.Is(err, proof.ErrContentResponse) {
+				t.Errorf("another request: err = %v, want only ErrContentRequest", err)
+			}
+			changed = turn
+			changed.received = strings.Replace(turn.received, `"output_tokens":1`, `"output_tokens":2`, 1)
+			changed.received = strings.Replace(changed.received, `"completion_tokens":1`, `"completion_tokens":2`, 1)
+			if err := changed.verify(t); !errors.Is(err, proof.ErrContentResponse) || errors.Is(err, proof.ErrContentRequest) {
+				t.Errorf("another response: err = %v, want only ErrContentResponse", err)
+			}
+		})
+	}
+}
+
+// Nothing changes for a request that does not ask.
+func TestNoContentSignatureUnlessAsked(t *testing.T) {
+	for name, tc := range map[string]contentCase{
+		"plain":  {path: chatPath, request: openAIRequest, upstream: openAIAnswer, noProof: true},
+		"stream": {path: chatPath, request: openAIStream, upstream: openAIEvents + openAIEnd, stream: true, noProof: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			turn := runContentCase(t, tc)
+			if turn.err != nil {
+				t.Fatal(turn.err)
+			}
+			b, err := json.Marshal(turn.sig)
+			if err != nil || strings.Contains(string(b), "content_proof") {
+				t.Errorf("signature = %s, %v", b, err)
+			}
+			if left := time.Until(turn.expires); left > 5*time.Minute {
+				t.Errorf("the signature is kept for %v, want the configured 5m", left)
+			}
+		})
+	}
+}
+
+// Only an answer the client got in full is content-signed. The ciphertext
+// signature is made either way (runContentCase checks it).
+func TestContentSignatureNeedsACompleteAnswer(t *testing.T) {
+	reset := func(sse string) io.Reader {
+		return io.MultiReader(strings.NewReader(sse), &failingReader{syscall.ECONNRESET})
+	}
+	late := "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"more\"}}]}\n\n"
+	for name, tc := range map[string]struct {
+		contentCase
+		want bool
+	}{
+		"openai ends without [DONE]":           {contentCase{path: chatPath, request: openAIStream, upstream: openAIEvents}, false},
+		"anthropic ends without message_stop":  {contentCase{path: messagesPath, request: claudeStream, upstream: claudeEvents}, false},
+		"the upstream connection breaks":       {contentCase{path: chatPath, request: openAIStream, body: reset(openAIEvents)}, false},
+		"more of the answer follows its end":   {contentCase{path: chatPath, request: openAIStream, upstream: openAIEvents + openAIEnd + late}, false},
+		"the client leaves during the answer":  {contentCase{path: chatPath, request: openAIStream, upstream: openAIEvents + openAIEnd, writes: 1}, false},
+		"the client leaves after the answer":   {contentCase{path: chatPath, request: openAIStream, upstream: openAIEvents + openAIEnd, writes: 5}, true},
+		"the connection breaks after its end":  {contentCase{path: chatPath, request: openAIStream, body: reset(openAIEvents + openAIEnd)}, true},
+		"anthropic reports an error and stops": {contentCase{path: messagesPath, request: claudeStream, upstream: claudeEvents + "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"busy\"}}\n\n"}, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tc.stream = true
+			turn := runContentCase(t, tc.contentCase)
+			if turn.sig == nil {
+				t.Fatalf("no signature at all: %v", turn.err)
+			}
+			if !tc.want {
+				if turn.sig.ContentProof != nil {
+					t.Fatalf("an incomplete answer was content-signed: %+v", turn.sig.ContentProof)
+				}
+				return
+			}
+			if err := turn.verify(t); err != nil {
+				t.Fatalf("a complete answer: %v", err)
+			}
+		})
+	}
+}
+
+type failingReader struct{ err error }
+
+func (r *failingReader) Read([]byte) (int, error) { return 0, r.err }
+
+// Content that has no canonical form cannot be signed. Before anything is sent,
+// that fails the request; in a stream the answer goes out, unsigned.
+func TestContentThatCannotBeHashed(t *testing.T) {
+	const huge = `{"id":"up-1","model":"served-model","choices":[{"index":0,"logprob":1e999}]}`
+	turn := runContentCase(t, contentCase{path: chatPath, request: openAIRequest, upstream: huge})
+	if turn.err == nil || turn.sig != nil {
+		t.Errorf("a response with no content hash was answered: err = %v, signature = %+v", turn.err, turn.sig)
+	}
+	turn = runContentCase(t, contentCase{path: chatPath, request: openAIStream, stream: true,
+		upstream: "data: " + huge + "\n\n" + openAIEvents + openAIEnd})
+	if turn.err != nil || !strings.Contains(turn.received, `"content":"2"`) {
+		t.Errorf("the stream was cut: err = %v, received %s", turn.err, turn.received)
+	}
+	if turn.sig == nil || turn.sig.ContentProof != nil {
+		t.Errorf("signature = %+v, want the ciphertext signature only", turn.sig)
+	}
+}
+
+// An enclave that does not list content-proof refuses the request rather than
+// answering without the signature that was asked for.
+func TestContentProofIsRefusedWhenNotOffered(t *testing.T) {
+	f := newE2EEFixture(t)
+	f.c.teeService.E2EEFeatures = []string{wire.FeatureResponseBind}
+	req, err := wire.AttachContentProof(wire.ProfileChat, wire.Request{
+		"model":    mustRaw(t, "gpt-4o"),
+		"messages": mustRaw(t, []map[string]string{{"role": "user", "content": "hi"}}),
+	}, contentSalt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sealed, err := wire.SealRequestFor(wire.ProfileChat, f.encPub, req, nil, f.signerAddr, f.clientEphPub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := json.Marshal(sealed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out, err := unsealOn(f.c, newGinCtx(), body); err == nil || !strings.Contains(err.Error(), wire.FeatureContentProof) {
+		t.Errorf("err = %v, forwarded %s", err, out)
+	}
+	f.c.teeService.E2EEFeatures = append(f.c.teeService.E2EEFeatures, wire.FeatureContentProof)
+	if _, err := unsealOn(f.c, newGinCtx(), body); err != nil {
+		t.Errorf("offered, and still refused: %v", err)
+	}
+}
+
+// Every field this broker lets the router change must be one the content hash
+// leaves out, or the person's copy would not match what was signed.
+func TestUnboundFieldsAreNotContentSigned(t *testing.T) {
+	hash := func(frame map[string]json.RawMessage) [32]byte {
+		h, err := proof.ContentResponseHash(contentSalt, []map[string]json.RawMessage{frame})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return h
+	}
+	want := hash(map[string]json.RawMessage{"id": json.RawMessage(`"1"`)})
+	for _, f := range e2eeResponseUnboundFields {
+		if got := hash(map[string]json.RawMessage{"id": json.RawMessage(`"1"`), f: json.RawMessage(`"changed"`)}); got != want {
+			t.Errorf("the router may change %q, but the content signature covers it", f)
+		}
+	}
+}

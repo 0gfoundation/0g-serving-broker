@@ -418,6 +418,11 @@ func (c *Ctrl) handleChargingStreamResponse(ctx *gin.Context, resp *http.Respons
 
 	var streamErr error = nil
 	var clientDisconnected bool = false
+	// answered: the frame that ends the answer came from the upstream's own end of
+	// stream and reached the client. A final frame this broker adds at EOF does not
+	// count, because the upstream stopped partway. Only a complete answer gets the
+	// content signature a request may have asked for (0g-pc SPEC §8.3).
+	answered := false
 	var silentReadBytes int64 = 0
 	const maxSilentReadBytes int64 = 10 * 1024 * 1024 // 10MB limit to prevent abuse
 
@@ -474,6 +479,7 @@ func (c *Ctrl) handleChargingStreamResponse(ctx *gin.Context, resp *http.Respons
 					// not receive plaintext. Stop the stream.
 					c.handleBrokerError(ctx, sErr, "seal stream frame")
 					streamErr = sErr
+					answered = false // more of the answer followed its final frame
 					return false
 				}
 				outLine = sealedLine
@@ -497,6 +503,7 @@ func (c *Ctrl) handleChargingStreamResponse(ctx *gin.Context, resp *http.Respons
 					}
 				} else {
 					ctx.Writer.Flush()
+					answered = frameSealer != nil && frameSealer.emittedFinal
 				}
 			}
 
@@ -530,6 +537,9 @@ func (c *Ctrl) handleChargingStreamResponse(ctx *gin.Context, resp *http.Respons
 	var e2eeSignedText string
 	if frameSealer != nil {
 		frameSealer.logDroppedAfterFinal()
+		if answered {
+			frameSealer.completeContent()
+		}
 		if text, ok, terr := frameSealer.signedText(); terr != nil {
 			c.logger.Errorf("e2ee stream signing text: %v", terr)
 		} else if ok {
@@ -667,7 +677,8 @@ func (c *Ctrl) decodeAndProcess(ctx context.Context, data []byte, encodingType s
 // signChatResponse caches the TEE signature for a completed chat response under
 // chatKey, selecting the scheme by request/provider type:
 //   - E2EE sealed request → §8 signature over the on-wire aad‖ciphertext
-//     (e2eeSignedText, pre-assembled by the caller from the exact sealed bytes).
+//     (e2eeSignedText, pre-assembled by the caller from the exact sealed bytes),
+//     plus the content signature (§8.3) when the request asked for one.
 //     This takes precedence over the routing-proof path so a sealed request to a
 //     centralized provider still gets a §8 signature the E2EE client can verify.
 //   - centralized provider → routing proof carrying the upstream TLS fingerprint.
@@ -685,9 +696,11 @@ func (c *Ctrl) decodeAndProcess(ctx context.Context, data []byte, encodingType s
 // been emitted, so it calls this the moment the stream completes.
 func (c *Ctrl) signChatResponse(ctx context.Context, reqBody, signData []byte, chatKey, e2eeSignedText, providerIdentity string) error {
 	e2eeActive := false
+	var content *contentProof
 	if ginCtx, ok := ctx.(*gin.Context); ok {
 		if _, sealed := e2eeSealedRequest(ginCtx); sealed {
 			e2eeActive = true
+			content = e2eeContentProof(ginCtx)
 		}
 	}
 
@@ -699,6 +712,12 @@ func (c *Ctrl) signChatResponse(ctx context.Context, reqBody, signData []byte, c
 			return nil
 		}
 		c.logger.Debug("E2EE sealed request, signing on-wire ciphertext (§8)")
+		var contentText string
+		if content != nil {
+			if contentText = content.text; contentText == "" {
+				c.logger.Warnf("E2EE response %s asked for a content signature but was not completed; signing its ciphertext only", chatKey)
+			}
+		}
 		// A sealed request to a CENTRALIZED provider needs both proofs, not one:
 		// §8 attests that this enclave produced the ciphertext the client
 		// decrypted, and the routing proof attests which vendor the upstream hop
@@ -744,7 +763,7 @@ func (c *Ctrl) signChatResponse(ctx context.Context, reqBody, signData []byte, c
 				return routing
 			}
 		}
-		return c.signChatE2EE(e2eeSignedText, chatKey, buildRouting)
+		return c.signChatE2EE(e2eeSignedText, contentText, chatKey, buildRouting)
 	}
 
 	if c.Service.IsCentralized() {

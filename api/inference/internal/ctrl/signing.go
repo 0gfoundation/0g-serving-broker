@@ -54,6 +54,11 @@ type ChatSignature struct {
 	// field's presence — so absent-because-stripped and absent-because-unavailable
 	// look identical on the wire.
 	RoutingProof *RoutingProof `json:"routing_proof,omitempty"`
+	// ContentProof is a second signature by the same key, over the plaintext, for
+	// a sealed request that asked for one (0g-pc SPEC §8.3). Whoever holds the
+	// request, the response and the request's salt can check it; the hashes in it
+	// are salted because this endpoint needs no login.
+	ContentProof *proof.ContentProof `json:"content_proof,omitempty"`
 }
 
 // RoutingProof is a TEE-signed centralized routing proof — request/response
@@ -180,6 +185,11 @@ func jcsSha256Hex(b []byte) (string, error) {
 // the broker's signed bytes and the client's recomputed bytes byte-for-byte
 // identical; this function is a thin signer over the finished text.
 //
+// contentText, when not empty, is the content signature's text (0g-pc SPEC §8.3),
+// for a request that asked for one. It is signed and kept with the first, for
+// contentSignatureExpiration. Failing to sign it fails the call: the request must
+// not succeed without what it asked for.
+//
 // buildRouting, when non-nil, produces the centralized routing proof to carry
 // alongside (nil from it means there is none — a centralized provider whose TLS
 // evidence could not be assembled). It is nested rather than merged: §8 stays
@@ -200,28 +210,47 @@ func jcsSha256Hex(b []byte) (string, error) {
 // and re-Setting with the proof would publish, for that window, a §8 with no
 // routing_proof — which RoutingProof's own MUST-present rule tells a verifier on
 // a centralized route to reject.
-func (c *Ctrl) signChatE2EE(text, chatKey string, buildRouting func() *RoutingProof) error {
-	sig, err := c.teeService.SignHash(accounts.TextHash([]byte(text)))
+func (c *Ctrl) signChatE2EE(text, contentText, chatKey string, buildRouting func() *RoutingProof) error {
+	sig, err := c.signText(text)
 	if err != nil {
 		return err
-	}
-	if sig[64] == 0 || sig[64] == 1 {
-		sig[64] += 27
 	}
 
 	chatSignature := ChatSignature{
 		Text:                text,
-		SignatureEcdsa:      hexutil.Encode(sig),
+		SignatureEcdsa:      sig,
 		SigningAddressEcdsa: c.teeService.Address,
 		SigningAlgo:         ECDSA.String(),
+	}
+	expiration := c.chatCacheExpiration
+	if contentText != "" {
+		contentSig, err := c.signText(contentText)
+		if err != nil {
+			return fmt.Errorf("sign content: %w", err)
+		}
+		chatSignature.ContentProof = &proof.ContentProof{Text: contentText, Signature: contentSig}
+		expiration = max(expiration, contentSignatureExpiration)
 	}
 	if buildRouting != nil {
 		chatSignature.RoutingProof = buildRouting()
 	}
 	key := c.chatCacheKey(chatKey)
 	c.logger.Debugf("e2ee chat signature key: %v", key)
-	c.svcCache.Set(key, chatSignature, c.chatCacheExpiration)
+	c.svcCache.Set(key, chatSignature, expiration)
 	return nil
+}
+
+// signText signs text with the TEE signer as an EIP-191 message, with the
+// recovery id in Ethereum's 27/28 form.
+func (c *Ctrl) signText(text string) (string, error) {
+	sig, err := c.teeService.SignHash(accounts.TextHash([]byte(text)))
+	if err != nil {
+		return "", err
+	}
+	if sig[64] == 0 || sig[64] == 1 {
+		sig[64] += 27
+	}
+	return hexutil.Encode(sig), nil
 }
 
 // signChatWithKey signs sha256(reqBody):sha256(respData) and caches the result
@@ -421,7 +450,7 @@ func sealedProofSkipCause(e2eeSignedText, tlsFingerprint string) string {
 // end up inside an attested statement.
 //
 // The SCHEME is checked too, not just the arity, and that is the load-bearing
-// part rather than belt-and-braces: proof.SchemePlaintext has the same 3-field
+// part rather than belt-and-braces: proof.SchemeContent has the same 3-field
 // shape with hashes that mean something else entirely (plaintext, not
 // aad‖ciphertext). Accepting any 3-field text would let a future caller hand
 // this a plaintext binding and get a routing proof attesting on-wire bytes over

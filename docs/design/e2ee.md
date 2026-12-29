@@ -508,7 +508,53 @@ is — there is no separate plaintext-concatenation rule.
 
 The scheme tag is what lets a verifier select exactly one binding
 (`proof.SchemeE2EECiphertext` / `SchemeE2EECiphertextStream` /
-`SchemePlaintext`), so the three can never be confused for one another.
+`SchemeContent`), so the three can never be confused for one another.
+
+### Content signature, on request (SPEC §8.3)
+
+The signature above covers ciphertext, so only someone who can open the envelope
+learns anything from it. A caller who wants to show a sealed turn to somebody else
+asks for a second one, over the plaintext:
+
+```
+zg-sig-v1/content:<sha256(salt ‖ JCS(request))>:<sha256(salt ‖ JCS([response, …]))>
+```
+
+The caller's gateway seals a random salt into the request as `_proof`. Whoever is
+later given the request, the response and the salt can check the signature with
+`jq`, `sha256sum` and the signer's on-chain address. SPEC §8.3 has the exact
+rules, including the fields each hash leaves out; the hashing and the text are in
+`protocol/proof`, like the rest of §8.
+
+| Step | Where |
+|---|---|
+| take `_proof` out, refuse it if not offered, hash the request before anything changes it | `takeContentProof` (`e2ee_content.go`), from `MaybeUnsealRequest` |
+| hash each response frame as sealed, including the final frame the broker adds at `[DONE]` | `maybeSealNonStreamResponse`, `responseFrameSealer.sealFrame` |
+| sign it with the same key, beside the ciphertext signature | `signChatE2EE` |
+
+`GET /signature/{ZG-Res-Key}` then also returns
+`"content_proof": {"text": …, "signature": …}`. Such an entry is kept for 24 hours
+instead of `chatCacheExpiration`, in memory: a restart loses it. A request that
+did not ask changes in no way.
+
+**When there is no content signature.** A request never succeeds without the one it
+asked for, as far as the broker can still decide that:
+
+- Not offered, or the request cannot be hashed: refused before inference.
+- A non-streaming response that cannot be hashed or signed: the request fails.
+- A stream that is already going out is not cut. Its `content_proof` is absent
+  when the answer is incomplete (the upstream ended without `[DONE]` /
+  `message_stop` or its connection broke, sealing failed, or the client left
+  first) or could not be hashed. The caller's gateway checks for the field.
+
+**Who offers it.** `config.OffersContentProof` decides at start-up, and the quote
+lists `content-proof` in `e2ee_features`. The signed text names no model, so the
+signing key must stand for one: the process has to serve exactly one chat model,
+on a `decentralized` provider, without LoRA serving (an `ft-*` request gets
+another model than the one registered on chain). All instances of a process share the key and the
+quote, so a second chat model or a forwarder beside it turns the feature off. The
+TeeTLS line never offers it and refuses `_proof`, which would otherwise reach the
+vendor.
 
 ### An upstream HTTP error body is NOT sealed
 
