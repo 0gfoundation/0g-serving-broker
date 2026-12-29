@@ -548,13 +548,16 @@ asked for, as far as the broker can still decide that:
   first) or could not be hashed. The caller's gateway checks for the field.
 
 **Who offers it.** `config.OffersContentProof` decides at start-up, and the quote
-lists `content-proof` in `e2ee_features`. The signed text names no model, so the
-signing key must stand for one: the process has to serve exactly one chat model,
-on a `decentralized` provider, without LoRA serving (an `ft-*` request gets
-another model than the one registered on chain). All instances of a process share the key and the
-quote, so a second chat model or a forwarder beside it turns the feature off. The
-TeeTLS line never offers it and refuses `_proof`, which would otherwise reach the
-vendor.
+lists `content-proof` in `e2ee_features`. Every chat service of the process has to
+be a `decentralized` provider: all instances share the key and the quote, and the
+signed text would not tell a forwarded answer from one of a model in a TEE. The
+TeeTLS line does not offer it yet and refuses `_proof`, which would otherwise reach
+the vendor.
+
+**Known limitation: the model is not proven.** The signed text names none. The
+provider's address leads to the model registered on chain, but a provider with
+per-model pricing or LoRA serving answers with others too, and nothing then says
+which one it was.
 
 ### An upstream HTTP error body is NOT sealed
 

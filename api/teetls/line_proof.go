@@ -145,9 +145,9 @@ func (l *Line) openTurn(op string, raw []byte, async bool) ([]byte, string, *sea
 	} else if !async {
 		return nil, ct, nil, errInvalidFrame
 	}
-	// A line makes no content signature (0g-pc SPEC §8.3) and its quote does not
-	// offer one: a line serves several models and the signed text names none. A
-	// request asking for one is refused. Left in, `_proof` would reach the vendor.
+	// A line does not make content signatures (0g-pc SPEC §8.3) yet, and its quote
+	// does not offer them: the signed text would have to name the vendor. A request
+	// asking for one is refused. Left in, `_proof` would reach the vendor.
 	if salt, _, err := wire.TakeContentProof(s.profile, opened); err != nil || salt != "" {
 		return nil, ct, nil, errInvalidFrame
 	}
