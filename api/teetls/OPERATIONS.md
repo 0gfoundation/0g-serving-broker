@@ -6,7 +6,8 @@
 
 | 目标 | 走哪条路径 | 何时生效 |
 | --- | --- | --- |
-| 发布代码、修改默认模型、价格、能力或固定配置 | [发布新版本](#发布新版本)，新镜像、新 CVM | Router 切流、目录同步并通过目标线路验收后 |
+| 新环境第一次接入 TeeTLS | [从零接入](#新环境从零接入)，先准备授权与部署源，再接 Router，最后启用 Gateway | 目标线路通过密封推理、验签和对账验收后 |
+| 发布代码、修改默认模型、价格、能力或固定配置 | 先查[升级对照表](#升级时哪些配置要改)，再按[发布流程](#发布新版本)切换 | Router 切流、目录同步并通过目标线路验收后 |
 | 改变部署时启用的渠道集合 | [持久调整渠道](#持久调整渠道)，新清单、新 CVM。镜像已包含全部目标映射且其余内容不变时可复用原 digest | 新实例切流后 |
 | 只轮换已有上游 Key 或服务 Token，变量名和清单不变 | [刷新凭据](#刷新凭据)，原 CVM，可能中断服务 | 刷新完成、调用方配套更新并实测后 |
 | 临时加渠道、换 Key、上下架模型或调价 | [运行时操作](#运行时操作)，需要 ADMIN | 只影响目标实例。目录和用户扣费还要等 Router 同步 |
@@ -26,6 +27,59 @@
 | Router、Gateway 值班人 | 协调调用凭据、切流窗口、验证目标线路和回滚 | 新线路可用、旧线路无流量和待处理账单，再由有权限的 CVM 管理人退役 |
 
 发布单只记上述标识、预期变更、操作人、验证结果和回滚目标。密钥走授权的凭据分发渠道。不要贴 Token、厂商 Key、完整厂商目录、请求正文或带证明查询键的 URL。
+
+## 新环境从零接入
+
+首次接入先准备服务和信任登记，再接 Router，最后启用 Gateway。联调期间先隔离用户流量，避免 Router 发布目录后、Gateway 验收前就有用户请求进入新线路。
+
+**适用范围。** 本仓库目前只提供 staging 模型配置。清单生成器、Ops 厂商目录和 Gateway 的 [Phala 部署脚本](https://github.com/0gfoundation/0g-pc-e2ee/blob/2cbb3a094332a028b10ddfe5f541310fedf44be0/deploy/phala/deploy-side.sh) 都有 staging 限制。其他环境需先准备并评审对应的 profile、生成模板、Ops 投递策略、信任注册表和 Gateway 发布支持。单独在 Actions 选 `production` 无法完成这些准备。
+
+| 顺序 | 操作人和任务 | 进入下一步的条件 |
+| --- | --- | --- |
+| 1 | 按[分工与交接](#分工与交接)确定目标环境、首批渠道、基础模型、别名、能力、价格和稳定线路名。准备 Router Server、Worker、模型注册表和账单存储，以及 Gateway 基础部署、普通链上 Provider 和 PC Trust Registry | 原有线路可用。Gateway 暂不开启 TeeTLS。确认三端版本兼容，Shell 和 Gateway 支持 `zg-sig-v1/teetls-route` 证明 |
+| 2 | 合约负责人按[部署手册](contracts/OPERATIONS.md#2-首次部署与自动验收)部署或核实该环境的白名单合约。Publisher [初始化名单](contracts/OPERATIONS.md#批量初始化) | 每个启用渠道的身份与完整 origin 已在 finalized 区块获准。将链 ID、**代理地址**和 HTTPS RPC 写入该环境的 [VendorRegistry 配置](contracts/README.md#接入受管-egress) |
+| 3 | Ops Owner 准备独立 workspace、Phala 凭据、服务授权、厂商目录、Key 版本及[服务 Token 映射](deploy/managed/README.md#owner-映射)。发布人准备模型与价格 | [持久调整渠道](#持久调整渠道)中的三处配置一致。Router 能识别基础模型，已安排 LINE 和 READ 的安全分发 |
+| 4 | 发布人执行[核对发布源](#一核对发布源)、[构建和建机](#二新建独立-cvm)、[独立验收与信任登记](#三独立验收与信任登记)。首次无旧机，跳过旧机快照 | 拿到已验证的独立 HTTPS 地址，Kind 3 和 Kind 4 均已生效。测试凭据需要轮换时，先[刷新并复验](#刷新凭据)，交付最终凭据 |
+| 5 | Router 值班人按下节接入线路，验证公开目录、鉴权预览和屏蔽规则 | 目录里有可密封模型、目标端点及厂商身份，指定屏蔽后预览不再选中该线路 |
+| 6 | Gateway 值班人启用 TeeTLS，在备用实例预热并验收，再切流 | 目标线路验证通过，原有线路正常。按[切流验收](#四切流回滚和退役)核对非流式、SSE、厂商、双签名和账单。首次无需排空旧 TeeTLS |
+
+### 首次配置 Router
+
+确认 `FEATURES_SUPPLY_LINES_ENABLED=true` 和 `FEATURES_ROUTING_POLICY_ENABLED=true`。按 [Router 配置结构](https://github.com/0gfoundation/0g-router/blob/main/backend/config.example.yaml) 将下列对象追加到目标环境的 `SUPPLY_LINES_JSON` 数组，Server 和 Worker 使用同一份配置。该数组会整体替换配置文件中的线路，保留已有 Standard 等条目。占位符需在密钥管理系统内替换。
+
+```json
+{
+  "name": "teetls",
+  "tee_enabled": true,
+  "group": "teetls",
+  "base_url": "https://<app-id>-3080.dstack-<region>.phala.network",
+  "token": "<LINE token>",
+  "admin_token": "<READ token>"
+}
+```
+
+- `base_url` 使用实例的 HTTPS 根地址，不带路径、尾斜杠或 `/v1`。`admin_token` 对应 **READ**。ADMIN 和 DRAIN 留给运维。
+- 当前 [GCP 部署](https://github.com/0gfoundation/0g-router/blob/main/deploy/gcp/terraform/modules/compute/main.tf) 通过环境变量注入 Secret。更新 Secret 后还要按 Router 发布流程滚动更新两个服务，确认在运行的实例均已加载新值。
+- 等 Worker 同步后，在 `GET /v1/providers` 核对 `0x00000001` 前缀的虚拟地址、端点和非空 `provider_identity`。用同一模型调用已鉴权的 `POST /v1/routing/preview`，核对地址、厂商及返回的端点（如有）。加上 `X-0G-Provider-Block: <完整虚拟地址>` 重试预览，确认目标被排除。未通过时先查 Router，暂不启用 Gateway。
+
+### 首次启用 Gateway
+
+1. 按 [Gateway staging 发布手册](https://github.com/0gfoundation/0g-pc-e2ee/blob/2cbb3a094332a028b10ddfe5f541310fedf44be0/deploy/phala/teetls-staging.md) 确认 Gateway 指向同一 Router 和目标 PC Trust Registry。核对 Quote 验证、普通 Provider 链上校验、运行版本检查、预热、`ZG_GATEWAY_PROVIDER_ENFORCE=true` 和 `ZG_GATEWAY_VERIFY_RESPONSES=true`。强制验证会影响普通 Provider，启用前确认它们也能通过。
+2. 在 Gateway 的 `deploy/phala/env/staging.env` 中设置 `TEETLS_STAGING=1` 并审核 `TEETLS_SEAL_MODELS`，包括实际使用的别名。部署脚本设置 `ZG_GATEWAY_TEETLS=true`，将这些名称追加到原加密名单。名单也影响 Standard 提供的同名模型。使用支持该开关的发布版本，无需给 Gateway 配置线路 JSON、厂商指纹、Proof Token 或厂商 Key。
+3. 检查备用 Gateway 的普通 `/readyz`。开启 TeeTLS 时，普通链上 Provider 和 TeeTLS 线路各需至少一个就绪。仅有 TeeTLS 的环境无法通过该检查。另查预热结果确认目标实例已通过验证，避免另一条健康线路掩盖问题。
+
+首次验收失败时暂停放量，保留原 Gateway 或恢复启用前的配置，恢复 Server 和 Worker 的原线路列表，再验证原有业务。不要停掉尚有请求、证明或账单待处理的实例。
+
+## 升级时哪些配置要改
+
+已启用 TeeTLS、协议兼容、模型加密范围不变时，**换 CVM 通常只需 Router 更新地址并重新加载配置，Gateway 无需重新发布**。先确认新度量已获批，再切换地址。多种变化同时发生时合并执行对应操作。
+
+| 本次变化 | PC Trust | Router Server 和 Worker | Gateway |
+| --- | --- | --- | --- |
+| 新 CVM，线路名不变 | 按实机摘要核对 Kind 3、Kind 4。新 OS 度量或新 Compose 摘要须在切流前获批，已有有效记录可复用 | 同步更新 `base_url` 并滚动更新，保留 `name`、`tee_enabled` 和 `group`。改名会改变虚拟地址 | 自动从公开目录发现新端点并重新验证 Quote。无需手工填地址或发布，仍需确认新实例预热成功 |
+| 只轮换凭据，端点和度量未变 | 复核摘要，无需重复登记 | LINE 变更更新 `token`，READ 变更更新 `admin_token`，两者都需重新加载。只改厂商 Key、ADMIN 或 DRAIN 无需改 Router | 无需改配置。若实例重启换钥，复验密封请求 |
+| 新增模型、别名或调整价格 | 运行时调整不改变 Compose。重新构建镜像时按新摘要核对 | 核对模型注册与 Worker 同步，见[生效验证](ADMIN.md#如何验证生效) | 只调价无需更新。需加密的新名称未被现有名单覆盖时，先更新名单并发布 Gateway |
+| 签名协议或验证规则变化 | 核对新版本各自的信任要求 | 检查目录和路由协议兼容性 | 先验证版本兼容性，必要时协调发布，不能套用仅换地址的流程 |
 
 ## 发布新版本
 
@@ -95,8 +149,8 @@ PYTHON
 ### 四、切流、回滚和退役
 
 1. **先备好回退路径。** 保留旧 CVM、仍安全的旧凭据、旧信任记录和对应 Router 配置。核对新旧端点各自的读账权限。新机不会接管旧机的数据库或证明缓存。开启 [Router 对账](https://github.com/0gfoundation/0g-router/blob/main/backend/pkg/supplyline/consume_log.go) 时，Worker 会延迟查询消费日志。同名线路切换地址后，旧实例的日志不会出现在新实例。切换前记录旧地址、最后核对的窗口和切换时间，安排按旧实例补查，勿仅等下一次 Worker 运行。
-2. **协调 Router。** 按 [Router 配置示例](https://github.com/0gfoundation/0g-router/blob/main/backend/config.example.yaml) 同步更新 Server 与 Worker。确认 `FEATURES_SUPPLY_LINES_ENABLED=true` 和 `FEATURES_ROUTING_POLICY_ENABLED=true`。部署使用的 `SUPPLY_LINES_JSON` 会整体替换配置列表，修改时保留其他线路。正式线路名保持 `teetls`，`tee_enabled: true`，`group: teetls`，`base_url` 用新实例的 HTTPS 根地址，不加 `/v1`。凭据映射见[令牌表](deploy/managed/README.md#owner-映射)。改名会改变虚拟地址，不能用 CVM 版本号代替线路名。
-3. **核实目标。** 等 Worker 成功同步，检查 `/v1/providers` 中目标模型、厂商和端点。按 [Gateway 接入说明](https://github.com/0gfoundation/0g-pc-e2ee/blob/2cbb3a094332a028b10ddfe5f541310fedf44be0/client/route/TEETLS.md) 确认兼容版本、`ZG_GATEWAY_TEETLS=true`、`ZG_GATEWAY_PROVIDER_ENFORCE=true`、Quote 和响应验签以及预热结果。上游叶证书由 Egress 校验，Gateway 不再配置厂商指纹。已启用的兼容 Gateway 从目录发现端点，无需为换地址手填本地策略。首次接入需单独安排配置发布。
+2. **协调 Router。** 按[升级对照表](#升级时哪些配置要改)同步更新 Server 和 Worker。按[目录和预览检查](#首次配置-router)确认新端点、厂商身份和路由策略。
+3. **核实目标。** 按 [Gateway 验证流程](https://github.com/0gfoundation/0g-pc-e2ee/blob/2cbb3a094332a028b10ddfe5f541310fedf44be0/client/route/TEETLS.md) 确认目标新实例的 Quote 已通过验证。检查新旧实例各自的流量和错误，保留旧端点供在途请求取证明。
 4. **再放量。** 用 `X-0G-Encrypted-Transit: required` 发小额非流式和流式请求，确认命中新实例、主签名和路由证明通过、流有正常结束标记。对照 Router 扣费和目标实例消费日志，确认没有回退到其他线路。仅看 `/readyz` 无法确认指定实例。预览与执行跨越切换时可能出现密钥不匹配，监控 409、验签错误及流中断。
 5. **失败时回滚。** 暂停放量。若旧机已排空，先恢复并验证旧实例，确认旧授权与凭据仍安全可用，再恢复 Server 和 Worker 的整套旧配置，复验目录、密封请求和对账。保留新机处理已接收的请求和账单。安全事件中不要恢复已撤销的目标或泄露的凭据。
 6. **成功后排空。** 按[停机检查](deploy/managed/README.md#蓝绿发布和排空)处理旧机。确认无新流量、在途请求、待验签证明和未结账单，且回滚窗口结束后，再由获授权者核对 App ID 并退役旧 CVM。清单删除和 CVM 删除是两件事。最后清理旧 candidate 和专用凭据，确认没有其他实例依赖旧记录后，按 PC Trust 规则另提退役 PR。不要随新版本一起撤销旧记录。
