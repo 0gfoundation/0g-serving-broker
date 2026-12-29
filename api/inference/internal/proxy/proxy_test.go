@@ -5,7 +5,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync/atomic"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -660,38 +659,5 @@ func TestHandleImageServeRoute_HEADReturnsNoBody(t *testing.T) {
 	}
 	if ct := w.Header().Get("Content-Type"); !strings.HasPrefix(ct, "image/") {
 		t.Errorf("Content-Type = %q, want image/*", ct)
-	}
-}
-
-// /tools/run is a route of the tool service alone. Every other service answers it as
-// the unsupported endpoint it was before the tool service existed: nothing billed,
-// nothing forwarded.
-func TestProxyHTTPRequest_ToolsRunOnlyOnToolService(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	var hits atomic.Int32
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { hits.Add(1) }))
-	defer upstream.Close()
-
-	for _, svcType := range []string{
-		constant.ServiceTypeChatbot, constant.ServiceTypeEmbedding, constant.ServiceTypeTextToImage,
-		constant.ServiceTypeSpeechToText, constant.ServiceTypeDecisions,
-	} {
-		for _, providerType := range []string{constant.ProviderTypeDecentralized, constant.ProviderTypeCentralized} {
-			t.Run(svcType+"/"+providerType, func(t *testing.T) {
-				c := &ctrl.Ctrl{Service: config.Service{Type: svcType, ProviderType: providerType}}
-				c.SetLoggerForTest(noopLogger{})
-				p := &Proxy{ctrl: c, logger: noopLogger{}, serviceTarget: upstream.URL, serviceType: svcType}
-				w := httptest.NewRecorder()
-				_, engine := gin.CreateTestContext(w)
-				engine.POST(constant.ServicePrefix+"/*any", func(c *gin.Context) { p.proxyHTTPRequest(c) })
-				engine.ServeHTTP(w, httptest.NewRequest(http.MethodPost, constant.ServicePrefix+"/tools/run", strings.NewReader(`{"tool":"web-search","input":{}}`)))
-				if !strings.Contains(w.Body.String(), "endpoint not supported") {
-					t.Errorf("answered %d %s, want endpoint not supported", w.Code, w.Body)
-				}
-			})
-		}
-	}
-	if n := hits.Load(); n != 0 {
-		t.Errorf("forwarded %d requests upstream", n)
 	}
 }

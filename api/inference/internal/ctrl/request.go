@@ -62,104 +62,29 @@ func (c *Ctrl) ListRequest(q model.RequestListOptions) ([]model.Request, string,
 	return list, fee.String(), nil
 }
 
-// parseSessionHeader splits the request's Authorization header into the session
-// token's text, its signature and the decoded token, verifying nothing.
-func parseSessionHeader(ctx *gin.Context) (tokenStr, signature string, token SessionToken, err error) {
+// ValidateSession validates the session token and signature
+func (c *Ctrl) ValidateSession(ctx *gin.Context) (string, error) {
 	authHeader := ctx.GetHeader("Authorization")
 	if authHeader == "" || !strings.HasPrefix(authHeader, "Bearer app-sk-") {
-		return "", "", token, errors.New("missing or invalid Authorization header, must be Bearer app-sk-<base64(rawMessage:signature)>")
+		return "", errors.New("missing or invalid Authorization header, must be Bearer app-sk-<base64(rawMessage:signature)>")
 	}
 
 	enc := strings.TrimPrefix(authHeader, "Bearer app-sk-")
 	decodedBytes, err := base64.StdEncoding.DecodeString(enc)
 	if err != nil {
-		return "", "", token, errors.Wrap(err, "invalid base64 in Authorization header")
+		return "", errors.Wrap(err, "invalid base64 in Authorization header")
 	}
 	decoded := string(decodedBytes)
 	parts := strings.SplitN(decoded, "|", 2)
 	if len(parts) != 2 {
-		return "", "", token, errors.New("invalid Authorization payload, expect base64(rawMessage:signature)")
+		return "", errors.New("invalid Authorization payload, expect base64(rawMessage:signature)")
 	}
-	tokenStr = parts[0]
-	signature = parts[1]
+	tokenStr := parts[0]
+	signature := parts[1]
 
+	var token SessionToken
 	if err := json.Unmarshal([]byte(tokenStr), &token); err != nil {
-		return "", "", token, errors.Wrap(err, "invalid session token format in Authorization")
-	}
-	return tokenStr, signature, token, nil
-}
-
-// SessionClaimsWhitelistedCaller reports whether the request's session token
-// names a whitelisted address, verifying nothing: no signature, expiry or
-// revocation, and no chain read. Its errors are ValidateSession's for the same
-// header. A false answer is enough to refuse the caller; a true one
-// authenticates nothing until ValidateSession accepts the same request. The
-// address itself is not returned, so it cannot be taken for a verified one.
-func (c *Ctrl) SessionClaimsWhitelistedCaller(ctx *gin.Context) (bool, error) {
-	_, _, token, err := parseSessionHeader(ctx)
-	if err != nil {
-		return false, err
-	}
-	return c.IsWhitelistedUser(token.Address), nil
-}
-
-// VerifySessionSignature checks that the request's session token is signed by the
-// address it names, and returns that address. It is ValidateSession's signature
-// check alone, with its errors: CPU only, no chain read and no cache. The token's
-// provider, expiry and revocation are not checked, so the caller is not
-// authenticated until ValidateSession accepts the same request.
-func (c *Ctrl) VerifySessionSignature(ctx *gin.Context) (string, error) {
-	tokenStr, signature, token, err := parseSessionHeader(ctx)
-	if err != nil {
-		return "", err
-	}
-	if err := verifySessionSignature(tokenStr, signature, token.Address); err != nil {
-		return "", err
-	}
-	return token.Address, nil
-}
-
-// verifySessionSignature checks that signature is address's personal-message
-// signature of tokenStr.
-func verifySessionSignature(tokenStr, signature, address string) error {
-	// Verify signature following the same pattern as verifySignature in setup.go
-	messageHash := crypto.Keccak256Hash([]byte(tokenStr))
-
-	// Create Ethereum personal message hash (matches the client signMessage behavior)
-	// Following the same pattern as getHash in setup.go
-	prefixedMsg := crypto.Keccak256Hash([]byte("\x19Ethereum Signed Message:\n32"), messageHash.Bytes())
-
-	// Decode signature from hex
-	sigBytes, err := hexutil.Decode(signature)
-	if err != nil {
-		return errors.Wrap(err, "invalid signature format")
-	}
-
-	// Ethereum signatures are 65 bytes: R (32) + S (32) + V (1)
-	if len(sigBytes) != 65 {
-		return errors.New("invalid signature length")
-	}
-
-	// RecoverSigner normalises the recovery id for both conventions. A bare
-	// "sigBytes[64] - 27" underflows a raw 0 (what go-ethereum's crypto.Sign
-	// emits) to 229, and SigToPub then rejects a perfectly valid signature.
-	recoveredAddr, err := util.RecoverSigner(prefixedMsg.Bytes(), sigBytes)
-	if err != nil {
-		return errors.Wrap(err, "failed to recover public key from signature")
-	}
-
-	// Verify recovered address matches claimed address (same as verifySignature)
-	if !strings.EqualFold(recoveredAddr.Hex(), address) {
-		return errors.New("signature verification failed: address mismatch")
-	}
-	return nil
-}
-
-// ValidateSession validates the session token and signature
-func (c *Ctrl) ValidateSession(ctx *gin.Context) (string, error) {
-	tokenStr, signature, token, err := parseSessionHeader(ctx)
-	if err != nil {
-		return "", err
+		return "", errors.Wrap(err, "invalid session token format in Authorization")
 	}
 	address := token.Address
 
@@ -205,8 +130,35 @@ func (c *Ctrl) ValidateSession(ctx *gin.Context) (string, error) {
 		return address, nil
 	}
 
-	if err := verifySessionSignature(tokenStr, signature, address); err != nil {
-		return "", err
+	// Verify signature following the same pattern as verifySignature in setup.go
+	messageHash := crypto.Keccak256Hash([]byte(tokenStr))
+
+	// Create Ethereum personal message hash (matches the client signMessage behavior)
+	// Following the same pattern as getHash in setup.go
+	prefixedMsg := crypto.Keccak256Hash([]byte("\x19Ethereum Signed Message:\n32"), messageHash.Bytes())
+
+	// Decode signature from hex
+	sigBytes, err := hexutil.Decode(signature)
+	if err != nil {
+		return "", errors.Wrap(err, "invalid signature format")
+	}
+
+	// Ethereum signatures are 65 bytes: R (32) + S (32) + V (1)
+	if len(sigBytes) != 65 {
+		return "", errors.New("invalid signature length")
+	}
+
+	// RecoverSigner normalises the recovery id for both conventions. A bare
+	// "sigBytes[64] - 27" underflows a raw 0 (what go-ethereum's crypto.Sign
+	// emits) to 229, and SigToPub then rejects a perfectly valid signature.
+	recoveredAddr, err := util.RecoverSigner(prefixedMsg.Bytes(), sigBytes)
+	if err != nil {
+		return "", errors.Wrap(err, "failed to recover public key from signature")
+	}
+
+	// Verify recovered address matches claimed address (same as verifySignature)
+	if !strings.EqualFold(recoveredAddr.Hex(), address) {
+		return "", errors.New("signature verification failed: address mismatch")
 	}
 
 	// Cache the validated session
