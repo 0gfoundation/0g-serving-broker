@@ -39,6 +39,8 @@ type instance struct {
 	// providerAddress is the instance's on-chain provider address. The primary's
 	// is what a metrics token must be signed for (monitor.VerifyMetricsToken).
 	providerAddress string
+	// ctrl is the instance's controller.
+	ctrl *ctrl.Ctrl
 	// stops tear the instance down, run in order by shutdown. The order is the
 	// one a single-provider broker always used: request-path workers first, then
 	// the price processor, and the contract client last.
@@ -169,6 +171,7 @@ func startInstance(ctx context.Context, name string, config *cfg.Config, teeServ
 
 	ctrl := ctrl.New(db, contract, config, svcCache, teeService, priceCache, logger)
 	ctrl.SetMetrics(metrics)
+	inst.ctrl = ctrl
 
 	// Record the video-generation poll config and, if enabled, start the poll-to-completion
 	// scheduler before serving traffic. ctrl.New() above already fully initializes
@@ -415,6 +418,8 @@ func startInstance(ctx context.Context, name string, config *cfg.Config, teeServ
 				eventWatcher.Stop()
 			}
 		},
+		// Write a tool service's reconciliation usage still in memory
+		ctrl.ShutdownToolUsage,
 		// Shutdown async processing (drain queue, wait for workers)
 		ctrl.ShutdownAsync,
 		// Shutdown the video poll scheduler (wait for any in-flight poll to finish)

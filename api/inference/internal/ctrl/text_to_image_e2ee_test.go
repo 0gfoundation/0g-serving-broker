@@ -141,6 +141,8 @@ func TestProfileForRequest(t *testing.T) {
 		{"embedding on a chat path", constant.ServiceTypeEmbedding, config.APIFormatOpenAI, wire.ProfileEmbedding, true},
 		// SPEC §7.7, the same: route checked in MaybeUnsealRequest.
 		{"decisions", constant.ServiceTypeDecisions, "", wire.ProfileDecisions, true},
+		// SPEC §7.8, the same.
+		{"tool", constant.ServiceTypeTool, "", wire.ProfileTool, true},
 		// Still an ALLOWLIST, not a switch with a default. image-editing is the
 		// other multipart endpoint and §5.3 does not cover it yet, so it has no
 		// profile; video-generation and anything added later likewise. Guessing
@@ -176,6 +178,7 @@ func TestEveryChatRouteHasARecognizedSurface(t *testing.T) {
 		"/videos":               {},
 		"/embeddings":           {}, // OpenAI Embeddings API — not chat-shaped; sealed under its own profile (SPEC §7.4), not a chat surface
 		"/decisions":            {}, // OpenRouter Decisions API — not chat-shaped; sealed under its own profile (SPEC §7.7), not a chat surface
+		"/tools/run":            {}, // server-side tools — not chat-shaped; sealed under its own profile (SPEC §7.8), not a chat surface
 	}
 	for route := range constant.TargetRoute {
 		if _, nonChat := nonChatRoutes[route]; nonChat {

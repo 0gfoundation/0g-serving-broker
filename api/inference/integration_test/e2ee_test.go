@@ -86,12 +86,19 @@ func sealToKey(t *testing.T, encPub pccrypto.PublicKey, signerAddr string, profi
 // client-facing path.
 func postSealed(t *testing.T, env *testEnv, path string, sc sealedClient) *httptest.ResponseRecorder {
 	t.Helper()
+	w := httptest.NewRecorder()
+	env.engine.ServeHTTP(w, sealedRequestTo(t, env, path, sc))
+	return w
+}
+
+// sealedRequestTo is the request postSealed sends. Built ahead, it can be served
+// from another goroutine, where t.Fatal must not be called.
+func sealedRequestTo(t *testing.T, env *testEnv, path string, sc sealedClient) *http.Request {
+	t.Helper()
 	req := httptest.NewRequest("POST", path, strings.NewReader(string(sc.envelope)))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", createAuthHeader(t, env.privateKey, env.providerAddr))
-	w := httptest.NewRecorder()
-	env.engine.ServeHTTP(w, req)
-	return w
+	return req
 }
 
 // billedFee returns the fee on this user's one request row. Reading it out of

@@ -31,7 +31,32 @@ const (
 	// the on-chain id as the body's `model`. Output price must be 0 — see the
 	// load-time guard in config.go.
 	ServiceTypeDecisions = "decisions"
+	// ServiceTypeTool is a server-side tool run inside this CVM (POST /tools/run):
+	// the request's `tool` names the tool, `input` is its arguments, and the
+	// response carries `tool`, `output` and a billable `usage.units`. Sealed requests only
+	// (0g-pc SPEC §7.8), synchronous, never metered in tokens. The caller's charge is
+	// the router's; the broker's own price must be 0 (see validateToolService).
+	ServiceTypeTool = "tool"
 )
+
+// ToolFileParse is the file parsing tool. It is the slowest and largest tool, so it has
+// its own concurrency cap (ConcurrencyLimitConfig.MaxFileParseConcurrent).
+const ToolFileParse = "file-parse"
+
+// ToolMaxUnits is each known tool's limit on the `usage.units` one call may report.
+// A count above it, or from a tool missing here, is an invalid response.
+var ToolMaxUnits = map[string]int64{
+	"web-search": 1,   // 1 when the search found something, 0 when it did not
+	"web-fetch":  1,   // 1 when the page had text, 0 when it could not be opened
+	"file-parse": 200, // pages whose text is returned
+}
+
+// ToolNames is each known tool's display name, published by GET /v1/tools.
+var ToolNames = map[string]string{
+	"web-search": "Web Search",
+	"web-fetch":  "Web Fetch",
+	"file-parse": "File Parse",
+}
 
 // Provider type constants for distinguishing between decentralized GPU providers
 // and centralized API providers (e.g., OpenAI, Anthropic).
@@ -74,6 +99,8 @@ const (
 	BillingUnitTokens  = "tokens"
 	BillingUnitSeconds = "seconds"
 	BillingUnitImages  = "images"
+	// BillingUnitUnits is a tool's own billable count (`usage.units`).
+	BillingUnitUnits = "units"
 )
 
 // UpstreamSelf labels a request served by the provider's own engine (decentralized /
@@ -91,6 +118,8 @@ func DefaultBillingUnitForService(serviceType string) string {
 		// Video bills the raw output seconds (resolution folded into rate_class, not the
 		// unit); whisper STT also bills by seconds. See docs/design/provider-reconciliation.md.
 		return BillingUnitSeconds
+	case ServiceTypeTool:
+		return BillingUnitUnits
 	default:
 		// chatbot bills in tokens.
 		return BillingUnitTokens
@@ -254,6 +283,7 @@ var (
 		"/videos":               {}, // Video generation (OpenAI Video API)
 		"/embeddings":           {}, // Text embeddings (OpenAI Embeddings API)
 		"/decisions":            {}, // Typed decisions (OpenRouter Decisions API)
+		"/tools/run":            {}, // Server-side tools (sealed requests only)
 	}
 
 	// FreePrefixes defines path prefixes that can be accessed without charging
@@ -283,6 +313,14 @@ var (
 		"Session-Token":     {},
 		"Session-Signature": {},
 		"Authorization":     {},
+	}
+
+	// ToolRequestHeaders are the only client headers forwarded to a tool server. An
+	// allowlist, unlike RequestMetaDataDuplicate: the tool server has no use for who
+	// is calling, so nothing that could say so is passed on.
+	ToolRequestHeaders = map[string]struct{}{
+		"Content-Type": {},
+		"Accept":       {},
 	}
 
 	// Should align with the topUpTriggerThreshold in the client sdk

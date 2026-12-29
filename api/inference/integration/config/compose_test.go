@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"os"
 	"strings"
 	"testing"
 	"text/template"
@@ -376,6 +377,86 @@ func TestEveryHealthDependencyHasAHealthcheck(t *testing.T) {
 						t.Errorf("%s: %s waits for %s to be healthy, but %s defines no healthcheck — compose refuses to start", node, name, dep, dep)
 					}
 				}
+			}
+		}
+	}
+}
+
+// The wizard refuses a tool service, whose settings it would drop, when it loads the
+// operator's config: the provider example for a tool broker among them.
+func TestWizardLoadRefusesToolService(t *testing.T) {
+	base := t.TempDir() + "/config.testnet.yml"
+	if err := os.WriteFile(base, []byte("service:\n  type: chatbot\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadAndMergeConfigs(base, ""); err != nil {
+		t.Fatalf("a chatbot base config was refused: %v", err)
+	}
+	if _, err := loadAndMergeConfigs(base, "../provider/config.tool.example.yaml"); err == nil || !strings.Contains(err.Error(), "not supported by this wizard") {
+		t.Errorf("err = %v, want the tool service refused", err)
+	}
+}
+
+// The wizard refuses a tool service, whose settings it would drop.
+func TestWizardRefusesToolService(t *testing.T) {
+	for typ, refused := range map[string]bool{"tool": true, "chatbot": false, "": false} {
+		c := &Config{}
+		c.Service.Type = typ
+		if err := refuseToolService(c); (err != nil) != refused {
+			t.Errorf("service.type %q: err = %v, want refused %t", typ, err, refused)
+		}
+	}
+}
+
+// The tool broker's nginx examples let a sealed file through on /tools/run, and
+// only there, and pass /v1/tools; every other nginx config, the generated one
+// included, is as on main, with neither location.
+func TestNginxToolExamples(t *testing.T) {
+	for _, path := range []string{"../provider/nginx.tool.conf", "../all-in-one/nginx.tool.conf"} {
+		conf, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, tool, found := strings.Cut(string(conf), "location = /v1/proxy/tools/run {")
+		tool, _, _ = strings.Cut(tool, "}")
+		for _, want := range []string{"proxy_pass http://", "client_max_body_size 32m;", "proxy_read_timeout 90s;", "client_body_timeout 60s;"} {
+			if !found || !strings.Contains(tool, want) {
+				t.Errorf("%s: location = /v1/proxy/tools/run lacks %q", path, want)
+			}
+		}
+		_, proxy, _ := strings.Cut(string(conf), "location /v1/proxy {")
+		proxy, _, _ = strings.Cut(proxy, "}")
+		for _, raised := range []string{"client_max_body_size", "proxy_read_timeout", "client_body_timeout"} {
+			if strings.Contains(proxy, raised) {
+				t.Errorf("%s: /v1/proxy sets %s beyond /tools/run", path, raised)
+			}
+		}
+		// nginx's connection counts are for this host only.
+		_, status, found := strings.Cut(string(conf), "location = /stub_status {")
+		status, _, _ = strings.Cut(status, "}")
+		if !found || !strings.Contains(status, "allow 127.0.0.1;") || !strings.Contains(status, "deny all;") {
+			t.Errorf("%s: /stub_status is not limited to this host", path)
+		}
+		if strings.Contains(string(conf), "location /stub_status") {
+			t.Errorf("%s: a prefix /stub_status location is left", path)
+		}
+		// The catalog the health monitor reads, and the key the gateway seals to.
+		for _, public := range []string{"/v1/tools", "/v1/e2ee/pubkey"} {
+			_, loc, found := strings.Cut(string(conf), "location = "+public+" {")
+			loc, _, _ = strings.Cut(loc, "}")
+			if !found || !strings.Contains(loc, "proxy_pass http://") || strings.Contains(loc, "deny") {
+				t.Errorf("%s: no public location = %s passed to the broker", path, public)
+			}
+		}
+	}
+	for _, path := range []string{"../provider/nginx.conf", "../all-in-one/nginx.conf", "main.go"} {
+		conf, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, tool := range []string{"tools/run", "/v1/tools", "client_max_body_size"} {
+			if strings.Contains(string(conf), tool) {
+				t.Errorf("%s mentions %q: it serves every service type", path, tool)
 			}
 		}
 	}

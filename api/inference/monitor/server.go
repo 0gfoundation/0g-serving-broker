@@ -175,6 +175,10 @@ type Metrics struct {
 
 	overloadGuardUp, overloadGuardShedding prometheus.Gauge
 
+	// toolUsageWriteFailures counts a tool service's reconciliation rows not
+	// written, registered only on a tool service (EnableToolUsageMetrics).
+	toolUsageWriteFailures *prometheus.CounterVec
+
 	constLabels prometheus.Labels
 	reg         prometheus.Registerer
 
@@ -228,7 +232,8 @@ const CtxKeyFailureSource = "failureSource"
 // Rejection reason label values for RequestRejectedTotal. These are the only
 // strings ever passed to RecordRejection, keeping the metric's cardinality
 // bounded. Group: admission gates (rate/tpm/ipm/concurrency/global_concurrency/backend_overloaded/model_mismatch/model_expired),
-// billing gates (insufficient_balance/not_acknowledged/account_not_exist), and
+// billing gates (insufficient_balance/not_acknowledged/account_not_exist), the
+// tool service's caller gate (not_whitelisted), and
 // the upstream_error catch-all for validation failures whose specific cause
 // isn't classified. Every constant here has a live emit site — a reason is not
 // declared until it is actually recorded, so the metric's label set never
@@ -255,6 +260,15 @@ const (
 	// concurrency caps it does not count requests, so it fires even when very
 	// few are in flight.
 	RejectionBackendOverloaded = "backend_overloaded"
+
+	// RejectionToolConcurrency is the file-parse cap of a tool service
+	// (maxFileParseConcurrent): too many files are being parsed at once.
+	RejectionToolConcurrency = "tool_concurrency"
+
+	// RejectionNotWhitelisted is a call to a tool service whose session token
+	// claims an account outside the whitelist, unverified: the router charges for
+	// tools, so the broker serves only its whitelist.
+	RejectionNotWhitelisted = "not_whitelisted"
 )
 
 // CtxKeyRejectionReason is the gin context key under which a request handler
@@ -489,6 +503,14 @@ func NewMetrics(serverName, providerAddress string, reg prometheus.Registerer) *
 
 	m.RequestRejectedTotal = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
+			// The HELP text is main's, unchanged for every service type. On a tool
+			// service: tool_concurrency is its file-parse cap; global_concurrency
+			// comes after the caller gate, so only a whitelisted caller with a valid
+			// session drives it; not_whitelisted is checked before any slot by the
+			// address the token claims, unverified, so anyone can drive it and it
+			// carries no user attribution (a whitelist missing the router's wallet
+			// shows here too; the router relays the 403 as 502 tool_backend_failed
+			// and logs error_id=tool_provider_caller_not_allowed).
 			Name:        "broker_requests_rejected_total",
 			Help:        "Total number of requests rejected before reaching the upstream, labeled by reason (rate_limit, tpm_limit, ipm_limit, concurrency, global_concurrency, backend_overloaded, model_mismatch, model_expired, insufficient_balance, not_acknowledged, account_not_exist, upstream_error). global_concurrency (the broker-wide capacity cap) and backend_overloaded (the engine reports itself saturated) are the reasons an UNAUTHENTICATED caller can drive: both abort ahead of session validation, so they carry no user attribution.",
 			ConstLabels: constLabels,
@@ -552,6 +574,36 @@ func (m *Metrics) EnableOverloadGuardMetrics() {
 		ConstLabels: m.constLabels,
 	})
 	m.reg.MustRegister(m.overloadGuardUp, m.overloadGuardShedding)
+}
+
+// EnableToolUsageMetrics registers broker_tool_usage_write_failures_total, once,
+// and only on a tool service, so other service types export the metrics they
+// always did. No-op when monitoring is disabled.
+func (m *Metrics) EnableToolUsageMetrics() {
+	if m == nil || m.toolUsageWriteFailures != nil {
+		return
+	}
+	m.toolUsageWriteFailures = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name:        "broker_tool_usage_write_failures_total",
+		Help:        "Reconciliation rows (hourly_usage_stat) a tool service did not write, by outcome: retried (the write certainly did not count, e.g. MySQL unreachable or the statement refused; kept in memory and written again with the next write, counted at each failed write); dropped (not confirmed written: the write failed after it was sent, so it may or may not have counted; or not written, or still being written, when shutdown's bounded wait ended; or added after shutdown began; each is logged with its counts); stalled (a write has waited over 30s on the database, e.g. a locked table; its rows stay in memory). A row sums one tool's calls in one hour not yet written.",
+		ConstLabels: m.constLabels,
+	}, []string{"outcome"})
+	m.reg.MustRegister(m.toolUsageWriteFailures)
+	// Every outcome exported from the start, at 0, so the first failure is an
+	// increase an alert sees, not a new series.
+	for _, outcome := range []string{"retried", "dropped", "stalled"} {
+		m.toolUsageWriteFailures.WithLabelValues(outcome)
+	}
+}
+
+// CountToolUsageWriteFailures adds rows to broker_tool_usage_write_failures_total
+// under outcome (retried, dropped or stalled). Safe to call when
+// EnableToolUsageMetrics was not (no-op).
+func (m *Metrics) CountToolUsageWriteFailures(rows int, outcome string) {
+	if m == nil || m.toolUsageWriteFailures == nil {
+		return
+	}
+	m.toolUsageWriteFailures.WithLabelValues(outcome).Add(float64(rows))
 }
 
 // SetOverloadGuardState records the guard's state after a scrape. Safe to call
@@ -770,6 +822,17 @@ func failureCodeFromGinContext(c *gin.Context) string {
 	return ""
 }
 
+// StampFailureSource stamps FailureSourceHeader on every error response, as
+// TrackMetrics does, and records nothing. A tool service registers it when
+// monitoring is off: the router reads the header to tell a provider fault from
+// the caller's, so it cannot depend on monitor.enable.
+func StampFailureSource() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		c.Writer = &failureSourceWriter{ResponseWriter: c.Writer, ctx: c}
+		c.Next()
+	}
+}
+
 // failureSourceWriter wraps the gin ResponseWriter to stamp FailureSourceHeader
 // on the first write of a response, deriving the value exactly as the failure
 // metric does. Wrapping (rather than setting the header in each handler) means
@@ -798,6 +861,12 @@ func (w *failureSourceWriter) stamp() {
 		return
 	}
 	w.ResponseWriter.Header().Del(FailureSourceHeader)
+}
+
+// Unwrap lets http.ResponseController reach the connection, e.g. to set a read
+// deadline, through this wrapper.
+func (w *failureSourceWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
 }
 
 func (w *failureSourceWriter) WriteHeader(code int) {

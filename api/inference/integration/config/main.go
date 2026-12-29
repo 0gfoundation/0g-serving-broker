@@ -1594,6 +1594,19 @@ func promptOutputDirectory() (string, error) {
 	return outputDir, nil
 }
 
+// refuseToolService stops the wizard on a tool service (service.type tool). The
+// wizard's config has none of the settings a tool broker needs (modelPricing,
+// priceDenomination, providerHttp, concurrencyLimit.maxFileParseConcurrent,
+// monitor.metricsReader) and would drop them without a word, and its nginx keeps
+// the limits that refuse a sealed file. A tool broker starts from
+// provider/config.tool.example.yaml and provider/nginx.tool.conf instead.
+func refuseToolService(c *Config) error {
+	if c != nil && c.Service.Type == "tool" {
+		return fmt.Errorf("service.type tool is not supported by this wizard: start from provider/config.tool.example.yaml and provider/nginx.tool.conf")
+	}
+	return nil
+}
+
 func generateYAMLConfig(originalDir string, deployLLM bool, targetTeeAddress string, targetSeparated bool, verifierUrl string, additionalHeaders map[string]string, useMonitoring bool, networkType string, teeNode TeeNode, revenueTargetAddress string, revenueReserveAmount string, revenueInterval durationYAML, controllerEnable bool, controllerAdminAddress string, modelInfo *ModelInfo, ownedBy string, providerType string, providerIdentity string) (string, string, *Config, error) {
 	reader := bufio.NewReader(os.Stdin)
 
@@ -2143,6 +2156,9 @@ func loadAndMergeConfigs(baseConfigPath, userConfigPath string) (*Config, error)
 		} else {
 			fmt.Printf("⚠️  File not found: %s (using base configuration only)\n", userConfigPath)
 		}
+	}
+	if err := refuseToolService(baseConfig); err != nil {
+		return nil, err
 	}
 
 	return baseConfig, nil

@@ -21,7 +21,8 @@ import (
 // time stamped in the proxy) to match the created_at bucketing of billable rows, so a slow
 // request that crosses an hour boundary lands in the same hour on both paths; falls back to
 // now only if unset. Best-effort: a failure is logged, not propagated — the client already
-// received its response.
+// received its response. A tool service only sums the row here and writes it in the
+// background (toolUsage), so a slow database never holds its call.
 func (c *Ctrl) recordWhitelistedUsage(reqModel model.Request, inputCount, outputCount, cachedInputTokens, cacheWriteInputTokens int64, rateClass string) {
 	upstream := reqModel.Upstream
 	if upstream == "" {
@@ -59,13 +60,17 @@ func (c *Ctrl) recordWhitelistedUsage(reqModel model.Request, inputCount, output
 		CachedInputTokens:     cachedInputTokens,
 		CacheWriteInputTokens: cacheWriteInputTokens,
 	}
+	if c.toolUsage != nil {
+		c.toolUsage.add(row)
+		return
+	}
 	if err := c.reconciliationDB.AccumulateHourlyUsage(row); err != nil {
 		c.logger.Warnf("failed to record whitelisted usage for reconciliation (upstream=%s model=%s): %v", upstream, modelName, err)
 	}
 }
 
 // UnitTotals is the broker's usage summed across all models for one billing unit
-// ("tokens" / "seconds" / "images") over the report window.
+// ("tokens" / "seconds" / "images" / "units") over the report window.
 type UnitTotals struct {
 	RequestCount          int64 `json:"requestCount"`
 	InputCount            int64 `json:"inputCount"`

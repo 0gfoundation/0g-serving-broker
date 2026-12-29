@@ -3,6 +3,7 @@ package ctrl
 import (
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/patrickmn/go-cache"
@@ -10,7 +11,9 @@ import (
 	"github.com/0glabs/0g-serving-broker/common/log"
 	"github.com/0glabs/0g-serving-broker/common/tee"
 	"github.com/0glabs/0g-serving-broker/inference/contract"
+	providercontract "github.com/0glabs/0g-serving-broker/inference/internal/contract"
 	"github.com/0glabs/0g-serving-broker/inference/model"
+	"github.com/0glabs/0g-serving-broker/inference/monitor"
 )
 
 // SetTeeServiceForTest injects a TeeService so tests in other packages (e.g. the
@@ -30,6 +33,22 @@ func (c *Ctrl) SeedContractAccountCache(address string, account *contract.Accoun
 // This avoids contract calls when fetching service pricing.
 func (c *Ctrl) SeedServiceCache(service model.Service) {
 	c.serviceCache.Set("current_service", service, cache.DefaultExpiration)
+}
+
+// FlushToolUsageForTest writes a tool service's reconciliation usage summed in
+// memory now, as the background write would. No-op on other service types.
+func (c *Ctrl) FlushToolUsageForTest() {
+	if c.toolUsage != nil {
+		c.toolUsage.flushOnce()
+	}
+}
+
+// AddToolUsageForTest sums row into a tool service's reconciliation usage, as a
+// call's response does. No-op on other service types.
+func (c *Ctrl) AddToolUsageForTest(row model.HourlyUsageStat) {
+	if c.toolUsage != nil {
+		c.toolUsage.add(row)
+	}
 }
 
 // SetHTTPClient replaces the internal HTTP client for integration testing.
@@ -72,4 +91,31 @@ func (c *Ctrl) SeedChatSignatureForTest(chatKey string, sig ChatSignature) {
 // unseal, which logs.
 func (c *Ctrl) SetLoggerForTest(logger log.Logger) {
 	c.logger = logger
+}
+
+// NewSessionCtrlForTest returns a Ctrl that validates sessions for provider and
+// whitelists the given addresses, so that tests in other packages can drive the
+// session and whitelist checks. With cacheAccounts each of them has an empty
+// on-chain account cached; without, a session check of theirs reads the chain.
+// It has no chain client: a session check that read the chain would panic.
+func NewSessionCtrlForTest(provider string, cacheAccounts bool, whitelist ...string) *Ctrl {
+	c := &Ctrl{
+		contract:             &providercontract.ProviderContract{ProviderAddress: provider},
+		sessionCache:         cache.New(time.Minute, time.Minute),
+		contractAccountCache: cache.New(time.Minute, time.Minute),
+		whitelistUsers:       make(map[string]struct{}),
+	}
+	for _, addr := range whitelist {
+		c.whitelistUsers[strings.ToLower(addr)] = struct{}{}
+		if cacheAccounts {
+			c.SeedContractAccountCache(accountCacheKey(addr), &contract.Account{})
+		}
+	}
+	return c
+}
+
+// SetMetricsForTest gives the Ctrl the metrics proxy.New wires into its
+// middleware chain, so a test can build the chain as production does.
+func (c *Ctrl) SetMetricsForTest(m *monitor.Metrics) {
+	c.metrics = m
 }

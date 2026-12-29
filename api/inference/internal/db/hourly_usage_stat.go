@@ -1,6 +1,9 @@
 package db
 
 import (
+	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -49,6 +52,31 @@ func upsertHourlyUsage(tx *gorm.DB, rows []model.HourlyUsageStat) error {
 // counted because it hits the upstream and appears on the vendor statement.
 func (d *DB) AccumulateHourlyUsage(row model.HourlyUsageStat) error {
 	return upsertHourlyUsage(d.db, []model.HourlyUsageStat{row})
+}
+
+// ErrHourlyUsageNotSent marks an AccumulateHourlyUsageOnLiveConn failure before the
+// upsert was sent: no connection could be had, or the one taken did not answer a ping.
+// The row was not counted, so writing it again cannot count it twice.
+var ErrHourlyUsageNotSent = errors.New("hourly usage not sent")
+
+// AccumulateHourlyUsageOnLiveConn is AccumulateHourlyUsage on one connection that
+// first answers a ping, for a caller that writes a failed row again and must know
+// whether the row may have been counted. A failure to get or ping the connection
+// (MySQL down or restarting, a connection broken during its handshake or dead in
+// the pool) wraps ErrHourlyUsageNotSent. Any other error came from the upsert.
+func (d *DB) AccumulateHourlyUsageOnLiveConn(row model.HourlyUsageStat) error {
+	sent := false
+	err := d.db.Connection(func(tx *gorm.DB) error {
+		if err := tx.Statement.ConnPool.(*sql.Conn).PingContext(context.Background()); err != nil {
+			return err
+		}
+		sent = true
+		return upsertHourlyUsage(tx, []model.HourlyUsageStat{row})
+	})
+	if err != nil && !sent {
+		return fmt.Errorf("%w: %w", ErrHourlyUsageNotSent, err)
+	}
+	return err
 }
 
 // PruneHourlyUsageStat deletes hourly_usage_stat rows older than the given retention

@@ -355,6 +355,14 @@ func TestUnsealAsyncRequest(t *testing.T) {
 			t.Errorf("err = %v, want ErrE2EEKeyMismatch", err)
 		}
 	})
+	t.Run("no enc key returns ErrE2EEKeyUnavailable", func(t *testing.T) {
+		g := newAsyncE2EEFixture(t, http.StatusOK, "")
+		body := g.sealSubmit(t, 1)
+		g.c.teeService.EncPrivateKey = nil
+		if _, err := g.c.UnsealAsyncRequest(constant.ServiceTypeTextToImage, body); !errors.Is(err, ErrE2EEKeyUnavailable) {
+			t.Errorf("err = %v, want ErrE2EEKeyUnavailable", err)
+		}
+	})
 }
 
 func TestRefuseAsync_AdmitsSealedTextToImageOnly(t *testing.T) {

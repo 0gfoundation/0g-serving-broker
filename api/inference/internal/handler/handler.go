@@ -13,6 +13,7 @@ import (
 	"github.com/0glabs/0g-serving-broker/common/log"
 	"github.com/0glabs/0g-serving-broker/common/middleware"
 	"github.com/0glabs/0g-serving-broker/inference/config"
+	constant "github.com/0glabs/0g-serving-broker/inference/const"
 	"github.com/0glabs/0g-serving-broker/inference/internal/ctrl"
 	"github.com/0glabs/0g-serving-broker/inference/internal/modalprice"
 	"github.com/0glabs/0g-serving-broker/inference/internal/pricefeed"
@@ -126,6 +127,10 @@ func (h *Handler) Register(r *gin.Engine) {
 	// enc_pub against the quote's report_data).
 	group.GET("/e2ee/pubkey", corsMiddleware(), middleware.RateLimitMiddleware(h.rateLimiter), h.GetEncKey)
 	group.GET("/models", corsMiddleware(), middleware.RateLimitMiddleware(h.rateLimiter), h.GetModels)
+	// A tool service lists its tools here; other service types have no such route.
+	if h.ctrl.Service.Type == constant.ServiceTypeTool {
+		group.GET("/tools", corsMiddleware(), middleware.RateLimitMiddleware(h.rateLimiter), h.GetTools)
+	}
 
 	// User account query (authenticated: user can only query their own data)
 	group.GET("/user/:userAddress/unsettledfee", corsMiddleware(), middleware.RateLimitMiddleware(h.rateLimiter), h.GetUnsettledFee)
@@ -151,21 +156,28 @@ func (h *Handler) Register(r *gin.Engine) {
 	// (admin_overlay.go). Off unless ZG_ADMIN_ADDRESSES and CONFIG_OVERLAY_FILE are set.
 	h.registerAdminOverlay(group)
 
-	// Async job endpoints (OpenAI-style paths)
-	asyncGroup := group.Group("/async")
-	asyncGroup.Use(corsMiddleware())
-	asyncGroup.Use(middleware.RateLimitMiddleware(h.rateLimiter))
-	asyncGroup.POST("/images/generations", h.SubmitAsyncImageGeneration)
-	asyncGroup.POST("/images/edits", h.SubmitAsyncImageEdit)
-	asyncGroup.GET("/jobs/:jobID", h.GetAsyncJob)
+	// Async job endpoints (OpenAI-style paths). Not on a tool service: it would
+	// refuse every submit, but only after reading the body, and a tool service
+	// reads no body before it knows the caller (contract 7).
+	if h.ctrl.Service.Type != constant.ServiceTypeTool {
+		asyncGroup := group.Group("/async")
+		asyncGroup.Use(corsMiddleware())
+		asyncGroup.Use(middleware.RateLimitMiddleware(h.rateLimiter))
+		asyncGroup.POST("/images/generations", h.SubmitAsyncImageGeneration)
+		asyncGroup.POST("/images/edits", h.SubmitAsyncImageEdit)
+		asyncGroup.GET("/jobs/:jobID", h.GetAsyncJob)
+	}
 
-	// LoRA adapter management API (called by user CLI)
-	loraGroup := group.Group("/lora")
-	loraGroup.Use(corsMiddleware())
-	loraGroup.Use(middleware.RateLimitMiddleware(h.rateLimiter))
-	loraGroup.POST("/adapters/deploy", h.DeployAdapter)
-	loraGroup.GET("/adapters", h.ListAdapters)
-	loraGroup.GET("/adapters/:name", h.GetAdapterStatus)
+	// LoRA adapter management API (called by user CLI). Not on a tool service,
+	// which serves no adapters, for the same reason as the async routes.
+	if h.ctrl.Service.Type != constant.ServiceTypeTool {
+		loraGroup := group.Group("/lora")
+		loraGroup.Use(corsMiddleware())
+		loraGroup.Use(middleware.RateLimitMiddleware(h.rateLimiter))
+		loraGroup.POST("/adapters/deploy", h.DeployAdapter)
+		loraGroup.GET("/adapters", h.ListAdapters)
+		loraGroup.GET("/adapters/:name", h.GetAdapterStatus)
+	}
 
 	// Internal API: fine-tuning broker pushes adapter keys here
 	internal := r.Group("/internal/v1")

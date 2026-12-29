@@ -3,8 +3,10 @@ package monitor
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -1145,6 +1147,7 @@ func TestRejectionReasonLiteralsAreStable(t *testing.T) {
 		{RejectionIPMLimit, "ipm_limit"},
 		{RejectionConcurrency, "concurrency"},
 		{RejectionGlobalConcurrency, "global_concurrency"},
+		{RejectionToolConcurrency, "tool_concurrency"},
 		{RejectionModelMismatch, "model_mismatch"},
 		{RejectionModelExpired, "model_expired"},
 		{RejectionInsufficientBal, "insufficient_balance"},
@@ -1236,5 +1239,44 @@ func TestNewMetricsTwoInstancesShareARegistry(t *testing.T) {
 		if got[k] != v {
 			t.Errorf("%s = %v, want %v (all: %v)", k, got[k], v, got)
 		}
+	}
+}
+
+// The failure-source wrapper TrackMetrics installs must not hide the connection:
+// a read deadline set through it (the large tool body limit) has to reach it.
+func TestTrackMetricsWriterSetsReadDeadline(t *testing.T) {
+	setupTestMetrics(t)
+	gin.SetMode(gin.TestMode)
+	engine := gin.New()
+	engine.Use(Default.TrackMetrics())
+	engine.GET("/x", func(c *gin.Context) {
+		if err := http.NewResponseController(c.Writer).SetReadDeadline(time.Now().Add(time.Minute)); err != nil {
+			c.String(http.StatusInternalServerError, err.Error())
+			return
+		}
+		c.Status(http.StatusOK)
+	})
+	srv := httptest.NewServer(engine)
+	t.Cleanup(srv.Close)
+	resp, err := http.Get(srv.URL + "/x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("setting a read deadline through TrackMetrics' writer: %d %s", resp.StatusCode, body)
+	}
+}
+
+// broker_requests_rejected_total keeps main's HELP text: it is the same metric on
+// every service type, and only a tool service has the tool reasons.
+func TestRejectedTotalHelpIsMains(t *testing.T) {
+	const mains = "Total number of requests rejected before reaching the upstream, labeled by reason (rate_limit, tpm_limit, ipm_limit, concurrency, global_concurrency, backend_overloaded, model_mismatch, model_expired, insufficient_balance, not_acknowledged, account_not_exist, upstream_error). global_concurrency (the broker-wide capacity cap) and backend_overloaded (the engine reports itself saturated) are the reasons an UNAUTHENTICATED caller can drive: both abort ahead of session validation, so they carry no user attribution."
+	m := NewMetrics("test", "0x0000000000000000000000000000000000000001", prometheus.NewRegistry())
+	ch := make(chan *prometheus.Desc, 1)
+	m.RequestRejectedTotal.Describe(ch)
+	if desc := (<-ch).String(); !strings.Contains(desc, `help: "`+mains+`"`) {
+		t.Errorf("HELP text differs from main's: %s", desc)
 	}
 }
