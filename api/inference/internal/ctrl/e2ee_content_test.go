@@ -178,6 +178,13 @@ func runContentCase(t *testing.T, tc contentCase) contentTurn {
 			t.Fatal(err)
 		}
 		if tc.stream {
+			var event struct{ Type string }
+			if err := json.Unmarshal(plain, &event); err != nil {
+				t.Fatal(err)
+			}
+			if event.Type != "" { // the gateway names an Anthropic event after its type
+				out.WriteString("event: " + event.Type + "\n")
+			}
 			out.WriteString("data: " + string(plain) + "\n\n")
 		} else {
 			out.Write(plain)
