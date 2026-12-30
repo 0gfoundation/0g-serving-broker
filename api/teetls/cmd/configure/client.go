@@ -14,6 +14,7 @@ import (
 
 type object = map[string]any
 type adminClient struct {
+	rootDir           string // Base for the mounted configuration and credential volumes.
 	http              *http.Client
 	base, token, user string
 	expiresAt         int64
@@ -23,7 +24,7 @@ var errUnauthorized = errors.New("New API session unauthorized")
 
 func newAdmin(base string) *adminClient {
 	jar, _ := cookiejar.New(nil)
-	return &adminClient{base: base, http: &http.Client{Jar: jar, Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+	return &adminClient{rootDir: "/", base: base, http: &http.Client{Jar: jar, Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
 }
 
 // Management responses may contain tokens or echo submitted fields. Never log them.

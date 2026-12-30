@@ -123,6 +123,10 @@ Router 的 server 和 worker 使用相同的 TeeTLS 线路名和 HTTPS 地址，
 {"channel":"example-chat","upstream_model":"chat","enabled":true,"pricing":{"ratio":1,"completion":3},"capabilities":["tools"]}
 ```
 
+旧版受管 `Vendors` 静态配置中，声明缓存或阶梯价格的聊天模型也会在启动时核对公开报价。后续 New API 漏返回标签时，Shell 仍按 `pricing.json` 发布这些模型的价格。其他模型沿用原来的报价流程。
+
+直接引用 Go 包的调用方请使用具名字段构造价格，例如 `RuntimePrice{Ratio: 1, Completion: &completion}`。新增的阶梯列表使 `RuntimePrice` 无法继续用作 map 键或直接用 `==` 比较。请按模型别名索引，用 `a.Equal(b)` 比较价格。旧版 JSON 格式仍可使用。
+
 ### 在线调价和故障处理
 
 例如把上例的输入倍率调整为 1.2。使用最新 ETag 和同一个模型路径 PUT，保持其余字段不变。
@@ -133,6 +137,7 @@ Router 的 server 和 worker 使用相同的 TeeTLS 线路名和 HTTPS 地址，
 
 - 调价独立提交，不用下架或等待冷却。仅更新该别名在 New API 中的价格选项和价格标签，回读一次公开的价格接口，不切换 Egress 路由，也不等待在途推理。Router 下一次成功同步后使用新价格。同步前以及跨越调价的请求可能出现价差，故障时延迟可能更长。
 - Shell 按完整报价发布基础倍率和标签，调价过程中保留原配置价。若写入失败或回读不一致，管理请求返回 503 和 `price_unconfirmed`，不自动回滚、不暂停推理。**New API 内部可能只写入部分选项。** 若 New API 的公开倍率和标签已经完整匹配待确认目标，Shell 可展示目标价，否则仍展示原配置价。
+- 删除最后一个标签时，公开报价缺少标签不能证明删除成功。调价成功前，Shell 继续发布已确认的价格。没有已确认价格时，只接受与启动基准价完整匹配的报价。
 - 日志记录模型、原配置价、原配置价是否已验证、目标价、版本和结果。重新 GET 配置获取新 ETag，`models[alias].pricing` 通常是上次确认值，若 `unverified_baseline[alias]` 为 true，则是尚未验证的启动基准价，`unconfirmed_prices[alias]` 是本次目标值。对照 `/api/pricing` 获取当前公开报价（仅已上架模型），再用期望值重新 PUT，确认成功后标记清除。公开报价可能存在缓存，不能替代实际消费记录。
 - 启动时必须成功配置目录、价格选项和内部凭证。如果仅公开价格回读失败，服务继续启动，基准价格作为目标值列入 `unconfirmed_prices`，同时标记 `unverified_baseline`。此时没有已确认的回退价，Shell 只发布完整匹配基准价或待确认目标价的报价，跳过不匹配的模型。后续调价失败时只更新目标值，价格验证成功后清除标记。可逐个 PUT 同一价格重新确认。确认条件包括分组倍率、模型价格、能力与价格标签和在 teetls 或 all 分组下的 OpenAI 接口可见性。
 

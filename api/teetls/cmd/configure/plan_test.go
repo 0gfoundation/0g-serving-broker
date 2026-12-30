@@ -33,7 +33,7 @@ func TestReleaseProfiles(t *testing.T) {
 			require.NotEmpty(t, p.Metadata)
 			if entry.Name() == "staging" {
 				require.NoError(t, checkRelease(filepath.Join(profile, "line.json"), profile))
-				require.True(t, p.managedChat)
+				require.Equal(t, p.Metadata, p.staticQuotes)
 				require.Len(t, p.Channels, 8)
 				require.Len(t, p.Metadata, 8)
 				for _, c := range p.Channels {
@@ -214,6 +214,10 @@ func TestStaticChatPricing(t *testing.T) {
 	require.Equal(t, "cap:tools,cache:3,cacher:3/10,cachew:5/4,cachew1h:2/1,tiers:32000=1:1;0=2:3/2", p.Metadata[alias].Tags)
 	require.Equal(t, 0.3, p.Options["CacheRatio"][alias])
 	require.Equal(t, 1.25, p.Options["CreateCacheRatio"][alias])
+	const ceiling = `,"tiers":[{"max_in":100000000,"in":"1","out":"1"},{"max_in":0,"in":"2","out":"2"}]`
+	p, err = load(ceiling)
+	require.NoError(t, err)
+	require.Contains(t, p.Metadata[alias].Tags, "tiers:100000000=1:1;0=2:2")
 	p, err = load("")
 	require.NoError(t, err)
 	require.Equal(t, "cap:tools", p.Metadata[alias].Tags)
@@ -223,6 +227,7 @@ func TestStaticChatPricing(t *testing.T) {
 	}
 	for _, bad := range []string{
 		`,"cache_divisor":1`, `,"cache_read":"1/2","cache_divisor":2`, `,"tiers":[{"max_in":8,"in":"1","out":"1"},{"max_in":16,"in":"2","out":"2"}]`, `,"tags":"cache:5"`, `,"cache_ratio":0.2`,
+		strings.Replace(ceiling, "100000000", "100000001", 1),
 		`,"cache_divisor":5,"CACHE_DIVISOR":0`, `,"cache_read":"1/5","cache_read":"1/3"`,
 		`,"cache_read":""`, `,"cache_read":null`, `,"cache_divisor":null`, `,"cache_write":""`, `,"cache_write_1h":null`, `,"tiers":null`,
 	} {

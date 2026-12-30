@@ -71,6 +71,7 @@ func TestRuntimeTariffEdits(t *testing.T) {
 		`"cache_write":"5/4","cache_write_1h":"1/2"`, `"cache_read":"1/2","CACHE_READ":"1/3"`,
 		`"tags":"tiers:0=5:5"`, `"tiers":[]`, `"tiers":[{"max_in":0,"in":"1","out":"1"}]`,
 		strings.Replace(tierExample, `"max_in":0,`, "", 1), strings.Replace(tierExample, "128000", "32000", 1),
+		strings.Replace(tierExample, "128000", "100000001", 1),
 		strings.Replace(tierExample, "32000", "0", 1), strings.Replace(tierExample, `"max_in":0`, `"max_in":999999`, 1),
 		strings.Replace(tierExample, "3/2", "1/2", 1), strings.Replace(tierExample, "5/2", "100", 1),
 		strings.Replace(tierExample, "5/2", "2;0=3:4", 1), strings.Replace(tierExample, "5/2", "9223372036854775808", 1),
@@ -94,6 +95,10 @@ func TestRuntimeTariffEdits(t *testing.T) {
 	require.Equal(t, int64(33000), *attempts[2].Tiers[0].MaxIn)
 	put(path, runtimeModelBody, 200)
 	require.Equal(t, ChatPricing{}, attempts[3].ChatPricing)
+	limit := with(strings.Replace(tierExample, "128000", "100000000", 1))
+	put(path+"?dry_run=true", limit, 200)
+	put(path, limit, 200)
+	require.Equal(t, int64(100000000), *attempts[4].Tiers[1].MaxIn)
 }
 
 func TestLegacyPricingVisibilityEdit(t *testing.T) {
@@ -122,7 +127,8 @@ func TestTariffTagLength(t *testing.T) {
 func TestRuntimeBaselineTariffs(t *testing.T) {
 	const alias = "ernie-5.5-flash-preview@baidu"
 	var c RuntimeConfig
-	require.NoError(t, c.loadBaseline(map[string]Vendor{"baidu": {Models: map[string]string{alias: "ernie"}}}, "deploy/profiles/staging/pricing.json"))
+	cfg := &Config{Vendors: map[string]Vendor{"baidu": {Models: map[string]string{alias: "ernie"}}}, ChatModels: map[string]map[string]string{}}
+	require.NoError(t, c.loadBaseline(cfg, "deploy/profiles/staging/pricing.json"))
 	m := c.Models[alias]
 	require.Equal(t, "299/2995", m.Pricing.CacheRead)
 	require.Equal(t, 0.14975, m.Pricing.Ratio)
@@ -280,4 +286,144 @@ func TestStaticManagedQuoteSurvivesMissingTags(t *testing.T) {
 	require.Equal(t, "3", string(rows[0]["completion_ratio"]))
 	_, err = h.filter("/api/pricing", []byte(strings.Replace(raw, `"teetls":1`, `"teetls":2`, 1)), "", nil)
 	require.Error(t, err)
+}
+
+func TestUnconfirmedLastTagRemoval(t *testing.T) {
+	for _, verified := range []bool{true, false} {
+		t.Run(fmt.Sprintf("verified=%t", verified), func(t *testing.T) {
+			fail := true
+			h := managementFixture(t, func(_ string, op string, in, out any) error {
+				if op == "reset" {
+					*out.(*bool) = verified
+				}
+				if op == "price" && fail {
+					return errInvalidRuntime // Configure unreachable before any write
+				}
+				return nil
+			})
+			a := h.operator
+			put := func(path, body string, status int) {
+				t.Helper()
+				w := runtimeRequest(h, "PUT", "/internal/"+path, a.current.Version, runtimeSecret, body)
+				require.Equal(t, status, w.Code)
+			}
+			const path = "models/model@beta"
+			put("vendors/beta", runtimeVendorBody, 200)
+			put(path, strings.Replace(runtimeModelBody, `"ratio":2`, `"ratio":2,"cache_divisor":5`, 1), 200)
+			require.NoError(t, a.resetCatalog(a.current))
+			live := h.snapshot()
+			h.publishCatalog(live.shell, live.catalog)
+			put(path, runtimeModelBody, 503)
+			require.Contains(t, a.unconfirmed, "model@beta")
+			check := func(extra string, visible bool, tags string) {
+				t.Helper()
+				raw := `{"success":true,"group_ratio":{"teetls":1},"data":[{
+					"model_name":"model@beta","model_ratio":2,"completion_ratio":3,"quota_type":0,
+					"enable_groups":["teetls"],"supported_endpoint_types":["openai"]` + extra + `}]}`
+				v, err := h.filter("/api/pricing", []byte(raw), "", nil)
+				require.NoError(t, err)
+				rows := v.(map[string]any)["data"].([]fields)
+				if !visible {
+					require.Empty(t, rows)
+					return
+				}
+				require.Len(t, rows, 1)
+				require.Equal(t, tags, str(rows[0]["tags"]))
+			}
+			for _, extra := range []string{"", `,"tags":null`, `,"tags":""`} {
+				check(extra, verified, "cache:5")
+			}
+			check(`,"tags":"cache:5"`, true, "cache:5")
+			fail = false
+			put(path, runtimeModelBody, 200)
+			require.Empty(t, a.unconfirmed)
+			check(`,"tags":"cache:5"`, true, "")
+		})
+	}
+}
+
+func TestRuntimeHourlyWriteOnly(t *testing.T) {
+	var attempts []string
+	h := managementFixture(t, func(_ string, op string, in, out any) error {
+		if op == "price" {
+			p := in.(RuntimeConfig).Models["model@beta"].Pricing
+			require.Equal(t, "5/4", p.CacheWrite)
+			attempts = append(attempts, p.CacheWrite1h)
+			if len(attempts) == 1 {
+				return errInvalidRuntime
+			}
+		}
+		return nil
+	})
+	a := h.operator
+	put := func(path, body string, status int) {
+		t.Helper()
+		w := runtimeRequest(h, "PUT", "/internal/"+path, a.current.Version, runtimeSecret, body)
+		require.Equal(t, status, w.Code)
+	}
+	const path = "models/model@beta"
+	put("vendors/beta", runtimeVendorBody, 200)
+	base := strings.Replace(runtimeModelBody, `"ratio":2`, `"ratio":2,"cache_write":"5/4"`, 1)
+	old := strings.Replace(base, `"ratio":2`, `"ratio":2,"cache_write_1h":"2/1"`, 1)
+	next := strings.Replace(old, "2/1", "3/1", 1)
+	put(path, old, 200)
+	put(path+"?dry_run=true", next, 200)
+	require.Empty(t, attempts)
+	put(path, next, 503)
+	require.Equal(t, "2/1", a.current.Models["model@beta"].Pricing.CacheWrite1h)
+	require.Equal(t, "3/1", a.unconfirmed["model@beta"].CacheWrite1h)
+	put(path, next, 200)
+	require.Empty(t, a.unconfirmed)
+	require.Equal(t, "3/1", a.current.Models["model@beta"].Pricing.CacheWrite1h)
+	put(path, base, 200)
+	require.Equal(t, []string{"3/1", "3/1", ""}, attempts)
+	require.Empty(t, a.current.Models["model@beta"].Pricing.CacheWrite1h)
+}
+
+func TestLegacyMixedStaticQuotes(t *testing.T) {
+	cfg, err := Load("deploy/line.example.json")
+	require.NoError(t, err)
+	require.Nil(t, cfg.ChatModels)
+	t.Setenv("TEETLS_INTERNAL_DIR", t.TempDir())
+	t.Setenv(cfg.Line.TokenEnv, "test-line")
+	t.Setenv(cfg.Line.AdminEnv, "test-read")
+	t.Setenv(cfg.Line.AccessEnv, lineSecret)
+	t.Setenv(cfg.Line.ReadEnv, runtimeSecret)
+	path := t.TempDir() + "/pricing.json"
+	require.NoError(t, os.WriteFile(path, []byte(`{
+		"glm-5.2@aliyun":{"Ratio":1,"Completion":3,"cache_divisor":5,`+tierExample+`},
+		"text-embedding-v4@aliyun":{"Ratio":1,"Completion":0},
+		"glm-5.2@zhipu":{"Ratio":2,"Completion":2}
+	}`), 0600))
+	h, err := buildLine(t.Context(), cfg, nil, path)
+	require.NoError(t, err)
+	const raw = `{"success":true,"group_ratio":{"teetls":1},"data":[
+		{"model_name":"glm-5.2@aliyun","quota_type":0,"model_ratio":7,"completion_ratio":1,"enable_groups":["teetls"],"supported_endpoint_types":["openai"]},
+		{"model_name":"text-embedding-v4@aliyun","quota_type":0,"model_ratio":8,"completion_ratio":0,"enable_groups":["teetls"],"supported_endpoint_types":["embedding"]},
+		{"model_name":"glm-5.2@zhipu","quota_type":0,"model_ratio":9,"completion_ratio":1,"enable_groups":["teetls"],"supported_endpoint_types":["openai"]}]}`
+	v, err := h.filter("/api/pricing", []byte(raw), "", nil)
+	require.NoError(t, err)
+	rows := v.(map[string]any)["data"].([]fields)
+	require.Len(t, rows, 3)
+	require.Equal(t, "cache:5,tiers:32000=1:1;128000=3/2:2;0=2:5/2", str(rows[0]["tags"]))
+	require.Equal(t, "1", string(rows[0]["model_ratio"]))
+	require.Equal(t, "3", string(rows[0]["completion_ratio"]))
+	require.Equal(t, "8", string(rows[1]["model_ratio"]))
+	require.Equal(t, "9", string(rows[2]["model_ratio"]))
+}
+
+func TestRuntimePriceEqual(t *testing.T) {
+	var a, b RuntimePrice
+	legacy := `{"ratio":2,"completion":3}`
+	require.NoError(t, json.Unmarshal([]byte(legacy), &a))
+	require.NoError(t, json.Unmarshal([]byte(`{"ratio":2,"completion":3,"cache_divisor":0}`), &b))
+	require.True(t, a.Equal(b))
+	require.NotNil(t, b.CacheDivisor)
+
+	tiered := `{"ratio":2,"completion":3,` + tierExample + `}`
+	require.NoError(t, json.Unmarshal([]byte(tiered), &a))
+	require.NoError(t, json.Unmarshal([]byte(tiered), &b))
+	require.True(t, a.Equal(b))
+	*b.Tiers[0].MaxIn++
+	require.False(t, a.Equal(b))
 }

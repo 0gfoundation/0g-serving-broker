@@ -120,8 +120,13 @@ func str(raw json.RawMessage) string { var s string; _ = json.Unmarshal(raw, &s)
 // target. Accept that quote only when every Router price field matches.
 func (s lineSnapshot) chatQuote(alias string, row fields) bool {
 	m, ok := s.models[alias]
+	if !ok {
+		// A legacy Vendors catalog may mix managed chat tariffs with
+		// media, embeddings and flat prices passed through from New API.
+		return s.shell.config.ChatModels == nil
+	}
 	var mode string
-	if !ok || string(row["quota_type"]) != "0" ||
+	if string(row["quota_type"]) != "0" ||
 		(row["billing_mode"] != nil && json.Unmarshal(row["billing_mode"], &mode) != nil) || mode != "" {
 		return false
 	}
@@ -132,15 +137,17 @@ func (s lineSnapshot) chatQuote(alias string, row fields) bool {
 			json.Unmarshal(row["completion_ratio"], &output) == nil && output == *price.Completion &&
 			(row["tags"] == nil || json.Unmarshal(row["tags"], &actual) == nil) && actual == tags
 	}
-	if target, pending := s.pending[alias]; pending {
-		t, err := target.Tariff(m.Capabilities)
-		if err == nil && matches(target, t.Tags) {
-			return true
-		}
-	}
 	t, err := m.Pricing.Tariff(m.Capabilities)
 	if err != nil {
 		return false
+	}
+	if target, pending := s.pending[alias]; pending {
+		next, err := target.Tariff(m.Capabilities)
+		// A partial public response can omit all tags. Only Configure can
+		// confirm removal of the last tag, even if both ratios match.
+		if err == nil && (next.Tags != "" || t.Tags == "") && matches(target, next.Tags) {
+			return true
+		}
 	}
 	// With no confirmed baseline there is no safe fallback. A failed
 	// subsequent edit may already have replaced the pending target.

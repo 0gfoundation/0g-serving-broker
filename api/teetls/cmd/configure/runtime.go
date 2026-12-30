@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -158,7 +159,7 @@ func runtimePlan(input teetls.RelayUpdate, op string) (*plan, error) {
 func (a *adminClient) applyRuntime(input teetls.RelayUpdate, op string, confirmed *bool) error {
 	reset := op == "/reset"
 	if reset {
-		if _, err := readPlan(os.Getenv(teetls.ConfigEnv), "/etc/teetls", true); err != nil {
+		if _, err := readPlan(os.Getenv(teetls.ConfigEnv), filepath.Join(a.rootDir, "etc/teetls"), true); err != nil {
 			return errors.New("invalid baseline pricing or capabilities")
 		}
 	}
@@ -166,7 +167,7 @@ func (a *adminClient) applyRuntime(input teetls.RelayUpdate, op string, confirme
 	if err != nil {
 		return err
 	}
-	password, err := credentials.Read("/admin/root")
+	password, err := credentials.Read(filepath.Join(a.rootDir, "admin/root"))
 	if err != nil {
 		return err
 	}
@@ -182,14 +183,7 @@ func (a *adminClient) applyRuntime(input teetls.RelayUpdate, op string, confirme
 	if !reset {
 		return nil
 	}
-	token, err := a.lineToken("teetls")
-	if err != nil {
-		return err
-	}
-	if err = a.readToken(password, "/tokens/NEWAPI_READ_TOKEN"); err != nil {
-		return err
-	}
-	if err = credentials.Write("/tokens/NEWAPI_LINE_TOKEN", token); err != nil {
+	if err = a.writeLineTokens(password); err != nil {
 		return err
 	}
 	// The options and catalog have already been verified. A stale public cache
@@ -330,12 +324,10 @@ func (a *adminClient) putMetadata(m relayModel, target modelMetadata) error {
 	return a.call("PUT", "models/", body, nil)
 }
 
-// A partial write must be reported to the operator, never compensated with
-// a stale snapshot. A retry rereads both the shared maps and the metadata.
-func (a *adminClient) updatePrice(p *plan) error {
+func (a *adminClient) priceModel(p *plan) (*relayModel, error) {
 	rows, err := a.modelPage()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	var found *relayModel
 	for i, m := range rows {
@@ -344,12 +336,22 @@ func (a *adminClient) updatePrice(p *plan) error {
 			continue
 		}
 		if found != nil || m.ID <= 0 || m.Status != 1 || !sameJSON(m.Endpoints, target.Endpoints) {
-			return errors.New("unexpected model metadata")
+			return nil, errors.New("unexpected model metadata")
 		}
 		found = &rows[i]
 	}
 	if found == nil {
-		return errors.New("missing model metadata")
+		return nil, errors.New("missing model metadata")
+	}
+	return found, nil
+}
+
+// A partial write must be reported to the operator, never compensated with
+// a stale snapshot. A retry rereads both the shared maps and the metadata.
+func (a *adminClient) updatePrice(p *plan) error {
+	found, err := a.priceModel(p)
+	if err != nil {
+		return err
 	}
 	opts := make(map[string]object)
 	for _, key := range []string{"ModelRatio", "CompletionRatio", "CacheRatio", "CreateCacheRatio"} {
@@ -362,6 +364,17 @@ func (a *adminClient) updatePrice(p *plan) error {
 	if found.Tags != target.Tags {
 		if err := a.putMetadata(*found, target); err != nil {
 			return err
+		}
+		// Public pricing can drop all tags even when the old discount
+		// remains persisted. Check the same managed row before publishing.
+		if target.Tags == "" {
+			current, err := a.priceModel(p)
+			if err != nil {
+				return err
+			}
+			if current.ID != found.ID || current.Tags != "" {
+				return errors.New("model tag removal unconfirmed")
+			}
 		}
 	}
 	return a.verifyPrices(p)

@@ -23,13 +23,13 @@ type modelMetadata struct {
 }
 
 type plan struct {
-	managedChat bool
-	adding      string // Non-empty only for a runtime addition scoped to one channel and alias.
-	Channels    map[string]channel
-	Metadata    map[string]modelMetadata
-	Options     map[string]object
-	Speech      map[string]float64
-	Plugins     map[string]bool
+	staticQuotes map[string]modelMetadata // Only token chat prices managed by Shell.
+	adding       string                   // Non-empty only for a runtime addition scoped to one channel and alias.
+	Channels     map[string]channel
+	Metadata     map[string]modelMetadata
+	Options      map[string]object
+	Speech       map[string]float64
+	Plugins      map[string]bool
 }
 
 type channel struct {
@@ -55,7 +55,7 @@ func buildPlan(cfg *teetls.Config, models map[string]modelPlan) (*plan, error) {
 	if l == nil || l.AccessEnv != "TEETLS_LINE_TOKEN" || l.ReadEnv != "TEETLS_READ_TOKEN" || l.TokenEnv != "NEWAPI_LINE_TOKEN" || l.AdminEnv != "NEWAPI_READ_TOKEN" || l.Group != "teetls" || cfg.NewAPI != "http://new-api:3000" || cfg.Listen != ":8080" {
 		return nil, errors.New("unexpected managed line layout")
 	}
-	p := &plan{managedChat: cfg.ChatModels != nil, Channels: map[string]channel{}, Metadata: map[string]modelMetadata{}, Speech: map[string]float64{}, Plugins: map[string]bool{},
+	p := &plan{staticQuotes: map[string]modelMetadata{}, Channels: map[string]channel{}, Metadata: map[string]modelMetadata{}, Speech: map[string]float64{}, Plugins: map[string]bool{},
 		Options: map[string]object{"GroupRatio": {l.Group: 1}, "UserUsableGroups": {l.Group: l.Group}, "ModelRatio": {}, "ModelPrice": {}, "CompletionRatio": {}, "CacheRatio": {}, "CreateCacheRatio": {}}}
 	seen := map[string]bool{}
 	for name, v := range cfg.Vendors {
@@ -71,7 +71,8 @@ func buildPlan(cfg *teetls.Config, models map[string]modelPlan) (*plan, error) {
 			if !ok || strings.ContainsAny(model, ",*") || strings.TrimSpace(model) != model {
 				return nil, fmt.Errorf("missing tariff or invalid model %s", model)
 			}
-			if cfg.ChatModels != nil && (m.Ratio == nil || m.Completion == nil || !teetls.ValidChatPrice(*m.Ratio, *m.Completion) || m.Plugin != "") {
+			managed := cfg.ChatModels != nil || m.Configured()
+			if managed && (m.Ratio == nil || m.Completion == nil || !teetls.ValidChatPrice(*m.Ratio, *m.Completion) || m.Plugin != "") {
 				return nil, fmt.Errorf("expected token pricing with nonzero Router input and output prices and no plugins for %s", model)
 			}
 			if m.Plugin != "" {
@@ -110,6 +111,9 @@ func buildPlan(cfg *teetls.Config, models map[string]modelPlan) (*plan, error) {
 				}
 			}
 			p.Metadata[model] = modelMetadata{Endpoints: encode(endpoints), Tags: tariff.Tags}
+			if managed {
+				p.staticQuotes[model] = p.Metadata[model]
+			}
 			switch {
 			case m.SpeechRatio != nil && *m.SpeechRatio > 0 && m.Price == nil && m.Ratio == nil && m.Completion == nil && m.Plugin == "" && endpoints["audio-speech"] != "" && len(endpoints) == 1:
 				p.Speech[model] = *m.SpeechRatio

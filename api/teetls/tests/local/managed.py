@@ -31,6 +31,8 @@ if runtime:
     pricing = {"gpt-4o@alpha": {"Ratio": 1, "Completion": 1, "cache_divisor": 4}}
 (root / "config").mkdir(exist_ok=True)
 if not runtime:
+    pricing["gpt-4o@alpha"].update(cache_divisor=5, tiers=[
+        {"max_in": 32000, "in": "1", "out": "1"}, {"max_in": 0, "in": "2", "out": "2"}])
     pricing["tts-1"] = {"SpeechRatio": 0.1}
 (root / "config/line.json").write_text(json.dumps(routes))
 (root / "config/pricing.json").write_text(json.dumps(pricing))

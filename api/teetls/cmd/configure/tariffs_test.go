@@ -252,3 +252,39 @@ func TestRuntimeCacheOptions(t *testing.T) {
 		require.Equal(t, tc.tags, tags)
 	}
 }
+
+func TestPriceEndpointDrift(t *testing.T) {
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "GET" || r.URL.Path != "/api/models/" {
+			t.Errorf("access after drift: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(500)
+			return
+		}
+		fmt.Fprint(w, `{"success":true,"data":{"total":1,"items":[{"id":1,"model_name":"x","status":1,"endpoints":"{}"}]}}`)
+	}))
+	defer s.Close()
+	p := &plan{Metadata: map[string]modelMetadata{"x": {Endpoints: `{"openai":"/v1/chat/completions"}`, Tags: "cache:5"}}}
+	require.ErrorContains(t, newAdmin(s.URL).updatePrice(p), "unexpected model metadata")
+}
+
+func TestTagRemovalRequiresPersistedChange(t *testing.T) {
+	var writes atomic.Int32
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method + " " + r.URL.Path {
+		case "GET /api/models/":
+			fmt.Fprint(w, `{"success":true,"data":{"total":1,"items":[{"id":1,"model_name":"x","status":1,"endpoints":"{}","tags":"cache:5"}]}}`)
+		case "GET /api/option/":
+			fmt.Fprint(w, `{"success":true,"data":[]}`)
+		case "PUT /api/models/":
+			writes.Add(1)
+			fmt.Fprint(w, `{"success":true}`) // accepted but the old tag persists
+		default:
+			t.Errorf("unexpected access %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(500)
+		}
+	}))
+	defer s.Close()
+	p := &plan{Metadata: map[string]modelMetadata{"x": {Endpoints: "{}"}}}
+	require.ErrorContains(t, newAdmin(s.URL).updatePrice(p), "tag removal unconfirmed")
+	require.EqualValues(t, 1, writes.Load())
+}

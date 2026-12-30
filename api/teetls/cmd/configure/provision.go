@@ -6,13 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"reflect"
 
 	"github.com/0glabs/0g-serving-broker/teetls/internal/credentials"
 )
 
 func (a *adminClient) provision(p *plan) (err error) {
-	password, err := credentials.Read("/admin/root")
+	password, err := credentials.Read(filepath.Join(a.rootDir, "admin/root"))
 	if err != nil {
 		return err
 	}
@@ -39,19 +40,12 @@ func (a *adminClient) provision(p *plan) (err error) {
 		return err
 	}
 	// A persisted metadata row alone does not establish what Router sees.
-	if p.managedChat {
-		if err = a.verifyPrices(p); err != nil {
+	if len(p.staticQuotes) > 0 {
+		if err = a.verifyPrices(&plan{Metadata: p.staticQuotes, Options: p.Options}); err != nil {
 			return err
 		}
 	}
-	token, err := a.lineToken("teetls")
-	if err != nil {
-		return err
-	}
-	if err = a.readToken(password, "/tokens/NEWAPI_READ_TOKEN"); err != nil {
-		return err
-	}
-	return credentials.Write("/tokens/NEWAPI_LINE_TOKEN", token)
+	return a.writeLineTokens(password)
 }
 
 func (a *adminClient) syncOptions(p *plan, enforceRetries bool) error {
@@ -119,7 +113,7 @@ func (a *adminClient) syncOptions(p *plan, enforceRetries bool) error {
 }
 
 func (a *adminClient) install(key string) error {
-	source, err := os.ReadFile("/etc/teetls/plugins/" + key + ".js")
+	source, err := os.ReadFile(filepath.Join(a.rootDir, "etc/teetls/plugins", key+".js"))
 	if err != nil {
 		return err
 	}

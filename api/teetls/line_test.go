@@ -321,6 +321,7 @@ func TestLineNewAPI(t *testing.T) {
 	}
 	managed := os.Getenv("TEETLS_MANAGED_TEST") == "1"
 	if managed {
+		t.Setenv("TEETLS_INTERNAL_DIR", "/tokens")
 		t.Setenv("TEETLS_DRAIN_DIR", t.TempDir())
 		t.Setenv("TEETLS_DRAIN_TOKEN", drainToken)
 	}
@@ -329,6 +330,10 @@ func TestLineNewAPI(t *testing.T) {
 		w := invoke(h, path, "", lineSecret, "")
 		require.Equal(t, 200, w.Code, path)
 		if path == "/api/pricing" {
+			if managed {
+				require.NotNil(t, h.staticModels)
+				require.Contains(t, w.Body.String(), "cache:5,tiers:32000=1:1;0=2:2")
+			}
 			for _, kind := range []string{"audio-speech", "audio-transcription", "embedding", "image-generation", "image-edit"} {
 				require.Contains(t, w.Body.String(), kind)
 			}

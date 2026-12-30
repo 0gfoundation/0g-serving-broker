@@ -229,15 +229,21 @@ func (l *Line) reprice(w http.ResponseWriter, next RuntimeConfig, alias string, 
 	lineJSON(w, map[string]any{"version": a.current.Version, "dry_run": dry})
 }
 
-func (c *RuntimeConfig) loadBaseline(vendors map[string]Vendor, path string) error {
+func (c *RuntimeConfig) loadBaseline(cfg *Config, path string) error {
 	prices, err := ReadPricing(path)
 	if err != nil {
 		return err
 	}
 	c.Models = make(map[string]RuntimeModel)
-	for channel, v := range vendors {
+	for channel, v := range cfg.Vendors {
 		for alias, wire := range v.Models {
-			p := prices[alias]
+			p, ok := prices[alias]
+			if !ok {
+				return errInvalidRuntime
+			}
+			if cfg.ChatModels == nil && !p.Configured() {
+				continue // Legacy flat and non-chat prices remain relay-owned.
+			}
 			if p.Ratio == nil {
 				return errInvalidRuntime
 			}
@@ -268,7 +274,7 @@ func BootRuntime(cfg *Config) error {
 	if err := a.call(cfg.Socket, "runtime/base", credentialUpdate{}, &c.Vendors); err != nil {
 		return err
 	}
-	if err := c.loadBaseline(cfg.Vendors, managedPricingPath); err != nil {
+	if err := c.loadBaseline(cfg, managedPricingPath); err != nil {
 		return errInvalidRuntime
 	}
 	routes, err := c.RuntimeRoutes()
@@ -417,7 +423,7 @@ func (l *Line) manage(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			_, uncertain := a.unconfirmed[alias]
-			if !old.Pricing.equal(m.Pricing) || uncertain && old.Enabled == m.Enabled {
+			if !old.Pricing.Equal(m.Pricing) || uncertain && old.Enabled == m.Enabled {
 				if old.Enabled != m.Enabled {
 					rejectEdit(w, 409, "separate_price_update_required")
 					return

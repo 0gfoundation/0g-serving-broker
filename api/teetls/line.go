@@ -159,14 +159,16 @@ func buildLine(ctx context.Context, c *Config, t *tee.TeeService, pricingPath st
 		}
 		l.operator = c.operator
 		l.publishCatalog(s, routes)
-	} else if c.ChatModels != nil && os.Getenv("TEETLS_INTERNAL_DIR") != "" {
+	} else if os.Getenv("TEETLS_INTERNAL_DIR") != "" {
 		// Static managed Shell starts after provision verifies the image's
 		// tariffs. New API can later return 200 with missing metadata tags.
 		var baseline RuntimeConfig
-		if err := baseline.loadBaseline(c.Vendors, pricingPath); err != nil {
+		if err := baseline.loadBaseline(c, pricingPath); err != nil {
 			return nil, err
 		}
-		l.staticModels = baseline.Models
+		if c.ChatModels != nil || len(baseline.Models) > 0 {
+			l.staticModels = baseline.Models
+		}
 	}
 	for vendor := range c.Vendors {
 		l.tokenVendor = vendor

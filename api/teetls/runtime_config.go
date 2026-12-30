@@ -88,7 +88,9 @@ func (m RuntimeModel) validPrice() bool {
 	_, err := p.Tariff(m.Capabilities)
 	return err == nil && p.Completion != nil && ValidChatPrice(p.Ratio, *p.Completion)
 }
-func (p RuntimePrice) equal(other RuntimePrice) bool {
+
+// Equal compares the configured prices by value, including tier boundaries.
+func (p RuntimePrice) Equal(other RuntimePrice) bool {
 	// An explicit Standard "no discount" and legacy omission are equivalent,
 	// including on an enable/disable PUT from an older client.
 	if p.CacheDivisor != nil && *p.CacheDivisor == 0 {
