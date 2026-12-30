@@ -420,6 +420,7 @@ func TestContentSignatureNeedsACompleteAnswer(t *testing.T) {
 		"anthropic ends without message_stop":  {contentCase{path: messagesPath, request: claudeStream, upstream: claudeEvents}, false, ""},
 		"the upstream connection breaks":       {contentCase{path: chatPath, request: openAIStream}, false, openAIEvents},
 		"more of the answer follows its end":   {contentCase{path: chatPath, request: openAIStream, upstream: openAIEvents + openAIEnd + late}, false, ""},
+		"it follows after the client left":     {contentCase{path: chatPath, request: openAIStream, upstream: openAIEvents + openAIEnd + late, writes: 5}, false, ""},
 		"the client leaves during the answer":  {contentCase{path: chatPath, request: openAIStream, upstream: openAIEvents + openAIEnd, writes: 1}, false, ""},
 		"the client leaves after the answer":   {contentCase{path: chatPath, request: openAIStream, upstream: openAIEvents + openAIEnd, writes: 5}, true, ""},
 		"the connection breaks after its end":  {contentCase{path: chatPath, request: openAIStream}, true, openAIEvents + openAIEnd},

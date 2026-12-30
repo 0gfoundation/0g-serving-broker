@@ -554,6 +554,11 @@ func (c *Ctrl) handleChargingStreamResponse(ctx *gin.Context, resp *http.Respons
 							rest, rErr := c.drainStream(io.MultiReader(bytes.NewReader(ahead), resp.Body), rawBody.Bytes(), func(line string) {
 								if l, ok := c.sanitizeStreamLine(ctx, line, c.responseIDRewrite(chatKey, e2eeSealed)); ok {
 									respDigest.Write([]byte(l))
+									if answered { // the same check as for a client that is still there
+										if _, err := frameSealer.sealSSELine(l); err != nil {
+											answered = false
+										}
+									}
 								}
 							})
 							rawBody.Write(rest)
