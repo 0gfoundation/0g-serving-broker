@@ -1,12 +1,17 @@
 package ctrl
 
 import (
+	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
@@ -17,6 +22,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/patrickmn/go-cache"
 
+	"github.com/0glabs/0g-serving-broker/common/tee"
 	"github.com/0glabs/0g-serving-broker/inference/model"
 )
 
@@ -49,6 +55,61 @@ type contentCase struct {
 	writes int
 	// whitelisted requests are not billed, and take another path through a stream.
 	whitelisted bool
+	// signatures, when positive, is how many the controller makes before it fails.
+	signatures int
+}
+
+// signThroughController moves f's signing key behind a controller's socket, as in a
+// deployment that sets TEE_SOCKET. It signs only the first n texts.
+func signThroughController(t *testing.T, f *e2eeTestFixture, n int) {
+	t.Helper()
+	local := f.c.teeService
+	reply := func(w http.ResponseWriter, field, value string) {
+		_ = json.NewEncoder(w).Encode(map[string]string{field: value})
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/SignerAddress", func(w http.ResponseWriter, _ *http.Request) {
+		reply(w, "address", f.signerAddr)
+	})
+	mux.HandleFunc("/Sign", func(w http.ResponseWriter, r *http.Request) {
+		var req struct{ Hash string }
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		hash, _ := hex.DecodeString(req.Hash)
+		sig, err := local.SignHash(hash)
+		if n--; n < 0 || err != nil {
+			http.Error(w, "out of order", http.StatusInternalServerError)
+			return
+		}
+		reply(w, "signature", hex.EncodeToString(sig))
+	})
+	dir, err := os.MkdirTemp("", "tee") // t.TempDir is too long for a socket path
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	socket := filepath.Join(dir, "s")
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewUnstartedServer(mux)
+	_ = server.Listener.Close()
+	server.Listener = listener
+	server.Start()
+	t.Cleanup(server.Close)
+
+	t.Setenv("TEE_SOCKET", socket)
+	remote, err := tee.NewTeeService(tee.Phala, &testAsyncLoggerImpl{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = remote.SyncQuote(context.Background(), false) // fails at the quote, after finding the signer
+	if remote.Address != local.Address || remote.ProviderSigner != nil {
+		t.Fatalf("not signing through the controller: %+v", remote)
+	}
+	remote.EncPrivateKey, remote.EncPublicKey, remote.KeyID = local.EncPrivateKey, local.EncPublicKey, local.KeyID
+	remote.E2EEFeatures = local.E2EEFeatures
+	f.c.teeService = remote
 }
 
 // leavingWriter is a client that disconnects after a number of writes.
@@ -75,6 +136,9 @@ func runContentCase(t *testing.T, tc contentCase) contentTurn {
 	f.c.serviceCache = cache.New(time.Minute, time.Minute)
 	f.c.serviceCache.Set("current_service", model.Service{InputPrice: "1", OutputPrice: "1"}, cache.DefaultExpiration)
 	f.c.teeService.E2EEFeatures = []string{wire.FeatureResponseBind, wire.FeatureContentProof}
+	if tc.signatures > 0 {
+		signThroughController(t, f, tc.signatures)
+	}
 	profile := wire.ProfileChat
 	if strings.HasSuffix(tc.path, "/messages") {
 		profile = wire.ProfileAnthropic
@@ -138,8 +202,8 @@ func runContentCase(t *testing.T, tc contentCase) contentTurn {
 	turn.err = handle(ctx, resp, model.User{}, "0", forwarded, reqModel)
 	turn.status = rec.Code
 	chatKey := rec.Header().Get("ZG-Res-Key")
-	if turn.sig, err = f.c.GetChatSignature(chatKey); err != nil {
-		return turn // the turn failed before signing; the test looks at err
+	if turn.sig, err = f.c.GetChatSignature(chatKey); err != nil || turn.status != http.StatusOK {
+		return turn // no answer was sent; the test looks at err
 	}
 	_, turn.expires, _ = f.c.svcCache.GetWithExpiration(f.c.chatCacheKey(chatKey))
 
@@ -392,6 +456,42 @@ func TestContentThatCannotBeHashed(t *testing.T) {
 	}
 	if turn.sig == nil || turn.sig.ContentProof != nil {
 		t.Errorf("signature = %+v, want the ciphertext signature only", turn.sig)
+	}
+}
+
+// Signing the content can fail after the ciphertext was signed. A stream has gone out
+// by then and keeps its ciphertext signature, which the gateway needs to accept it.
+// Anything else fails before it is sent.
+func TestContentThatCannotBeSigned(t *testing.T) {
+	for name, tc := range map[string]contentCase{
+		"openai stream":    {path: chatPath, request: openAIStream, upstream: openAIEvents + openAIEnd, stream: true},
+		"anthropic stream": {path: messagesPath, request: claudeStream, upstream: claudeEvents + claudeEnd, stream: true},
+		"openai":           {path: chatPath, request: openAIRequest, upstream: openAIAnswer},
+		"anthropic":        {path: messagesPath, request: claudeRequest, upstream: claudeAnswer},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tc.signatures = 2
+			if err := runContentCase(t, tc).verify(t); err != nil {
+				t.Fatalf("a controller that makes both signatures: %v", err)
+			}
+			tc.signatures = 1
+			turn := runContentCase(t, tc)
+			if !tc.stream {
+				if turn.err == nil || turn.status != http.StatusInternalServerError {
+					t.Errorf("answered without the content signature: status %d, err = %v", turn.status, turn.err)
+				}
+				return
+			}
+			if turn.err != nil || turn.sig == nil {
+				t.Fatalf("the ciphertext signature was lost with the content signature: err = %v", turn.err)
+			}
+			if turn.sig.ContentProof != nil {
+				t.Errorf("content_proof = %+v, want none", turn.sig.ContentProof)
+			}
+			if left := time.Until(turn.expires); left > 5*time.Minute {
+				t.Errorf("the signature is kept for %v, want the configured 5m", left)
+			}
+		})
 	}
 }
 

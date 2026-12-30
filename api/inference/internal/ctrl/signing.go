@@ -187,8 +187,9 @@ func jcsSha256Hex(b []byte) (string, error) {
 //
 // contentText, when not empty, is the content signature's text (0g-pc SPEC §8.3),
 // for a request that asked for one. It is signed and kept with the first, for
-// contentSignatureExpiration. Failing to sign it fails the call: the request must
-// not succeed without what it asked for.
+// contentSignatureExpiration. If that fails, the call returns the error, so that an
+// answer not sent yet is not sent without what was asked for; the first signature is
+// kept all the same, for a stream that has gone out and is refused without it.
 //
 // buildRouting, when non-nil, produces the centralized routing proof to carry
 // alongside (nil from it means there is none — a centralized provider whose TLS
@@ -223,13 +224,14 @@ func (c *Ctrl) signChatE2EE(text, contentText, chatKey string, buildRouting func
 		SigningAlgo:         ECDSA.String(),
 	}
 	expiration := c.chatCacheExpiration
+	var contentErr error
 	if contentText != "" {
-		contentSig, err := c.signText(contentText)
-		if err != nil {
-			return fmt.Errorf("sign content: %w", err)
+		if contentSig, err := c.signText(contentText); err != nil {
+			contentErr = fmt.Errorf("sign content: %w", err)
+		} else {
+			chatSignature.ContentProof = &proof.ContentProof{Text: contentText, Signature: contentSig}
+			expiration = max(expiration, contentSignatureExpiration)
 		}
-		chatSignature.ContentProof = &proof.ContentProof{Text: contentText, Signature: contentSig}
-		expiration = max(expiration, contentSignatureExpiration)
 	}
 	if buildRouting != nil {
 		chatSignature.RoutingProof = buildRouting()
@@ -237,7 +239,7 @@ func (c *Ctrl) signChatE2EE(text, contentText, chatKey string, buildRouting func
 	key := c.chatCacheKey(chatKey)
 	c.logger.Debugf("e2ee chat signature key: %v", key)
 	c.svcCache.Set(key, chatSignature, expiration)
-	return nil
+	return contentErr
 }
 
 // signText signs text with the TEE signer as an EIP-191 message, with the
