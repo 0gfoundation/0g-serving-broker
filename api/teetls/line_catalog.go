@@ -125,19 +125,27 @@ func (s lineSnapshot) chatQuote(alias string, row fields) bool {
 		(row["billing_mode"] != nil && json.Unmarshal(row["billing_mode"], &mode) != nil) || mode != "" {
 		return false
 	}
+	matches := func(price RuntimePrice, tags string) bool {
+		var input, output float64
+		var actual string
+		return json.Unmarshal(row["model_ratio"], &input) == nil && input == price.Ratio &&
+			json.Unmarshal(row["completion_ratio"], &output) == nil && output == *price.Completion &&
+			(row["tags"] == nil || json.Unmarshal(row["tags"], &actual) == nil) && actual == tags
+	}
 	if target, pending := s.pending[alias]; pending {
 		t, err := target.Tariff(m.Capabilities)
-		var input, output float64
-		var tags string
-		if err == nil && json.Unmarshal(row["model_ratio"], &input) == nil && input == target.Ratio &&
-			json.Unmarshal(row["completion_ratio"], &output) == nil && output == *target.Completion &&
-			(row["tags"] == nil || json.Unmarshal(row["tags"], &tags) == nil) && tags == t.Tags {
+		if err == nil && matches(target, t.Tags) {
 			return true
 		}
 	}
 	t, err := m.Pricing.Tariff(m.Capabilities)
 	if err != nil {
 		return false
+	}
+	// With no confirmed baseline there is no safe fallback. A failed
+	// subsequent edit may already have replaced the pending target.
+	if s.unverified[alias] {
+		return matches(m.Pricing, t.Tags)
 	}
 	row["model_ratio"], _ = json.Marshal(m.Pricing.Ratio)
 	row["completion_ratio"], _ = json.Marshal(m.Pricing.Completion)
@@ -204,6 +212,9 @@ func (l *Line) filter(path string, raw []byte, name string, q url.Values) (any, 
 	if string(obj["success"]) != "true" || json.Unmarshal(obj["group_ratio"], &ratios) != nil || ratios[group] <= 0 {
 		return nil, bad
 	}
+	if snapshot.models != nil && ratios[group] != 1 {
+		return nil, bad
+	}
 	if obj["supported_endpoint"] != nil && json.Unmarshal(obj["supported_endpoint"], &endpoints) != nil {
 		return nil, bad
 	}
@@ -219,6 +230,11 @@ func (l *Line) filter(path string, raw []byte, name string, q url.Values) (any, 
 			return nil, bad
 		}
 		if !slices.Contains(groups, group) && !slices.Contains(groups, "all") {
+			continue
+		}
+		row := only(item, "model_name description tags quota_type model_price model_ratio completion_ratio billing_mode")
+		if snapshot.models != nil && !snapshot.chatQuote(alias, row) {
+			// A single unusable quote must not take its siblings offline.
 			continue
 		}
 		var allowed []string
@@ -257,10 +273,6 @@ func (l *Line) filter(path string, raw []byte, name string, q url.Values) (any, 
 		}
 		if len(allowed) == 0 {
 			continue
-		}
-		row := only(item, "model_name description tags quota_type model_price model_ratio completion_ratio billing_mode")
-		if snapshot.models != nil && (ratios[group] != 1 || !snapshot.chatQuote(alias, row)) {
-			return nil, bad
 		}
 		row["enable_groups"], _ = json.Marshal([]string{group})
 		row["supported_endpoint_types"], _ = json.Marshal(allowed)

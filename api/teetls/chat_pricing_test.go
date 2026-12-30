@@ -152,14 +152,9 @@ func TestRuntimeQuoteIsOneTariff(t *testing.T) {
 	require.Equal(t, 200, put("/internal/vendors/beta", runtimeVendorBody))
 	require.Equal(t, 200, put(path, old))
 	const source = `{"success":true,"group_ratio":{"teetls":1},"data":[{"model_name":"model@beta","model_ratio":%d,"completion_ratio":%d,"tags":%q,"quota_type":0,"enable_groups":["teetls"],"supported_endpoint_types":["openai"]}]}`
-	for _, invalid := range []string{
-		strings.Replace(source, `"teetls":1`, `"teetls":2`, 1),
-		strings.Replace(source, `"quota_type":0`, `"quota_type":1`, 1),
-		strings.Replace(source, `"quota_type":0`, `"quota_type":0,"billing_mode":"tiered_expr"`, 1),
-	} {
-		_, err := h.filter("/api/pricing", []byte(fmt.Sprintf(invalid, 1, 3, "cache:5")), "", nil)
-		require.Error(t, err)
-	}
+	invalid := strings.Replace(source, `"teetls":1`, `"teetls":2`, 1)
+	_, err := h.filter("/api/pricing", []byte(fmt.Sprintf(invalid, 1, 3, "cache:5")), "", nil)
+	require.Error(t, err)
 	check := func(ratio, completion int, tags string, want int, wantTags string) {
 		t.Helper()
 		raw := fmt.Sprintf(source, ratio, completion, tags)
@@ -192,4 +187,66 @@ func TestRuntimeQuoteIsOneTariff(t *testing.T) {
 	check(2, 3, "cache:5", 2, newTags) // stale read returns after commit
 	require.Equal(t, 200, put(path, runtimeModelBody))
 	check(2, 3, newTags, 2, "")
+}
+
+func TestRuntimeQuoteIsolation(t *testing.T) {
+	fail := true
+	h := managementFixture(t, func(_ string, op string, in, out any) error {
+		if op == "reset" {
+			*out.(*bool) = false // public readback unavailable on startup
+		}
+		if op == "price" && fail {
+			return errInvalidRuntime
+		}
+		return nil
+	})
+	a := h.operator
+	put := func(path, body string, status int) {
+		t.Helper()
+		w := runtimeRequest(h, "PUT", "/internal/"+path, a.current.Version, runtimeSecret, body)
+		require.Equal(t, status, w.Code)
+	}
+	put("vendors/beta", runtimeVendorBody, 200)
+	put("models/x@beta", runtimeModelBody, 200)
+	put("models/y@beta", runtimeModelBody, 200)
+	const source = `{"success":true,"group_ratio":{"teetls":1},"data":[
+		{"model_name":"x@beta","model_ratio":2,"completion_ratio":3,"quota_type":0,"enable_groups":["teetls"],"supported_endpoint_types":["openai"]},
+		{"model_name":"y@beta","model_ratio":2,"completion_ratio":3,"quota_type":0,"enable_groups":["teetls"],"supported_endpoint_types":["openai"]}]}`
+	check := func(replace string, want ...string) {
+		t.Helper()
+		raw := strings.Replace(source, `"completion_ratio":3,"quota_type":0`, replace, 1)
+		view, err := h.filter("/api/pricing", []byte(raw), "", nil)
+		require.NoError(t, err)
+		var names []string
+		for _, row := range view.(map[string]any)["data"].([]fields) {
+			names = append(names, str(row["model_name"]))
+		}
+		require.Equal(t, want, names)
+	}
+	check(`"completion_ratio":3,"quota_type":1`, "y@beta")
+	check(`"completion_ratio":3,"quota_type":0,"billing_mode":"tiered_expr"`, "y@beta")
+
+	require.NoError(t, a.resetCatalog(a.current))
+	live := h.snapshot()
+	h.publishCatalog(live.shell, live.catalog)
+	const baseline = `"completion_ratio":3,"quota_type":0`
+	const mismatch = `"completion_ratio":6,"quota_type":0`
+	const target = `"completion_ratio":6,"quota_type":0,"tags":"cache:5"`
+	check(baseline, "x@beta", "y@beta")
+	check(mismatch, "y@beta")
+	body := strings.Replace(runtimeModelBody, `"completion":3`, `"completion":6,"cache_divisor":5`, 1)
+	put("models/x@beta", body, 503)
+	check(baseline, "x@beta", "y@beta")
+	check(mismatch, "y@beta")
+	check(target, "x@beta", "y@beta")
+
+	// A reader that started before confirmation must keep both old maps.
+	held := h.snapshot()
+	fail = false
+	put("models/x@beta", body, 200)
+	require.Contains(t, held.pending, "x@beta")
+	require.True(t, held.unverified["x@beta"])
+	require.NotContains(t, h.snapshot().pending, "x@beta")
+	require.NotContains(t, h.snapshot().unverified, "x@beta")
+	check(mismatch, "x@beta", "y@beta")
 }

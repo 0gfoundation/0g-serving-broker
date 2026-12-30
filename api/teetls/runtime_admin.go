@@ -187,7 +187,10 @@ func sameMapping(a, b RuntimeModel) bool {
 // updated in place under edits, so take a copy for lock-free catalog reads.
 func (l *Line) publishCatalog(shell *Shell, catalog map[string]lineRoute) {
 	a := l.operator
-	a.live.Store(&lineSnapshot{shell: shell, catalog: catalog, models: a.current.Models, pending: maps.Clone(a.unconfirmed)})
+	a.live.Store(&lineSnapshot{
+		shell: shell, catalog: catalog, models: a.current.Models,
+		pending: maps.Clone(a.unconfirmed), unverified: maps.Clone(a.unverifiedBaseline),
+	})
 }
 
 // A price never changes the proof route. Keep its administrative ETag

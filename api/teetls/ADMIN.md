@@ -376,7 +376,7 @@ jq -n --arg m "$ALIAS" '{model:$m,stream:false,max_tokens:8,
 {"error":"price_unconfirmed","version":"25dc22dc-9238-48e0-9ee8-cbfadf37d179"}
 ```
 
-此时 `models[alias].pricing` 保留原配置价，`unconfirmed_prices[alias]` 记录本次目标价。若启动时仅公开报价回读失败，服务仍可启动，`unverified_baseline[alias]` 为 true，原配置价也没有得到确认。可按别名重新 PUT 相同目标价进行确认。不要用一次 GET 的旧值推断实际扣费。
+此时 `models[alias].pricing` 保留原配置价，`unconfirmed_prices[alias]` 记录本次目标价。若启动时仅公开报价回读失败，服务仍可启动，`unverified_baseline[alias]` 为 true，原配置价也没有得到确认。**此时没有可回退的已确认价格。** Shell 只发布与基准价或待确认目标价完整匹配的 New API 报价。没有匹配或计费模式异常时，`/api/pricing` 跳过该模型，其他正常模型仍可同步。可按别名重新 PUT 相同目标价进行确认。不要用一次 GET 的旧值推断实际扣费。
 
 ## 持久化与回退
 

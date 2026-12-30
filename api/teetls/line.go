@@ -45,10 +45,11 @@ type lineRoute struct {
 // A request keeps its Shell and catalog together, including during an edit.
 // The signer, proof cache, drain counters and New API line token live on Line.
 type lineSnapshot struct {
-	shell   *Shell
-	catalog map[string]lineRoute
-	models  map[string]RuntimeModel
-	pending map[string]RuntimePrice
+	shell      *Shell
+	catalog    map[string]lineRoute
+	models     map[string]RuntimeModel
+	pending    map[string]RuntimePrice
+	unverified map[string]bool
 }
 
 func (l *Line) snapshot() lineSnapshot {
