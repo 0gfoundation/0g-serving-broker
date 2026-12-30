@@ -321,10 +321,19 @@ func (c *Ctrl) handleChargingResponse(ctx *gin.Context, resp *http.Response, acc
 	if sealed, isSealed, respBindHash, sealErr := c.maybeSealNonStreamResponse(ctx, clientBody); isSealed {
 		if sealErr != nil {
 			// Fail-closed: never forward plaintext for a sealed request.
+			noContentHash := errors.Is(sealErr, errNoContentHash)
+			if noContentHash {
+				// Not a provider's failure: the model answered, and a prompt can make it
+				// answer what has no content hash. Attributed to the client, so that the
+				// router neither counts it against this provider nor asks another one.
+				ctx.Writer.Header().Del("ZG-Res-Key")
+				ctx.Set("ignoreError", true)
+				ctx.Set(monitor.CtxKeyFailureSource, monitor.FailureSourceClient)
+				c.logger.Infof("refusing an answer that has no content hash, request=%s", reqModel.RequestHash)
+			}
 			c.handleBrokerError(ctx, sealErr, "seal response")
-			if errors.Is(sealErr, errNoContentHash) {
-				// Not the broker's failure: the model answered, and a prompt can make it
-				// answer what has no content hash. The work is billed.
+			if noContentHash {
+				// The work is done, so it is billed.
 				if err := c.decodeAndProcess(ctx, respBody, resp.Header.Get("Content-Encoding"), nil, outputPrice, false, reqModel); err != nil {
 					c.logger.Errorf("decode and process failed: %v", err)
 				}

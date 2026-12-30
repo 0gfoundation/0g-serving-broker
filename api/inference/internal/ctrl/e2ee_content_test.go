@@ -24,6 +24,7 @@ import (
 
 	"github.com/0glabs/0g-serving-broker/common/tee"
 	"github.com/0glabs/0g-serving-broker/inference/model"
+	"github.com/0glabs/0g-serving-broker/inference/monitor"
 )
 
 const contentSalt = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
@@ -44,6 +45,8 @@ type contentTurn struct {
 	reply, logged string
 	// fee is what was written to the request's row.
 	fee string
+	// source is whose failure it was, for the router (ZG-Failure-Source).
+	source string
 }
 
 type contentCase struct {
@@ -209,6 +212,7 @@ func runContentCase(t *testing.T, tc contentCase) contentTurn {
 	turn.err = handle(ctx, resp, model.User{}, "0", forwarded, reqModel)
 	turn.status, turn.reply, turn.logged = rec.Code, rec.Body.String(), strings.Join(logger.lines, "\n")
 	turn.fee = strings.Join(*updates, "\n")
+	turn.source = ctx.GetString(monitor.CtxKeyFailureSource)
 	chatKey := rec.Header().Get("ZG-Res-Key")
 	if turn.sig, err = f.c.GetChatSignature(chatKey); err != nil || turn.status != http.StatusOK {
 		return turn // no answer was sent; the test looks at err
@@ -466,6 +470,9 @@ func TestContentThatCannotBeHashed(t *testing.T) {
 		}
 		if !strings.Contains(turn.fee, " 9 1 10 9 1 tokens") {
 			t.Errorf("%s: the fee written is %q, want 9 tokens in and 1 out", name, turn.fee)
+		}
+		if turn.source != monitor.FailureSourceClient || turn.status != http.StatusBadRequest {
+			t.Errorf("%s: status %d, attributed to %q, want 400 and the client", name, turn.status, turn.source)
 		}
 		tc.noProof = true
 		if turn = runContentCase(t, tc); turn.err != nil || !strings.Contains(turn.fee, " 9 1 10 9 1 tokens") {

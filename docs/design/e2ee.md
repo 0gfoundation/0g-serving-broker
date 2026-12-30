@@ -542,10 +542,12 @@ asked for, as far as the broker can still decide that:
 
 - Not offered, or the request cannot be hashed: refused before inference.
 - A non-streaming response that cannot be hashed or signed: the request fails. One
-  that cannot be hashed is billed all the same: the model did the work, and a prompt
-  can make it write such an answer (a number out of range in a tool call).
-- Neither of these errors says where the JSON is at fault: the router reads the
-  reply, and the content was sealed to hide it from the router.
+  that cannot be hashed is the client's failure, not the provider's: a prompt can
+  make the model write such an answer (a number out of range in a tool call). The
+  broker bills it all the same. The router does not charge its user for it, since
+  the refusal carries no usage.
+- Neither refusal says where the JSON is at fault: the router reads the reply, and
+  the content was sealed to hide it from the router.
 - A stream that is already going out is not cut. Its `content_proof` is absent
   when the answer is incomplete (the upstream ended without `[DONE]` /
   `message_stop` or its connection broke, sealing failed, or the client left
@@ -556,9 +558,8 @@ asked for, as far as the broker can still decide that:
 lists `content-proof` in `e2ee_features`. Every chat service of the process has to
 be a `decentralized` provider without `targetSeparated`: all instances share the key
 and the quote, and the signed text would not tell an answer from elsewhere from one
-of a model in this TEE. The
-TeeTLS line does not offer it yet and refuses `_proof`, which would otherwise reach
-the vendor.
+of a model in this TEE. The TeeTLS line does not offer it yet and refuses `_proof`,
+which would otherwise reach the vendor.
 
 **Known limitation: the model is not proven.** The signed text names none. The
 provider's address leads to the model registered on chain, but a provider with
