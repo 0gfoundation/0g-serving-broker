@@ -15,8 +15,8 @@ import (
 // for a content signature (0g-pc SPEC §8.3). Absent on every other request.
 const CtxKeyE2EEContentProof = "e2eeContentProof"
 
-// contentSignatureExpiration is how long a signature carrying a content proof is
-// kept. The gateway reads a signature seconds after the response; a person who
+// contentSignatureExpiration is how long a signature is kept that carries a content
+// proof or the reason for having none. The gateway reads a signature seconds after the response; a person who
 // asked for a content proof fetches it when they get round to checking it.
 const contentSignatureExpiration = 24 * time.Hour
 
@@ -31,9 +31,9 @@ var errNoContentHash = errors.New("the JSON has no canonical form (RFC 8785): " 
 type contentProof struct {
 	salt    string
 	reqHash [32]byte
-	// text is what to sign. Set once the response is complete; while it is empty
-	// there is nothing to sign.
-	text string
+	// text is what to sign, once the response is complete and could be hashed.
+	// While it is empty, reason is why there is nothing to sign (proof.ContentProof…).
+	text, reason string
 }
 
 // takeContentProof takes `_proof` out of an opened request and hashes the rest,
@@ -56,7 +56,7 @@ func (c *Ctrl) takeContentProof(profile wire.Profile, opened wire.Request) (*con
 	if err != nil {
 		return nil, nil, errNoContentHash
 	}
-	return &contentProof{salt: salt, reqHash: reqHash}, forward, nil
+	return &contentProof{salt: salt, reqHash: reqHash, reason: proof.ContentProofIncomplete}, forward, nil
 }
 
 // e2eeContentProof returns the content signature the current request asked for,
@@ -67,7 +67,12 @@ func e2eeContentProof(ctx *gin.Context) *contentProof {
 	return p
 }
 
-// complete sets the text to sign, given the hash of the complete response.
-func (p *contentProof) complete(respHash [32]byte) {
+// complete sets the text to sign, given the hash of the complete response or the error
+// that there is none. The error is not passed on, since it quotes the content.
+func (p *contentProof) complete(respHash [32]byte, err error) {
+	if err != nil {
+		p.reason = proof.ContentProofNotCanonical
+		return
+	}
 	p.text = proof.SignedTextContent(p.reqHash, respHash)
 }

@@ -882,11 +882,7 @@ func (c *Ctrl) maybeSealNonStreamResponse(ctx *gin.Context, body []byte) (out []
 	}
 	// Over resp as sealed, placeholders included: that is what the client opens.
 	if content := e2eeContentProof(ctx); content != nil {
-		respHash, herr := proof.ContentResponseHash(content.salt, []map[string]json.RawMessage{resp})
-		if herr != nil {
-			return nil, true, respBindHash, fmt.Errorf("hash response content: %w", errNoContentHash)
-		}
-		content.complete(respHash)
+		content.complete(proof.ContentResponseHash(content.salt, []map[string]json.RawMessage{resp}))
 	}
 	out, err = json.Marshal(frame)
 	if err != nil {
@@ -1612,12 +1608,7 @@ func (rs *responseFrameSealer) completeContent() {
 	if rs.content == nil {
 		return
 	}
-	respHash, err := rs.contentResp.Sum()
-	if err != nil {
-		rs.logger.Errorf("e2ee stream: no content signature: %v", errNoContentHash)
-		return
-	}
-	rs.content.complete(respHash)
+	rs.content.complete(rs.contentResp.Sum())
 }
 
 // placeholderSealedFields are, PER PROFILE, the sealed fields a legitimate frame

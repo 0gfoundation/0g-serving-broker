@@ -24,7 +24,6 @@ import (
 
 	"github.com/0glabs/0g-serving-broker/common/tee"
 	"github.com/0glabs/0g-serving-broker/inference/model"
-	"github.com/0glabs/0g-serving-broker/inference/monitor"
 )
 
 const contentSalt = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
@@ -45,8 +44,6 @@ type contentTurn struct {
 	reply, logged string
 	// fee is what was written to the request's row.
 	fee string
-	// source is whose failure it was, for the router (ZG-Failure-Source).
-	source string
 }
 
 type contentCase struct {
@@ -212,7 +209,6 @@ func runContentCase(t *testing.T, tc contentCase) contentTurn {
 	turn.err = handle(ctx, resp, model.User{}, "0", forwarded, reqModel)
 	turn.status, turn.reply, turn.logged = rec.Code, rec.Body.String(), strings.Join(logger.lines, "\n")
 	turn.fee = strings.Join(*updates, "\n")
-	turn.source = ctx.GetString(monitor.CtxKeyFailureSource)
 	chatKey := rec.Header().Get("ZG-Res-Key")
 	if turn.sig, err = f.c.GetChatSignature(chatKey); err != nil || turn.status != http.StatusOK {
 		return turn // no answer was sent; the test looks at err
@@ -292,6 +288,25 @@ func runContentCase(t *testing.T, tc contentCase) contentTurn {
 	return turn
 }
 
+// unsigned checks what is owed to a request whose answer has no content signature: the
+// whole answer, billed as usual, and the reason, kept as long as a signature would be.
+// runContentCase has checked the ciphertext signature.
+func (turn contentTurn) unsigned(t *testing.T, reason string) {
+	t.Helper()
+	if turn.err != nil || turn.status != http.StatusOK || turn.received == "" {
+		t.Fatalf("the answer was not delivered: status %d, err = %v", turn.status, turn.err)
+	}
+	if turn.sig == nil || turn.sig.ContentProof != nil || turn.sig.ContentProofError != reason {
+		t.Errorf("signature = %+v, want none of the content and the reason %q", turn.sig, reason)
+	}
+	if !strings.Contains(turn.logged, reason) {
+		t.Errorf("the log does not say %q: %s", reason, turn.logged)
+	}
+	if left := time.Until(turn.expires); left < 23*time.Hour {
+		t.Errorf("the reason is kept for %v, want about 24h", left)
+	}
+}
+
 // verify is what an outside party does with the person's copy of the turn. The
 // signature goes through its JSON, as served by the signature endpoint.
 func (turn contentTurn) verify(t *testing.T) error {
@@ -365,6 +380,9 @@ func TestContentSignature(t *testing.T) {
 			if err := turn.verify(t); err != nil {
 				t.Fatalf("the content signature does not verify: %v\nreceived: %s", err, turn.received)
 			}
+			if turn.sig.ContentProofError != "" {
+				t.Errorf("a content signature and the reason %q for having none", turn.sig.ContentProofError)
+			}
 			if left := time.Until(turn.expires); left < 23*time.Hour {
 				t.Errorf("the signature is kept for %v, want about 24h", left)
 			}
@@ -437,8 +455,8 @@ func TestContentSignatureNeedsACompleteAnswer(t *testing.T) {
 					t.Fatalf("no signature at all: %v", turn.err)
 				}
 				if !tc.want {
-					if turn.sig.ContentProof != nil {
-						t.Fatalf("an incomplete answer was content-signed: %+v", turn.sig.ContentProof)
+					if turn.sig.ContentProof != nil || turn.sig.ContentProofError != proof.ContentProofIncomplete {
+						t.Fatalf("an incomplete answer: signature = %+v, want no content proof and the reason %q", turn.sig, proof.ContentProofIncomplete)
 					}
 					return
 				}
@@ -454,47 +472,43 @@ type failingReader struct{ err error }
 
 func (r *failingReader) Read([]byte) (int, error) { return 0, r.err }
 
-// Content that has no canonical form cannot be signed. Before anything is sent,
-// that fails the request; in a stream the answer goes out, unsigned.
+// Content that has no canonical form cannot be signed. A prompt can bring such an
+// answer about. It is delivered and billed like any other.
 func TestContentThatCannotBeHashed(t *testing.T) {
 	const huge = `{"id":"up-1","model":"served-model","choices":[{"index":0,"logprob":1e999}]}`
-	// A prompt can bring such an answer about, so the work is billed.
 	for name, tc := range map[string]contentCase{
 		"openai": {path: chatPath, request: openAIRequest,
 			upstream: strings.Replace(openAIAnswer, "-1.1e-7", "1e999", 1)},
+		"openai stream": {path: chatPath, request: openAIStream, stream: true,
+			upstream: "data: " + huge + "\n\n" + openAIEvents + openAIEnd},
 		"anthropic": {path: messagesPath, request: claudeRequest,
 			upstream: strings.Replace(claudeAnswer, `{"type":"text","text":"2"}`, `{"type":"tool_use","id":"t","name":"f","input":{"n":1e999}}`, 1)},
+		"anthropic stream": {path: messagesPath, request: claudeStream, stream: true,
+			upstream: strings.Replace(claudeEvents, `"text":"2"`, `"text":"2","n":1e999`, 1) + claudeEnd},
 	} {
-		turn := runContentCase(t, tc)
-		if turn.err == nil || turn.sig != nil || turn.status == http.StatusOK {
-			t.Errorf("%s: a response with no content hash was answered: status %d, err = %v, signature = %+v", name, turn.status, turn.err, turn.sig)
-		}
-		if !strings.Contains(turn.fee, " 9 1 10 9 1 tokens") {
-			t.Errorf("%s: the fee written is %q, want 9 tokens in and 1 out", name, turn.fee)
-		}
-		if turn.source != monitor.FailureSourceClient || turn.status != http.StatusBadRequest {
-			t.Errorf("%s: status %d, attributed to %q, want 400 and the client", name, turn.status, turn.source)
-		}
-		tc.noProof = true
-		if turn = runContentCase(t, tc); turn.err != nil || !strings.Contains(turn.fee, " 9 1 10 9 1 tokens") {
-			t.Errorf("%s, no content proof: err = %v, the fee written is %q, want 9 tokens in and 1 out", name, turn.err, turn.fee)
-		}
-	}
-	turn := runContentCase(t, contentCase{path: chatPath, request: openAIStream, stream: true,
-		upstream: "data: " + huge + "\n\n" + openAIEvents + openAIEnd})
-	if turn.err != nil || !strings.Contains(turn.received, `"content":"2"`) {
-		t.Errorf("the stream was cut: err = %v, received %s", turn.err, turn.received)
-	}
-	if turn.sig == nil || turn.sig.ContentProof != nil {
-		t.Errorf("signature = %+v, want the ciphertext signature only", turn.sig)
+		t.Run(name, func(t *testing.T) {
+			turn := runContentCase(t, tc)
+			turn.unsigned(t, proof.ContentProofNotCanonical)
+			if !strings.Contains(turn.received, "1e999") {
+				t.Errorf("not the answer the model gave: %s", turn.received)
+			}
+			if !strings.Contains(turn.fee, " 9 1 10 9 1 tokens") {
+				t.Errorf("the fee written is %q, want 9 tokens in and 1 out", turn.fee)
+			}
+			tc.noProof = true
+			if turn = runContentCase(t, tc); turn.err != nil || !strings.Contains(turn.fee, " 9 1 10 9 1 tokens") {
+				t.Errorf("no content proof: err = %v, the fee written is %q, want 9 tokens in and 1 out", turn.err, turn.fee)
+			}
+		})
 	}
 }
 
 // What makes sealed content impossible to hash is not told to the router, which reads
-// the error reply, nor to the log: the canonicalizer's own error quotes the content.
+// an error reply and can fetch the signature, nor to the log: the canonicalizer's own
+// error quotes the content.
 func TestAnUnhashableContentIsNotQuoted(t *testing.T) {
 	const repeated = `{"patient_smith":1,"patient_smith":2}`
-	const huge = `{"id":"up-1","model":"served-model","choices":[{"index":0,"logprob":4111111e999}]}`
+	huge := strings.Replace(openAIAnswer, "-1.1e-7", "4111111e999", 1)
 	quoted := func(t *testing.T, where, text string) {
 		t.Helper()
 		if strings.Contains(text, "patient_smith") || strings.Contains(text, "4111111") {
@@ -525,29 +539,24 @@ func TestAnUnhashableContentIsNotQuoted(t *testing.T) {
 		quoted(t, "the refusal", err.Error())
 	}
 
-	turn := runContentCase(t, contentCase{path: chatPath, request: openAIRequest, upstream: huge})
-	if turn.err == nil || !strings.Contains(turn.err.Error(), "content") {
-		t.Errorf("a response with no content hash was answered: err = %v", turn.err)
-	} else {
-		quoted(t, "the error", turn.err.Error())
-	}
-	quoted(t, "the error reply", turn.reply)
-	quoted(t, "the log", turn.logged)
-
-	turn = runContentCase(t, contentCase{path: chatPath, request: openAIStream, stream: true,
-		upstream: "data: " + huge + "\n\n" + openAIEvents + openAIEnd})
-	if turn.err != nil || turn.sig == nil || turn.sig.ContentProof != nil {
-		t.Errorf("err = %v, signature = %+v, want the ciphertext signature only", turn.err, turn.sig)
-	}
-	quoted(t, "the log", turn.logged)
-	if !strings.Contains(turn.logged, "no content signature") {
-		t.Errorf("the log does not say why there is no content signature: %s", turn.logged)
+	for _, tc := range []contentCase{
+		{path: chatPath, request: openAIRequest, upstream: huge},
+		{path: chatPath, request: openAIStream, stream: true, upstream: "data: " + huge + "\n\n" + openAIEvents + openAIEnd},
+	} {
+		turn := runContentCase(t, tc)
+		turn.unsigned(t, proof.ContentProofNotCanonical)
+		served, err := json.Marshal(turn.sig)
+		if err != nil {
+			t.Fatal(err)
+		}
+		quoted(t, "the signature", string(served))
+		quoted(t, "the reply", turn.reply)
+		quoted(t, "the log", turn.logged)
 	}
 }
 
-// Signing the content can fail after the ciphertext was signed. A stream has gone out
-// by then and keeps its ciphertext signature, which the gateway needs to accept it.
-// Anything else fails before it is sent.
+// Signing the content can fail after the ciphertext was signed. The answer keeps its
+// ciphertext signature, which is all the gateway needs to accept it.
 func TestContentThatCannotBeSigned(t *testing.T) {
 	for name, tc := range map[string]contentCase{
 		"openai stream":    {path: chatPath, request: openAIStream, upstream: openAIEvents + openAIEnd, stream: true},
@@ -562,21 +571,7 @@ func TestContentThatCannotBeSigned(t *testing.T) {
 			}
 			tc.signatures = 1
 			turn := runContentCase(t, tc)
-			if !tc.stream {
-				if turn.err == nil || turn.status != http.StatusInternalServerError {
-					t.Errorf("answered without the content signature: status %d, err = %v", turn.status, turn.err)
-				}
-				return
-			}
-			if turn.err != nil || turn.sig == nil {
-				t.Fatalf("the ciphertext signature was lost with the content signature: err = %v", turn.err)
-			}
-			if turn.sig.ContentProof != nil {
-				t.Errorf("content_proof = %+v, want none", turn.sig.ContentProof)
-			}
-			if left := time.Until(turn.expires); left > 5*time.Minute {
-				t.Errorf("the signature is kept for %v, want the configured 5m", left)
-			}
+			turn.unsigned(t, proof.ContentProofSignFailed)
 		})
 	}
 }

@@ -290,7 +290,7 @@ func TestSealedRoutingProofIsNotBuiltUntilTheE2EESignatureSucceeds(t *testing.T)
 
 	built := false
 	err := f.c.signChatE2EE(proof.SchemeE2EECiphertext+":"+onWireReqHash+":"+onWireRespHash,
-		"", "ck-order", func() *RoutingProof {
+		nil, "ck-order", func() *RoutingProof {
 			built = true
 			return nil
 		})

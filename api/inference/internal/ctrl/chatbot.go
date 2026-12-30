@@ -321,23 +321,7 @@ func (c *Ctrl) handleChargingResponse(ctx *gin.Context, resp *http.Response, acc
 	if sealed, isSealed, respBindHash, sealErr := c.maybeSealNonStreamResponse(ctx, clientBody); isSealed {
 		if sealErr != nil {
 			// Fail-closed: never forward plaintext for a sealed request.
-			noContentHash := errors.Is(sealErr, errNoContentHash)
-			if noContentHash {
-				// Not a provider's failure: the model answered, and a prompt can make it
-				// answer what has no content hash. Attributed to the client, so that the
-				// router neither counts it against this provider nor asks another one.
-				ctx.Writer.Header().Del("ZG-Res-Key")
-				ctx.Set("ignoreError", true)
-				ctx.Set(monitor.CtxKeyFailureSource, monitor.FailureSourceClient)
-				c.logger.Infof("refusing an answer that has no content hash, request=%s", reqModel.RequestHash)
-			}
 			c.handleBrokerError(ctx, sealErr, "seal response")
-			if noContentHash {
-				// The work is done, so it is billed.
-				if err := c.decodeAndProcess(ctx, respBody, resp.Header.Get("Content-Encoding"), nil, outputPrice, false, reqModel); err != nil {
-					c.logger.Errorf("decode and process failed: %v", err)
-				}
-			}
 			return sealErr
 		}
 		outBody = sealed
@@ -755,7 +739,8 @@ func (c *Ctrl) decodeAndProcess(ctx context.Context, data []byte, encodingType s
 // chatKey, selecting the scheme by request/provider type:
 //   - E2EE sealed request → §8 signature over the on-wire aad‖ciphertext
 //     (e2eeSignedText, pre-assembled by the caller from the exact sealed bytes),
-//     plus the content signature (§8.3) when the request asked for one.
+//     plus the content signature (§8.3), or why there is none, when the request
+//     asked for one.
 //     This takes precedence over the routing-proof path so a sealed request to a
 //     centralized provider still gets a §8 signature the E2EE client can verify.
 //   - centralized provider → routing proof carrying the upstream TLS fingerprint.
@@ -795,12 +780,6 @@ func (c *Ctrl) signChatResponseHash(ctx context.Context, reqBody []byte, respHas
 			return nil
 		}
 		c.logger.Debug("E2EE sealed request, signing on-wire ciphertext (§8)")
-		var contentText string
-		if content != nil {
-			if contentText = content.text; contentText == "" {
-				c.logger.Warnf("E2EE response %s asked for a content signature but was not completed; signing its ciphertext only", chatKey)
-			}
-		}
 		// A sealed request to a CENTRALIZED provider needs both proofs, not one:
 		// §8 attests that this enclave produced the ciphertext the client
 		// decrypted, and the routing proof attests which vendor the upstream hop
@@ -846,7 +825,7 @@ func (c *Ctrl) signChatResponseHash(ctx context.Context, reqBody []byte, respHas
 				return routing
 			}
 		}
-		return c.signChatE2EE(e2eeSignedText, contentText, chatKey, buildRouting)
+		return c.signChatE2EE(e2eeSignedText, content, chatKey, buildRouting)
 	}
 
 	if c.Service.IsCentralized() {

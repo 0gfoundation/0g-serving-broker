@@ -59,6 +59,9 @@ type ChatSignature struct {
 	// request, the response and the request's salt can check it; the hashes in it
 	// are salted because this endpoint needs no login.
 	ContentProof *proof.ContentProof `json:"content_proof,omitempty"`
+	// ContentProofError is why there is no ContentProof although the request asked for
+	// one: one of the reasons in package proof, which quote no content.
+	ContentProofError string `json:"content_proof_error,omitempty"`
 }
 
 // RoutingProof is a TEE-signed centralized routing proof — request/response
@@ -185,11 +188,10 @@ func jcsSha256Hex(b []byte) (string, error) {
 // the broker's signed bytes and the client's recomputed bytes byte-for-byte
 // identical; this function is a thin signer over the finished text.
 //
-// contentText, when not empty, is the content signature's text (0g-pc SPEC §8.3),
-// for a request that asked for one. It is signed and kept with the first, for
-// contentSignatureExpiration. If that fails, the call returns the error, so that an
-// answer not sent yet is not sent without what was asked for; the first signature is
-// kept all the same, for a stream that has gone out and is refused without it.
+// content, when not nil, is the content signature the request asked for (0g-pc SPEC
+// §8.3). It is signed and kept with the first, for contentSignatureExpiration. When
+// there is nothing to sign, or signing it fails, the reason is kept in its place: the
+// model has answered, and the first signature is all that the answer needs.
 //
 // buildRouting, when non-nil, produces the centralized routing proof to carry
 // alongside (nil from it means there is none — a centralized provider whose TLS
@@ -211,7 +213,7 @@ func jcsSha256Hex(b []byte) (string, error) {
 // and re-Setting with the proof would publish, for that window, a §8 with no
 // routing_proof — which RoutingProof's own MUST-present rule tells a verifier on
 // a centralized route to reject.
-func (c *Ctrl) signChatE2EE(text, contentText, chatKey string, buildRouting func() *RoutingProof) error {
+func (c *Ctrl) signChatE2EE(text string, content *contentProof, chatKey string, buildRouting func() *RoutingProof) error {
 	sig, err := c.signText(text)
 	if err != nil {
 		return err
@@ -224,13 +226,16 @@ func (c *Ctrl) signChatE2EE(text, contentText, chatKey string, buildRouting func
 		SigningAlgo:         ECDSA.String(),
 	}
 	expiration := c.chatCacheExpiration
-	var contentErr error
-	if contentText != "" {
-		if contentSig, err := c.signText(contentText); err != nil {
-			contentErr = fmt.Errorf("sign content: %w", err)
+	if content != nil {
+		expiration = max(expiration, contentSignatureExpiration)
+		if content.text == "" {
+			chatSignature.ContentProofError = content.reason
+			c.logger.Warnf("no content signature for %s: %s", chatKey, content.reason)
+		} else if contentSig, err := c.signText(content.text); err != nil {
+			chatSignature.ContentProofError = proof.ContentProofSignFailed
+			c.logger.Errorf("no content signature for %s: %s: %v", chatKey, proof.ContentProofSignFailed, err)
 		} else {
-			chatSignature.ContentProof = &proof.ContentProof{Text: contentText, Signature: contentSig}
-			expiration = max(expiration, contentSignatureExpiration)
+			chatSignature.ContentProof = &proof.ContentProof{Text: content.text, Signature: contentSig}
 		}
 	}
 	if buildRouting != nil {
@@ -239,7 +244,7 @@ func (c *Ctrl) signChatE2EE(text, contentText, chatKey string, buildRouting func
 	key := c.chatCacheKey(chatKey)
 	c.logger.Debugf("e2ee chat signature key: %v", key)
 	c.svcCache.Set(key, chatSignature, expiration)
-	return contentErr
+	return nil
 }
 
 // signText signs text with the TEE signer as an EIP-191 message, with the

@@ -537,22 +537,23 @@ rules, including the fields each hash leaves out; the hashing and the text are i
 instead of `chatCacheExpiration`, in memory: a restart loses it. A request that
 did not ask changes in no way.
 
-**When there is no content signature.** A request never succeeds without the one it
-asked for, as far as the broker can still decide that:
+**When there is no content signature.** A request that cannot have one is refused before
+inference: not offered here, or its own JSON cannot be hashed. That refusal does not say
+where the JSON is at fault, since the router reads it and the content was sealed to hide it
+from the router.
 
-- Not offered, or the request cannot be hashed: refused before inference.
-- A non-streaming response that cannot be hashed or signed: the request fails. One
-  that cannot be hashed is the client's failure, not the provider's: a prompt can
-  make the model write such an answer (a number out of range in a tool call). The
-  broker bills it all the same. The router does not charge its user for it, since
-  the refusal carries no usage.
-- Neither refusal says where the JSON is at fault: the router reads the reply, and
-  the content was sealed to hide it from the router.
-- A stream that is already going out is not cut. Its `content_proof` is absent
-  when the answer is incomplete (the upstream ended without `[DONE]` /
-  `message_stop` or its connection broke, sealing failed, or the client left
-  first) or could not be hashed or signed. The ciphertext signature is kept all the
-  same. The caller's gateway checks for the field.
+Once the model has answered, the answer is delivered and billed as usual. The entry then has
+`"content_proof_error"` in place of `content_proof`, with one of three fixed words, and the
+broker logs the same word with the `ZG-Res-Key`:
+
+| reason | when |
+|---|---|
+| `not_canonical` | the answer cannot be hashed. A prompt can bring this about, with a number out of range in a tool call |
+| `incomplete` | the upstream ended without `[DONE]` / `message_stop` or its connection broke, sealing failed, or the client left first |
+| `sign_failed` | the signer made the ciphertext signature and then failed |
+
+The ciphertext signature is made in every case, and without it the caller's gateway still
+refuses the answer.
 
 **Who offers it.** `config.OffersContentProof` decides at start-up, and the quote
 lists `content-proof` in `e2ee_features`. Every chat service of the process has to
