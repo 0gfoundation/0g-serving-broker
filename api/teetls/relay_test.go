@@ -36,6 +36,7 @@ func must(t *testing.T, err error) {
 const (
 	mockJSONMode = 26
 	mockTimeout  = 27
+	mockCacheHit = 28
 )
 
 type lab struct {
@@ -246,16 +247,20 @@ func newLabWithTasks(t *testing.T, real bool, dir string) *lab {
 					writeToolStream(w)
 					return
 				}
+				usage := `{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}`
+				if mode == mockCacheHit {
+					usage = `{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12,"prompt_tokens_details":{"cached_tokens":8}}`
+				}
 				if in.Stream {
 					w.Header().Set("Content-Type", "text/event-stream")
 					fmt.Fprintf(w, "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{\"content\":%q},\"finish_reason\":null}]}\n\n", id)
 					w.(http.Flusher).Flush()
 					if mode != 4 {
-						fmt.Fprint(w, "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2,\"total_tokens\":12}}\n\ndata: [DONE]\n\n")
+						fmt.Fprintf(w, `data: {"id":"chatcmpl-1","object":"chat.completion.chunk","model":"gpt-4o","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":%s}`+"\n\ndata: [DONE]\n\n", usage)
 					}
 					return
 				}
-				fmt.Fprintf(w, `{"id":"chatcmpl-1","object":"chat.completion","model":"gpt-4o","choices":[{"index":0,"message":{"role":"assistant","content":%q},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}`, id)
+				fmt.Fprintf(w, `{"id":"chatcmpl-1","object":"chat.completion","model":"gpt-4o","choices":[{"index":0,"message":{"role":"assistant","content":%q},"finish_reason":"stop"}],"usage":%s}`, id, usage)
 			default:
 				mockMedia(w, r, cfg.Vendors[name])
 			}

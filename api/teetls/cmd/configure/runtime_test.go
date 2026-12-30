@@ -120,6 +120,8 @@ func TestPrice401RefreshesWithoutReplay(t *testing.T) {
 	var writes, refreshes atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
+		case "/api/models/":
+			fmt.Fprint(w, `{"success":true,"data":{"total":1,"items":[{"id":1,"model_name":"x","status":1,"endpoints":"{}"}]}}`)
 		case "/api/option/":
 			if r.Header.Get("Authorization") != "Bearer first" || r.Header.Get("New-Api-User") != "7" {
 				t.Error("missing session")
@@ -141,7 +143,7 @@ func TestPrice401RefreshesWithoutReplay(t *testing.T) {
 	defer srv.Close()
 	a := newAdmin(srv.URL)
 	a.token, a.user, a.expiresAt = "first", "7", time.Now().Add(time.Hour).Unix()
-	err := a.updatePrice(&plan{Options: map[string]object{"ModelRatio": {"x": 2.0}, "CompletionRatio": {"x": 3.0}}})
+	err := a.updatePrice(&plan{Metadata: map[string]modelMetadata{"x": {Endpoints: "{}"}}, Options: map[string]object{"ModelRatio": {"x": 2.0}, "CompletionRatio": {"x": 3.0}}})
 	require.ErrorIs(t, err, errUnauthorized)
 	require.Zero(t, a.expiresAt)
 	require.NoError(t, a.ensureSession("test"))

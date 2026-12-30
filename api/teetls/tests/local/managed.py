@@ -28,7 +28,7 @@ if runtime:
     del routes["Vendors"]
     routes["UpstreamEnvironment"] = "staging"
     routes["ChatModels"] = {"alpha": {"gpt-4o@alpha": "gpt-4o"}}
-    pricing = {"gpt-4o@alpha": {"Ratio": 1, "Completion": 1}}
+    pricing = {"gpt-4o@alpha": {"Ratio": 1, "Completion": 1, "cache_divisor": 4}}
 (root / "config").mkdir(exist_ok=True)
 if not runtime:
     pricing["tts-1"] = {"SpeechRatio": 0.1}

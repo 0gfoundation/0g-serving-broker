@@ -209,9 +209,35 @@ jq '.enabled = false' <<<"$VENDOR" | put_config "/internal/vendors/$CHANNEL"
 | `enabled` | 必填。停用时仍须提交原价格和映射 | 可以，启停与调价分两次提交 |
 | `pricing.ratio` | 必填数字，输入倍率 | 可以 |
 | `pricing.completion` | 必填数字，输出相对输入的倍率。`ratio` 和 `ratio × completion` 都须有限且至少为 `2.5e-10` | 可以 |
+| `pricing.cache_divisor` | 可选。整数 0 表示无折扣，N ≥ 2 表示命中价为输入价的 1/N。与 `cache_read` 二选一 | 可以 |
+| `pricing.cache_read` | 可选。分数字符串，介于 0 和 1 之间，例如 `"299/2995"` | 可以 |
+| `pricing.cache_write` | 可选。默认缓存写入倍率，大于 1 且小于 100，例如 `"5/4"` | 可以 |
+| `pricing.cache_write_1h` | 可选。1 小时缓存写入倍率，范围同上，例如 `"2/1"`。需同时配置 `cache_write` | 可以 |
+| `pricing.tiers` | 可选。按整次请求的输入 token 数选档，详见下例 | 可以 |
 | `capabilities` | 可选字符串数组。仅可用 `tools`、`tool_choice`、`response_format`，不可重复。声明 `tool_choice` 也要声明 `tools` | 否，原来有就要原样带上，顺序不限 |
 
 受管 `teetls` 分组倍率为 1。每百万 token 的基础美元报价为输入 `2 × ratio`、输出 `2 × ratio × completion`。例如 `ratio=1`、`completion=3` 表示输入 $2、输出 $6。不要直接填每百万 token 的美元单价。用户实际扣费还受 Router 侧价格策略影响。
+
+### 缓存和阶梯价格
+
+以下是完整的 `pricing` 示例。旧配置只包含 `ratio` 和 `completion` 时仍按基础价计费。**PUT 会替换整个 pricing**，省略已有可选字段会取消对应规则。单改基础价时请保留其余字段。
+
+```json
+{
+  "ratio": 1,
+  "completion": 3,
+  "cache_divisor": 10,
+  "tiers": [
+    {"max_in": 32000, "in": "1", "out": "1"},
+    {"max_in": 0, "in": "2", "out": "3/2"}
+  ]
+}
+```
+
+- `max_in` 包含上界，前面的正整数上界严格递增且最多 100,000,000，最后一档必须显式填 0 表示无上限。共 2–8 档。`in` 和 `out` 用整数字符串或分数字符串，倍率至少 1 且小于 100。分数用正整数分子和分母。写入与阶梯倍率的分子和分母各最多 3 位。全部能力和价格标签合计上限为 255 字节。
+- Router 先按含缓存的总输入选一档，再对命中部分应用该档输入价的折扣。上例在 32,000 token 时每百万输入、输出、缓存读取为 $2、$6、$0.20，32,001 token 时整次请求为 $4、$9、$0.40。
+- Router 从 `/api/pricing` 的 `tags` 读取 `cache:`、`cacher:`、`cachew:`、`cachew1h:` 和 `tiers:`。若同时出现整数兼容值和精确分数，优先使用 `cacher:`。写入加价还需 Router 开启 `features.cache_write_premium`。New API 本地账本只同步基础倍率、缓存读取和默认写入倍率，阶梯与分时写入价以 Router 账单为准。
+- 检查普通和流式响应中的 `usage.prompt_tokens_details.cached_tokens`。价格配置不会让厂商自动命中缓存，也不会补出缺失的用量。核对阈值前后、命中和未命中的 Router 账单。
 
 ### 新增模型
 
@@ -238,7 +264,7 @@ put_config "/internal/models/$ALIAS" <<<"$MODEL"
 将 `ALIAS` 设为 GET 返回的完整别名。从最新配置生成完整请求体，避免漏掉能力字段。下面默认调价到每百万 token 输入 2.40 美元、输出 7.20 美元。若只需下架，把 `EDIT` 改为 `'.enabled = false'`，恢复则用 `'.enabled = true'`。
 
 ```bash
-EDIT='.pricing = {"ratio":1.2,"completion":3}'
+EDIT='.pricing.ratio = 1.2 | .pricing.completion = 3'
 read_config &&
   MODEL=$(jq -ce --arg a "$ALIAS" '.models[$a] // error("unknown alias")' <<<"$CFG") &&
   TARGET=$(jq -ce "$EDIT" <<<"$MODEL") &&
@@ -253,7 +279,7 @@ put_config "/internal/models/$ALIAS?dry_run=true" <<<"$TARGET"
 put_config "/internal/models/$ALIAS" <<<"$TARGET"
 ```
 
-**调价无需先下架。** Configure 更新这一别名的输入和输出倍率，回读 New API 的公开价格。调价不等在途请求，也不会因验证失败自动停服。Router 按其已同步的价格扣费，在途请求和同步窗口内可能与 New API 的消费记录不一致。建议避开高峰，记录变更时间、旧价、新价和版本，核对窗口内的实际账单。
+**调价无需先下架。** Configure 更新这一别名的倍率和价格标签，回读 New API 的公开报价并校验标签。调价不等在途请求，也不会因验证失败自动停服。Router 按其已同步的价格扣费，在途请求和同步窗口内可能与 New API 的消费记录不一致。建议避开高峰，记录变更时间、旧价、新价和版本，核对窗口内的实际账单。
 
 ## 如何验证生效
 
@@ -299,7 +325,7 @@ curl -q -fsSG "$ROUTER_URL/v1/providers" --data-urlencode "model=$ROUTER_MODEL" 
        pricing_usd,supported_parameters}]'
 ```
 
-核对 `canonical_id`、健康状态、能力和 `pricing_usd.prompt`、`pricing_usd.completion`（美元 **每 token**）。下架只要求目标线路上对应记录消失，其他厂商可以继续提供同名模型。查不到预期记录时，依次检查线路 URL、`tee_enabled`、模型注册表、分组和 Worker 日志中的 `supply_line_fetch_failed`、`supply_line_model_unpriced`、`supply_line_model_unregistered`。
+核对 `canonical_id`、健康状态、能力和 `pricing_usd.prompt`、`pricing_usd.completion`、适用的 `pricing_usd.cached_prompt`（美元 **每 token**）及阶梯信息。下架只要求目标线路上对应记录消失，其他厂商可以继续提供同名模型。查不到预期记录时，依次检查线路 URL、`tee_enabled`、模型注册表、分组和 Worker 日志中的 `supply_line_fetch_failed`、`supply_line_model_unpriced`、`supply_line_model_unregistered`。
 
 ### 第三步，做一次最小验证
 

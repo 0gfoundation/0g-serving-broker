@@ -209,6 +209,8 @@ func TestStandaloneLine(t *testing.T) {
 func TestSealedLine(t *testing.T) {
 	h, lab := setupLine(t, false)
 	testSealRoundtrip(t, h, lab, "gpt-4o", "alpha")
+	lab.mode.Store(mockCacheHit)
+	testSealRoundtrip(t, h, lab, "gpt-4o", "alpha")
 }
 func testSealRoundtrip(t *testing.T, h *Line, lab *lab, model, vendor string) {
 	modelJSON, err := json.Marshal(model)
@@ -247,6 +249,10 @@ func testSealRoundtrip(t *testing.T, h *Line, lab *lab, model, vendor string) {
 			frames = append(frames, frame)
 		}
 		require.NotEmpty(t, frames)
+		if lab.mode.Load() == mockCacheHit {
+			// Router must be able to read the cache count without decrypting choices.
+			require.Contains(t, w.Body.String(), `"cached_tokens":8`)
+		}
 		text, route := signedText(t, h, w.Header().Get("ZG-Res-Key"))
 		var want string
 		if stream {

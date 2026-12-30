@@ -191,7 +191,9 @@ func (a *runtimeAdmin) reprice(w http.ResponseWriter, next RuntimeConfig, alias 
 		old := a.current.Models[alias].Pricing
 		one := RuntimeConfig{Models: map[string]RuntimeModel{alias: m}, Vendors: map[string]RuntimeVendor{m.Channel: next.Vendors[m.Channel]}}
 		err := a.call(configureSocket, "price", one, nil)
-		log.Printf("TeeTLS price model=%q previous_configured=%g/%g previous_verified=%t requested=%g/%g confirmed=%t version=%s", alias, old.Ratio, *old.Completion, !a.unverifiedBaseline[alias], m.Pricing.Ratio, *m.Pricing.Completion, err == nil, next.Version)
+		oldJSON, _ := json.Marshal(old)
+		newJSON, _ := json.Marshal(m.Pricing)
+		log.Printf("TeeTLS price model=%q previous_configured=%s previous_verified=%t requested=%s confirmed=%t version=%s", alias, oldJSON, !a.unverifiedBaseline[alias], newJSON, err == nil, next.Version)
 		if err != nil {
 			if a.unconfirmed == nil {
 				a.unconfirmed = make(map[string]RuntimePrice)
@@ -228,6 +230,7 @@ func BootRuntime(cfg *Config) error {
 		return err
 	}
 	var prices map[string]struct {
+		ChatPricing
 		Ratio        float64
 		Completion   *float64
 		Capabilities []string
@@ -240,7 +243,7 @@ func BootRuntime(cfg *Config) error {
 		for alias, wire := range v.Models {
 			p := prices[alias]
 			slices.Sort(p.Capabilities)
-			c.Models[alias] = RuntimeModel{channel, wire, true, RuntimePrice{p.Ratio, p.Completion}, p.Capabilities}
+			c.Models[alias] = RuntimeModel{channel, wire, true, RuntimePrice{ChatPricing: p.ChatPricing, Ratio: p.Ratio, Completion: p.Completion}, p.Capabilities}
 		}
 	}
 	routes, err := c.RuntimeRoutes()
@@ -376,7 +379,7 @@ func (l *Line) manage(w http.ResponseWriter, r *http.Request) {
 		}
 		old, exists := next.Models[alias]
 		var m RuntimeModel
-		if !validEdit(raw, &m) || !m.Pricing.valid() {
+		if !validEdit(raw, &m) || !m.validPrice() {
 			rejectEdit(w, 400, "invalid_model_or_price")
 			return
 		}

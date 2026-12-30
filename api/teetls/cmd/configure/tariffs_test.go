@@ -60,6 +60,8 @@ func TestOnlinePriceWrite(t *testing.T) {
 					}
 					state[o.Key] = o.Value
 					w.Write([]byte(`{"success":true}`))
+				case "GET /api/models/":
+					fmt.Fprint(w, `{"success":true,"data":{"total":1,"items":[{"id":1,"model_name":"x","status":1,"endpoints":"{}"}]}}`)
 				case "GET /api/pricing":
 					reads.Add(1)
 					if mode == "unavailable" {
@@ -77,7 +79,7 @@ func TestOnlinePriceWrite(t *testing.T) {
 				}
 			}))
 			defer srv.Close()
-			p := &plan{Metadata: map[string]modelMetadata{"x": {}}, Options: map[string]object{"ModelRatio": {"x": 3.0}, "CompletionRatio": {"x": 4.0}}}
+			p := &plan{Metadata: map[string]modelMetadata{"x": {Endpoints: "{}"}}, Options: map[string]object{"ModelRatio": {"x": 3.0}, "CompletionRatio": {"x": 4.0}}}
 			err := newAdmin(srv.URL).updatePrice(p)
 			if mode == "ok" {
 				require.NoError(t, err)
@@ -104,6 +106,8 @@ func TestRelayPriceVisibility(t *testing.T) {
 	}{
 		{"all", 1, item, true}, {"wrong multiplier", 2, item, false}, {"missing alias", 1, "", false},
 		{"hidden", 1, strings.Replace(item, "all", "other", 1), false},
+		{"stale discount", 1, strings.Replace(item, `"model_name"`, `"tags":"cache:5","model_name"`, 1), false},
+		{"wrong billing mode", 1, strings.Replace(item, `"model_name"`, `"billing_mode":"tiered_expr","model_name"`, 1), false},
 		{"wrong endpoint", 1, strings.Replace(item, "openai", "image", 1), false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -115,4 +119,48 @@ func TestRelayPriceVisibility(t *testing.T) {
 			require.Equal(t, test.valid, newAdmin(srv.URL).verifyPrices(p) == nil)
 		})
 	}
+}
+
+// A stale public cache after a successful metadata PUT must not confirm an
+// old tariff. A retry should only read back, with no second metadata write.
+func TestPriceTagConfirmation(t *testing.T) {
+	const tags = "cap:tools,cache:5,tiers:32000=1:1;0=2:2"
+	const endpoints = `{"openai":"/v1/chat/completions"}`
+	var writes, reads atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method + " " + r.URL.Path {
+		case "GET /api/option/":
+			fmt.Fprint(w, `{"success":true,"data":[{"key":"ModelRatio","value":"{\"x\":1}"},{"key":"CompletionRatio","value":"{\"x\":3}"}]}`)
+		case "GET /api/models/":
+			current := "cap:tools,cache:5"
+			if writes.Load() != 0 {
+				current = tags
+			}
+			json.NewEncoder(w).Encode(object{"success": true, "data": object{"total": 2, "items": []object{
+				{"id": 1, "model_name": "sibling", "status": 1},
+				{"id": 2, "model_name": "x", "tags": current, "status": 1, "endpoints": endpoints},
+			}}})
+		case "PUT /api/models/":
+			var m relayModel
+			if json.NewDecoder(r.Body).Decode(&m) != nil || m.ID != 2 || m.Name != "x" || m.Tags != tags || m.Endpoints != endpoints {
+				t.Error("wrong alias or metadata")
+			}
+			writes.Add(1)
+			fmt.Fprint(w, `{"success":true}`)
+		case "GET /api/pricing":
+			visible := tags
+			if reads.Add(1) == 1 {
+				visible = "cap:tools,cache:5"
+			}
+			fmt.Fprintf(w, `{"success":true,"group_ratio":{"teetls":1},"data":[{"model_name":"x","enable_groups":["teetls"],"supported_endpoint_types":["openai"],"quota_type":0,"model_ratio":1,"completion_ratio":3,"tags":%q}]}`, visible)
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+	a := newAdmin(srv.URL)
+	p := &plan{Metadata: map[string]modelMetadata{"x": {Tags: tags, Endpoints: endpoints}}, Options: map[string]object{"ModelRatio": {"x": 1.0}, "CompletionRatio": {"x": 3.0}}}
+	require.ErrorContains(t, a.updatePrice(p), "metadata mismatch")
+	require.NoError(t, a.updatePrice(p))
+	require.EqualValues(t, 1, writes.Load())
 }

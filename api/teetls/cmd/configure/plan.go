@@ -17,6 +17,7 @@ import (
 // The routing file is the single source for aliases, vendor destinations
 // and endpoint metadata. Tariffs are explicit, never inferred from a model ID.
 type modelPlan struct {
+	teetls.ChatPricing
 	Price        *float64
 	Ratio        *float64
 	Completion   *float64
@@ -30,43 +31,14 @@ type modelMetadata struct {
 	Tags      string
 }
 
-// Router interprets other New API tags as pricing or routing instructions.
-// Accept only named chat parameters, never raw tags from the profile.
-func capabilityTags(caps []string, endpoints map[string]string) (string, error) {
-	if len(caps) == 0 {
-		return "", nil
-	}
-	if endpoints["openai"] != "/v1/chat/completions" {
-		return "", errors.New("chat capabilities require Chat Completions")
-	}
-	seen := make(map[string]bool)
-	var tags []string
-	for _, c := range caps {
-		switch c {
-		case "tools", "tool_choice", "response_format":
-		default:
-			return "", errors.New("unsupported chat capability")
-		}
-		if seen[c] {
-			return "", errors.New("duplicate chat capability")
-		}
-		seen[c] = true
-		tags = append(tags, "cap:"+c)
-	}
-	if seen["tool_choice"] && !seen["tools"] {
-		return "", errors.New("tool_choice requires tools")
-	}
-	sort.Strings(tags)
-	return strings.Join(tags, ","), nil
-}
-
 type plan struct {
-	adding   string // Non-empty only for a runtime addition scoped to one channel and alias.
-	Channels map[string]channel
-	Metadata map[string]modelMetadata
-	Options  map[string]object
-	Speech   map[string]float64
-	Plugins  map[string]bool
+	managedChat bool
+	adding      string // Non-empty only for a runtime addition scoped to one channel and alias.
+	Channels    map[string]channel
+	Metadata    map[string]modelMetadata
+	Options     map[string]object
+	Speech      map[string]float64
+	Plugins     map[string]bool
 }
 
 type channel struct {
@@ -92,8 +64,8 @@ func buildPlan(cfg *teetls.Config, models map[string]modelPlan) (*plan, error) {
 	if l == nil || l.AccessEnv != "TEETLS_LINE_TOKEN" || l.ReadEnv != "TEETLS_READ_TOKEN" || l.TokenEnv != "NEWAPI_LINE_TOKEN" || l.AdminEnv != "NEWAPI_READ_TOKEN" || l.Group != "teetls" || cfg.NewAPI != "http://new-api:3000" || cfg.Listen != ":8080" {
 		return nil, errors.New("unexpected managed line layout")
 	}
-	p := &plan{Channels: map[string]channel{}, Metadata: map[string]modelMetadata{}, Speech: map[string]float64{}, Plugins: map[string]bool{},
-		Options: map[string]object{"GroupRatio": {l.Group: 1}, "UserUsableGroups": {l.Group: l.Group}, "ModelRatio": {}, "ModelPrice": {}, "CompletionRatio": {}}}
+	p := &plan{managedChat: cfg.ChatModels != nil, Channels: map[string]channel{}, Metadata: map[string]modelMetadata{}, Speech: map[string]float64{}, Plugins: map[string]bool{},
+		Options: map[string]object{"GroupRatio": {l.Group: 1}, "UserUsableGroups": {l.Group: l.Group}, "ModelRatio": {}, "ModelPrice": {}, "CompletionRatio": {}, "CacheRatio": {}, "CreateCacheRatio": {}}}
 	seen := map[string]bool{}
 	for name, v := range cfg.Vendors {
 		if cfg.ChatModels == nil {
@@ -125,11 +97,28 @@ func buildPlan(cfg *teetls.Config, models map[string]modelPlan) (*plan, error) {
 			if err != nil {
 				return nil, err
 			}
-			tags, err := capabilityTags(m.Capabilities, endpoints)
+			tariff, err := m.Tariff(m.Capabilities)
 			if err != nil {
-				return nil, fmt.Errorf("invalid capabilities for %s: %w", model, err)
+				return nil, fmt.Errorf("invalid chat metadata for %s: %w", model, err)
 			}
-			p.Metadata[model] = modelMetadata{Endpoints: encode(endpoints), Tags: tags}
+			chat := endpoints["openai"] == "/v1/chat/completions"
+			if len(m.Capabilities) > 0 && !chat {
+				return nil, errors.New("chat capabilities require Chat Completions")
+			}
+			tokenChat := chat && m.Ratio != nil && m.Plugin == ""
+			if m.Configured() && !tokenChat {
+				return nil, fmt.Errorf("chat metadata requires token-priced Chat Completions for %s", model)
+			}
+			if tokenChat {
+				// Explicit deletion prevents an earlier discount surviving a reset or edit.
+				for key, rate := range map[string]float64{"CacheRatio": tariff.CacheRatio, "CreateCacheRatio": tariff.CreateCacheRatio} {
+					p.Options[key][model] = nil
+					if rate > 0 {
+						p.Options[key][model] = rate
+					}
+				}
+			}
+			p.Metadata[model] = modelMetadata{Endpoints: encode(endpoints), Tags: tariff.Tags}
 			switch {
 			case m.SpeechRatio != nil && *m.SpeechRatio > 0 && m.Price == nil && m.Ratio == nil && m.Completion == nil && m.Plugin == "" && endpoints["audio-speech"] != "" && len(endpoints) == 1:
 				p.Speech[model] = *m.SpeechRatio

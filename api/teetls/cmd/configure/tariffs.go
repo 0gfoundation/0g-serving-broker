@@ -20,12 +20,14 @@ func (a *adminClient) verifyPrices(p *plan) error {
 		Success bool
 		Groups  map[string]float64 `json:"group_ratio"`
 		Data    []struct {
-			Groups     []string `json:"enable_groups"`
-			Endpoints  []string `json:"supported_endpoint_types"`
-			Model      string   `json:"model_name"`
-			Type       *int     `json:"quota_type"`
-			Ratio      float64  `json:"model_ratio"`
-			Completion *float64 `json:"completion_ratio"`
+			Tags        string
+			BillingMode string   `json:"billing_mode"`
+			Groups      []string `json:"enable_groups"`
+			Endpoints   []string `json:"supported_endpoint_types"`
+			Model       string   `json:"model_name"`
+			Type        *int     `json:"quota_type"`
+			Ratio       float64  `json:"model_ratio"`
+			Completion  *float64 `json:"completion_ratio"`
 		}
 	}
 	if resp.StatusCode != http.StatusOK || json.NewDecoder(io.LimitReader(resp.Body, 16<<20)).Decode(&prices) != nil || !prices.Success || prices.Groups["teetls"] != 1 {
@@ -38,6 +40,9 @@ func (a *adminClient) verifyPrices(p *plan) error {
 		}
 		if (!slices.Contains(m.Groups, "teetls") && !slices.Contains(m.Groups, "all")) || !slices.Contains(m.Endpoints, "openai") {
 			return errors.New("relay price invisible to TeeTLS")
+		}
+		if m.Tags != p.Metadata[m.Model].Tags || m.BillingMode != "" {
+			return errors.New("relay pricing metadata mismatch")
 		}
 		if seen[m.Model] || m.Type == nil || *m.Type != 0 || m.Completion == nil || p.Options["ModelRatio"][m.Model] != m.Ratio || p.Options["CompletionRatio"][m.Model] != *m.Completion {
 			return errors.New("relay price mismatch")

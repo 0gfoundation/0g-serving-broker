@@ -117,7 +117,7 @@ Router 的 server 和 worker 使用相同的 TeeTLS 线路名和 HTTPS 地址，
 {"identity":"example","origin":"https://example.invalid/v1","auth_type":"bearer","enabled":true,"api_key":"<provided-securely>"}
 ```
 
-再 PUT `/internal/models/chat-v1@example`。可选能力为 tools、tool_choice（需同时声明 tools）、response_format。ratio 为输入倍率，completion 为相对于输入的输出倍率。受管 Chat 模型的 `ratio` 和 `ratio × completion` 均须为有限值且至少为 `2.5e-10`，防止 Router 按 15 位小数计算每 token 美元单价时舍入为零。启动检查和运行时更新使用相同规则。
+再 PUT `/internal/models/chat-v1@example`。可选能力为 tools、tool_choice（需同时声明 tools）、response_format。ratio 为输入倍率，completion 为相对于输入的输出倍率。受管 Chat 模型的 `ratio` 和 `ratio × completion` 均须为有限值且至少为 `2.5e-10`，防止 Router 按 15 位小数计算每 token 美元单价时舍入为零。启动检查和运行时更新使用相同规则。可选的[缓存和阶梯价格](ADMIN.md#缓存和阶梯价格)与 Standard 使用相同的价格标签。PUT 时带齐要保留的价格字段。
 
 ```json
 {"channel":"example-chat","upstream_model":"chat","enabled":true,"pricing":{"ratio":1,"completion":3},"capabilities":["tools"]}
@@ -131,9 +131,9 @@ Router 的 server 和 worker 使用相同的 TeeTLS 线路名和 HTTPS 地址，
 {"channel":"example-chat","upstream_model":"chat","enabled":true,"pricing":{"ratio":1.2,"completion":3},"capabilities":["tools"]}
 ```
 
-- 调价独立提交，不用下架或等待冷却。仅更新该别名在 New API 中的价格选项，回读一次公开的价格接口，不切换 Egress 路由，也不等待在途推理。Router 下一次成功同步后使用新价格。同步前以及跨越调价的请求可能出现价差，故障时延迟可能更长。
+- 调价独立提交，不用下架或等待冷却。仅更新该别名在 New API 中的价格选项和价格标签，回读一次公开的价格接口，不切换 Egress 路由，也不等待在途推理。Router 下一次成功同步后使用新价格。同步前以及跨越调价的请求可能出现价差，故障时延迟可能更长。
 - 若写入失败或回读不一致，管理请求返回 503 和 `price_unconfirmed`，不自动回滚、不暂停推理。**部分或全部价格可能已生效。** 日志记录模型、原配置价、原配置价是否已验证、目标价、版本和结果。重新 GET 配置获取新 ETag，`models[alias].pricing` 通常是上次确认值，若 `unverified_baseline[alias]` 为 true，则是尚未验证的启动基准价，`unconfirmed_prices[alias]` 是本次目标值。对照 `/api/pricing` 获取当前公开报价（仅已上架模型），再用期望值重新 PUT，确认成功后标记清除。公开报价可能存在缓存，不能替代实际消费记录。
-- 启动时必须成功配置目录、价格选项和内部凭证。如果仅公开价格回读失败，服务继续启动，基准价格作为目标值列入 `unconfirmed_prices`，同时标记 `unverified_baseline`。后续调价失败时只更新目标值，价格验证成功后清除标记。可逐个 PUT 同一价格重新确认。确认条件包括分组倍率、模型价格和在 teetls 或 all 分组下的 OpenAI 接口可见性。
+- 启动时必须成功配置目录、价格选项和内部凭证。如果仅公开价格回读失败，服务继续启动，基准价格作为目标值列入 `unconfirmed_prices`，同时标记 `unverified_baseline`。后续调价失败时只更新目标值，价格验证成功后清除标记。可逐个 PUT 同一价格重新确认。确认条件包括分组倍率、模型价格、能力与价格标签和在 teetls 或 all 分组下的 OpenAI 接口可见性。
 
 ### 路由更新和失败重试
 

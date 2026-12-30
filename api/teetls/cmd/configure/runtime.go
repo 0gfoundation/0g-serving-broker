@@ -128,7 +128,7 @@ func (a *adminClient) applyRuntime(input teetls.RelayUpdate, op string, confirme
 	for _, v := range cfg.Vendors {
 		for alias := range v.Models {
 			m := input.Models[alias]
-			models[alias] = modelPlan{Ratio: &m.Pricing.Ratio, Completion: m.Pricing.Completion, Capabilities: m.Capabilities}
+			models[alias] = modelPlan{ChatPricing: m.Pricing.ChatPricing, Ratio: &m.Pricing.Ratio, Completion: m.Pricing.Completion, Capabilities: m.Capabilities}
 		}
 	}
 	p, err := buildPlan(cfg, models)
@@ -160,7 +160,7 @@ func (a *adminClient) applyRuntime(input teetls.RelayUpdate, op string, confirme
 		p.Metadata = map[string]modelMetadata{input.NewAlias: p.Metadata[input.NewAlias]}
 		p.adding = input.NewAlias
 		opts := make(map[string]object)
-		for _, key := range []string{"ModelRatio", "CompletionRatio", "ModelPrice"} {
+		for _, key := range []string{"ModelRatio", "CompletionRatio", "ModelPrice", "CacheRatio", "CreateCacheRatio"} {
 			opts[key] = object{input.NewAlias: p.Options[key][input.NewAlias]}
 		}
 		p.Options = opts
@@ -220,24 +220,13 @@ func (a *adminClient) reconcile(p *plan) error {
 	if len(channels.Items) != channels.Total {
 		return errors.New("incomplete channel list")
 	}
-	var meta struct {
-		Total int
-		Items []struct {
-			ID              int
-			Name            string `json:"model_name"`
-			Tags, Endpoints string
-			Status          int
-		}
-	}
-	if err := a.call("GET", "models/?p=1&page_size=100", nil, &meta); err != nil {
+	meta, err := a.modelPage()
+	if err != nil {
 		return err
-	}
-	if len(meta.Items) != meta.Total {
-		return errors.New("incomplete metadata")
 	}
 	// Count unconfirmed rows too. Do not grow a partial write past the
 	// single page that can be verified or cleaned up at the next startup.
-	channelSpace, modelSpace := channels.Total < 100, meta.Total < 100
+	channelSpace, modelSpace := channels.Total < 100, len(meta) < 100
 	for _, c := range channels.Items {
 		if !reset {
 			want, target := p.Channels[c.Name]
@@ -258,7 +247,7 @@ func (a *adminClient) reconcile(p *plan) error {
 			return errors.New("unexpected existing channel")
 		}
 	}
-	for _, m := range meta.Items {
+	for _, m := range meta {
 		if m.Name == p.adding {
 			modelSpace = true
 		}
@@ -294,7 +283,7 @@ func (a *adminClient) reconcile(p *plan) error {
 	if err := a.catalogChannels(p, true); err != nil {
 		return err
 	}
-	for _, m := range meta.Items {
+	for _, m := range meta {
 		if _, ok := p.Metadata[m.Name]; reset && !ok {
 			if err := a.call("DELETE", fmt.Sprintf("models/%d", m.ID), nil, nil); err != nil {
 				return err
@@ -302,14 +291,13 @@ func (a *adminClient) reconcile(p *plan) error {
 		}
 	}
 
-	for _, m := range meta.Items {
+	for _, m := range meta {
 		target, ok := p.Metadata[m.Name]
 		if !ok || !reset {
 			continue
 		}
 		if m.Tags != target.Tags || !sameJSON(m.Endpoints, target.Endpoints) || m.Status != 1 {
-			body := object{"id": m.ID, "model_name": m.Name, "status": 1, "sync_official": 0, "endpoints": target.Endpoints, "tags": target.Tags}
-			if err := a.call("PUT", "models/", body, nil); err != nil {
+			if err := a.putMetadata(m, target); err != nil {
 				return err
 			}
 		}
@@ -326,11 +314,44 @@ func (a *adminClient) reconcile(p *plan) error {
 	return nil
 }
 
-// Update just one alias in New API's shared option maps. A partial write
-// must be reported to the operator, never compensated with a stale snapshot.
+func (a *adminClient) putMetadata(m relayModel, target modelMetadata) error {
+	body := object{"id": m.ID, "model_name": m.Name, "status": 1, "sync_official": 0, "endpoints": target.Endpoints, "tags": target.Tags}
+	return a.call("PUT", "models/", body, nil)
+}
+
+// A partial write must be reported to the operator, never compensated with
+// a stale snapshot. A retry rereads both the shared maps and the metadata.
 func (a *adminClient) updatePrice(p *plan) error {
-	if err := a.syncOptions(&plan{Options: map[string]object{"ModelRatio": p.Options["ModelRatio"], "CompletionRatio": p.Options["CompletionRatio"]}}, false); err != nil {
+	rows, err := a.modelPage()
+	if err != nil {
 		return err
+	}
+	var found *relayModel
+	for i, m := range rows {
+		target, ok := p.Metadata[m.Name]
+		if !ok {
+			continue
+		}
+		if found != nil || m.ID <= 0 || m.Status != 1 || !sameJSON(m.Endpoints, target.Endpoints) {
+			return errors.New("unexpected model metadata")
+		}
+		found = &rows[i]
+	}
+	if found == nil {
+		return errors.New("missing model metadata")
+	}
+	opts := make(map[string]object)
+	for _, key := range []string{"ModelRatio", "CompletionRatio", "CacheRatio", "CreateCacheRatio"} {
+		opts[key] = p.Options[key]
+	}
+	if err := a.syncOptions(&plan{Options: opts}, false); err != nil {
+		return err
+	}
+	target := p.Metadata[found.Name]
+	if found.Tags != target.Tags {
+		if err := a.putMetadata(*found, target); err != nil {
+			return err
+		}
 	}
 	return a.verifyPrices(p)
 }

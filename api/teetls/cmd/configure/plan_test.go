@@ -32,6 +32,8 @@ func TestReleaseProfiles(t *testing.T) {
 			require.NoError(t, err)
 			require.NotEmpty(t, p.Metadata)
 			if entry.Name() == "staging" {
+				require.NoError(t, checkRelease(filepath.Join(profile, "line.json"), profile))
+				require.True(t, p.managedChat)
 				require.Len(t, p.Channels, 8)
 				require.Len(t, p.Metadata, 8)
 				for _, c := range p.Channels {
@@ -188,5 +190,39 @@ func TestManagedChatRouterPricePrecision(t *testing.T) {
 		in, out = pair[0], pair[1]
 		_, err = buildPlan(cfg, rates)
 		require.NoError(t, err, pair)
+	}
+}
+
+func TestStaticChatPricing(t *testing.T) {
+	const profile = "../../deploy/profiles/staging"
+	routes := filepath.Join(profile, "line.json")
+	baseline, err := os.ReadFile(filepath.Join(profile, "pricing.json"))
+	require.NoError(t, err)
+	var prices map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(baseline, &prices))
+	dir := t.TempDir()
+	const alias = "deepseek-v4-pro@bytedance"
+	load := func(fields string) (*plan, error) {
+		prices[alias] = json.RawMessage(`{"Ratio":1,"Completion":3,"Capabilities":["tools"]` + fields + `}`)
+		data, err := json.Marshal(prices)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "pricing.json"), data, 0600))
+		return readPlan(routes, dir, true)
+	}
+	p, err := load(`,"cache_read":"3/10","cache_write":"5/4","cache_write_1h":"2/1","tiers":[{"max_in":32000,"in":"1","out":"1"},{"max_in":0,"in":"2","out":"3/2"}]`)
+	require.NoError(t, err)
+	require.Equal(t, "cap:tools,cache:3,cacher:3/10,cachew:5/4,cachew1h:2/1,tiers:32000=1:1;0=2:3/2", p.Metadata[alias].Tags)
+	require.Equal(t, 0.3, p.Options["CacheRatio"][alias])
+	require.Equal(t, 1.25, p.Options["CreateCacheRatio"][alias])
+	p, err = load("")
+	require.NoError(t, err)
+	require.Equal(t, "cap:tools", p.Metadata[alias].Tags)
+	for _, key := range []string{"CacheRatio", "CreateCacheRatio"} {
+		require.Contains(t, p.Options[key], alias)
+		require.Nil(t, p.Options[key][alias])
+	}
+	for _, bad := range []string{`,"cache_divisor":1`, `,"cache_read":"1/2","cache_divisor":2`, `,"tiers":[{"max_in":8,"in":"1","out":"1"},{"max_in":16,"in":"2","out":"2"}]`, `,"tags":"cache:5"`, `,"cache_ratio":0.2`} {
+		_, err = load(bad)
+		require.Error(t, err, bad)
 	}
 }
