@@ -133,7 +133,7 @@ func ExtractModelName(body []byte, contentType string) string {
 	if len(body) == 0 {
 		return ""
 	}
-	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(contentType)), "multipart/") {
+	if isMultipart(contentType) {
 		return extractModelFromMultipart(body, contentType)
 	}
 	// Decoder over a NARROW struct, not Unmarshal over a map, because the upstream reads
@@ -162,6 +162,11 @@ func ExtractModelName(body []byte, contentType string) string {
 		return ""
 	}
 	return narrow.Model
+}
+
+// isMultipart reports whether a request Content-Type header declares a form.
+func isMultipart(contentType string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(contentType)), "multipart/")
 }
 
 // extractModelFromMultipart reads the "model" form field from a multipart/form-data
@@ -202,11 +207,12 @@ func multipartFormField(body []byte, contentType, name string) string {
 	}
 }
 
-// rewriteResponseModel patches the "model" field in a non-streaming JSON response
-// to return the original ft-* model name instead of the base model name that vLLM returns.
+// rewriteResponseModel patches the top-level "model" field in a non-streaming JSON
+// response to return the name the client requested (see CtxKeyResponseModel) instead
+// of the one the engine goes by.
 // Uses JSON unmarshal/marshal to handle any JSON whitespace formatting.
 func (c *Ctrl) rewriteResponseModel(ctx *gin.Context, body []byte) []byte {
-	originalModel, exists := ctx.Get("loraOriginalModel")
+	originalModel, exists := ctx.Get(CtxKeyResponseModel)
 	if !exists {
 		return body
 	}
@@ -232,12 +238,7 @@ func (c *Ctrl) rewriteResponseModel(ctx *gin.Context, body []byte) []byte {
 	}
 	for _, candidate := range c.vllmModelNames() {
 		if modelVal == candidate {
-			quoted, err := json.Marshal(target)
-			if err != nil {
-				return body
-			}
-			resp["model"] = quoted
-			out, err := json.Marshal(resp)
+			out, err := withModel(resp, target)
 			if err != nil {
 				return body
 			}
@@ -250,7 +251,7 @@ func (c *Ctrl) rewriteResponseModel(ctx *gin.Context, body []byte) []byte {
 // rewriteResponseModelLine patches the "model" field in a single SSE streaming line.
 // Handles both compact ("model":"...") and spaced ("model": "...") JSON formatting.
 func (c *Ctrl) rewriteResponseModelLine(ctx *gin.Context, line string) string {
-	originalModel, exists := ctx.Get("loraOriginalModel")
+	originalModel, exists := ctx.Get(CtxKeyResponseModel)
 	if !exists {
 		return line
 	}
@@ -274,7 +275,8 @@ func (c *Ctrl) rewriteResponseModelLine(ctx *gin.Context, line string) string {
 
 // vllmModelNames returns candidate model names that vLLM may use in responses.
 // vLLM returns the model path it was started with (e.g., "/models/Qwen2.5-0.5B-Instruct"),
-// which may differ from service.model config. We try both the lora baseModel and service model.
+// which may differ from service.model config. We try the lora baseModel, the service model
+// and the name the request was forwarded under.
 func (c *Ctrl) vllmModelNames() []string {
 	candidates := []string{c.Service.ModelType}
 	if c.loraManager != nil {
@@ -282,6 +284,9 @@ func (c *Ctrl) vllmModelNames() []string {
 		if base != "" && base != c.Service.ModelType {
 			candidates = append([]string{base}, candidates...)
 		}
+	}
+	if c.Service.UpstreamModel != "" {
+		candidates = append(candidates, c.Service.UpstreamModel)
 	}
 	return candidates
 }

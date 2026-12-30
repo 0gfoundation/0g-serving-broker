@@ -1,6 +1,7 @@
 package ctrl
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -87,6 +88,13 @@ func (c *Ctrl) handleDecisionsResponse(ctx *gin.Context, resp *http.Response, _ 
 		}
 	}
 
+	// Name the model as the request did, before anything signs or seals the body. A
+	// rewritten body is plaintext, whatever encoding the upstream used.
+	if renamed := c.rewriteResponseModel(ctx, decompressedBody); !bytes.Equal(renamed, decompressedBody) {
+		body, decompressedBody = renamed, renamed
+		ctx.Writer.Header().Del("Content-Encoding")
+	}
+
 	var parsed DecisionsResponse
 	if err := json.Unmarshal(decompressedBody, &parsed); err != nil {
 		c.logger.Warnf("failed to parse decisions response for usage extraction: %v", err)
@@ -160,11 +168,11 @@ func (c *Ctrl) handleDecisionsResponse(ctx *gin.Context, resp *http.Response, _ 
 		switch {
 		case c.Service.IsCentralized():
 			fingerprint := ctx.GetString(CtxKeyUpstreamCertFingerprint)
-			if err := c.signCentralizedRoutingProof(reqBody, body, chatKey, fingerprint, ""); err != nil {
+			if err := c.signCentralizedRoutingProof(clientRequestBody(ctx, reqBody), body, chatKey, fingerprint, ""); err != nil {
 				c.logger.Errorf("routing proof not created for decisions %s: %v", chatKey, err)
 			}
 		case !c.Service.TargetSeparated:
-			if err := c.signChatWithKey(reqBody, body, chatKey); err != nil {
+			if err := c.signChatWithKey(clientRequestBody(ctx, reqBody), body, chatKey); err != nil {
 				c.handleBrokerError(ctx, errors.Internal(err), "sign decisions response")
 				return err
 			}

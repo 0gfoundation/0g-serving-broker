@@ -34,7 +34,7 @@ func TestEnforceConfiguredModel_NoUpstreamRewrite(t *testing.T) {
 	c := newTestCtrlForEnforceModel(t, "zai-org/GLM-5-FP8", "")
 	body := []byte(`{"model":"zai-org/GLM-5-FP8","messages":[{"role":"user","content":"hi"}]}`)
 
-	got, err := c.EnforceConfiguredModel(body, "0xabc")
+	got, _, err := c.EnforceConfiguredModel(body, "0xabc")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -53,7 +53,7 @@ func TestEnforceConfiguredModel_RewritesToUpstream(t *testing.T) {
 	c := newTestCtrlForEnforceModel(t, "zai-org/GLM-5-FP8", "z-ai/glm-5")
 	body := []byte(`{"model":"zai-org/GLM-5-FP8","messages":[{"role":"user","content":"hi"}]}`)
 
-	got, err := c.EnforceConfiguredModel(body, "0xabc")
+	got, _, err := c.EnforceConfiguredModel(body, "0xabc")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -72,7 +72,7 @@ func TestEnforceConfiguredModel_AcceptsAlias(t *testing.T) {
 	c := newTestCtrlForEnforceModel(t, "deepseek-v3.2", "", "deepseek/deepseek-chat-v3-0324")
 	body := []byte(`{"model":"deepseek/deepseek-chat-v3-0324","messages":[{"role":"user","content":"hi"}]}`)
 
-	got, err := c.EnforceConfiguredModel(body, "0xabc")
+	got, _, err := c.EnforceConfiguredModel(body, "0xabc")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -93,7 +93,7 @@ func TestEnforceConfiguredModel_AcceptsCanonical(t *testing.T) {
 	c.Service.CanonicalID = "glm-5.1"
 	body := []byte(`{"model":"glm-5.1","messages":[{"role":"user","content":"hi"}]}`)
 
-	got, err := c.EnforceConfiguredModel(body, "0xabc")
+	got, _, err := c.EnforceConfiguredModel(body, "0xabc")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -113,7 +113,7 @@ func TestEnforceConfiguredModel_EmptyCanonicalDoesNotMatchEmpty(t *testing.T) {
 	// CanonicalID intentionally left zero-value
 	body := []byte(`{"model":"","messages":[]}`)
 
-	if _, err := c.EnforceConfiguredModel(body, "0xabc"); err == nil {
+	if _, _, err := c.EnforceConfiguredModel(body, "0xabc"); err == nil {
 		t.Fatal("expected rejection for empty model with empty canonical, got nil")
 	}
 }
@@ -123,7 +123,7 @@ func TestEnforceConfiguredModel_RejectsUnknownModel(t *testing.T) {
 	c := newTestCtrlForEnforceModel(t, "deepseek-v3.2", "", "deepseek/deepseek-chat-v3-0324")
 	body := []byte(`{"model":"gpt-4","messages":[]}`)
 
-	if _, err := c.EnforceConfiguredModel(body, "0xabc"); err == nil {
+	if _, _, err := c.EnforceConfiguredModel(body, "0xabc"); err == nil {
 		t.Fatal("expected rejection for unknown model, got nil")
 	}
 }
@@ -137,7 +137,7 @@ func TestEnforceConfiguredModel_RejectionShowsAllAccepted(t *testing.T) {
 	c.Service.CanonicalID = "glm-5.1"
 	body := []byte(`{"model":"gpt-4","messages":[]}`)
 
-	_, err := c.EnforceConfiguredModel(body, "0xabc")
+	_, _, err := c.EnforceConfiguredModel(body, "0xabc")
 	if err == nil {
 		t.Fatal("expected rejection, got nil")
 	}
@@ -155,7 +155,7 @@ func TestEnforceConfiguredModel_InjectsUpstreamWhenMissing(t *testing.T) {
 	c := newTestCtrlForEnforceModel(t, "zai-org/GLM-5-FP8", "z-ai/glm-5")
 	body := []byte(`{"messages":[{"role":"user","content":"hi"}]}`)
 
-	got, err := c.EnforceConfiguredModel(body, "0xabc")
+	got, _, err := c.EnforceConfiguredModel(body, "0xabc")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}

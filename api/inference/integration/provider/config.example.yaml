@@ -24,7 +24,11 @@ service:
   # Optional: canonical model id used by the router catalog (e.g. "glm-5.1",
   # "deepseek-v3"). Bare lowercase, no namespace. When set, it is exposed in
   # GET /v1/models as canonical_id and also accepted as a valid value of the
-  # request "model" field (alongside `model` above and any `modelAliases`).
+  # request "model" field (alongside `model` above and any `modelAliases`) on
+  # chatbot, decisions and speech-to-text services; the response then names the
+  # model as the request did. Setting it on a decisions or speech-to-text
+  # service also makes that service refuse every other model name. Not
+  # supported on embedding.
   # Not written on-chain, so changing it does NOT invalidate user
   # acknowledgements. Leave unset to let the router fall back to its own
   # registry-based mapping from `model`.

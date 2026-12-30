@@ -3926,10 +3926,10 @@ service:
 	}
 }
 
-// TestLoadConfig_DecisionsRejectsServiceLevelUpstreamModel: decisions shares
-// embedding's rewrite-path gap (the JSON body rewrite runs only on the chatbot
-// path), so the same load-time rejection applies. Operators point a decisions
-// service at OpenRouter's public model id directly.
+// TestLoadConfig_DecisionsRejectsServiceLevelUpstreamModel: decisions renames a
+// request only for canonicalId, so upstreamModel is refused at load as it is for
+// embedding. Operators point a decisions service at OpenRouter's public model id
+// directly.
 func TestLoadConfig_DecisionsRejectsServiceLevelUpstreamModel(t *testing.T) {
 	configPath := writeTestConfig(t, `
 service:
@@ -3943,6 +3943,34 @@ service:
 	t.Setenv("CONFIG_FILE", configPath)
 	if err := loadConfig(&Config{}); err == nil || !strings.Contains(err.Error(), "upstreamModel is only supported") {
 		t.Fatalf("expected service-level upstreamModel rejection for decisions, got: %v", err)
+	}
+}
+
+// canonicalId is the one rename knob decisions has; speech-to-text has it too.
+func TestLoadConfig_CanonicalIDAcceptedForDecisionsAndSpeechToText(t *testing.T) {
+	for svcType, model := range map[string]string{
+		"decisions":      "vllm-sr/Vela-2.0-9B",
+		"speech-to-text": "openai/whisper-large-v3",
+	} {
+		t.Run(svcType, func(t *testing.T) {
+			canonical := strings.ToLower(model[strings.Index(model, "/")+1:])
+			t.Setenv("CONFIG_FILE", writeTestConfig(t, `
+service:
+  servingUrl: "http://example.com"
+  targetUrl: "http://engine:8000"
+  type: "`+svcType+`"
+  model: "`+model+`"
+  verifiability: "TeeML"
+  canonicalId: "`+canonical+`"
+`))
+			var cfg Config
+			if err := loadConfig(&cfg); err != nil {
+				t.Fatalf("expected canonicalId to load for %s, got: %v", svcType, err)
+			}
+			if cfg.Service.CanonicalID != canonical {
+				t.Errorf("CanonicalID = %q, want %q", cfg.Service.CanonicalID, canonical)
+			}
+		})
 	}
 }
 

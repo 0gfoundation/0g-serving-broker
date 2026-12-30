@@ -197,12 +197,7 @@ func (c *Ctrl) handleTextToImageResponse(ctx *gin.Context, resp *http.Response, 
 	}
 
 	// Resolve the original client request body (pre-b64 rewrite) for signing.
-	sigReqBody := reqBody
-	if v, ok := ctx.Get("clientReqBody"); ok {
-		if orig, ok := v.([]byte); ok {
-			sigReqBody = orig
-		}
-	}
+	sigReqBody := clientRequestBody(ctx, reqBody)
 
 	// Extract decoded image bytes; fall back to signing the full response body
 	// if the provider did not return b64_json (e.g. multipart provider quirks).

@@ -259,10 +259,16 @@ func spmlJSONFallback(spml bool, contentType string) bool {
 // Standard (also TargetSeparated) has no signature to fetch, and a sealed E2EE
 // reply is signed here under chatKey, so both still get the broker-issued id.
 func (c *Ctrl) responseIDRewrite(chatKey string, e2eeSealed bool) string {
-	if c.Service.TargetSeparated && !c.Service.IsForwarder() && !e2eeSealed {
+	if c.remoteSigns(e2eeSealed) {
 		return ""
 	}
 	return "chatcmpl-" + chatKey
+}
+
+// remoteSigns reports whether the signature a client can check on this response
+// is the remote TEE's rather than the broker's.
+func (c *Ctrl) remoteSigns(e2eeSealed bool) bool {
+	return c.Service.TargetSeparated && !c.Service.IsForwarder() && !e2eeSealed
 }
 
 func (c *Ctrl) handleChargingResponse(ctx *gin.Context, resp *http.Response, account model.User, outputPrice string, reqBody []byte, reqModel model.Request) error {

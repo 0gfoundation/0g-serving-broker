@@ -170,12 +170,7 @@ func (c *Ctrl) handleImageEditingResponse(ctx *gin.Context, resp *http.Response,
 		responseSizeMB, reqModel.UserAddress, reqModel.OutputCount)
 
 	// Resolve the original client request body (pre-b64 rewrite) for signing.
-	sigReqBody := reqBody
-	if v, ok := ctx.Get("clientReqBody"); ok {
-		if orig, ok := v.([]byte); ok {
-			sigReqBody = orig
-		}
-	}
+	sigReqBody := clientRequestBody(ctx, reqBody)
 
 	images, extractErr := extractB64Images(body, int(reqModel.OutputCount))
 

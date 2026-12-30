@@ -417,7 +417,7 @@ func decodeBody(body []byte, encoding string) ([]byte, error) {
 // sanitizeStreamLine prepares one SSE line for the client. It drops SSE
 // comment/keepalive lines (returns forward=false) — e.g. OpenRouter's
 // ": OPENROUTER PROCESSING", which leaks the upstream's identity and carries no
-// data — and, for "data: {json}" chunks, rewrites the model name (LoRA) and
+// data — and, for "data: {json}" chunks, restores the requested model name and
 // strips identity/cost/fingerprint leak fields and rewrites the chunk id to
 // idRewrite (#184). Non-JSON lines (e.g. "data: [DONE]") pass through after the
 // model rewrite. idRewrite must be stable across a stream so every chunk carries
@@ -433,7 +433,7 @@ func (c *Ctrl) sanitizeStreamLine(ctx *gin.Context, line string, idRewrite strin
 		return "", false
 	}
 
-	// Model rewrite first (LoRA); format-preserving string replace.
+	// Model rewrite first; format-preserving string replace.
 	line = c.rewriteResponseModelLine(ctx, line)
 
 	if after, ok := strings.CutPrefix(strings.TrimSpace(line), "data:"); ok {
