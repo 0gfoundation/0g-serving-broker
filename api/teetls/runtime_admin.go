@@ -22,6 +22,7 @@ import (
 )
 
 const AdminEnv = "TEETLS_ADMIN_TOKEN"
+const managedPricingPath = "/etc/teetls/pricing.json"
 const configureSocket = "/tokens/configure.sock"
 
 type controlCall func(string, string, any, any) error
@@ -242,7 +243,11 @@ func (c *RuntimeConfig) loadBaseline(vendors map[string]Vendor, path string) err
 			}
 			slices.Sort(p.Capabilities)
 			price := RuntimePrice{ChatPricing: p.ChatPricing, Ratio: *p.Ratio, Completion: p.Completion}
-			c.Models[alias] = RuntimeModel{channel, wire, true, price, p.Capabilities}
+			m := RuntimeModel{channel, wire, true, price, p.Capabilities}
+			if !m.validPrice() {
+				return errInvalidRuntime
+			}
+			c.Models[alias] = m
 		}
 	}
 	return nil
@@ -263,7 +268,7 @@ func BootRuntime(cfg *Config) error {
 	if err := a.call(cfg.Socket, "runtime/base", credentialUpdate{}, &c.Vendors); err != nil {
 		return err
 	}
-	if err := c.loadBaseline(cfg.Vendors, "/etc/teetls/pricing.json"); err != nil {
+	if err := c.loadBaseline(cfg.Vendors, managedPricingPath); err != nil {
 		return errInvalidRuntime
 	}
 	routes, err := c.RuntimeRoutes()

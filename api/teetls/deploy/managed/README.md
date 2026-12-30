@@ -70,7 +70,7 @@
 
 聊天模型可在 pricing.json 的 `Capabilities` 中声明 `tools`、`tool_choice` 和 `response_format`。省略时不声明额外能力。`tool_choice` 需同时声明 `tools`。Router 通过 New API 的 `cap:` 标签筛选模型，JSON Mode 与 JSON Schema 共用 `response_format`。按具体渠道的实际支持情况配置，标签不会改变厂商能力或计费倍率。
 
-默认模式下 configure provision 检查已有模型的标签，发现不一致时拒绝启动。修改标签后请使用独立数据库进行蓝绿部署。启用 --enable-admin 后，configure manage 在 Shell 启动时按基准配置重新同步目录和标签。运行时新增模型可设置能力与价格，已有模型可单独调价，能力保持不变。重启恢复部署配置。
+默认模式下 configure provision 检查已有模型的标签，发现不一致时拒绝启动。受管 Chat 的 Shell 使用镜像中已校验的完整报价，即使 New API 后续漏返回标签，也能保留缓存和阶梯价格。分组倍率必须为 1，单个模型计费模式异常时只跳过该模型。修改标签后请使用独立数据库进行蓝绿部署。启用 --enable-admin 后，configure manage 在 Shell 启动时按基准配置重新同步目录和标签。运行时新增模型可设置能力与价格，已有模型可单独调价，能力保持不变。重启恢复部署配置。
 
 ### 部署门槛
 

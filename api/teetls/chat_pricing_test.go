@@ -3,6 +3,7 @@ package teetls
 import (
 	"encoding/json"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -249,4 +250,34 @@ func TestRuntimeQuoteIsolation(t *testing.T) {
 	require.NotContains(t, h.snapshot().pending, "x@beta")
 	require.NotContains(t, h.snapshot().unverified, "x@beta")
 	check(mismatch, "x@beta", "y@beta")
+}
+
+func TestStaticManagedQuoteSurvivesMissingTags(t *testing.T) {
+	const profile = "deploy/profiles/staging/"
+	cfg, err := CheckProfile(profile + "line.json")
+	require.NoError(t, err)
+	t.Setenv("TEETLS_INTERNAL_DIR", t.TempDir())
+	t.Setenv(cfg.Line.TokenEnv, "test-line")
+	t.Setenv(cfg.Line.AdminEnv, "test-read")
+	t.Setenv(cfg.Line.AccessEnv, lineSecret)
+	t.Setenv(cfg.Line.ReadEnv, runtimeSecret)
+	_, err = buildLine(t.Context(), cfg, nil, profile+"missing.json")
+	require.ErrorIs(t, err, os.ErrNotExist)
+	h, err := buildLine(t.Context(), cfg, nil, profile+"pricing.json")
+	require.NoError(t, err)
+	require.Nil(t, h.operator)
+
+	// A partial relay response may have the right alias and no tags.
+	const raw = `{"success":true,"group_ratio":{"teetls":1},"data":[{
+		"model_name":"deepseek-v4-pro@bytedance","quota_type":0,"model_ratio":0.6601,"completion_ratio":3,
+		"enable_groups":["teetls"],"supported_endpoint_types":["openai"]}]}`
+	view, err := h.filter("/api/pricing", []byte(raw), "", nil)
+	require.NoError(t, err)
+	rows := view.(map[string]any)["data"].([]fields)
+	require.Len(t, rows, 1)
+	require.Equal(t, "cap:response_format,cap:tools,cache:30", str(rows[0]["tags"]))
+	require.Equal(t, "0.6601", string(rows[0]["model_ratio"]))
+	require.Equal(t, "3", string(rows[0]["completion_ratio"]))
+	_, err = h.filter("/api/pricing", []byte(strings.Replace(raw, `"teetls":1`, `"teetls":2`, 1)), "", nil)
+	require.Error(t, err)
 }

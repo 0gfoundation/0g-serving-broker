@@ -33,7 +33,7 @@ func setupLine(t *testing.T, real bool) (*Line, *lab) {
 
 // The persistent job engine is retained solely for isolated regression tests.
 func newJobFixture(ctx context.Context, cfg *Config, signer *tee.TeeService) (*Line, error) {
-	line, err := buildLine(ctx, cfg, signer)
+	line, err := buildLine(ctx, cfg, signer, managedPricingPath)
 	if err != nil {
 		return nil, err
 	}
