@@ -11,6 +11,25 @@
       "response_format"
     ]
   },
+  "qwen-max@aliyun": {
+    "Ratio": 0.175,
+    "Completion": 4,
+    "Capabilities": ["tools", "response_format"]
+  },
+  "qwen3.6-27b@aliyun": {
+    "Ratio": 0.33,
+    "Completion": 6,
+    "Capabilities": ["tools", "response_format"]
+  },
+  "qwen3.6-35b-a3b@aliyun": {
+    "Ratio": 0.20625,
+    "Completion": 6,
+    "Capabilities": ["tools", "response_format"]
+  },
+  "qwen-flash-character@aliyun": {
+    "Ratio": 0.018229,
+    "Completion": 6.00005485764441
+  },
   "ernie-5.5-flash-preview@baidu": {
     "Ratio": 0.16505,
     "Completion": 4,

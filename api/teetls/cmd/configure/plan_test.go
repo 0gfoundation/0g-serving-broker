@@ -33,8 +33,15 @@ func TestReleaseProfiles(t *testing.T) {
 			require.NotEmpty(t, p.Metadata)
 			if entry.Name() == "staging" {
 				require.Len(t, p.Channels, 8)
-				require.Len(t, p.Metadata, 8)
-				for _, c := range p.Channels {
+				require.Len(t, p.Metadata, 12)
+				require.ElementsMatch(t, []string{
+					"deepseek-v4.1-flash@aliyun", "qwen-max@aliyun", "qwen3.6-27b@aliyun",
+					"qwen3.6-35b-a3b@aliyun", "qwen-flash-character@aliyun",
+				}, strings.Split(p.Channels["line-aliyun-dashscope"].Models, ","))
+				for name, c := range p.Channels {
+					if name == "line-aliyun-dashscope" {
+						continue
+					}
 					require.NotContains(t, c.Models, ",")
 				}
 			}
