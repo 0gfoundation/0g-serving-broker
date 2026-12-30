@@ -17,6 +17,8 @@ func TestOffersContentProof(t *testing.T) {
 	chat := service(constant.ServiceTypeChatbot, constant.ProviderTypeDecentralized)
 	lora := service(constant.ServiceTypeChatbot, constant.ProviderTypeDecentralized)
 	lora.LoRA.Enable = true
+	remote := service(constant.ServiceTypeChatbot, constant.ProviderTypeDecentralized)
+	remote.Service.TargetSeparated = true
 	embedding := service(constant.ServiceTypeEmbedding, constant.ProviderTypeDecentralized)
 	for _, tc := range []struct {
 		name   string
@@ -32,6 +34,8 @@ func TestOffersContentProof(t *testing.T) {
 		{"any model", true, []*Config{service(constant.ServiceTypeChatbot, constant.ProviderTypeDecentralized, ModelWildcard)}},
 		{"users' fine-tuned models beside the registered one", true, []*Config{lora}},
 		{"two TeeML chat providers on one key", true, []*Config{chat, chat}},
+		{"the model runs in another TEE", false, []*Config{remote}},
+		{"beside a model in another TEE on the same key", false, []*Config{chat, remote}},
 		{"forwarder", false, []*Config{service(constant.ServiceTypeChatbot, constant.ProviderTypeCentralized)}},
 		{"beside a forwarder on the same key", false, []*Config{chat, service(constant.ServiceTypeChatbot, constant.ProviderTypeCentralized)}},
 		{"standard", false, []*Config{service(constant.ServiceTypeChatbot, constant.ProviderTypeStandard)}},

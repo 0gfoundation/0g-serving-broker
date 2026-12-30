@@ -545,12 +545,14 @@ asked for, as far as the broker can still decide that:
 - A stream that is already going out is not cut. Its `content_proof` is absent
   when the answer is incomplete (the upstream ended without `[DONE]` /
   `message_stop` or its connection broke, sealing failed, or the client left
-  first) or could not be hashed. The caller's gateway checks for the field.
+  first) or could not be hashed or signed. The ciphertext signature is kept all the
+  same. The caller's gateway checks for the field.
 
 **Who offers it.** `config.OffersContentProof` decides at start-up, and the quote
 lists `content-proof` in `e2ee_features`. Every chat service of the process has to
-be a `decentralized` provider: all instances share the key and the quote, and the
-signed text would not tell a forwarded answer from one of a model in a TEE. The
+be a `decentralized` provider without `targetSeparated`: all instances share the key
+and the quote, and the signed text would not tell an answer from elsewhere from one
+of a model in this TEE. The
 TeeTLS line does not offer it yet and refuses `_proof`, which would otherwise reach
 the vendor.
 
