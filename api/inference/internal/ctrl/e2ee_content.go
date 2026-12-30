@@ -1,6 +1,7 @@
 package ctrl
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"time"
@@ -18,6 +19,12 @@ const CtxKeyE2EEContentProof = "e2eeContentProof"
 // kept. The gateway reads a signature seconds after the response; a person who
 // asked for a content proof fetches it when they get round to checking it.
 const contentSignatureExpiration = 24 * time.Hour
+
+// errNoContentHash stands in for the canonicalizer's error, which quotes the content
+// it stopped at. The reply it ends up in is read by the router, and that content was
+// sealed to hide it from the router; the log must not hold it either.
+var errNoContentHash = errors.New("the JSON has no canonical form (RFC 8785): " +
+	"a repeated member name, a number out of range, or nesting too deep")
 
 // contentProof is the content signature of one request, from the request that
 // asked for it to the text to sign.
@@ -47,7 +54,7 @@ func (c *Ctrl) takeContentProof(profile wire.Profile, opened wire.Request) (*con
 	}
 	reqHash, err := proof.ContentRequestHash(salt, forward)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, errNoContentHash
 	}
 	return &contentProof{salt: salt, reqHash: reqHash}, forward, nil
 }

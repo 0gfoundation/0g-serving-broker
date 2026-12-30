@@ -37,9 +37,11 @@ type contentTurn struct {
 	sent, forwarded, received string
 	sig                       *ChatSignature
 	expires                   time.Time
-	// err is what the response handler returned; status is the HTTP status.
-	err    error
-	status int
+	// err is what the response handler returned; status and reply are the HTTP
+	// response as the router sees it, logged is what the broker logged.
+	err           error
+	status        int
+	reply, logged string
 }
 
 type contentCase struct {
@@ -131,6 +133,8 @@ func (w *leavingWriter) WriteString(s string) (int, error) { return w.Write([]by
 func runContentCase(t *testing.T, tc contentCase) contentTurn {
 	t.Helper()
 	f := newE2EEFixture(t)
+	logger := &captureLogger{Logger: f.c.logger}
+	f.c.logger = logger
 	f.c.reconciliationDB = &mockReconciliationDB{}
 	f.c.db, _ = dryRunDB(t)
 	f.c.serviceCache = cache.New(time.Minute, time.Minute)
@@ -200,7 +204,7 @@ func runContentCase(t *testing.T, tc contentCase) contentTurn {
 	}
 	turn := contentTurn{f: f, sent: tc.request, forwarded: string(forwarded)}
 	turn.err = handle(ctx, resp, model.User{}, "0", forwarded, reqModel)
-	turn.status = rec.Code
+	turn.status, turn.reply, turn.logged = rec.Code, rec.Body.String(), strings.Join(logger.lines, "\n")
 	chatKey := rec.Header().Get("ZG-Res-Key")
 	if turn.sig, err = f.c.GetChatSignature(chatKey); err != nil || turn.status != http.StatusOK {
 		return turn // no answer was sent; the test looks at err
@@ -456,6 +460,61 @@ func TestContentThatCannotBeHashed(t *testing.T) {
 	}
 	if turn.sig == nil || turn.sig.ContentProof != nil {
 		t.Errorf("signature = %+v, want the ciphertext signature only", turn.sig)
+	}
+}
+
+// What makes sealed content impossible to hash is not told to the router, which reads
+// the error reply, nor to the log: the canonicalizer's own error quotes the content.
+func TestAnUnhashableContentIsNotQuoted(t *testing.T) {
+	const repeated = `{"patient_smith":1,"patient_smith":2}`
+	const huge = `{"id":"up-1","model":"served-model","choices":[{"index":0,"logprob":4111111e999}]}`
+	quoted := func(t *testing.T, where, text string) {
+		t.Helper()
+		if strings.Contains(text, "patient_smith") || strings.Contains(text, "4111111") {
+			t.Errorf("%s quotes what was sealed: %s", where, text)
+		}
+	}
+
+	f := newE2EEFixture(t)
+	f.c.teeService.E2EEFeatures = []string{wire.FeatureContentProof}
+	req, err := wire.AttachContentProof(wire.ProfileChat, wire.Request{
+		"model":    mustRaw(t, "served-model"),
+		"messages": json.RawMessage(`[{"role":"user","content":[` + repeated + `]}]`),
+	}, contentSalt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sealed, err := wire.SealRequestFor(wire.ProfileChat, f.encPub, req, nil, f.signerAddr, f.clientEphPub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := json.Marshal(sealed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := unsealOn(f.c, newGinCtx(), body); err == nil {
+		t.Error("a request with no content hash was accepted")
+	} else {
+		quoted(t, "the refusal", err.Error())
+	}
+
+	turn := runContentCase(t, contentCase{path: chatPath, request: openAIRequest, upstream: huge})
+	if turn.err == nil || !strings.Contains(turn.err.Error(), "content") {
+		t.Errorf("a response with no content hash was answered: err = %v", turn.err)
+	} else {
+		quoted(t, "the error", turn.err.Error())
+	}
+	quoted(t, "the error reply", turn.reply)
+	quoted(t, "the log", turn.logged)
+
+	turn = runContentCase(t, contentCase{path: chatPath, request: openAIStream, stream: true,
+		upstream: "data: " + huge + "\n\n" + openAIEvents + openAIEnd})
+	if turn.err != nil || turn.sig == nil || turn.sig.ContentProof != nil {
+		t.Errorf("err = %v, signature = %+v, want the ciphertext signature only", turn.err, turn.sig)
+	}
+	quoted(t, "the log", turn.logged)
+	if !strings.Contains(turn.logged, "no content signature") {
+		t.Errorf("the log does not say why there is no content signature: %s", turn.logged)
 	}
 }
 

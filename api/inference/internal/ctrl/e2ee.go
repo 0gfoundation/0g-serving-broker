@@ -884,7 +884,7 @@ func (c *Ctrl) maybeSealNonStreamResponse(ctx *gin.Context, body []byte) (out []
 	if content := e2eeContentProof(ctx); content != nil {
 		respHash, herr := proof.ContentResponseHash(content.salt, []map[string]json.RawMessage{resp})
 		if herr != nil {
-			return nil, true, respBindHash, fmt.Errorf("hash response content: %w", herr)
+			return nil, true, respBindHash, fmt.Errorf("hash response content: %w", errNoContentHash)
 		}
 		content.complete(respHash)
 	}
@@ -1614,7 +1614,7 @@ func (rs *responseFrameSealer) completeContent() {
 	}
 	respHash, err := rs.contentResp.Sum()
 	if err != nil {
-		rs.logger.Errorf("e2ee stream: no content signature: %v", err)
+		rs.logger.Errorf("e2ee stream: no content signature: %v", errNoContentHash)
 		return
 	}
 	rs.content.complete(respHash)

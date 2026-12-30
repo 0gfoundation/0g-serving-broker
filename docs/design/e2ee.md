@@ -542,6 +542,8 @@ asked for, as far as the broker can still decide that:
 
 - Not offered, or the request cannot be hashed: refused before inference.
 - A non-streaming response that cannot be hashed or signed: the request fails.
+  Neither this error nor the one above says where the JSON is at fault: the router
+  reads the reply, and the content was sealed to hide it from the router.
 - A stream that is already going out is not cut. Its `content_proof` is absent
   when the answer is incomplete (the upstream ended without `[DONE]` /
   `message_stop` or its connection broke, sealing failed, or the client left
