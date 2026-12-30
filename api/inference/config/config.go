@@ -673,7 +673,12 @@ type Service struct {
 	// router's catalog (e.g. "glm-5.1", "deepseek-v3"). Bare lowercase, no
 	// namespace. Optional — when empty, the router falls back to its own
 	// registry-based mapping from ModelType. Also accepted as a valid model
-	// identifier on incoming requests (in addition to ModelType and ModelAliases).
+	// identifier on incoming requests (in addition to ModelType and ModelAliases)
+	// of a single-model chatbot, decisions or speech-to-text service, which names
+	// the model in its response as the request did. A decisions or speech-to-text
+	// service starts refusing other names once this is set, and only then applies
+	// UpstreamModel and ModelAliases (decisions accepts neither). Refused at load
+	// for embedding; for the remaining types it is only advertised.
 	// Not written on-chain, so changing it does not invalidate user
 	// acknowledgements.
 	CanonicalID      string            `yaml:"canonicalId"`
@@ -3357,17 +3362,17 @@ func applyAndValidateWith(cfg *Config, raw map[string]interface{}, overrides fun
 		return fmt.Errorf("invalid config: service.canonicalId %q must be bare lowercase (letters, digits, '-', '.'); namespaced names like 'org/model' belong in service.model instead", cfg.Service.CanonicalID)
 	}
 
-	// service.upstreamModel / modelAliases / canonicalID are consumed only by
-	// PrepareHTTPRequest's single-model rewrite path (proxy.go), which runs
-	// exclusively on the chatbot JSON request path — setting any of them on an
-	// embedding or decisions service would silently no-op (no rewrite, no alias
-	// acceptance, no canonical mapping) rather than producing the behavior an
-	// operator configuring them would expect. Reject at load rather than let
-	// a config that looks correct do nothing at request time. Scoped to
-	// embedding and decisions only: the other non-chatbot types (speech-to-text,
-	// text-to-image, image-editing, video-generation) have this exact same
-	// gap pre-existing this change, and retroactively tightening it for them
-	// is out of scope here.
+	// service.upstreamModel / modelAliases / canonicalId are consumed only by
+	// PrepareHTTPRequest's single-model rewrite paths (proxy.go), which embedding
+	// does not have and decisions has for canonicalId alone — setting one that is
+	// not consumed would silently no-op (no rewrite, no alias acceptance, no
+	// canonical mapping) rather than producing the behavior an operator
+	// configuring them would expect. Reject at load rather than let a config
+	// that looks correct do nothing at request time. Scoped to embedding and
+	// decisions only: text-to-image, image-editing and video-generation have this
+	// same gap, and so does speech-to-text for upstreamModel / modelAliases
+	// without a canonicalId; all of it predates this check, and retroactively
+	// tightening it for them is out of scope here.
 	if cfg.Service.Type == constant.ServiceTypeEmbedding || cfg.Service.Type == constant.ServiceTypeDecisions {
 		if cfg.Service.UpstreamModel != "" {
 			return fmt.Errorf("invalid config: service.upstreamModel is only supported for service type '%s' (the body rewrite runs only on the JSON chatbot path), got '%s'", constant.ServiceTypeChatbot, cfg.Service.Type)
@@ -3375,8 +3380,8 @@ func applyAndValidateWith(cfg *Config, raw map[string]interface{}, overrides fun
 		if len(cfg.Service.ModelAliases) > 0 {
 			return fmt.Errorf("invalid config: service.modelAliases is only supported for service type '%s', got '%s'", constant.ServiceTypeChatbot, cfg.Service.Type)
 		}
-		if cfg.Service.CanonicalID != "" {
-			return fmt.Errorf("invalid config: service.canonicalId is only supported for service type '%s', got '%s'", constant.ServiceTypeChatbot, cfg.Service.Type)
+		if cfg.Service.CanonicalID != "" && cfg.Service.Type != constant.ServiceTypeDecisions {
+			return fmt.Errorf("invalid config: service.canonicalId is only supported for service types '%s', '%s' and '%s', got '%s'", constant.ServiceTypeChatbot, constant.ServiceTypeSpeechToText, constant.ServiceTypeDecisions, cfg.Service.Type)
 		}
 	}
 

@@ -358,6 +358,9 @@ func (c *Ctrl) handleNonStreamingSpeechToText(ctx *gin.Context, resp *http.Respo
 		}
 	}
 
+	// Name the model as the request did, before the body is sealed or signed.
+	body = c.rewriteResponseModel(ctx, body)
+
 	// Empty audio. An upstream that reports zero seconds processed no audio, and
 	// what whisper returns for it is a hallucination (" you", " Thank you."), not
 	// a transcript. Refused as the caller's error, which is what OpenAI does for
@@ -576,7 +579,7 @@ func (c *Ctrl) handleNonStreamingSpeechToText(ctx *gin.Context, resp *http.Respo
 		// Non-fatal here and fatal on the sealed path above, deliberately: an
 		// unsealed client can read its transcript without a signature, a sealed one
 		// cannot.
-		if err := c.signChatResponse(ctx, reqBody, body, chatKey, "", reqModel.Upstream); err != nil {
+		if err := c.signChatResponse(ctx, clientRequestBody(ctx, reqBody), body, chatKey, "", reqModel.Upstream); err != nil {
 			c.logger.Errorf("could not sign the transcription for %s: %v", chatKey, err)
 		}
 	}
@@ -645,6 +648,10 @@ func (c *Ctrl) handleStreamingSpeechToText(ctx *gin.Context, resp *http.Response
 	}
 
 	var rawBody bytes.Buffer
+	// clientBody is what the client is sent, and so what the signature covers:
+	// rawBody has the lines before the rewrites below, and whatever was read past
+	// the last forwarded one.
+	var clientBody bytes.Buffer
 	var usage *SpeechToTextUsage
 	var streamErr error
 	var clientDisconnected bool
@@ -677,30 +684,32 @@ func (c *Ctrl) handleStreamingSpeechToText(ctx *gin.Context, resp *http.Response
 				}
 			}
 
-			// Only write to client if still connected. For forwarder providers,
-			// strip #184 upstream leak fields from the client-facing bytes first
-			// (billing still uses the original `line` / captured rawBody). A nil
-			// result means the line was an upstream comment/keepalive banner and is
-			// dropped.
-			if !clientDisconnected {
-				writeLine := line
-				if c.Service.IsForwarder() {
-					writeLine = c.sanitizeSTTStreamLine(ctx, line)
-				}
-				if writeLine != nil {
-					_, streamErr = w.Write(writeLine)
-					if streamErr != nil {
-						if c.isClientDisconnectError(streamErr) {
-							ctx.Set("ignoreError", true)
-							clientDisconnected = true
-							c.logger.Warnf("Client disconnected during speech-to-text stream, continuing to read for billing")
-						} else {
-							c.handleBrokerError(ctx, streamErr, "write to stream")
-							return false
-						}
+			// The client-facing line names the model as the request did and, for
+			// forwarder providers, loses the #184 upstream leak fields (billing still
+			// uses the original `line` / captured rawBody). A nil result means the
+			// line was an upstream comment/keepalive banner and is dropped.
+			var writeLine []byte
+			if c.Service.IsForwarder() {
+				writeLine = c.sanitizeSTTStreamLine(ctx, line)
+			} else {
+				writeLine = []byte(c.rewriteResponseModelLine(ctx, string(line)))
+			}
+			clientBody.Write(writeLine)
+
+			// Only write to client if still connected.
+			if !clientDisconnected && writeLine != nil {
+				_, streamErr = w.Write(writeLine)
+				if streamErr != nil {
+					if c.isClientDisconnectError(streamErr) {
+						ctx.Set("ignoreError", true)
+						clientDisconnected = true
+						c.logger.Warnf("Client disconnected during speech-to-text stream, continuing to read for billing")
 					} else {
-						ctx.Writer.Flush()
+						c.handleBrokerError(ctx, streamErr, "write to stream")
+						return false
 					}
+				} else {
+					ctx.Writer.Flush()
 				}
 			}
 
@@ -731,7 +740,7 @@ func (c *Ctrl) handleStreamingSpeechToText(ctx *gin.Context, resp *http.Response
 	// so there is no on-wire binding to pass.
 	if !c.Service.TargetSeparated || c.Service.IsCentralized() || e2eeSealed {
 		c.logger.Debug("Signing streaming speech-to-text response")
-		if err := c.signChatResponse(ctx, reqBody, rawBody.Bytes(), chatKey, "", reqModel.Upstream); err != nil {
+		if err := c.signChatResponse(ctx, clientRequestBody(ctx, reqBody), clientBody.Bytes(), chatKey, "", reqModel.Upstream); err != nil {
 			c.logger.Errorf("could not sign the transcription for %s: %v", chatKey, err)
 		}
 	}

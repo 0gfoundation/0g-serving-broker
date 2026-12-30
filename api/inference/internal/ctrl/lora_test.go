@@ -362,7 +362,7 @@ func TestCheckLoRAOwnership_ErrLoRAUnavailableClassification(t *testing.T) {
 func TestRewriteResponseModel_LoRA(t *testing.T) {
 	c := newTestCtrlWithLoRA(t)
 	ctx := newTestGinContext()
-	ctx.Set("loraOriginalModel", "ft-Qwen2-5-7B-abc123")
+	ctx.Set(CtxKeyResponseModel, "ft-Qwen2-5-7B-abc123")
 
 	body := []byte(`{"id":"chatcmpl-1","model":"Qwen2.5-7B","choices":[{"message":{"content":"hi"}}]}`)
 	result := c.rewriteResponseModel(ctx, body)
@@ -377,7 +377,7 @@ func TestRewriteResponseModel_LoRA(t *testing.T) {
 func TestRewriteResponseModel_SpacedJSON(t *testing.T) {
 	c := newTestCtrlWithLoRA(t)
 	ctx := newTestGinContext()
-	ctx.Set("loraOriginalModel", "ft-Qwen2-5-7B-abc123")
+	ctx.Set(CtxKeyResponseModel, "ft-Qwen2-5-7B-abc123")
 
 	// vLLM-style JSON with spaces after colons
 	body := []byte(`{"id": "chatcmpl-1", "model": "Qwen2.5-7B", "choices": []}`)
@@ -407,7 +407,7 @@ func TestRewriteResponseModel_NonLoRA(t *testing.T) {
 func TestRewriteResponseModelLine_Streaming(t *testing.T) {
 	c := newTestCtrlWithLoRA(t)
 	ctx := newTestGinContext()
-	ctx.Set("loraOriginalModel", "ft-Qwen2-5-7B-abc123")
+	ctx.Set(CtxKeyResponseModel, "ft-Qwen2-5-7B-abc123")
 
 	line := `data: {"id":"chatcmpl-1","model":"Qwen2.5-7B","choices":[{"delta":{"content":"hi"}}]}`
 	result := c.rewriteResponseModelLine(ctx, line)
@@ -420,7 +420,7 @@ func TestRewriteResponseModelLine_Streaming(t *testing.T) {
 func TestRewriteResponseModelLine_SpacedJSON(t *testing.T) {
 	c := newTestCtrlWithLoRA(t)
 	ctx := newTestGinContext()
-	ctx.Set("loraOriginalModel", "ft-Qwen2-5-7B-abc123")
+	ctx.Set(CtxKeyResponseModel, "ft-Qwen2-5-7B-abc123")
 
 	// vLLM-style with space after colon
 	line := `data: {"id": "chatcmpl-1", "model": "Qwen2.5-7B", "choices": []}`
@@ -459,7 +459,7 @@ func TestRewriteResponseModel_VLLMPathModel(t *testing.T) {
 	c.loraManager = m
 
 	ctx := newTestGinContext()
-	ctx.Set("loraOriginalModel", "ft-Qwen2-5-7B-abc123")
+	ctx.Set(CtxKeyResponseModel, "ft-Qwen2-5-7B-abc123")
 
 	// vLLM returns spaced JSON with full path model name
 	body := []byte(`{"id": "chatcmpl-1", "model": "/models/Qwen2.5-7B", "choices": [{"message": {"content": "hi"}}]}`)
@@ -488,7 +488,7 @@ func TestRewriteResponseModelLine_VLLMPathModel(t *testing.T) {
 	c.loraManager = m
 
 	ctx := newTestGinContext()
-	ctx.Set("loraOriginalModel", "ft-Qwen2-5-7B-abc123")
+	ctx.Set(CtxKeyResponseModel, "ft-Qwen2-5-7B-abc123")
 
 	// vLLM-style spaced JSON with full model path
 	line := `data: {"id": "chatcmpl-1", "model": "/models/Qwen2.5-7B", "choices": [{"delta": {"content": "hi"}}]}`

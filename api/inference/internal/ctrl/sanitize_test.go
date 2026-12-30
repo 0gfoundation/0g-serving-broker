@@ -257,7 +257,7 @@ func TestSanitizeResponseBody(t *testing.T) {
 
 func TestSanitizeStreamLine(t *testing.T) {
 	c := &Ctrl{logger: testLogger()}
-	ctx := &gin.Context{} // no loraOriginalModel → model rewrite is a no-op
+	ctx := &gin.Context{} // no CtxKeyResponseModel → model rewrite is a no-op
 	const id = "chatcmpl-stream"
 
 	t.Run("drops OpenRouter keepalive comment", func(t *testing.T) {

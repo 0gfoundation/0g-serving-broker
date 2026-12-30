@@ -13,7 +13,6 @@ import (
 	"mime/multipart"
 	"net"
 	"net/http"
-	"net/textproto"
 	"net/url"
 	"strings"
 	"time"
@@ -64,9 +63,7 @@ func (c *Ctrl) PrepareHTTPRequest(ctx *gin.Context, targetURL string, reqBody []
 				return nil, errors.Wrap(err, "rewrite LoRA request")
 			}
 			reqBody = rewritten
-			if originalModel != "" && originalModel != c.Service.ModelType {
-				ctx.Set("loraOriginalModel", originalModel)
-			}
+			c.setResponseModel(ctx, originalModel)
 		}
 
 		// Model validation: multi-model allowlist first; otherwise single-model
@@ -86,12 +83,13 @@ func (c *Ctrl) PrepareHTTPRequest(ctx *gin.Context, targetURL string, reqBody []
 			reqBody = modifiedBody
 		} else if c.Service.TargetSeparated || c.Service.UpstreamModel != "" || len(c.Service.ModelAliases) > 0 || c.Service.CanonicalID != "" {
 			// Single-model: enforce configured model (incl. canonical→upstream rewrite).
-			modifiedBody, err = c.EnforceConfiguredModel(reqBody, userAddrStr)
+			modifiedBody, requestedModel, err := c.EnforceConfiguredModel(reqBody, userAddrStr)
 			if err != nil {
 				ctx.Set("ignoreError", true)
 				return nil, errors.Wrap(err, "enforce configured model")
 			}
 			reqBody = modifiedBody
+			c.setResponseModel(ctx, requestedModel)
 			// Set resolvedModel for unified billing
 			ctx.Set(CtxKeyResolvedModel, c.Service.ModelType)
 		}
@@ -184,8 +182,9 @@ func (c *Ctrl) PrepareHTTPRequest(ctx *gin.Context, targetURL string, reqBody []
 	// Multi-model speech-to-text / video-generation / embedding: resolve the
 	// requested model for per-model billing and routing. STT and video post
 	// multipart/form-data (or sometimes JSON) and embedding posts JSON; none of
-	// them rewrites the body (config refuses upstreamModel/aliases off the
-	// chatbot path), so only the resolved model is recorded — GetBillingPrices
+	// them rewrites the body here (config refuses upstreamModel/aliases in
+	// modelPricing off the chatbot path), so only the resolved model is
+	// recorded — GetBillingPrices
 	// (and, for video, the per-model billing shape) prices it, and the
 	// per-model targetUrl swap below routes it. Single-model providers keep
 	// billing at the configured on-chain price (resolvedModel unset).
@@ -201,6 +200,24 @@ func (c *Ctrl) PrepareHTTPRequest(ctx *gin.Context, targetURL string, reqBody []
 			ctx.Set("ignoreError", true)
 			return nil, errors.Wrap(err, "resolve model for billing")
 		}
+	}
+
+	// Single-model decisions / speech-to-text with a canonicalId: accept the names
+	// the chatbot path accepts and forward the engine's own. canonicalId is the only
+	// trigger, so a service without one keeps forwarding the body verbatim.
+	if (svcType == constant.ServiceTypeDecisions || svcType == constant.ServiceTypeSpeechToText) &&
+		c.Service.CanonicalID != "" && c.Service.ModelType != "" && !c.Service.HasMultiModelPricing() && len(reqBody) > 0 {
+		userAddr, _ := ctx.Get("userAddress")
+		userAddrStr, _ := userAddr.(string)
+		renamed, requestedModel, err := c.renameRequestModel(reqBody, ctx.Request.Header.Get("Content-Type"), userAddrStr)
+		if err != nil {
+			ctx.Set("ignoreError", true)
+			return nil, errors.Wrap(err, "enforce configured model")
+		}
+		// The response signature covers the request the client sent, not the renamed one.
+		ctx.Set("clientReqBody", reqBody)
+		reqBody = renamed
+		c.setResponseModel(ctx, requestedModel)
 	}
 
 	// Default the resolved model for paths that don't set one (plain
@@ -641,6 +658,11 @@ func (c *Ctrl) logProofSkip(reason, detail, format string, args ...interface{}) 
 // (the routing-proof signers) deliberately do not re-derive it, so that decision
 // lives in exactly one place.
 const CtxKeyUpstreamCertFingerprint = "upstreamCertFingerprint"
+
+// CtxKeyResponseModel holds the model name the client requested, set when the
+// request goes upstream under another one. rewriteResponseModel and
+// rewriteResponseModelLine put it back into the response.
+const CtxKeyResponseModel = "responseModel"
 
 // CtxKeyReplayResKey carries a ZG-Res-Key that the passthrough router has already
 // authorized and wants echoed on the response. Staged in the context rather than
@@ -1454,23 +1476,21 @@ func (c *Ctrl) StripBodyFieldsFor(body []byte, resolvedModel, identity string) (
 // The outgoing body uses UpstreamModel when non-empty, otherwise ModelType. This
 // lets a provider advertise a stable public model id while forwarding to an
 // upstream that uses a different id.
-func (c *Ctrl) EnforceConfiguredModel(body []byte, userAddr string) ([]byte, error) {
+//
+// requested is the accepted name the request carried, or "" when it named none.
+func (c *Ctrl) EnforceConfiguredModel(body []byte, userAddr string) (modified []byte, requested string, err error) {
 	// Return original body if empty (e.g., GET requests)
 	if len(body) == 0 {
-		return body, nil
+		return body, "", nil
 	}
 
 	// Return original body if no model is configured
 	if c.Service.ModelType == "" {
 		c.logger.Warnf("Model enforcement skipped: c.Service.ModelType is empty (Type=%s)", c.Service.Type)
-		return body, nil
+		return body, "", nil
 	}
 
-	// The model id sent to the upstream service.
-	upstreamModel := c.Service.ModelType
-	if c.Service.UpstreamModel != "" {
-		upstreamModel = c.Service.UpstreamModel
-	}
+	upstreamModel := c.forwardedModel()
 
 	// Debug log to verify configuration
 	c.logger.Debugf("EnforceConfiguredModel: Service.Type=%s, Service.ModelType=%s, upstream=%s",
@@ -1478,10 +1498,10 @@ func (c *Ctrl) EnforceConfiguredModel(body []byte, userAddr string) ([]byte, err
 
 	var bodyMap map[string]interface{}
 
-	err := json.Unmarshal(body, &bodyMap)
+	err = json.Unmarshal(body, &bodyMap)
 	if err != nil {
 		// Return original body for non-JSON requests
-		return body, nil
+		return body, "", nil
 	}
 
 	// Check if request contains a model field
@@ -1495,33 +1515,13 @@ func (c *Ctrl) EnforceConfiguredModel(body []byte, userAddr string) ([]byte, err
 		requestModelStr, ok := requestModel.(string)
 		if !ok {
 			// Invalid model type, reject request
-			return nil, fmt.Errorf("invalid model type in request (expected string), configured model is: %s", c.Service.ModelType)
+			return nil, "", fmt.Errorf("invalid model type in request (expected string), configured model is: %s", c.Service.ModelType)
 		}
 
-		if requestModelStr != c.Service.ModelType &&
-			(c.Service.CanonicalID == "" || requestModelStr != c.Service.CanonicalID) &&
-			!isModelAlias(requestModelStr, c.Service.ModelAliases) {
-			// Model mismatch detected - record in rate limiter and REJECT
-			accepted := c.acceptedModelIDs()
-			c.logger.Warnf("Model mismatch detected and REJECTED: user=%s, requested=%s, accepted=%v",
-				userAddr, requestModelStr, accepted)
-
-			// Record this attempt in rate limiter if user address is available.
-			// Whitelisted callers are exempt for the same reason they skip the
-			// per-user limiters in proxy.go: they are internal services, and the
-			// router in particular multiplexes every end user onto one address,
-			// so a block there punishes everyone for one client's bad name.
-			if userAddr != "" && !c.IsWhitelistedUser(userAddr) {
-				rateLimiter := c.MismatchLimiter()
-				shouldBlock, blockedUntil := rateLimiter.RecordModelMismatch(userAddr, requestModelStr)
-				if shouldBlock {
-					c.logger.Warnf("User will be blocked due to excessive model mismatch: user=%s, model=%s, blocked_until=%s",
-						userAddr, requestModelStr, blockedUntil.Format("2006-01-02 15:04:05"))
-				}
-			}
-
-			return nil, fmt.Errorf("model not supported: requested %q, accepted: %q", requestModelStr, accepted)
+		if err := c.checkRequestedModel(requestModelStr, userAddr); err != nil {
+			return nil, "", err
 		}
+		requested = requestModelStr
 
 		// Match — rewrite to the upstream id (no-op when UpstreamModel is empty).
 		bodyMap["model"] = upstreamModel
@@ -1532,10 +1532,144 @@ func (c *Ctrl) EnforceConfiguredModel(body []byte, userAddr string) ([]byte, err
 	// Marshal back to JSON
 	modifiedBody, err := json.Marshal(bodyMap)
 	if err != nil {
-		return body, errors.Wrap(err, "failed to marshal modified JSON body after enforcing model")
+		return body, "", errors.Wrap(err, "failed to marshal modified JSON body after enforcing model")
 	}
 
-	return modifiedBody, nil
+	return modifiedBody, requested, nil
+}
+
+// forwardedModel is the model id a single-model service sends to its upstream.
+func (c *Ctrl) forwardedModel() string {
+	if c.Service.UpstreamModel != "" {
+		return c.Service.UpstreamModel
+	}
+	return c.Service.ModelType
+}
+
+// maxModelNameBytes bounds a model name that is refused: the name is logged, echoed
+// in the error and kept as a key by the mismatch limiter.
+const maxModelNameBytes = 1024
+
+// checkRequestedModel refuses a model name this single-model service does not go
+// by, and counts the refusal against the caller.
+func (c *Ctrl) checkRequestedModel(requested, userAddr string) error {
+	if requested == c.Service.ModelType ||
+		(c.Service.CanonicalID != "" && requested == c.Service.CanonicalID) ||
+		isModelAlias(requested, c.Service.ModelAliases) {
+		return nil
+	}
+	if len(requested) > maxModelNameBytes {
+		return fmt.Errorf("model name too long: %d bytes, at most %d", len(requested), maxModelNameBytes)
+	}
+
+	accepted := c.acceptedModelIDs()
+	c.logger.Warnf("Model mismatch detected and REJECTED: user=%s, requested=%s, accepted=%v",
+		userAddr, requested, accepted)
+
+	// Record this attempt in rate limiter if user address is available.
+	// Whitelisted callers are exempt for the same reason they skip the
+	// per-user limiters in proxy.go: they are internal services, and the
+	// router in particular multiplexes every end user onto one address,
+	// so a block there punishes everyone for one client's bad name.
+	if userAddr != "" && !c.IsWhitelistedUser(userAddr) {
+		rateLimiter := c.MismatchLimiter()
+		shouldBlock, blockedUntil := rateLimiter.RecordModelMismatch(userAddr, requested)
+		if shouldBlock {
+			c.logger.Warnf("User will be blocked due to excessive model mismatch: user=%s, model=%s, blocked_until=%s",
+				userAddr, requested, blockedUntil.Format("2006-01-02 15:04:05"))
+		}
+	}
+
+	return fmt.Errorf("model not supported: requested %q, accepted: %q", requested, accepted)
+}
+
+// renameRequestModel is EnforceConfiguredModel for decisions (JSON) and
+// speech-to-text (multipart): same names accepted, same name forwarded. It
+// changes nothing but the model, because everything else in these bodies is the
+// caller's own data: a decisions `state` can hold integers a float64 cannot, and
+// a transcription carries the audio.
+//
+// Unlike EnforceConfiguredModel it refuses a body it cannot read the name from.
+func (c *Ctrl) renameRequestModel(body []byte, contentType, userAddr string) (modified []byte, requested string, err error) {
+	forwarded := c.forwardedModel()
+	if isMultipart(contentType) {
+		modified, err = rewriteMultipartField(body, contentType, "model", forwarded, func(value string) (string, error) {
+			requested = strings.TrimSpace(value)
+			return forwarded, c.checkRequestedModel(requested, userAddr)
+		})
+		if err != nil {
+			return nil, "", err
+		}
+		return modified, requested, nil
+	}
+
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(body, &fields); err != nil || fields == nil {
+		return nil, "", errors.New("request body is not a JSON object")
+	}
+	if raw, ok := fields["model"]; ok {
+		if err := json.Unmarshal(raw, &requested); err != nil {
+			return nil, "", fmt.Errorf("invalid model type in request (expected string), configured model is: %s", c.Service.ModelType)
+		}
+		if err := c.checkRequestedModel(requested, userAddr); err != nil {
+			return nil, "", err
+		}
+	}
+	// Encoded anew even when the name stays: that drops a repeated "model" and puts
+	// a differently-cased one first, so every reader finds the name checked here.
+	modified, err = withModel(fields, forwarded)
+	if err != nil {
+		return nil, "", errors.Wrap(err, "rename the request model")
+	}
+	return modified, requested, nil
+}
+
+// withModel encodes a JSON object with its top-level "model" set to name. The
+// other members keep their bytes: no HTML escaping, no number reformatting.
+func withModel(fields map[string]json.RawMessage, name string) ([]byte, error) {
+	quoted, err := json.Marshal(name)
+	if err != nil {
+		return nil, err
+	}
+	fields["model"] = quoted
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(fields); err != nil {
+		return nil, err
+	}
+	return bytes.TrimRight(buf.Bytes(), "\n"), nil
+}
+
+// setResponseModel makes the response name the model as the request did, when the
+// request goes upstream under another name. A LoRA adapter's name, set before the
+// adapter was swapped for its base model, stays.
+//
+// Not when the remote TEE signs the response: the client checks that signature
+// against the body, so the body has to stay as signed.
+func (c *Ctrl) setResponseModel(ctx *gin.Context, requested string) {
+	if requested == "" || requested == c.forwardedModel() {
+		return
+	}
+	if _, isSet := ctx.Get(CtxKeyResponseModel); isSet {
+		return
+	}
+	if _, e2eeSealed := e2eeSealedRequest(ctx); c.remoteSigns(e2eeSealed) {
+		return
+	}
+	ctx.Set(CtxKeyResponseModel, requested)
+}
+
+// clientRequestBody returns the request body as the client sent it, for signing.
+// It differs from the forwarded body when PrepareHTTPRequest rewrote that one and
+// kept the original.
+func clientRequestBody(ctx *gin.Context, forwarded []byte) []byte {
+	if v, ok := ctx.Get("clientReqBody"); ok {
+		if orig, ok := v.([]byte); ok {
+			return orig
+		}
+	}
+	return forwarded
 }
 
 func isModelAlias(name string, aliases []string) bool {
@@ -1575,96 +1709,96 @@ func (c *Ctrl) acceptedModelIDs() []string {
 //     opt in with response_format=url. This keeps JSON and multipart paths
 //     consistent: an absent field means b64 pass-through in both.
 //
+// Broker default is b64_json for both JSON and multipart when the client omits
+// the field — diverges from OpenAI's per-endpoint defaults (which are "url" for
+// /v1/images/edits) but is the only value we can safely return. Keeping
+// originalFormat = "" (not "url") skips the handler's URL-rewrite path so the
+// client receives b64_json straight through, matching the JSON-body branch in
+// forceB64ResponseFormat.
+func rewriteMultipartResponseFormat(body []byte, contentType string) (originalFormat string, modified []byte, err error) {
+	modified, err = rewriteMultipartField(body, contentType, "response_format", "b64_json", func(value string) (string, error) {
+		originalFormat = value
+		return "b64_json", nil
+	})
+	if err != nil {
+		return "", body, err
+	}
+	return originalFormat, modified, nil
+}
+
+// rewriteMultipartField passes the value of every part called name through
+// rewrite, or appends one holding absent when the form has none. A form whose
+// values all come back unchanged is returned as it was.
+//
 // Uses mime/multipart.Reader so that adversarial file content (e.g. an image
 // byte sequence that happens to contain the literal string
 // `name="response_format"`) cannot corrupt the rewrite — the parser respects
-// MIME boundaries, the previous byte scanner did not. The writer uses
-// SetBoundary so the outgoing boundary string matches the original header;
-// part headers are preserved byte-for-byte as the reader saw them.
-func rewriteMultipartResponseFormat(body []byte, contentType string) (originalFormat string, modified []byte, err error) {
-	_, params, parseErr := mime.ParseMediaType(contentType)
-	if parseErr != nil {
-		return "", body, fmt.Errorf("multipart: parse content-type %q: %w", contentType, parseErr)
+// MIME boundaries, a byte scanner does not. The writer uses SetBoundary so the
+// outgoing boundary string matches the original header; the headers and bytes of
+// every other part are kept.
+func rewriteMultipartField(body []byte, contentType, name, absent string, rewrite func(value string) (string, error)) ([]byte, error) {
+	_, params, err := mime.ParseMediaType(contentType)
+	if err != nil {
+		return nil, fmt.Errorf("multipart: parse content-type %q: %w", contentType, err)
 	}
-	boundary, ok := params["boundary"]
-	if !ok || boundary == "" {
-		return "", body, fmt.Errorf("multipart: content-type %q has no boundary", contentType)
-	}
-
-	type preservedPart struct {
-		header textproto.MIMEHeader
-		body   []byte
-	}
-	var parts []preservedPart
-	foundResponseFormat := false
-	originalFormat = ""
-
-	reader := multipart.NewReader(bytes.NewReader(body), boundary)
-	for {
-		part, pErr := reader.NextPart()
-		if pErr == io.EOF {
-			break
-		}
-		if pErr != nil {
-			return "", body, fmt.Errorf("multipart: read part: %w", pErr)
-		}
-		partBody, rErr := io.ReadAll(part)
-		_ = part.Close()
-		if rErr != nil {
-			return "", body, fmt.Errorf("multipart: read part body: %w", rErr)
-		}
-		if part.FormName() == "response_format" {
-			foundResponseFormat = true
-			originalFormat = string(partBody)
-			partBody = []byte("b64_json")
-		}
-		parts = append(parts, preservedPart{header: part.Header, body: partBody})
-	}
-
-	// Fast path: already b64_json — no writer needed, forward unchanged.
-	if foundResponseFormat && originalFormat == "b64_json" {
-		return originalFormat, body, nil
+	boundary := params["boundary"]
+	if boundary == "" {
+		return nil, fmt.Errorf("multipart: content-type %q has no boundary", contentType)
 	}
 
 	var buf bytes.Buffer
+	buf.Grow(len(body) + 256)
 	writer := multipart.NewWriter(&buf)
 	if err := writer.SetBoundary(boundary); err != nil {
-		return "", body, fmt.Errorf("multipart: set boundary: %w", err)
+		return nil, fmt.Errorf("multipart: set boundary: %w", err)
 	}
-	for _, p := range parts {
-		w, cErr := writer.CreatePart(p.header)
-		if cErr != nil {
-			return "", body, fmt.Errorf("multipart: create part: %w", cErr)
+
+	found, changed := false, false
+	reader := multipart.NewReader(bytes.NewReader(body), boundary)
+	for {
+		part, err := reader.NextPart()
+		if err == io.EOF {
+			break
 		}
-		if _, wErr := w.Write(p.body); wErr != nil {
-			return "", body, fmt.Errorf("multipart: write part body: %w", wErr)
+		if err != nil {
+			return nil, fmt.Errorf("multipart: read part: %w", err)
+		}
+		w, err := writer.CreatePart(part.Header)
+		if err != nil {
+			return nil, fmt.Errorf("multipart: create part: %w", err)
+		}
+		if part.FormName() != name {
+			if _, err := io.Copy(w, part); err != nil {
+				return nil, fmt.Errorf("multipart: copy part body: %w", err)
+			}
+			continue
+		}
+		value, err := io.ReadAll(part)
+		if err != nil {
+			return nil, fmt.Errorf("multipart: read part body: %w", err)
+		}
+		rewritten, err := rewrite(string(value))
+		if err != nil {
+			return nil, err
+		}
+		found = true
+		changed = changed || rewritten != string(value)
+		if _, err := io.WriteString(w, rewritten); err != nil {
+			return nil, fmt.Errorf("multipart: write part body: %w", err)
 		}
 	}
-	if !foundResponseFormat {
-		hdr := textproto.MIMEHeader{}
-		hdr.Set("Content-Disposition", `form-data; name="response_format"`)
-		w, cErr := writer.CreatePart(hdr)
-		if cErr != nil {
-			return "", body, fmt.Errorf("multipart: create response_format part: %w", cErr)
+	if found && !changed {
+		return body, nil
+	}
+	if !found {
+		if err := writer.WriteField(name, absent); err != nil {
+			return nil, fmt.Errorf("multipart: write %s part: %w", name, err)
 		}
-		if _, wErr := w.Write([]byte("b64_json")); wErr != nil {
-			return "", body, fmt.Errorf("multipart: write response_format part: %w", wErr)
-		}
-		// Broker default is b64_json for both JSON and multipart when the
-		// client omits the field — diverges from OpenAI's per-endpoint
-		// defaults (which are "url" for /v1/images/edits) but is the only
-		// value we can safely return: forwarding the provider's default
-		// would leak LAN-private URLs. Clients wanting broker-served URLs
-		// must opt in explicitly with response_format=url. Keeping
-		// originalFormat = "" (not "url") skips the handler's URL-rewrite
-		// path so the client receives b64_json straight through, matching
-		// the JSON-body branch in forceB64ResponseFormat.
-		originalFormat = ""
 	}
 	if err := writer.Close(); err != nil {
-		return "", body, fmt.Errorf("multipart: close writer: %w", err)
+		return nil, fmt.Errorf("multipart: close writer: %w", err)
 	}
-	return originalFormat, buf.Bytes(), nil
+	return buf.Bytes(), nil
 }
 
 // forceB64ResponseFormat rewrites the response_format field in a JSON request body
