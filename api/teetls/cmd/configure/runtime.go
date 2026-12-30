@@ -109,20 +109,14 @@ func (a *adminClient) runtimeHandler() http.Handler {
 	})
 }
 
-func (a *adminClient) applyRuntime(input teetls.RelayUpdate, op string, confirmed *bool) error {
-	reset := op == "/reset"
-	if reset {
-		if _, err := readPlan(os.Getenv(teetls.ConfigEnv), "/etc/teetls", true); err != nil {
-			return errors.New("invalid baseline pricing or capabilities")
-		}
-	}
+func runtimePlan(input teetls.RelayUpdate, op string) (*plan, error) {
 	cfg, err := teetls.CheckProfile(os.Getenv(teetls.ConfigEnv))
 	if err != nil || cfg.ChatModels == nil {
-		return errors.New("expected managed chat profile")
+		return nil, errors.New("expected managed chat profile")
 	}
 	cfg.Vendors, err = input.RelayRoutes()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	models := map[string]modelPlan{}
 	for _, v := range cfg.Vendors {
@@ -133,26 +127,19 @@ func (a *adminClient) applyRuntime(input teetls.RelayUpdate, op string, confirme
 	}
 	p, err := buildPlan(cfg, models)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
-	password, err := credentials.Read("/admin/root")
-	if err != nil {
-		return err
-	}
-	if err = a.ensureSession(password); err != nil {
-		return err
-	}
 	if op == "/price" {
 		if len(p.Metadata) != 1 {
-			return errors.New("expected one price")
+			return nil, errors.New("expected one price")
 		}
-		return a.updatePrice(p)
+		return p, nil
 	}
-	if !reset {
+	if op != "/reset" {
 		m, ok := input.Models[input.NewAlias]
 		if !ok || op != "/add" {
-			return errors.New("expected a single new alias")
+			return nil, errors.New("expected a single new alias")
 		}
 		// Restrict runtime writes to one channel, one alias and its prices.
 		name := "line-" + m.Channel
@@ -164,6 +151,30 @@ func (a *adminClient) applyRuntime(input teetls.RelayUpdate, op string, confirme
 			opts[key] = object{input.NewAlias: p.Options[key][input.NewAlias]}
 		}
 		p.Options = opts
+	}
+	return p, nil
+}
+
+func (a *adminClient) applyRuntime(input teetls.RelayUpdate, op string, confirmed *bool) error {
+	reset := op == "/reset"
+	if reset {
+		if _, err := readPlan(os.Getenv(teetls.ConfigEnv), "/etc/teetls", true); err != nil {
+			return errors.New("invalid baseline pricing or capabilities")
+		}
+	}
+	p, err := runtimePlan(input, op)
+	if err != nil {
+		return err
+	}
+	password, err := credentials.Read("/admin/root")
+	if err != nil {
+		return err
+	}
+	if err = a.ensureSession(password); err != nil {
+		return err
+	}
+	if op == "/price" {
+		return a.updatePrice(p)
 	}
 	if err = a.reconcile(p); err != nil {
 		return err

@@ -6,9 +6,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
+	"github.com/0glabs/0g-serving-broker/teetls"
 	"github.com/stretchr/testify/require"
 )
 
@@ -163,4 +165,90 @@ func TestPriceTagConfirmation(t *testing.T) {
 	require.ErrorContains(t, a.updatePrice(p), "metadata mismatch")
 	require.NoError(t, a.updatePrice(p))
 	require.EqualValues(t, 1, writes.Load())
+}
+
+// Exercise the actual /add and /price projections and inspect the shared
+// option maps independently of the tags reported by /api/pricing.
+func TestRuntimeCacheOptions(t *testing.T) {
+	t.Setenv(teetls.ConfigEnv, "../../deploy/profiles/staging/line.json")
+	const alias = "x@beta"
+	const sibling = "y@beta"
+	const endpoints = `{"openai":"/v1/chat/completions"}`
+	var input teetls.RelayUpdate
+	require.NoError(t, json.Unmarshal([]byte(`{
+		"vendors":{"beta":{"identity":"beta","origin":"https://beta.test","auth_type":"bearer","enabled":true}},
+		"models":{"x@beta":{"channel":"beta","upstream_model":"x","enabled":true,"pricing":{"ratio":1,"completion":3,"cache_divisor":5,"cache_write":"5/4"}}}
+	}`), &input))
+	m := input.Models[alias]
+	m.Upstream = "y"
+	input.Models[sibling] = m
+	input.NewAlias = alias
+	add, err := runtimePlan(input, "/add")
+	require.NoError(t, err)
+	require.Equal(t, object{alias: 0.2}, add.Options["CacheRatio"])
+	require.Equal(t, object{alias: 1.25}, add.Options["CreateCacheRatio"])
+	require.Equal(t, "cache:5,cachew:5/4", add.Metadata[alias].Tags)
+	delete(input.Models, sibling)
+	input.NewAlias = ""
+
+	var mu sync.Mutex
+	state := map[string]string{
+		"ModelRatio": `{"x@beta":1}`, "CompletionRatio": `{"x@beta":3}`,
+		"CacheRatio": `{"y@beta":0.1}`, "CreateCacheRatio": `{"y@beta":2}`,
+	}
+	model := relayModel{ID: 1, Name: alias, Status: 1, Endpoints: endpoints}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		resp := object{"success": true}
+		switch r.Method + " " + r.URL.Path {
+		case "GET /api/option/":
+			var opts []option
+			for k, v := range state {
+				opts = append(opts, option{k, v})
+			}
+			resp["data"] = opts
+		case "PUT /api/option/":
+			var o option
+			if json.NewDecoder(r.Body).Decode(&o) != nil || (o.Key != "CacheRatio" && o.Key != "CreateCacheRatio") {
+				t.Errorf("unexpected option: %q", o.Key)
+				w.WriteHeader(400)
+				return
+			}
+			state[o.Key] = o.Value
+		case "GET /api/models/":
+			resp["data"] = object{"total": 1, "items": []relayModel{model}}
+		case "PUT /api/models/":
+			if json.NewDecoder(r.Body).Decode(&model) != nil {
+				t.Error("invalid metadata")
+			}
+		case "GET /api/pricing":
+			resp["group_ratio"] = object{"teetls": 1}
+			resp["data"] = []object{{"model_name": alias, "quota_type": 0, "model_ratio": 1, "completion_ratio": 3, "tags": model.Tags, "enable_groups": []string{"teetls"}, "supported_endpoint_types": []string{"openai"}}}
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+		}
+		json.NewEncoder(w).Encode(resp)
+	}))
+	defer srv.Close()
+	a := newAdmin(srv.URL)
+	for _, tc := range []struct{ fields, read, write, tags string }{
+		{`"cache_divisor":5,"cache_write":"5/4"`, `{"x@beta":0.2,"y@beta":0.1}`, `{"x@beta":1.25,"y@beta":2}`, "cache:5,cachew:5/4"},
+		{`"cache_read":"3/10","cache_write":"3/2","cache_write_1h":"2/1"`, `{"x@beta":0.3,"y@beta":0.1}`, `{"x@beta":1.5,"y@beta":2}`, "cache:3,cacher:3/10,cachew:3/2,cachew1h:2/1"},
+		{"", `{"y@beta":0.1}`, `{"y@beta":2}`, ""},
+	} {
+		m := input.Models[alias]
+		m.Pricing.ChatPricing = teetls.ChatPricing{}
+		require.NoError(t, json.Unmarshal([]byte("{"+tc.fields+"}"), &m.Pricing.ChatPricing))
+		input.Models[alias] = m
+		p, err := runtimePlan(input, "/price")
+		require.NoError(t, err)
+		require.NoError(t, a.updatePrice(p))
+		mu.Lock()
+		read, write, tags := state["CacheRatio"], state["CreateCacheRatio"], model.Tags
+		mu.Unlock()
+		require.JSONEq(t, tc.read, read)
+		require.JSONEq(t, tc.write, write)
+		require.Equal(t, tc.tags, tags)
+	}
 }

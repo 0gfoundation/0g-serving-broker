@@ -1,12 +1,78 @@
 package teetls
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
 )
+
+// ModelPricing is one entry in pricing.json. Shell and Configure must
+// interpret the same baseline, even for models that start disabled.
+type ModelPricing struct {
+	ChatPricing
+	Price        *float64
+	Ratio        *float64
+	Completion   *float64
+	SpeechRatio  *float64
+	Plugin       string
+	Capabilities []string
+}
+
+func ReadPricing(path string) (map[string]ModelPricing, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var entries map[string]json.RawMessage
+	if json.Unmarshal(raw, &entries) != nil || entries == nil || !uniquePolicyFields(json.NewDecoder(bytes.NewReader(raw))) {
+		return nil, errors.New("invalid or duplicate pricing fields")
+	}
+	models := make(map[string]ModelPricing, len(entries))
+	for alias, entry := range entries {
+		var m ModelPricing
+		d := json.NewDecoder(bytes.NewReader(entry))
+		d.DisallowUnknownFields()
+		if err := d.Decode(&m); err != nil {
+			return nil, fmt.Errorf("invalid pricing for %s: %w", alias, err)
+		}
+		if !validPriceFields(entry) {
+			return nil, fmt.Errorf("invalid price field for %s", alias)
+		}
+		models[alias] = m
+	}
+	return models, nil
+}
+
+// Inspect the JSON before treating absent optional fields as a removal.
+// Go otherwise decodes null and empty strings into the same zero values.
+func validPriceFields(raw []byte) bool {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(raw, &fields) != nil || fields == nil {
+		return false
+	}
+	for k, v := range fields {
+		// JSON field names here are ASCII. Reject Unicode lookalikes that
+		// encoding/json folds onto a known name (e.g. long s in tiers).
+		for _, r := range k {
+			if r > 127 {
+				return false
+			}
+		}
+		switch strings.ToLower(k) {
+		case "cache_divisor", "cache_read", "cache_write", "cache_write_1h", "tiers":
+			if string(v) == "null" || string(v) == `""` {
+				return false
+			}
+		}
+	}
+	return true
+}
 
 // ChatPricing is shared by pricing.json and runtime edits. Ratios stay
 // rational on the wire to match Standard's tags without float rounding.
@@ -43,7 +109,7 @@ func fraction(s string) (int64, int64, bool) {
 	return n, d, ok && valid
 }
 
-// Standard limits tier and write factors to three digits per component.
+// Follow Standard's catalog-op limits for tier and write factors.
 // Router multiplies write counts by the numerator in int64. Reads can
 // use longer fractions (e.g. 299/2995).
 func smallFraction(s string) (int64, int64, bool) {
@@ -82,7 +148,7 @@ func (p ChatPricing) Tariff(caps []string) (ChatTariff, error) {
 		}
 		if d > 0 {
 			tags = append(tags, fmt.Sprintf("cache:%d", d))
-			t.CacheRatio = 1 / float64(d)
+			t.CacheRatio, _ = big.NewRat(1, d).Float64()
 		}
 	}
 	if p.CacheRead != "" {
@@ -95,7 +161,8 @@ func (p ChatPricing) Tariff(caps []string) (ChatTariff, error) {
 			tags = append(tags, fmt.Sprintf("cache:%d", d/n))
 		}
 		tags = append(tags, "cacher:"+p.CacheRead)
-		t.CacheRatio = float64(n) / float64(d)
+		// Round the exact fraction once, as Standard does for values above 2^53.
+		t.CacheRatio, _ = big.NewRat(n, d).Float64()
 	}
 	for i, rate := range []string{p.CacheWrite, p.CacheWrite1h} {
 		if rate == "" {

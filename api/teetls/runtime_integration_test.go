@@ -175,8 +175,8 @@ func TestRuntimeNewAPI(t *testing.T) {
 	w := invoke(h, "/api/pricing", "", "", "")
 	require.Contains(t, w.Body.String(), "gpt-4o@beta")
 	require.Contains(t, w.Body.String(), "cap:tools")
-	// Same base rates: only price tags change. Check the real New API
-	// projection via Shell, including removal and coexistence with capabilities.
+	// Keep base rates fixed while changing cache options and tier tags.
+	// Check removal and coexistence with capabilities through Shell.
 	const tiered = `"ratio":3,"completion":3,"cache_read":"299/2995","cache_write":"5/4","cache_write_1h":"2/1","tiers":[{"max_in":32000,"in":"1","out":"1"},{"max_in":0,"in":"2","out":"3/2"}]`
 	edit("PUT", "models/gpt-4o@beta", strings.Replace(model, `"ratio":2,"completion":3`, tiered, 1), 200)
 	require.Contains(t, invoke(h, "/api/pricing", "", "", "").Body.String(), "cap:tools,cache:10,cacher:299/2995,cachew:5/4,cachew1h:2/1,tiers:32000=1:1;0=2:3/2")

@@ -183,10 +183,19 @@ func sameMapping(a, b RuntimeModel) bool {
 	return a.Channel == b.Channel && a.Upstream == b.Upstream && slices.Equal(a.Capabilities, b.Capabilities)
 }
 
+// Runtime edits clone the model map before changing it. Pending prices are
+// updated in place under edits, so take a copy for lock-free catalog reads.
+func (l *Line) publishCatalog(shell *Shell, catalog map[string]lineRoute) {
+	a := l.operator
+	a.live.Store(&lineSnapshot{shell: shell, catalog: catalog, models: a.current.Models, pending: maps.Clone(a.unconfirmed)})
+}
+
 // A price never changes the proof route. Keep its administrative ETag
 // independent of the Egress revision and never wait on a stream to change it.
-func (a *runtimeAdmin) reprice(w http.ResponseWriter, next RuntimeConfig, alias string, dry bool) {
+func (l *Line) reprice(w http.ResponseWriter, next RuntimeConfig, alias string, dry bool) {
+	a := l.operator
 	if !dry {
+		live := l.snapshot()
 		m := next.Models[alias]
 		old := a.current.Models[alias].Pricing
 		one := RuntimeConfig{Models: map[string]RuntimeModel{alias: m}, Vendors: map[string]RuntimeVendor{m.Channel: next.Vendors[m.Channel]}}
@@ -200,6 +209,7 @@ func (a *runtimeAdmin) reprice(w http.ResponseWriter, next RuntimeConfig, alias 
 			}
 			a.unconfirmed[alias] = m.Pricing
 			a.current.Version = next.Version
+			l.publishCatalog(live.shell, live.catalog)
 			w.Header().Set("ETag", `"`+next.Version+`"`)
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(503)
@@ -209,9 +219,30 @@ func (a *runtimeAdmin) reprice(w http.ResponseWriter, next RuntimeConfig, alias 
 		delete(a.unconfirmed, alias)
 		delete(a.unverifiedBaseline, alias)
 		a.current = next
+		l.publishCatalog(live.shell, live.catalog)
 	}
 	w.Header().Set("ETag", `"`+a.current.Version+`"`)
 	lineJSON(w, map[string]any{"version": a.current.Version, "dry_run": dry})
+}
+
+func (c *RuntimeConfig) loadBaseline(vendors map[string]Vendor, path string) error {
+	prices, err := ReadPricing(path)
+	if err != nil {
+		return err
+	}
+	c.Models = make(map[string]RuntimeModel)
+	for channel, v := range vendors {
+		for alias, wire := range v.Models {
+			p := prices[alias]
+			if p.Ratio == nil {
+				return errInvalidRuntime
+			}
+			slices.Sort(p.Capabilities)
+			price := RuntimePrice{ChatPricing: p.ChatPricing, Ratio: *p.Ratio, Completion: p.Completion}
+			c.Models[alias] = RuntimeModel{channel, wire, true, price, p.Capabilities}
+		}
+	}
+	return nil
 }
 
 // BootRuntime runs before Shell reads the internal tokens. A new Shell always
@@ -225,26 +256,12 @@ func BootRuntime(cfg *Config) error {
 		return errors.New("runtime requires managed chat, vendor registry and independent admin token")
 	}
 	a := &runtimeAdmin{token: token, call: cfg.socketCall}
-	c := RuntimeConfig{Version: uuid.NewString(), Models: map[string]RuntimeModel{}}
+	c := RuntimeConfig{Version: uuid.NewString()}
 	if err := a.call(cfg.Socket, "runtime/base", credentialUpdate{}, &c.Vendors); err != nil {
 		return err
 	}
-	var prices map[string]struct {
-		ChatPricing
-		Ratio        float64
-		Completion   *float64
-		Capabilities []string
-	}
-	data, err := os.ReadFile("/etc/teetls/pricing.json")
-	if err != nil || json.Unmarshal(data, &prices) != nil {
+	if err := c.loadBaseline(cfg.Vendors, "/etc/teetls/pricing.json"); err != nil {
 		return errInvalidRuntime
-	}
-	for channel, v := range cfg.Vendors {
-		for alias, wire := range v.Models {
-			p := prices[alias]
-			slices.Sort(p.Capabilities)
-			c.Models[alias] = RuntimeModel{channel, wire, true, RuntimePrice{ChatPricing: p.ChatPricing, Ratio: p.Ratio, Completion: p.Completion}, p.Capabilities}
-		}
 	}
 	routes, err := c.RuntimeRoutes()
 	if err != nil {
@@ -397,7 +414,7 @@ func (l *Line) manage(w http.ResponseWriter, r *http.Request) {
 					rejectEdit(w, 409, "separate_price_update_required")
 					return
 				}
-				a.reprice(w, next, alias, dry)
+				l.reprice(w, next, alias, dry)
 				return
 			}
 		}
@@ -477,8 +494,8 @@ func (l *Line) manage(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if !dry {
-		a.live.Store(&lineSnapshot{shell, catalog})
 		a.current = next
+		l.publishCatalog(shell, catalog)
 		log.Printf("TeeTLS runtime mutation version=%s method=%s vendor=%t", next.Version, r.Method, isVendor)
 	}
 	w.Header().Set("ETag", `"`+a.current.Version+`"`)

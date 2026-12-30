@@ -220,7 +220,7 @@ jq '.enabled = false' <<<"$VENDOR" | put_config "/internal/vendors/$CHANNEL"
 
 ### 缓存和阶梯价格
 
-以下是完整的 `pricing` 示例。旧配置只包含 `ratio` 和 `completion` 时仍按基础价计费。**PUT 会替换整个 pricing**，省略已有可选字段会取消对应规则。单改基础价时请保留其余字段。
+以下是完整的 `pricing` 示例。旧配置只包含 `ratio` 和 `completion` 时仍按基础价计费。**PUT 会替换整个 pricing**，省略已有可选字段会取消对应规则。单改基础价时请保留其余字段。缓存和阶梯字段不接受 `null`、空字符串或重复字段（含大小写变体）。取消规则时省略对应字段。
 
 ```json
 {
@@ -280,6 +280,8 @@ put_config "/internal/models/$ALIAS" <<<"$TARGET"
 ```
 
 **调价无需先下架。** Configure 更新这一别名的倍率和价格标签，回读 New API 的公开报价并校验标签。调价不等在途请求，也不会因验证失败自动停服。Router 按其已同步的价格扣费，在途请求和同步窗口内可能与 New API 的消费记录不一致。建议避开高峰，记录变更时间、旧价、新价和版本，核对窗口内的实际账单。
+
+Shell 的 `/api/pricing` 按完整报价发布基础倍率和标签。正常调价期间保留原配置价，确认后一起切换。若返回 `price_unconfirmed`，只有 New API 公开的输入倍率、输出倍率和标签全部匹配待确认目标时，Shell 才展示该目标价，否则沿用原配置价。即使看到完整目标价，也需重新 PUT 确认。New API 内部的选项仍可能只写入了一部分。
 
 ## 如何验证生效
 
@@ -365,7 +367,7 @@ jq -n --arg m "$ALIAS" '{model:$m,stream:false,max_tokens:8,
 | --- | --- | --- |
 | `catalog_update_failed` | Shell 没发布新别名，版本未推进，New API 可能已有部分记录 | 先 GET，再用**同一别名和完整目标配置**重试。未解决前不要向同一渠道追加其他模型。重复失败时查 Configure 日志 |
 | `key_update_unconfirmed` | Egress 可能已换 Key。正式写会更新 ETag，GET 看不到实际 Key | 重读版本，用相同目标 Key 和原配置重试，确认后做一次小请求。需要回退时重新提交保管好的旧 Key |
-| `price_unconfirmed` | 不自动回滚或暂停推理。价格可能部分或全部生效，版本已推进 | 重读配置，对照已上架报价，保持启停状态不变，重新 PUT 完整模型和期望价格。确认待处理标记消失，再核对 Router |
+| `price_unconfirmed` | 不自动回滚或暂停推理。New API 写入可能部分或全部生效，版本已推进 | 重读配置，对照已上架报价，保持启停状态不变，重新 PUT 完整模型和期望价格。确认待处理标记消失，再核对 Router |
 | 客户端超时或断连 | 调用方不知道写入是否完成 | 等管理接口恢复，GET 比较版本和目标记录。若已生效则继续验证，未确认则按上面对应步骤处理 |
 
 例如调价失败时，响应还带新的 ETag。

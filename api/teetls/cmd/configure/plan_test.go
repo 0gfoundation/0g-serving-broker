@@ -221,8 +221,50 @@ func TestStaticChatPricing(t *testing.T) {
 		require.Contains(t, p.Options[key], alias)
 		require.Nil(t, p.Options[key][alias])
 	}
-	for _, bad := range []string{`,"cache_divisor":1`, `,"cache_read":"1/2","cache_divisor":2`, `,"tiers":[{"max_in":8,"in":"1","out":"1"},{"max_in":16,"in":"2","out":"2"}]`, `,"tags":"cache:5"`, `,"cache_ratio":0.2`} {
+	for _, bad := range []string{
+		`,"cache_divisor":1`, `,"cache_read":"1/2","cache_divisor":2`, `,"tiers":[{"max_in":8,"in":"1","out":"1"},{"max_in":16,"in":"2","out":"2"}]`, `,"tags":"cache:5"`, `,"cache_ratio":0.2`,
+		`,"cache_divisor":5,"CACHE_DIVISOR":0`, `,"cache_read":"1/5","cache_read":"1/3"`,
+		`,"cache_read":""`, `,"cache_read":null`, `,"cache_divisor":null`, `,"cache_write":""`, `,"cache_write_1h":null`, `,"tiers":null`,
+	} {
 		_, err = load(bad)
 		require.Error(t, err, bad)
+	}
+}
+
+// Standard snapshot at 0g-router ead47a3c, supply-lines/newapi/config/pricing.toml.
+// Update these expectations explicitly when TeeTLS adopts a new tariff.
+func TestStagingTariffs(t *testing.T) {
+	const profile = "../../deploy/profiles/staging"
+	p, err := readPlan(profile+"/line.json", profile, true)
+	require.NoError(t, err)
+	want := map[string]struct {
+		ratio, completion, read float64
+		tags                    string
+	}{
+		"glm-5@anonymous2":              {0.5, 3.2, 1.0 / 5, "cache:5"},
+		"deepseek-v4.1-flash@aliyun":    {0.14995, 4, 1.0 / 50, "cache:50"},
+		"ernie-5.5-flash-preview@baidu": {0.14975, 3.99933222037, 299.0 / 2995, "cache:10,cacher:299/2995"},
+		"hy3@tencent":                   {0.0726, 4, 1.0 / 4, "cache:4"},
+		"deepseek-v4-flash@tencent":     {0.07, 2, 1.0 / 5, "cache:5"},
+		"deepseek-v4-pro@bytedance":     {0.6601, 3, 1.0 / 30, "cache:30"},
+		"minimax-m2.5@minimax":          {0.165, 4, 1.0 / 10, "cache:10"},
+		"kimi-k2.6@anonymous1":          {0.47505, 4.210526, 16.0 / 95, "cache:5,cacher:16/95"},
+	}
+	require.Len(t, p.Metadata, len(want))
+	for alias, price := range want {
+		t.Run(alias, func(t *testing.T) {
+			require.Equal(t, price.ratio, p.Options["ModelRatio"][alias])
+			require.Equal(t, price.completion, p.Options["CompletionRatio"][alias])
+			require.Equal(t, price.read, p.Options["CacheRatio"][alias])
+			require.Contains(t, p.Options["CreateCacheRatio"], alias)
+			require.Nil(t, p.Options["CreateCacheRatio"][alias])
+			var tags []string
+			for _, tag := range strings.Split(p.Metadata[alias].Tags, ",") {
+				if !strings.HasPrefix(tag, "cap:") {
+					tags = append(tags, tag)
+				}
+			}
+			require.Equal(t, price.tags, strings.Join(tags, ","))
+		})
 	}
 }

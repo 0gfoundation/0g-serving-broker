@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -16,15 +15,7 @@ import (
 
 // The routing file is the single source for aliases, vendor destinations
 // and endpoint metadata. Tariffs are explicit, never inferred from a model ID.
-type modelPlan struct {
-	teetls.ChatPricing
-	Price        *float64
-	Ratio        *float64
-	Completion   *float64
-	SpeechRatio  *float64
-	Plugin       string
-	Capabilities []string
-}
+type modelPlan = teetls.ModelPricing
 
 type modelMetadata struct {
 	Endpoints string
@@ -170,19 +161,9 @@ func readPlan(routes, dir string, offline bool) (*plan, error) {
 	if err != nil {
 		return nil, err
 	}
-	f, err := os.Open(filepath.Join(dir, "pricing.json"))
+	models, err := teetls.ReadPricing(filepath.Join(dir, "pricing.json"))
 	if err != nil {
 		return nil, err
-	}
-	defer f.Close()
-	var models map[string]modelPlan
-	dec := json.NewDecoder(f)
-	dec.DisallowUnknownFields()
-	if err = dec.Decode(&models); err != nil {
-		return nil, err
-	}
-	if dec.Decode(new(any)) != io.EOF {
-		return nil, errors.New("trailing pricing data")
 	}
 	if !offline && cfg.ChatModels != nil {
 		// Validate the whole release first, including tariffs for disabled models.

@@ -114,6 +114,37 @@ func only(obj fields, keys string) fields {
 }
 func str(raw json.RawMessage) string { var s string; _ = json.Unmarshal(raw, &s); return s }
 
+// Configure writes options and tags separately. Publish both from one
+// snapshot, including when a read started before the price edit finished.
+// After a lost acknowledgement the relay can already be serving the entire
+// target. Accept that quote only when every Router price field matches.
+func (s lineSnapshot) chatQuote(alias string, row fields) bool {
+	m, ok := s.models[alias]
+	var mode string
+	if !ok || string(row["quota_type"]) != "0" ||
+		(row["billing_mode"] != nil && json.Unmarshal(row["billing_mode"], &mode) != nil) || mode != "" {
+		return false
+	}
+	if target, pending := s.pending[alias]; pending {
+		t, err := target.Tariff(m.Capabilities)
+		var input, output float64
+		var tags string
+		if err == nil && json.Unmarshal(row["model_ratio"], &input) == nil && input == target.Ratio &&
+			json.Unmarshal(row["completion_ratio"], &output) == nil && output == *target.Completion &&
+			(row["tags"] == nil || json.Unmarshal(row["tags"], &tags) == nil) && tags == t.Tags {
+			return true
+		}
+	}
+	t, err := m.Pricing.Tariff(m.Capabilities)
+	if err != nil {
+		return false
+	}
+	row["model_ratio"], _ = json.Marshal(m.Pricing.Ratio)
+	row["completion_ratio"], _ = json.Marshal(m.Pricing.Completion)
+	row["tags"], _ = json.Marshal(t.Tags)
+	return true
+}
+
 func (l *Line) filter(path string, raw []byte, name string, q url.Values) (any, error) {
 	bad := errors.New("invalid New API metadata")
 	var obj fields
@@ -178,7 +209,8 @@ func (l *Line) filter(path string, raw []byte, name string, q url.Values) (any, 
 	}
 	visible := map[string]fields{}
 	for _, item := range rows {
-		route, ok := snapshot.catalog[str(item["model_name"])]
+		alias := str(item["model_name"])
+		route, ok := snapshot.catalog[alias]
 		if !ok {
 			continue
 		}
@@ -227,6 +259,9 @@ func (l *Line) filter(path string, raw []byte, name string, q url.Values) (any, 
 			continue
 		}
 		row := only(item, "model_name description tags quota_type model_price model_ratio completion_ratio billing_mode")
+		if snapshot.models != nil && (ratios[group] != 1 || !snapshot.chatQuote(alias, row)) {
+			return nil, bad
+		}
 		row["enable_groups"], _ = json.Marshal([]string{group})
 		row["supported_endpoint_types"], _ = json.Marshal(allowed)
 		if l.jobs != nil && slices.Contains(allowed, "image-generation") {

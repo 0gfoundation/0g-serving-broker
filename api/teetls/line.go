@@ -47,6 +47,8 @@ type lineRoute struct {
 type lineSnapshot struct {
 	shell   *Shell
 	catalog map[string]lineRoute
+	models  map[string]RuntimeModel
+	pending map[string]RuntimePrice
 }
 
 func (l *Line) snapshot() lineSnapshot {
@@ -55,7 +57,7 @@ func (l *Line) snapshot() lineSnapshot {
 			return *live
 		}
 	}
-	return lineSnapshot{l.shell, l.catalog}
+	return lineSnapshot{shell: l.shell, catalog: l.catalog}
 }
 
 type Line struct {
@@ -154,6 +156,7 @@ func buildLine(ctx context.Context, c *Config, t *tee.TeeService) (*Line, error)
 			return nil, errors.New("runtime requires independent admin token")
 		}
 		l.operator = c.operator
+		l.publishCatalog(s, routes)
 	}
 	for vendor := range c.Vendors {
 		l.tokenVendor = vendor

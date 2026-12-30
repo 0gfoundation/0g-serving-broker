@@ -165,6 +165,9 @@ func validEdit(raw []byte, dst any) bool {
 		return false
 	}
 	for k, v := range fields {
+		if strings.EqualFold(k, "pricing") && !validPriceFields(v) {
+			return false
+		}
 		if strings.EqualFold(k, "api_key") && string(v) == "null" {
 			return false
 		}
