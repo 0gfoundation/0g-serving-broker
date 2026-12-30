@@ -257,8 +257,12 @@ func (c *Ctrl) signText(text string) (string, error) {
 // under chatKey. Used by chatbot, video, speech-to-text, and the fallback path
 // of text-to-image / image-editing when b64 images cannot be extracted.
 func (c *Ctrl) signChatWithKey(reqBody, respData []byte, chatKey string) error {
+	return c.signChatWithHash(reqBody, sha256Hex(respData), chatKey)
+}
+
+// signChatWithHash is signChatWithKey given the hex sha256 of the response.
+func (c *Ctrl) signChatWithHash(reqBody []byte, responseSha256, chatKey string) error {
 	requestSha256 := sha256Hex(reqBody)
-	responseSha256 := sha256Hex(respData)
 
 	c.logger.Debugf("requestSha256: %s, responseSha256: %s, signer address %s", requestSha256, responseSha256, c.teeService.Address.Hex())
 	text := fmt.Sprintf("%s:%s", requestSha256, responseSha256)
@@ -347,7 +351,13 @@ func (c *Ctrl) signImageResponse(reqBody []byte, images [][]byte, chatKey string
 // back to the service-level ProviderIdentity, so callers with no resolved model
 // (and single-upstream providers) get the previous behaviour unchanged.
 func (c *Ctrl) signCentralizedRoutingProof(reqBody, respData []byte, chatKey, tlsFingerprint string, providerIdentity string) error {
-	rp, err := c.buildCentralizedRoutingProof(reqBody, respData, tlsFingerprint, providerIdentity)
+	return c.signCentralizedRoutingProofHash(reqBody, sha256Hex(respData), chatKey, tlsFingerprint, providerIdentity)
+}
+
+// signCentralizedRoutingProofHash is signCentralizedRoutingProof given the hex
+// sha256 of the response.
+func (c *Ctrl) signCentralizedRoutingProofHash(reqBody []byte, respHash, chatKey, tlsFingerprint, providerIdentity string) error {
+	rp, err := c.buildCentralizedRoutingProof(reqBody, respHash, tlsFingerprint, providerIdentity)
 	if err != nil {
 		return err
 	}
@@ -377,11 +387,11 @@ func (c *Ctrl) signCentralizedRoutingProof(reqBody, respData []byte, chatKey, tl
 // response's whole signature, and the sealed path, which nests it beside the §8
 // binding. Splitting build from publish is what keeps those two from drifting
 // into two proof formats.
-// It hashes the bytes it is given, which on an UNSEALED response is exactly
+// respHash is over the plaintext response, which on an UNSEALED response is exactly
 // right: the client holds that plaintext and can recompute. A sealed response
 // must NOT come through here — see buildSealedRoutingProof.
-func (c *Ctrl) buildCentralizedRoutingProof(reqBody, respData []byte, tlsFingerprint string, providerIdentity string) (*RoutingProof, error) {
-	return c.routingProofOverHashes(sha256Hex(reqBody), sha256Hex(respData), tlsFingerprint, providerIdentity)
+func (c *Ctrl) buildCentralizedRoutingProof(reqBody []byte, respHash, tlsFingerprint string, providerIdentity string) (*RoutingProof, error) {
+	return c.routingProofOverHashes(sha256Hex(reqBody), respHash, tlsFingerprint, providerIdentity)
 }
 
 // buildSealedRoutingProof is the sealed-path builder: it takes the two binding

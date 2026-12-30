@@ -783,6 +783,11 @@ type failureSourceWriter struct {
 	stamped bool
 }
 
+// Unwrap lets http.ResponseController reach the connection, for write deadlines.
+func (w *failureSourceWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
 // stamp sets (>=400) or clears (<400) FailureSourceHeader exactly once, before
 // the headers flush. Clearing on success denies a proxied upstream the chance
 // to forge the attribution on a 2xx we pass through.

@@ -4,13 +4,17 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"math/big"
 	"mime"
 	"net/http"
 	"strings"
+	"time"
 
 	"compress/flate"
 	"compress/gzip"
@@ -426,6 +430,36 @@ func (c *Ctrl) handleChargingStreamResponse(ctx *gin.Context, resp *http.Respons
 	var silentReadBytes int64 = 0
 	const maxSilentReadBytes int64 = 10 * 1024 * 1024 // 10MB limit to prevent abuse
 
+	// The usage of a direct or SPML stream comes at its end, so the stream is read
+	// through independently of the client connection. The connection state is taken
+	// from the write result: a canceled request context may also be a client that
+	// closed just its sending side and still receives.
+	readThrough := !reqModel.IsWhitelisted || c.Service.IsSPML()
+	respHash := "" // set when the end of the stream was read without its client
+	rc := http.NewResponseController(ctx.Writer)
+	// The writes of one stream share a time budget of half the upstream's total
+	// timeout, which leaves the rest for reading the stream to its end.
+	writeBudget := time.Duration(math.MaxInt64)
+	if c.httpClient != nil && c.httpClient.Timeout > 0 {
+		writeBudget = c.httpClient.Timeout / 2
+	}
+	send := func(w io.Writer, s string) error {
+		if readThrough {
+			// Not every writer supports deadlines; without one a write is unbounded.
+			start := time.Now()
+			_ = rc.SetWriteDeadline(start.Add(min(clientWriteTimeout, writeBudget)))
+			defer func() {
+				writeBudget -= time.Since(start)
+				_ = rc.SetWriteDeadline(time.Time{})
+			}()
+		}
+		_, err := w.Write([]byte(s))
+		if err == nil {
+			ctx.Writer.Flush()
+		}
+		return err
+	}
+
 	step := func(w io.Writer) bool {
 		reader := bufio.NewReader(io.TeeReader(resp.Body, &rawBody))
 
@@ -446,9 +480,7 @@ func (c *Ctrl) handleChargingStreamResponse(ctx *gin.Context, resp *http.Respons
 							// stream as a truncation (§7) and only this log says why.
 							c.logger.Errorf("e2ee stream: could not synthesize the final frame at EOF, the client will see a truncated stream: %v", ferr)
 						case fin != "":
-							if _, werr := w.Write([]byte(fin)); werr == nil {
-								ctx.Writer.Flush()
-							}
+							_ = send(w, fin) // the stream is over either way
 						}
 					}
 					return false
@@ -487,14 +519,35 @@ func (c *Ctrl) handleChargingStreamResponse(ctx *gin.Context, resp *http.Respons
 
 			// Only write to client if still connected
 			if !clientDisconnected && forward {
-				_, streamErr = w.Write([]byte(outLine))
+				streamErr = send(w, outLine)
 				if streamErr != nil {
 					// Check if this is a client disconnection error
-					if c.isClientDisconnectError(streamErr) {
+					if readThrough || c.isClientDisconnectError(streamErr) {
 						// Mark as ignorable and continue reading silently for complete billing
 						ctx.Set("ignoreError", true)
 						clientDisconnected = true
 						c.logger.Warnf("Client disconnected, continuing to read from backend for accurate billing")
+						if readThrough && !isCompressedEncoding(resp.Header.Get("Content-Encoding")) {
+							// Read the rest without keeping it. The bytes read ahead of
+							// this line are already in rawBody; hand them over.
+							ahead, _ := reader.Peek(reader.Buffered())
+							ahead = bytes.Clone(ahead)
+							rawBody.Truncate(rawBody.Len() - len(ahead))
+							respDigest := sha256.New()
+							respDigest.Write(clientBody.Bytes())
+							rest, rErr := c.drainStream(io.MultiReader(bytes.NewReader(ahead), resp.Body), rawBody.Bytes(), func(line string) {
+								if l, ok := c.sanitizeStreamLine(ctx, line, c.responseIDRewrite(chatKey, e2eeSealed)); ok {
+									respDigest.Write([]byte(l))
+								}
+							})
+							rawBody.Write(rest)
+							respHash = hex.EncodeToString(respDigest.Sum(nil))
+							if rErr != nil {
+								observation.interrupted = true
+								streamErr = rErr
+							}
+							return false
+						}
 						// Don't return false, continue reading
 					} else {
 						// For other errors, stop immediately
@@ -502,7 +555,6 @@ func (c *Ctrl) handleChargingStreamResponse(ctx *gin.Context, resp *http.Respons
 						return false
 					}
 				} else {
-					ctx.Writer.Flush()
 					answered = frameSealer != nil && frameSealer.emittedFinal
 				}
 			}
@@ -517,12 +569,13 @@ func (c *Ctrl) handleChargingStreamResponse(ctx *gin.Context, resp *http.Respons
 			}
 		}
 	}
-	if c.Service.IsSPML() {
-		// The usage an SPML request is billed and paid out from comes last, so its
-		// stream is read to the end independently of the client connection. step
-		// goes on reading once a write fails.
+	if readThrough {
+		// Gin may skip step entirely if the client left while waiting for
+		// upstream headers. Read through the final usage in that case too.
 		step(ctx.Writer)
-		ctx.Writer.Flush()
+		if !clientDisconnected {
+			_ = send(ctx.Writer, "") // flush within the deadline
+		}
 	} else {
 		observation.disconnected = ctx.Stream(step)
 	}
@@ -549,8 +602,8 @@ func (c *Ctrl) handleChargingStreamResponse(ctx *gin.Context, resp *http.Respons
 
 	if rawBody.Len() > 0 {
 		if streamErr != nil {
-			if clientDisconnected {
-				c.logger.Infof("Client disconnected but backend response completed, billing with accurate usage data (%d bytes received)", rawBody.Len())
+			if clientDisconnected && !observation.interrupted {
+				c.logger.Infof("Client disconnected, processing stream for billing (%d bytes received)", rawBody.Len())
 			} else {
 				c.logger.Warnf("Stream error occurred, billing for partial response (received %d bytes): %v", rawBody.Len(), streamErr)
 			}
@@ -566,7 +619,10 @@ func (c *Ctrl) handleChargingStreamResponse(ctx *gin.Context, resp *http.Respons
 		if len(signData) == 0 {
 			signData = rawBody.Bytes()
 		}
-		if signErr := c.signChatResponse(ctx, reqBody, signData, chatKey, e2eeSignedText, reqModel.Upstream); signErr != nil {
+		if respHash == "" {
+			respHash = sha256Hex(signData)
+		}
+		if signErr := c.signChatResponseHash(ctx, reqBody, respHash, chatKey, e2eeSignedText, reqModel.Upstream); signErr != nil {
 			c.logger.Errorf("sign streaming response: %v", signErr)
 		}
 
@@ -695,6 +751,12 @@ func (c *Ctrl) decodeAndProcess(ctx context.Context, data []byte, encodingType s
 // resolves (issue #619). The streaming path cannot sign until every frame has
 // been emitted, so it calls this the moment the stream completes.
 func (c *Ctrl) signChatResponse(ctx context.Context, reqBody, signData []byte, chatKey, e2eeSignedText, providerIdentity string) error {
+	return c.signChatResponseHash(ctx, reqBody, sha256Hex(signData), chatKey, e2eeSignedText, providerIdentity)
+}
+
+// signChatResponseHash is signChatResponse for a caller that has only the hex
+// sha256 of signData.
+func (c *Ctrl) signChatResponseHash(ctx context.Context, reqBody []byte, respHash, chatKey, e2eeSignedText, providerIdentity string) error {
 	e2eeActive := false
 	var content *contentProof
 	if ginCtx, ok := ctx.(*gin.Context); ok {
@@ -774,7 +836,7 @@ func (c *Ctrl) signChatResponse(ctx context.Context, reqBody, signData []byte, c
 		// Signing failure is non-fatal: without a cached signature the SDK gets a
 		// 404 on /v1/proxy/signature/{chatID}, which is more honest than a
 		// TEE-signed proof that lacks TLS evidence — don't block the response on it.
-		if err := c.signCentralizedRoutingProof(reqBody, signData, chatKey, fingerprint, providerIdentity); err != nil {
+		if err := c.signCentralizedRoutingProofHash(reqBody, respHash, chatKey, fingerprint, providerIdentity); err != nil {
 			c.logger.Errorf("routing proof not created: %v", err)
 		}
 		return nil
@@ -782,7 +844,7 @@ func (c *Ctrl) signChatResponse(ctx context.Context, reqBody, signData []byte, c
 
 	if !c.Service.TargetSeparated {
 		c.logger.Debug("LLM server in the same network, signing chat response")
-		return c.signChatWithKey(reqBody, signData, chatKey)
+		return c.signChatWithHash(reqBody, respHash, chatKey)
 	}
 
 	return nil
@@ -1399,7 +1461,7 @@ func (c *Ctrl) finalizeChatStream(ctx context.Context, output string, usage *Usa
 
 // processOpenAIStream processes OpenAI-format streaming responses
 func (c *Ctrl) processOpenAIStream(ctx context.Context, lines [][]byte, outputPrice string, output *string, usage **Usage, requestHash string, isWhitelisted bool) error {
-	for _, line := range lines {
+	for i, line := range lines {
 		if isStreamDone(line) {
 			// For stream responses, usage info comes before [DONE].
 			return c.finalizeChatStream(ctx, *output, *usage, outputPrice, requestHash, isWhitelisted)
@@ -1425,6 +1487,9 @@ func (c *Ctrl) processOpenAIStream(ctx context.Context, lines [][]byte, outputPr
 
 		chunkOutput, err := c.processLine(line)
 		if err != nil {
+			if i == len(lines)-1 && *usage != nil && !isWhitelisted {
+				break // cut off inside its last line; the usage before it stands
+			}
 			return err
 		}
 		*output += chunkOutput
