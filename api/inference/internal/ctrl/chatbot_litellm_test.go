@@ -1,6 +1,15 @@
 package ctrl
 
-import "testing"
+import (
+	"context"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/patrickmn/go-cache"
+
+	"github.com/0glabs/0g-serving-broker/inference/model"
+)
 
 func TestLiteLLMUsageToUsage(t *testing.T) {
 	cases := []struct {
@@ -143,5 +152,28 @@ func TestMergeLiteLLMUsage_CacheCreationBreakdown(t *testing.T) {
 	usage := acc.toUsage()
 	if usage.CacheWriteTokens != 200 || usage.CacheWrite1hTokens != 300 {
 		t.Errorf("write split = %d/%d, want 200/300", usage.CacheWriteTokens, usage.CacheWrite1hTokens)
+	}
+}
+
+// A number no float64 can hold, which a prompt can make a model write into a tool
+// call, must not hide the format: an Anthropic answer read as an OpenAI one shows no
+// usage and costs nothing.
+func TestAnswerWithANumberOutOfRangeIsBilled(t *testing.T) {
+	const anthropic = `{"type":"message","content":[{"type":"tool_use","input":{"n":1e999}}],"usage":{"input_tokens":9,"output_tokens":1}}`
+	const openAI = `{"choices":[{"index":0,"logprob":1e999}],"usage":{"prompt_tokens":9,"completion_tokens":1,"total_tokens":10}}`
+	for body, want := range map[string]ResponseFormat{anthropic: FormatLiteLLM, openAI: FormatOpenAI} {
+		if got := detectResponseFormat([]byte(body)); got != want {
+			t.Errorf("detectResponseFormat(%s) = %v, want %v", body, got, want)
+		}
+		c := &Ctrl{logger: &testAsyncLoggerImpl{}, serviceCache: cache.New(time.Minute, time.Minute)}
+		c.serviceCache.Set("current_service", model.Service{InputPrice: "1", OutputPrice: "1"}, cache.DefaultExpiration)
+		db, updates := dryRunDB(t)
+		c.db = db
+		if err := c.decodeAndProcess(context.Background(), []byte(body), "", nil, "1", false, model.Request{RequestHash: "h"}); err != nil {
+			t.Errorf("%s: %v", body, err)
+		}
+		if fee := strings.Join(*updates, "\n"); !strings.Contains(fee, " 9 1 10 9 1 tokens") {
+			t.Errorf("%s: the fee written is %q, want 9 tokens in and 1 out", body, fee)
+		}
 	}
 }
