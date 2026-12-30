@@ -3,6 +3,7 @@ package ctrl
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -46,6 +47,8 @@ type contentCase struct {
 	body io.Reader
 	// writes, when positive, is how many writes reach the client before it leaves.
 	writes int
+	// whitelisted requests are not billed, and take another path through a stream.
+	whitelisted bool
 }
 
 // leavingWriter is a client that disconnects after a number of writes.
@@ -68,6 +71,7 @@ func runContentCase(t *testing.T, tc contentCase) contentTurn {
 	t.Helper()
 	f := newE2EEFixture(t)
 	f.c.reconciliationDB = &mockReconciliationDB{}
+	f.c.db, _ = dryRunDB(t)
 	f.c.serviceCache = cache.New(time.Minute, time.Minute)
 	f.c.serviceCache.Set("current_service", model.Service{InputPrice: "1", OutputPrice: "1"}, cache.DefaultExpiration)
 	f.c.teeService.E2EEFeatures = []string{wire.FeatureResponseBind, wire.FeatureContentProof}
@@ -126,8 +130,12 @@ func runContentCase(t *testing.T, tc contentCase) contentTurn {
 	if tc.stream {
 		handle = f.c.handleChargingStreamResponse
 	}
+	reqModel := model.Request{RequestHash: "h"}
+	if tc.whitelisted {
+		reqModel = whitelistReq()
+	}
 	turn := contentTurn{f: f, sent: tc.request, forwarded: string(forwarded)}
-	turn.err = handle(ctx, resp, model.User{}, "0", forwarded, whitelistReq())
+	turn.err = handle(ctx, resp, model.User{}, "0", forwarded, reqModel)
 	turn.status = rec.Code
 	chatKey := rec.Header().Get("ZG-Res-Key")
 	if turn.sig, err = f.c.GetChatSignature(chatKey); err != nil {
@@ -325,39 +333,43 @@ func TestNoContentSignatureUnlessAsked(t *testing.T) {
 // Only an answer the client got in full is content-signed. The ciphertext
 // signature is made either way (runContentCase checks it).
 func TestContentSignatureNeedsACompleteAnswer(t *testing.T) {
-	reset := func(sse string) io.Reader {
-		return io.MultiReader(strings.NewReader(sse), &failingReader{syscall.ECONNRESET})
-	}
 	late := "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"more\"}}]}\n\n"
 	for name, tc := range map[string]struct {
 		contentCase
 		want bool
+		// reset, when set, is what arrives before the upstream connection breaks.
+		reset string
 	}{
-		"openai ends without [DONE]":           {contentCase{path: chatPath, request: openAIStream, upstream: openAIEvents}, false},
-		"anthropic ends without message_stop":  {contentCase{path: messagesPath, request: claudeStream, upstream: claudeEvents}, false},
-		"the upstream connection breaks":       {contentCase{path: chatPath, request: openAIStream, body: reset(openAIEvents)}, false},
-		"more of the answer follows its end":   {contentCase{path: chatPath, request: openAIStream, upstream: openAIEvents + openAIEnd + late}, false},
-		"the client leaves during the answer":  {contentCase{path: chatPath, request: openAIStream, upstream: openAIEvents + openAIEnd, writes: 1}, false},
-		"the client leaves after the answer":   {contentCase{path: chatPath, request: openAIStream, upstream: openAIEvents + openAIEnd, writes: 5}, true},
-		"the connection breaks after its end":  {contentCase{path: chatPath, request: openAIStream, body: reset(openAIEvents + openAIEnd)}, true},
-		"anthropic reports an error and stops": {contentCase{path: messagesPath, request: claudeStream, upstream: claudeEvents + "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"busy\"}}\n\n"}, true},
+		"openai ends without [DONE]":           {contentCase{path: chatPath, request: openAIStream, upstream: openAIEvents}, false, ""},
+		"anthropic ends without message_stop":  {contentCase{path: messagesPath, request: claudeStream, upstream: claudeEvents}, false, ""},
+		"the upstream connection breaks":       {contentCase{path: chatPath, request: openAIStream}, false, openAIEvents},
+		"more of the answer follows its end":   {contentCase{path: chatPath, request: openAIStream, upstream: openAIEvents + openAIEnd + late}, false, ""},
+		"the client leaves during the answer":  {contentCase{path: chatPath, request: openAIStream, upstream: openAIEvents + openAIEnd, writes: 1}, false, ""},
+		"the client leaves after the answer":   {contentCase{path: chatPath, request: openAIStream, upstream: openAIEvents + openAIEnd, writes: 5}, true, ""},
+		"the connection breaks after its end":  {contentCase{path: chatPath, request: openAIStream}, true, openAIEvents + openAIEnd},
+		"anthropic reports an error and stops": {contentCase{path: messagesPath, request: claudeStream, upstream: claudeEvents + "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"busy\"}}\n\n"}, true, ""},
 	} {
-		t.Run(name, func(t *testing.T) {
-			tc.stream = true
-			turn := runContentCase(t, tc.contentCase)
-			if turn.sig == nil {
-				t.Fatalf("no signature at all: %v", turn.err)
-			}
-			if !tc.want {
-				if turn.sig.ContentProof != nil {
-					t.Fatalf("an incomplete answer was content-signed: %+v", turn.sig.ContentProof)
+		for _, tc.whitelisted = range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/whitelisted=%t", name, tc.whitelisted), func(t *testing.T) {
+				tc.stream = true
+				if tc.reset != "" {
+					tc.body = io.MultiReader(strings.NewReader(tc.reset), &failingReader{syscall.ECONNRESET})
 				}
-				return
-			}
-			if err := turn.verify(t); err != nil {
-				t.Fatalf("a complete answer: %v", err)
-			}
-		})
+				turn := runContentCase(t, tc.contentCase)
+				if turn.sig == nil {
+					t.Fatalf("no signature at all: %v", turn.err)
+				}
+				if !tc.want {
+					if turn.sig.ContentProof != nil {
+						t.Fatalf("an incomplete answer was content-signed: %+v", turn.sig.ContentProof)
+					}
+					return
+				}
+				if err := turn.verify(t); err != nil {
+					t.Fatalf("a complete answer: %v", err)
+				}
+			})
+		}
 	}
 }
 
