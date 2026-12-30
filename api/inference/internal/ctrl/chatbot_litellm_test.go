@@ -145,3 +145,17 @@ func TestMergeLiteLLMUsage_CacheCreationBreakdown(t *testing.T) {
 		t.Errorf("write split = %d/%d, want 200/300", usage.CacheWriteTokens, usage.CacheWrite1hTokens)
 	}
 }
+
+// A number no float64 can hold, which a prompt can make a model write into a tool
+// call, must not hide the format: an Anthropic answer read as an OpenAI one shows no
+// usage and costs nothing.
+func TestDetectResponseFormatWithANumberOutOfRange(t *testing.T) {
+	for body, want := range map[string]ResponseFormat{
+		`{"type":"message","content":[{"type":"tool_use","input":{"n":1e999}}],"usage":{"input_tokens":9}}`: FormatLiteLLM,
+		`{"choices":[{"index":0,"logprob":1e999}],"usage":{"prompt_tokens":9}}`:                             FormatOpenAI,
+	} {
+		if got := detectResponseFormat([]byte(body)); got != want {
+			t.Errorf("detectResponseFormat(%s) = %v, want %v", body, got, want)
+		}
+	}
+}

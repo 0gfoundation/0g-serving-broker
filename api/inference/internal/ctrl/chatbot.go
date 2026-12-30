@@ -1371,7 +1371,7 @@ func initializeReader(rawReader io.Reader, encodingType string) io.Reader {
 // detectResponseFormat determines the format of the response
 func detectResponseFormat(data []byte) ResponseFormat {
 	// Try to parse as JSON first
-	var temp map[string]interface{}
+	var temp map[string]json.RawMessage // not interface{}: that fails on a number out of range
 	if err := json.Unmarshal(data, &temp); err != nil {
 		return FormatOpenAI // default to OpenAI for non-JSON (stream)
 	}
