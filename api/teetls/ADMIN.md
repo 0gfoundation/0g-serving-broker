@@ -352,8 +352,10 @@ jq -n --arg m "$ALIAS" '{model:$m,stream:false,max_tokens:8,
 
 ## 持久化与回退
 
+要让下次启动继续使用这些改动，请按[持久调整渠道](OPERATIONS.md#持久调整渠道)或[刷新凭据](OPERATIONS.md#刷新凭据)处理。
+
 - 厂商、地址和 Key 由部署侧更新 `TEETLS_UPSTREAMS` 和对应凭证来源。管理接口不会修改 Secret Manager 或链上合约。启动时被环境策略禁用的渠道不会出现在管理基准中，GET 不存在的渠道按新增处理。
-- 模型映射、能力和价格更新到对应环境的 `line.json` 与 `pricing.json`，按[受管部署流程](deploy/managed/README.md)发布。不要把 Key 写进配置文件或镜像。
+- 模型映射、能力和价格更新到对应环境的 `line.json` 与 `pricing.json`，按[发布与日常运维](OPERATIONS.md#发布新版本)发布。不要把 Key 写进配置文件或镜像。
 - 普通回退使用最新 ETag 提交变更前的价格、启停状态或保管好的旧 Key。误加的模型或渠道先停用。**不要把重启当成单条回滚**，它会重置该实例的全部临时变更。Egress 单独重启丢失凭证会话时，Shell 检测到后也会退出重启。New API 数据库不能用于恢复这些临时变更。
 - 多实例逐台核对。记录目标实例、操作者、变更时间、变更项、前后版本与验证结果，避免保存完整请求和凭证。
 
