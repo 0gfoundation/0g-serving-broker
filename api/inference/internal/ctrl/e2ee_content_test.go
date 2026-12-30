@@ -42,6 +42,8 @@ type contentTurn struct {
 	err           error
 	status        int
 	reply, logged string
+	// fee is what was written to the request's row.
+	fee string
 }
 
 type contentCase struct {
@@ -136,7 +138,8 @@ func runContentCase(t *testing.T, tc contentCase) contentTurn {
 	logger := &captureLogger{Logger: f.c.logger}
 	f.c.logger = logger
 	f.c.reconciliationDB = &mockReconciliationDB{}
-	f.c.db, _ = dryRunDB(t)
+	db, updates := dryRunDB(t)
+	f.c.db = db
 	f.c.serviceCache = cache.New(time.Minute, time.Minute)
 	f.c.serviceCache.Set("current_service", model.Service{InputPrice: "1", OutputPrice: "1"}, cache.DefaultExpiration)
 	f.c.teeService.E2EEFeatures = []string{wire.FeatureResponseBind, wire.FeatureContentProof}
@@ -205,6 +208,7 @@ func runContentCase(t *testing.T, tc contentCase) contentTurn {
 	turn := contentTurn{f: f, sent: tc.request, forwarded: string(forwarded)}
 	turn.err = handle(ctx, resp, model.User{}, "0", forwarded, reqModel)
 	turn.status, turn.reply, turn.logged = rec.Code, rec.Body.String(), strings.Join(logger.lines, "\n")
+	turn.fee = strings.Join(*updates, "\n")
 	chatKey := rec.Header().Get("ZG-Res-Key")
 	if turn.sig, err = f.c.GetChatSignature(chatKey); err != nil || turn.status != http.StatusOK {
 		return turn // no answer was sent; the test looks at err
@@ -449,11 +453,26 @@ func (r *failingReader) Read([]byte) (int, error) { return 0, r.err }
 // that fails the request; in a stream the answer goes out, unsigned.
 func TestContentThatCannotBeHashed(t *testing.T) {
 	const huge = `{"id":"up-1","model":"served-model","choices":[{"index":0,"logprob":1e999}]}`
-	turn := runContentCase(t, contentCase{path: chatPath, request: openAIRequest, upstream: huge})
-	if turn.err == nil || turn.sig != nil {
-		t.Errorf("a response with no content hash was answered: err = %v, signature = %+v", turn.err, turn.sig)
+	// A prompt can bring such an answer about, so the work is billed.
+	for name, tc := range map[string]contentCase{
+		"openai": {path: chatPath, request: openAIRequest,
+			upstream: strings.Replace(openAIAnswer, "-1.1e-7", "1e999", 1)},
+		"anthropic": {path: messagesPath, request: claudeRequest,
+			upstream: strings.Replace(claudeAnswer, `{"type":"text","text":"2"}`, `{"type":"tool_use","id":"t","name":"f","input":{"n":1e999}}`, 1)},
+	} {
+		turn := runContentCase(t, tc)
+		if turn.err == nil || turn.sig != nil || turn.status == http.StatusOK {
+			t.Errorf("%s: a response with no content hash was answered: status %d, err = %v, signature = %+v", name, turn.status, turn.err, turn.sig)
+		}
+		if !strings.Contains(turn.fee, " 9 1 10 9 1 tokens") {
+			t.Errorf("%s: the fee written is %q, want 9 tokens in and 1 out", name, turn.fee)
+		}
+		tc.noProof = true
+		if turn = runContentCase(t, tc); turn.err != nil || !strings.Contains(turn.fee, " 9 1 10 9 1 tokens") {
+			t.Errorf("%s, no content proof: err = %v, the fee written is %q, want 9 tokens in and 1 out", name, turn.err, turn.fee)
+		}
 	}
-	turn = runContentCase(t, contentCase{path: chatPath, request: openAIStream, stream: true,
+	turn := runContentCase(t, contentCase{path: chatPath, request: openAIStream, stream: true,
 		upstream: "data: " + huge + "\n\n" + openAIEvents + openAIEnd})
 	if turn.err != nil || !strings.Contains(turn.received, `"content":"2"`) {
 		t.Errorf("the stream was cut: err = %v, received %s", turn.err, turn.received)

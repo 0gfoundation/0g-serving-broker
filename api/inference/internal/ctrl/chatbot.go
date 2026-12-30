@@ -322,6 +322,13 @@ func (c *Ctrl) handleChargingResponse(ctx *gin.Context, resp *http.Response, acc
 		if sealErr != nil {
 			// Fail-closed: never forward plaintext for a sealed request.
 			c.handleBrokerError(ctx, sealErr, "seal response")
+			if errors.Is(sealErr, errNoContentHash) {
+				// Not the broker's failure: the model answered, and a prompt can make it
+				// answer what has no content hash. The work is billed.
+				if err := c.decodeAndProcess(ctx, respBody, resp.Header.Get("Content-Encoding"), nil, outputPrice, false, reqModel); err != nil {
+					c.logger.Errorf("decode and process failed: %v", err)
+				}
+			}
 			return sealErr
 		}
 		outBody = sealed
