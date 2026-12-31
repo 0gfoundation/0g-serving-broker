@@ -518,8 +518,14 @@ func TestRequest_OversizedModelNameIsNotKept(t *testing.T) {
 		{chatService(), "/chat/completions", "application/json", []byte(`{"model":"` + long + `","messages":[]}`)},
 		{decisionsService(), "/decisions", "application/json", []byte(`{"model":"` + long + `","state":"s"}`)},
 		{whisperService(), "/audio/transcriptions", formType, form},
+		{multiModelService(t, chatService()), "/chat/completions", "application/json", []byte(`{"model":"` + long + `","messages":[]}`)},
+		{multiModelService(t, config.Service{Type: constant.ServiceTypeEmbedding, ModelType: "embed"}), "/embeddings", "application/json", []byte(`{"model":"` + long + `","input":"s"}`)},
 	} {
-		t.Run(tc.svc.Type, func(t *testing.T) {
+		name := tc.svc.Type
+		if tc.svc.HasMultiModelPricing() {
+			name += " multi-model"
+		}
+		t.Run(name, func(t *testing.T) {
 			c := newChatbotTestCtrl(t, tc.svc)
 			ctx, _ := newRenameCtx(tc.path, tc.contentType)
 			_, err := prepare(t, c, ctx, tc.body)
@@ -527,6 +533,49 @@ func TestRequest_OversizedModelNameIsNotKept(t *testing.T) {
 			require.NotContains(t, err.Error(), long)
 			require.Zero(t, mismatches(c, long))
 		})
+	}
+}
+
+// multiModelService is svc serving its one model through an allowlist.
+func multiModelService(t *testing.T, svc config.Service) config.Service {
+	t.Helper()
+	svc.UpstreamModel, svc.CanonicalID = "", ""
+	svc.ModelPricing = []config.ModelPricingEntry{{Model: svc.ModelType}}
+	require.NoError(t, svc.BuildModelPricingMap())
+	return svc
+}
+
+// A name of ordinary length is still counted there.
+func TestMultiModelRequest_RefusedNameIsCounted(t *testing.T) {
+	c := newChatbotTestCtrl(t, multiModelService(t, chatService()))
+	ctx, _ := newRenameCtx("/chat/completions", "application/json")
+	_, err := prepare(t, c, ctx, []byte(`{"model":"other","messages":[]}`))
+	require.ErrorContains(t, err, "other")
+	require.Equal(t, 1, mismatches(c, "other"))
+}
+
+// Go's multipart reader takes boundaries its writer refuses. A form that needs no
+// change must go through under any the reader takes.
+func TestMultipartRequest_UnusualBoundaryPassesWhenNothingChanges(t *testing.T) {
+	image := config.Service{Type: constant.ServiceTypeImageEditing, ModelType: "edit"}
+	for _, boundary := range []string{"a#b", "{a}", strings.Repeat("b", 80)} {
+		for _, tc := range []struct {
+			svc                config.Service
+			path, field, value string
+		}{
+			{image, "/images/edits", "response_format", "b64_json"},
+			{whisperService(), "/audio/transcriptions", "model", whisperOnChain},
+		} {
+			t.Run(tc.svc.Type+" "+boundary, func(t *testing.T) {
+				body := "--" + boundary + "\r\nContent-Disposition: form-data; name=\"" + tc.field + "\"\r\n\r\n" +
+					tc.value + "\r\n--" + boundary + "--\r\n"
+				c := newChatbotTestCtrl(t, tc.svc)
+				ctx, _ := newRenameCtx(tc.path, "multipart/form-data; boundary="+boundary)
+				forwarded, err := prepare(t, c, ctx, []byte(body))
+				require.NoError(t, err)
+				require.Equal(t, body, string(forwarded))
+			})
+		}
 	}
 }
 
@@ -550,4 +599,27 @@ func TestChatRequest_LoRAKeepsRemotelySignedBody(t *testing.T) {
 			require.Equal(t, want, modelOf(t, c.rewriteResponseModel(ctx, engine)))
 		}
 	}
+}
+
+// Image forms run to tens of megabytes, so a rewrite may hold one copy, not several.
+func TestRewriteMultipartResponseFormat_CopiesTheFormOnce(t *testing.T) {
+	const size = 8 << 20
+	var buf bytes.Buffer
+	w := multipart.NewWriter(&buf)
+	require.NoError(t, w.WriteField("response_format", "url"))
+	image, err := w.CreateFormFile("image", "a.png")
+	require.NoError(t, err)
+	_, err = image.Write(make([]byte, size))
+	require.NoError(t, err)
+	require.NoError(t, w.Close())
+
+	result := testing.Benchmark(func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			if _, _, err := rewriteMultipartResponseFormat(buf.Bytes(), w.FormDataContentType()); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	require.Less(t, result.AllocedBytesPerOp(), int64(size*3/2))
 }

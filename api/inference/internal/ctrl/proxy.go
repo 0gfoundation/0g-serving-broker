@@ -1550,6 +1550,15 @@ func (c *Ctrl) forwardedModel() string {
 // in the error and kept as a key by the mismatch limiter.
 const maxModelNameBytes = 1024
 
+// checkModelNameLength refuses a name too long to log or keep. The error leaves the
+// name out.
+func checkModelNameLength(requested string) error {
+	if len(requested) > maxModelNameBytes {
+		return fmt.Errorf("model name too long: %d bytes, at most %d", len(requested), maxModelNameBytes)
+	}
+	return nil
+}
+
 // checkRequestedModel refuses a model name this single-model service does not go
 // by, and counts the refusal against the caller.
 func (c *Ctrl) checkRequestedModel(requested, userAddr string) error {
@@ -1558,8 +1567,8 @@ func (c *Ctrl) checkRequestedModel(requested, userAddr string) error {
 		isModelAlias(requested, c.Service.ModelAliases) {
 		return nil
 	}
-	if len(requested) > maxModelNameBytes {
-		return fmt.Errorf("model name too long: %d bytes, at most %d", len(requested), maxModelNameBytes)
+	if err := checkModelNameLength(requested); err != nil {
+		return err
 	}
 
 	accepted := c.acceptedModelIDs()
@@ -1728,7 +1737,8 @@ func rewriteMultipartResponseFormat(body []byte, contentType string) (originalFo
 
 // rewriteMultipartField passes the value of every part called name through
 // rewrite, or appends one holding absent when the form has none. A form whose
-// values all come back unchanged is returned as it was.
+// values all come back unchanged is returned as it was, even
+// under a boundary that the reader takes and SetBoundary refuses.
 //
 // Uses mime/multipart.Reader so that adversarial file content (e.g. an image
 // byte sequence that happens to contain the literal string
@@ -1749,9 +1759,8 @@ func rewriteMultipartField(body []byte, contentType, name, absent string, rewrit
 	var buf bytes.Buffer
 	buf.Grow(len(body) + 256)
 	writer := multipart.NewWriter(&buf)
-	if err := writer.SetBoundary(boundary); err != nil {
-		return nil, fmt.Errorf("multipart: set boundary: %w", err)
-	}
+	// Only a form that has to change needs the writer to take its boundary.
+	boundaryErr := writer.SetBoundary(boundary)
 
 	found, changed := false, false
 	reader := multipart.NewReader(bytes.NewReader(body), boundary)
@@ -1789,6 +1798,9 @@ func rewriteMultipartField(body []byte, contentType, name, absent string, rewrit
 	}
 	if found && !changed {
 		return body, nil
+	}
+	if boundaryErr != nil {
+		return nil, fmt.Errorf("multipart: set boundary: %w", boundaryErr)
 	}
 	if !found {
 		if err := writer.WriteField(name, absent); err != nil {
@@ -1898,8 +1910,7 @@ func (c *Ctrl) ValidateModelAllowlist(ctx *gin.Context, body []byte, userAddr st
 
 	entry, resolved, err := c.Service.ResolveRequestedModel(requestModel, UpstreamIdentity(ctx))
 	if err != nil {
-		c.recordModelMismatch(userAddr, requestModel)
-		return nil, fmt.Errorf("model not supported: '%s' is not available for this service", requestModel)
+		return nil, c.refuseUnlistedModel(userAddr, requestModel)
 	}
 
 	// Forward the entry's upstream id (UpstreamModel when set, else its Model) so
@@ -1998,8 +2009,7 @@ func (c *Ctrl) ResolveModelForBilling(ctx *gin.Context, body []byte, contentType
 	}
 	_, resolved, err := c.Service.ResolveRequestedModel(requestModel, UpstreamIdentity(ctx))
 	if err != nil {
-		c.recordModelMismatch(userAddr, requestModel)
-		return fmt.Errorf("model not supported: '%s' is not available for this service", requestModel)
+		return c.refuseUnlistedModel(userAddr, requestModel)
 	}
 	ctx.Set(CtxKeyResolvedModel, resolved)
 	// Same identity stash as the JSON path (see ValidateModelAllowlist) so the
@@ -2009,11 +2019,15 @@ func (c *Ctrl) ResolveModelForBilling(ctx *gin.Context, body []byte, contentType
 	return nil
 }
 
-// recordModelMismatch records a rejected model request against the user's rate
-// limiter (to throttle clients that spam invalid model names) and logs it. Used
-// by both multi-model resolution paths (chatbot JSON and STT/video billing-only)
-// when ResolveRequestedModel reports the requested model is not allowed.
-func (c *Ctrl) recordModelMismatch(userAddr, requestModel string) {
+// refuseUnlistedModel records a rejected model request against the user's rate
+// limiter (to throttle clients that spam invalid model names), logs it, and
+// returns the error for the client. Used by both multi-model resolution paths
+// (chatbot JSON and STT/video billing-only) when ResolveRequestedModel reports
+// the requested model is not allowed.
+func (c *Ctrl) refuseUnlistedModel(userAddr, requestModel string) error {
+	if err := checkModelNameLength(requestModel); err != nil {
+		return err
+	}
 	c.logger.Warnf("Model allowlist rejected: user=%s, requested=%s", userAddr, requestModel)
 	if userAddr != "" && !c.IsWhitelistedUser(userAddr) {
 		rateLimiter := c.MismatchLimiter()
@@ -2023,4 +2037,5 @@ func (c *Ctrl) recordModelMismatch(userAddr, requestModel string) {
 				userAddr, requestModel, blockedUntil.Format("2006-01-02 15:04:05"))
 		}
 	}
+	return fmt.Errorf("model not supported: '%s' is not available for this service", requestModel)
 }
