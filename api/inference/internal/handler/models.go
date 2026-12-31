@@ -110,7 +110,9 @@ func toModelPricingTier(t config.PricingTier) ModelPricingTier {
 // when not configured (those cache-write tokens then bill at the default tier, or
 // at full input price when no premium applies).
 type ModelCacheTokenBilling struct {
-	Divisor                      int64 `json:"divisor"`
+	Divisor                      int64 `json:"divisor,omitempty"`
+	ReadMultiplierNumerator      int64 `json:"read_multiplier_numerator,omitempty"`
+	ReadMultiplierDenominator    int64 `json:"read_multiplier_denominator,omitempty"`
 	WriteMultiplierNumerator     int64 `json:"write_multiplier_numerator,omitempty"`
 	WriteMultiplierDenominator   int64 `json:"write_multiplier_denominator,omitempty"`
 	Write1hMultiplierNumerator   int64 `json:"write_1h_multiplier_numerator,omitempty"`
@@ -128,10 +130,14 @@ type ModelCacheTokenBilling struct {
 // advertised cache-write prices equal to what is charged, so consumers never have
 // to re-derive the fallback rule.
 func newModelCacheTokenBilling(cfg config.CacheTokenBillingConfig) *ModelCacheTokenBilling {
-	if !cfg.Enabled || cfg.Divisor <= 0 {
+	if !cfg.Enabled || (cfg.Divisor <= 0 && cfg.ReadMultiplierNumerator == 0) {
 		return nil
 	}
-	out := &ModelCacheTokenBilling{Divisor: cfg.Divisor}
+	out := &ModelCacheTokenBilling{
+		Divisor:                   cfg.Divisor,
+		ReadMultiplierNumerator:   cfg.ReadMultiplierNumerator,
+		ReadMultiplierDenominator: cfg.ReadMultiplierDenominator,
+	}
 	if cfg.WriteMultiplierEnabled() {
 		out.WriteMultiplierNumerator = cfg.WriteMultiplierNumerator
 		out.WriteMultiplierDenominator = cfg.WriteMultiplierDenominator

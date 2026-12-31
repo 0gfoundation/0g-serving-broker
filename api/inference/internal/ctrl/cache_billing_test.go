@@ -93,6 +93,71 @@ func TestEffectiveCacheWriteTokensNilDetails(t *testing.T) {
 	}
 }
 
+func TestComputeInputFeeGLM54Quote(t *testing.T) {
+	cfg := config.CacheTokenBillingConfig{Enabled: true, ReadMultiplierNumerator: 13, ReadMultiplierDenominator: 70}
+	for _, tc := range []struct {
+		prompt, hits, output int
+		wei, microUSD        int64
+	}{
+		{10000, 0, 1000, 147000, 17480},
+		{10000, 10000, 1000, 57428, 6650},
+		{10000, 7000, 1000, 84300, 9899},
+		{10, 5, 1, 102, 13},
+		{7, 70, 0, 14, 2},
+		{1, 1, 0, 2, 1},
+	} {
+		u := &Usage{PromptTokens: tc.prompt, CompletionTokens: tc.output, PromptTokensDetails: &PromptTokensDetails{CachedTokens: tc.hits}}
+		// Synthetic wei rates 11/37 expose early rounding. At 1330/4180
+		// nano-USD per token the read price is exactly 247 nano-USD.
+		for _, rate := range []struct {
+			input                 string
+			output, scale, target int64
+		}{{"11", 37, 1, tc.wei}, {"1330", 4180, 1000, tc.microUSD}} {
+			fee, err := computeInputFee(rate.input, u, cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			total := fee.Total.Int64() + rate.output*int64(u.CompletionTokens)
+			if got := (total + rate.scale - 1) / rate.scale; got != rate.target {
+				t.Errorf("%+v input %s: got %d, want %d", tc, rate.input, got, rate.target)
+			}
+		}
+	}
+}
+
+func TestComputeInputFeeReadFraction(t *testing.T) {
+	cfg := config.CacheTokenBillingConfig{Enabled: true, Divisor: 0, ReadMultiplierNumerator: 13, ReadMultiplierDenominator: 70}
+	const body = `{"usage":{"prompt_tokens":9,"completion_tokens":1,"prompt_tokens_details":{"cached_tokens":7}}}`
+	var chunk CompletionChunk
+	if err := json.Unmarshal([]byte(body), &chunk); err != nil {
+		t.Fatal(err)
+	}
+	stream := (&Ctrl{}).extractUsageFromLine([]byte("data: " + body))
+	for _, tc := range []struct {
+		name, price string
+		usage       *Usage
+		want        string
+	}{
+		{"JSON", "1330", chunk.Usage, "4389"}, // 2*1330 + 7*247
+		{"SSE", "1330", stream, "4389"},
+		{"floor once after multiplication", "101", stream, "333"}, // 202 + floor(9191/70)
+		{"above int64", "13300000000000000000", stream, "43890000000000000000"},
+		{"clamp hits", "1330", &Usage{PromptTokens: 1, PromptTokensDetails: &PromptTokensDetails{CachedTokens: 2}}, "247"},
+		{"miss", "1330", &Usage{PromptTokens: 1}, "1330"},
+		{"sub-wei", "1", &Usage{PromptTokens: 1, PromptTokensDetails: &PromptTokensDetails{CachedTokens: 1}}, "0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.usage == nil {
+				t.Fatal("missing usage")
+			}
+			got, err := computeInputFee(tc.price, tc.usage, cfg)
+			if err != nil || got.Total.String() != tc.want {
+				t.Fatalf("got %v, %v; want %s", got.Total, err, tc.want)
+			}
+		})
+	}
+}
+
 // TestComputeInputFee exercises the three-bucket input-fee split: cache-read
 // tokens at the discount (inputPrice/Divisor), cache-write tokens at the premium
 // (inputPrice*num/den), and everything else at full price. inputPrice is 100

@@ -1805,6 +1805,43 @@ func TestParseServingDomain(t *testing.T) {
 	}
 }
 
+func TestGetModelsCacheTokenBillingGLM54(t *testing.T) {
+	h := newModelsTestHandler(&mockModelsCtrl{
+		service: model.Service{
+			ModelType: "glm-5.4", Type: "chatbot", InputPrice: "11", OutputPrice: "37",
+			InputPriceUSDPerMillionTokens: "1.33", OutputPriceUSDPerMillionTokens: "4.18",
+		},
+		priceFeedIsUSD:          true,
+		cacheTokenBillingConfig: config.CacheTokenBillingConfig{Enabled: true, ReadMultiplierNumerator: 13, ReadMultiplierDenominator: 70},
+	})
+	w := performRequest(h.GetModels, "GET", "/v1/models", "", nil)
+	var resp ModelListResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil || w.Code != http.StatusOK || len(resp.Data) != 1 {
+		t.Fatalf("models: %s, %v", w.Body, err)
+	}
+	m := resp.Data[0]
+	if m.PricingUSD == nil || m.PricingUSD.Prompt != "0.00000133" || m.PricingUSD.Completion != "0.00000418" ||
+		m.Pricing == nil || m.Pricing.CacheTokenBilling == nil || m.Pricing.CacheTokenBilling.ReadMultiplierNumerator != 13 || m.Pricing.CacheTokenBilling.ReadMultiplierDenominator != 70 {
+		t.Fatalf("unexpected quote: %s", w.Body)
+	}
+}
+
+func TestNewModelCacheTokenBillingReadJSON(t *testing.T) {
+	for _, tc := range []struct {
+		cfg  config.CacheTokenBillingConfig
+		want string
+	}{
+		{config.CacheTokenBillingConfig{Enabled: true, Divisor: 4}, `{"divisor":4}`},
+		{config.CacheTokenBillingConfig{Enabled: true, ReadMultiplierNumerator: 13, ReadMultiplierDenominator: 70}, `{"read_multiplier_numerator":13,"read_multiplier_denominator":70}`},
+		{config.CacheTokenBillingConfig{ReadMultiplierNumerator: 13, ReadMultiplierDenominator: 70}, `null`},
+	} {
+		got, err := json.Marshal(newModelCacheTokenBilling(tc.cfg))
+		if err != nil || string(got) != tc.want {
+			t.Fatalf("got %s, %v; want %s", got, err, tc.want)
+		}
+	}
+}
+
 // TestNewModelCacheTokenBilling asserts the display struct surfaces the EFFECTIVE
 // cache-write fractions billing applies — in particular that an unset 1-hour tier
 // is advertised at the default multiplier it falls back to (computeInputFee), so

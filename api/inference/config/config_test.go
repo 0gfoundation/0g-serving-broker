@@ -2853,6 +2853,36 @@ func TestValidateBillingConfig_RejectsResolutionCaseCollision(t *testing.T) {
 	}
 }
 
+func TestCacheTokenBillingReadGuard(t *testing.T) {
+	const fraction = "cacheTokenBilling: {enabled: true, divisor: 0, readMultiplierNumerator: 13, readMultiplierDenominator: 70}\n"
+	cfg, err := loadYAML(t, modalitySingleModel+fraction)
+	if err != nil || cfg.CacheTokenBilling.ReadMultiplierNumerator != 13 || cfg.CacheTokenBilling.ReadMultiplierDenominator != 70 {
+		t.Fatalf("read fraction: %+v, %v", cfg.CacheTokenBilling, err)
+	}
+	for _, bad := range []string{
+		strings.Replace(fraction, "divisor: 0, ", "", 1),
+		strings.Replace(fraction, "divisor: 0", "divisor: 4", 1),
+		"cacheTokenBilling: {enabled: true, divisor: 0}\n", // what a legacy binary sees
+	} {
+		if _, err := loadYAML(t, modalitySingleModel+bad); err == nil || !strings.Contains(err.Error(), "divisor") {
+			t.Errorf("expected divisor error for %s, got %v", bad, err)
+		}
+	}
+	if _, err := loadYAML(t, multiModel("      "+strings.Replace(fraction, "divisor: 0, ", "", 1), "")); err == nil {
+		t.Fatal("accepted a per-model fraction without the guard")
+	}
+	if _, err := loadYAML(t, modalitySingleModel+strings.Replace(fraction, "13,", "13.5,", 1)); err == nil {
+		t.Fatal("accepted a fractional numerator")
+	}
+	merged, _, err := ApplyOverlay([]byte(modalitySingleModel+"cacheTokenBilling: {enabled: true, divisor: 4}\n"), []byte(fraction))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadYAML(t, string(merged)); err != nil {
+		t.Fatalf("valid read overlay: %v", err)
+	}
+}
+
 func TestValidateCacheTokenBilling(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -2860,6 +2890,15 @@ func TestValidateCacheTokenBilling(t *testing.T) {
 		wantErr bool
 	}{
 		{"enabled divisor 4 ok", CacheTokenBillingConfig{Enabled: true, Divisor: 4}, false},
+		{"read 13/70", CacheTokenBillingConfig{Enabled: true, Divisor: 0, ReadMultiplierNumerator: 13, ReadMultiplierDenominator: 70}, false},
+		{"read with neutral divisor", CacheTokenBillingConfig{Enabled: true, Divisor: 1, ReadMultiplierNumerator: 13, ReadMultiplierDenominator: 70}, true},
+		{"disabled read", CacheTokenBillingConfig{ReadMultiplierNumerator: 13, ReadMultiplierDenominator: 70}, true},
+		{"read conflicts with divisor", CacheTokenBillingConfig{Enabled: true, Divisor: 4, ReadMultiplierNumerator: 13, ReadMultiplierDenominator: 70}, true},
+		{"missing read numerator", CacheTokenBillingConfig{Enabled: true, Divisor: 1, ReadMultiplierDenominator: 70}, true},
+		{"missing read denominator", CacheTokenBillingConfig{Enabled: true, Divisor: 1, ReadMultiplierNumerator: 13}, true},
+		{"negative read", CacheTokenBillingConfig{Enabled: true, Divisor: 1, ReadMultiplierNumerator: -1, ReadMultiplierDenominator: 70}, true},
+		{"read parity", CacheTokenBillingConfig{Enabled: true, Divisor: 1, ReadMultiplierNumerator: 1, ReadMultiplierDenominator: 1}, true},
+		{"read premium", CacheTokenBillingConfig{Enabled: true, Divisor: 1, ReadMultiplierNumerator: 70, ReadMultiplierDenominator: 13}, true},
 		{"enabled divisor 1 ok", CacheTokenBillingConfig{Enabled: true, Divisor: 1}, false},
 		{"enabled divisor 0 rejected (would divide-by-zero)", CacheTokenBillingConfig{Enabled: true, Divisor: 0}, true},
 		{"enabled negative divisor rejected", CacheTokenBillingConfig{Enabled: true, Divisor: -2}, true},

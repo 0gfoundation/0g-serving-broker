@@ -104,6 +104,7 @@ func TestModalityPricing_Rejects(t *testing.T) {
 	}
 	const tiers = "tieredPricing:\n  enabled: true\n  tiers:\n    - {maxInputTokens: 0, inputMultiplier: 1, outputMultiplier: 1}\n"
 	const cache = "cacheTokenBilling: {enabled: true, divisor: 5}\n"
+	const fraction = "cacheTokenBilling: {enabled: true, divisor: 0, readMultiplierNumerator: 13, readMultiplierDenominator: 70}\n"
 	const entryTiers = "      tiers:\n        - {maxInputTokens: 0, inputMultiplier: 1, outputMultiplier: 1}\n"
 	const entryCache = "      cacheTokenBilling: {enabled: true, divisor: 5}\n"
 	cases := map[string]string{
@@ -117,6 +118,8 @@ func TestModalityPricing_Rejects(t *testing.T) {
 		"output audio below 1x":     modalitySingleModel + shape("", `audio: "1/2"`),
 		"service + tieredPricing":   modalitySingleModel + omniShapeYAML + tiers,
 		"service + cache divisor 5": modalitySingleModel + omniShapeYAML + cache,
+		"service + read fraction":   modalitySingleModel + omniShapeYAML + fraction,
+		"entry + read fraction":     multiModel(omniEntryShapeYAML+"      "+fraction, ""),
 		"per-model bad value":       multiModel(entryShape(`audio: "0/1"`, ""), ""),
 		"per-model + own tiers":     multiModel(omniEntryShapeYAML+entryTiers, ""),
 		"per-model + own cache":     multiModel(omniEntryShapeYAML+entryCache, ""),

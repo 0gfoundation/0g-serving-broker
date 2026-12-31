@@ -83,6 +83,15 @@ service:
   #   # Unset = enabled/disabled. Set it on every modelPricing entry of the model.
   #   # MiniMax-M3 rejects "enabled", so it needs:
   #   # thinkingTypes: [adaptive, disabled]
+# Optional cache read discount: $1.33/M input × 13/70 = $0.247/M cached.
+# Pin a compatible broker and controller. Keep explicit divisor: 0 so older
+# versions reject this config. For integer discounts use only enabled and
+# divisor >= 1. A modelPricing entry can override the entire block.
+# cacheTokenBilling:
+#   enabled: true
+#   divisor: 0
+#   readMultiplierNumerator: 13
+#   readMultiplierDenominator: 70
 # Optional: per-modality chat pricing, as multiples ("num" or "num/den", no
 # spaces) of inputPrice / outputPrice. Billed from the upstream's
 # prompt_tokens_details (text/image/video/audio_tokens) and
@@ -90,7 +99,7 @@ service:
 # flat. input: image / video / audio, each in [1, 100]. output: text_only_input
 # in (0, 1] (output rate when the input had no media) and audio in [1, 100]
 # (audio output; the response's other completion tokens are then free).
-# Cannot be combined with tieredPricing or cacheTokenBilling (divisor > 1).
+# Cannot be combined with tieredPricing or any cache read discount.
 # A service.modelPricing entry may set its own modalityPricing.
 # Example: Alibaba qwen3-omni-flash (text 1.8, image/video 3.3, audio 15.8;
 # output 12.7, text-only 6.9, audio 62.6 per 1M tokens):
