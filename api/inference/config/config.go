@@ -1073,7 +1073,7 @@ type PriceFeedConfig struct {
 // CacheTokenBillingConfig defines configuration for cache-aware token billing.
 // When enabled, cache-READ input tokens (reported by the LLM via
 // prompt_tokens_details.cached_tokens, or Anthropic's cache_read_input_tokens)
-// are billed at a discounted rate: inputPrice / Divisor.
+// are billed at inputPrice / Divisor or an explicit fraction of inputPrice.
 //
 // Optionally, cache-WRITE tokens (cache creation) are billed at a premium in up
 // to two tiers, mirroring how upstreams (Anthropic/Bedrock) price cache writes by
@@ -1096,6 +1096,11 @@ type PriceFeedConfig struct {
 type CacheTokenBillingConfig struct {
 	Enabled bool  `yaml:"enabled"` // Enable cache-aware billing (default: false)
 	Divisor int64 `yaml:"divisor"` // Discount divisor for cache-read tokens (e.g., 4 means 25% of full price)
+	// For a non-reciprocal read discount, set divisor: 0 and both fields
+	// (e.g. 13/70 for $0.247 per million at $1.33 input). Zero/zero keeps
+	// legacy divisor billing. Round down once per request's read bucket.
+	ReadMultiplierNumerator   int64 `yaml:"readMultiplierNumerator,omitempty"`
+	ReadMultiplierDenominator int64 `yaml:"readMultiplierDenominator,omitempty"`
 	// WriteMultiplierNumerator / WriteMultiplierDenominator express the DEFAULT
 	// (5-minute) cache-write premium as a fraction of the input price
 	// (fee = inputPrice * num / den). When set, the fraction must be >= 1x
@@ -1126,7 +1131,31 @@ func (c *CacheTokenBillingConfig) Write1hMultiplierEnabled() bool {
 	return c.Enabled && c.Write1hMultiplierNumerator > 0 && c.Write1hMultiplierDenominator > 0
 }
 
-// validateCacheTokenBilling rejects a divisor < 1 when caching is enabled: a 0
+// validateReadYAML checks the original scalars before yaml.v2's conversion
+// to int64 can truncate a fractional value. Older brokers ignore both new
+// fields; an explicit zero divisor forces them to reject the configuration.
+func validateReadYAML(prefix, serviceType string, block interface{}) error {
+	m, _ := block.(map[interface{}]interface{})
+	_, hasNum := m["readMultiplierNumerator"]
+	_, hasDen := m["readMultiplierDenominator"]
+	if !hasNum && !hasDen {
+		return nil
+	}
+	if serviceType != constant.ServiceTypeChatbot {
+		return fmt.Errorf("invalid config: %s read multiplier requires a chatbot service", prefix)
+	}
+	if m["divisor"] != 0 {
+		return fmt.Errorf("invalid config: %s requires explicit divisor: 0 with a read multiplier", prefix)
+	}
+	for _, key := range []string{"readMultiplierNumerator", "readMultiplierDenominator"} {
+		if value, ok := m[key].(int); !ok || value <= 0 {
+			return fmt.Errorf("invalid config: %s.%s must be a positive integer", prefix, key)
+		}
+	}
+	return nil
+}
+
+// validateCacheTokenBilling requires a positive divisor outside fraction mode: a 0
 // divisor would divide-by-zero panic at billing time (fee = price*tokens/divisor)
 // and a negative one would produce a garbage/negative discount. Each write
 // multiplier fraction (default and 1-hour) is validated the same way: if either
@@ -1135,7 +1164,14 @@ func (c *CacheTokenBillingConfig) Write1hMultiplierEnabled() bool {
 // >= 1x. prefix labels the source (service-level "cacheTokenBilling" or a
 // per-model entry).
 func validateCacheTokenBilling(prefix string, c *CacheTokenBillingConfig) error {
-	if c.Enabled && c.Divisor < 1 {
+	if n, d := c.ReadMultiplierNumerator, c.ReadMultiplierDenominator; n != 0 || d != 0 {
+		if n <= 0 || n >= d {
+			return fmt.Errorf("invalid config: %s requires 0 < readMultiplierNumerator < readMultiplierDenominator, got %d/%d", prefix, n, d)
+		}
+		if !c.Enabled || c.Divisor != 0 {
+			return fmt.Errorf("invalid config: %s requires enabled: true and divisor: 0 with a read multiplier", prefix)
+		}
+	} else if c.Enabled && c.Divisor < 1 {
 		return fmt.Errorf("invalid config: %s.divisor must be >= 1 when enabled, got %d", prefix, c.Divisor)
 	}
 	if err := validateWriteMultiplier(prefix, "writeMultiplier", c.WriteMultiplierNumerator, c.WriteMultiplierDenominator); err != nil {
@@ -1172,7 +1208,7 @@ func validateCacheTokenBilling(prefix string, c *CacheTokenBillingConfig) error 
 
 // validateModalityPricing refuses a modality price shape the router would not
 // accept (modalprice.Parse), and one combined with tiered pricing or a cache
-// discount (divisor > 1): the shared fee rule (modalprice.Factors) is defined
+// discount (divisor > 1 or read fraction): the shared fee rule (modalprice.Factors) is defined
 // only for a flat base price, so the router bills such an endpoint flat while
 // the broker would settle the blended fee. tiered and cache are what applies
 // to the same service or model.
@@ -1186,6 +1222,9 @@ func validateModalityPricing(prefix string, m *modalprice.Published, tiered bool
 	}
 	if tiered {
 		return fmt.Errorf("invalid config: %s cannot be combined with tiered pricing on the same service or model", prefix)
+	}
+	if cache.Enabled && cache.ReadMultiplierNumerator > 0 {
+		return fmt.Errorf("invalid config: %s cannot be combined with a cacheTokenBilling read multiplier on the same service or model", prefix)
 	}
 	if cache.Enabled && cache.Divisor > 1 {
 		return fmt.Errorf("invalid config: %s cannot be combined with cacheTokenBilling (divisor %d) on the same service or model", prefix, cache.Divisor)
@@ -3845,7 +3884,17 @@ func applyAndValidateWith(cfg *Config, raw map[string]interface{}, overrides fun
 		}
 	}
 
-	// Service-level cache-discount divisor (also covers the single-model path).
+	if err := validateReadYAML("cacheTokenBilling", cfg.Service.Type, raw["cacheTokenBilling"]); err != nil {
+		return err
+	}
+	serviceRaw, _ := raw["service"].(map[interface{}]interface{})
+	entries, _ := serviceRaw["modelPricing"].([]interface{})
+	for i, item := range entries {
+		entry, _ := item.(map[interface{}]interface{})
+		if err := validateReadYAML(fmt.Sprintf("service.modelPricing[%d].cacheTokenBilling", i), cfg.Service.Type, entry["cacheTokenBilling"]); err != nil {
+			return err
+		}
+	}
 	if err := validateCacheTokenBilling("cacheTokenBilling", &cfg.CacheTokenBilling); err != nil {
 		return err
 	}

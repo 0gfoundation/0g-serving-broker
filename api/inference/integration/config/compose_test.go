@@ -9,6 +9,20 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+func TestCacheTokenBillingReadMerge(t *testing.T) {
+	var base, user Config
+	if err := yaml.Unmarshal([]byte("cacheTokenBilling: {enabled: true, divisor: 0, readMultiplierNumerator: 13, readMultiplierDenominator: 70}"), &user); err != nil {
+		t.Fatal(err)
+	}
+	mergeConfigs(&base, &user)
+	if c := base.CacheTokenBilling; !c.Enabled || c.Divisor == nil || *c.Divisor != 0 || c.ReadMultiplierNumerator != 13 || c.ReadMultiplierDenominator != 70 {
+		t.Fatalf("merged cache billing: %+v", c)
+	}
+	if out, err := yaml.Marshal(base.CacheTokenBilling); err != nil || !strings.Contains(string(out), "divisor: 0") {
+		t.Fatalf("lost legacy guard: %s, %v", out, err)
+	}
+}
+
 // renderCompose renders the compose template the way generateDockerCompose does, without
 // writing a file.
 func renderCompose(t *testing.T, data TemplateData) string {

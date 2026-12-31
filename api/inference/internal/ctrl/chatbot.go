@@ -1016,11 +1016,10 @@ type inputFeeBreakdown struct {
 }
 
 // addTierFee returns base + inputPrice*tokens*num/den. It is the shared per-tier
-// multiply-then-divide used for both the default and 1-hour cache-write premiums,
+// multiply-then-divide used for cache reads and both cache-write premiums,
 // keeping all fraction arithmetic in integer big.Int to avoid precision loss.
 //
-// Callers must only invoke it with den > 0 (guaranteed by the writeDen/write1hDen
-// carve-out gates in computeInputFee). The explicit guard keeps a future caller
+// Callers must only invoke it with den > 0. The explicit guard keeps a future caller
 // that forgets that precondition from hitting a big.Int divide-by-zero panic on
 // the settlement path — it returns an error instead.
 func addTierFee(base *big.Int, inputPrice string, tokens int, num, den int64) (*big.Int, error) {
@@ -1039,7 +1038,7 @@ func addTierFee(base *big.Int, inputPrice string, tokens int, num, den int64) (*
 // computeInputFee calculates the total input-token fee, splitting PromptTokens
 // into disjoint buckets when cacheTokenBilling is enabled:
 //
-//   - cache-read tokens      → inputPrice / Divisor                       (discount)
+//   - cache-read tokens      → inputPrice * ReadNum / ReadDen (default 1/Divisor)
 //   - default cache-write    → inputPrice * WriteNum / WriteDen           (premium)
 //   - 1-hour cache-write     → inputPrice * Write1hNum / Write1hDen       (premium)
 //   - everything else        → inputPrice                                 (full price)
@@ -1109,13 +1108,11 @@ func computeInputFee(inputPrice string, usage *Usage, cacheBilling config.CacheT
 	}
 
 	if cachedTokens > 0 {
-		// cachedFee = inputPrice * cachedTokens / Divisor
-		cachedFullFee, err := util.Multiply(inputPrice, int64(cachedTokens))
-		if err != nil {
-			return inputFeeBreakdown{}, errors.Wrap(err, "Error calculating cached input fee")
+		num, den := int64(1), cacheBilling.Divisor
+		if cacheBilling.ReadMultiplierNumerator > 0 {
+			num, den = cacheBilling.ReadMultiplierNumerator, cacheBilling.ReadMultiplierDenominator
 		}
-		cachedFee := new(big.Int).Div(cachedFullFee, big.NewInt(cacheBilling.Divisor))
-		inputFee, err = util.Add(inputFee, cachedFee)
+		inputFee, err = addTierFee(inputFee, inputPrice, cachedTokens, num, den)
 		if err != nil {
 			return inputFeeBreakdown{}, errors.Wrap(err, "Error adding cached input fee")
 		}
@@ -1185,9 +1182,13 @@ func (c *Ctrl) updateAccountWithUsage(ctx context.Context, usage *Usage, outputP
 	}
 	inputFee := fee.Total
 	if fee.CachedTokens > 0 || fee.WriteTokens > 0 || fee.Write1hTokens > 0 {
-		c.logger.Infof("Cache token billing: prompt_tokens=%d, cache_read=%d, cache_write=%d, cache_write_1h=%d, full=%d, divisor=%d, writeMultiplier=%d/%d, write1hMultiplier=%d/%d, inputFee=%s",
+		readRate := fmt.Sprintf("divisor=%d", cacheBilling.Divisor)
+		if cacheBilling.ReadMultiplierNumerator > 0 {
+			readRate = fmt.Sprintf("readMultiplier=%d/%d", cacheBilling.ReadMultiplierNumerator, cacheBilling.ReadMultiplierDenominator)
+		}
+		c.logger.Infof("Cache token billing: prompt_tokens=%d, cache_read=%d, cache_write=%d, cache_write_1h=%d, full=%d, %s, writeMultiplier=%d/%d, write1hMultiplier=%d/%d, inputFee=%s",
 			usage.PromptTokens, fee.CachedTokens, fee.WriteTokens, fee.Write1hTokens, fee.FullTokens,
-			cacheBilling.Divisor, cacheBilling.WriteMultiplierNumerator, cacheBilling.WriteMultiplierDenominator,
+			readRate, cacheBilling.WriteMultiplierNumerator, cacheBilling.WriteMultiplierDenominator,
 			cacheBilling.Write1hMultiplierNumerator, cacheBilling.Write1hMultiplierDenominator, inputFee.String())
 	}
 

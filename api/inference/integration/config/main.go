@@ -296,7 +296,9 @@ type Config struct {
 	Controller        ControllerConfig `yaml:"controller,omitempty"`
 	CacheTokenBilling struct {
 		Enabled                      bool  `yaml:"enabled,omitempty"`
-		Divisor                      int64 `yaml:"divisor,omitempty"`
+		Divisor                      *int64 `yaml:"divisor,omitempty"`
+		ReadMultiplierNumerator      int64 `yaml:"readMultiplierNumerator,omitempty"`
+		ReadMultiplierDenominator    int64 `yaml:"readMultiplierDenominator,omitempty"`
 		WriteMultiplierNumerator     int64 `yaml:"writeMultiplierNumerator,omitempty"`
 		WriteMultiplierDenominator   int64 `yaml:"writeMultiplierDenominator,omitempty"`
 		Write1hMultiplierNumerator   int64 `yaml:"write1hMultiplierNumerator,omitempty"`
@@ -2193,6 +2195,9 @@ func normalizePriceFields(config *Config) {
 }
 
 func mergeConfigs(base, user *Config) {
+	if user.CacheTokenBilling.ReadMultiplierNumerator != 0 || user.CacheTokenBilling.ReadMultiplierDenominator != 0 {
+		base.CacheTokenBilling = user.CacheTokenBilling
+	}
 	// Merge with user config taking precedence
 	if user.AllowOrigins != nil {
 		base.AllowOrigins = user.AllowOrigins
