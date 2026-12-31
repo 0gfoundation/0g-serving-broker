@@ -180,7 +180,7 @@ func TestRuntimeNewAPI(t *testing.T) {
 	const tiered = `"ratio":3,"completion":3,"cache_read":"299/2995","cache_write":"5/4","cache_write_1h":"2/1","tiers":[{"max_in":32000,"in":"1","out":"1"},{"max_in":0,"in":"2","out":"3/2"}]`
 	edit("PUT", "models/gpt-4o@beta", strings.Replace(model, `"ratio":2,"completion":3`, tiered, 1), 200)
 	require.Contains(t, invoke(h, "/api/pricing", "", "", "").Body.String(), "cap:tools,cache:10,cacher:299/2995,cachew:5/4,cachew1h:2/1,tiers:32000=1:1;0=2:3/2")
-	edit("PUT", "models/gpt-4o@beta", strings.Replace(model, `"ratio":2`, `"ratio":3`, 1), 200)
+	edit("PUT", "models/gpt-4o@beta?confirm_price_removal=true", strings.Replace(model, `"ratio":2`, `"ratio":3`, 1), 200)
 	require.NotContains(t, invoke(h, "/api/pricing", "", "", "").Body.String(), "cache:10")
 	chat := func(alias string, stream bool) string {
 		vendor := strings.Split(alias, "@")[1]
@@ -209,7 +209,9 @@ func TestRuntimeNewAPI(t *testing.T) {
 		checkBill(chat("gpt-4o@alpha", stream), 6)
 	}
 	const alpha = `{"channel":"alpha","upstream_model":"gpt-4o","pricing":{"ratio":1,"completion":1},"enabled":true}`
-	edit("PUT", "models/gpt-4o@alpha", alpha, 200)
+	edit("PUT", "models/gpt-4o@alpha", alpha, 409)
+	checkBill(chat("gpt-4o@alpha", false), 6)
+	edit("PUT", "models/gpt-4o@alpha?confirm_price_removal=true", alpha, 200)
 	require.NotContains(t, invoke(h, "/api/pricing", "", "", "").Body.String(), "cache:4")
 	checkBill(chat("gpt-4o@alpha", false), 12)
 	// Adding a sibling must preserve existing aliases. A price-only edit
@@ -427,6 +429,14 @@ func TestRuntimeNewAPI(t *testing.T) {
 	edit("PUT", "models/gpt-4o@beta", changed, 503)
 	h.operator.call = original
 	require.Contains(t, h.operator.unconfirmed, "gpt-4o@beta")
+	require.Contains(t, invoke(h, "/api/pricing", "", "", "").Body.String(), `"completion_ratio":5`)
+	checkBill(chat("gpt-4o@beta", false), 40)
+	h.operator.call = func(socket, op string, in, out any) error {
+		require.Equal(t, "price", op)
+		return fmt.Errorf("unavailable before write")
+	}
+	edit("PUT", "models/gpt-4o@beta", strings.Replace(model, `"completion":3`, `"completion":7`, 1), 503)
+	h.operator.call = original
 	require.Contains(t, invoke(h, "/api/pricing", "", "", "").Body.String(), `"completion_ratio":5`)
 	checkBill(chat("gpt-4o@beta", false), 40)
 	chat("gpt-4o@alpha", false)

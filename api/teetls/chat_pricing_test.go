@@ -86,14 +86,14 @@ func TestRuntimeTariffEdits(t *testing.T) {
 	fail = true
 	put(path, tiered, 503)
 	require.Equal(t, int64(5), *a.current.Models["model@beta"].Pricing.CacheDivisor)
-	require.Equal(t, attempts[0], a.unconfirmed["model@beta"])
+	require.Equal(t, attempts[0], a.unconfirmed["model@beta"].RuntimePrice)
 	require.Len(t, attempts[0].Tiers, 3)
 	fail = false
 	put(path, tiered, 200)
 	require.Empty(t, a.unconfirmed)
 	put(path, strings.Replace(tiered, "32000", "33000", 1), 200)
 	require.Equal(t, int64(33000), *attempts[2].Tiers[0].MaxIn)
-	put(path, runtimeModelBody, 200)
+	put(path+"?confirm_price_removal=true", runtimeModelBody, 200)
 	require.Equal(t, ChatPricing{}, attempts[3].ChatPricing)
 	limit := with(strings.Replace(tierExample, "128000", "100000000", 1))
 	put(path+"?dry_run=true", limit, 200)
@@ -192,7 +192,7 @@ func TestRuntimeQuoteIsOneTariff(t *testing.T) {
 	check(2, 3, newTags, 2, newTags) // lost ACK of a complete write
 	require.Equal(t, 200, put(path, target))
 	check(2, 3, "cache:5", 2, newTags) // stale read returns after commit
-	require.Equal(t, 200, put(path, runtimeModelBody))
+	require.Equal(t, 200, put(path+"?confirm_price_removal=true", runtimeModelBody))
 	check(2, 3, newTags, 2, "")
 }
 
@@ -200,7 +200,7 @@ func TestRuntimeQuoteIsolation(t *testing.T) {
 	fail := true
 	h := managementFixture(t, func(_ string, op string, in, out any) error {
 		if op == "reset" {
-			*out.(*bool) = false // public readback unavailable on startup
+			*out.(*map[string]bool) = map[string]bool{} // public readback unavailable on startup
 		}
 		if op == "price" && fail {
 			return errInvalidRuntime
@@ -239,8 +239,8 @@ func TestRuntimeQuoteIsolation(t *testing.T) {
 	const baseline = `"completion_ratio":3,"quota_type":0`
 	const mismatch = `"completion_ratio":6,"quota_type":0`
 	const target = `"completion_ratio":6,"quota_type":0,"tags":"cache:5"`
-	check(baseline, "x@beta", "y@beta")
 	check(mismatch, "y@beta")
+	require.NotContains(t, h.snapshot().unverified, "y@beta")
 	body := strings.Replace(runtimeModelBody, `"completion":3`, `"completion":6,"cache_divisor":5`, 1)
 	put("models/x@beta", body, 503)
 	check(baseline, "x@beta", "y@beta")
@@ -294,7 +294,7 @@ func TestUnconfirmedLastTagRemoval(t *testing.T) {
 			fail := true
 			h := managementFixture(t, func(_ string, op string, in, out any) error {
 				if op == "reset" {
-					*out.(*bool) = verified
+					*out.(*map[string]bool) = map[string]bool{"model@beta": verified}
 				}
 				if op == "price" && fail {
 					return errInvalidRuntime // Configure unreachable before any write
@@ -313,7 +313,7 @@ func TestUnconfirmedLastTagRemoval(t *testing.T) {
 			require.NoError(t, a.resetCatalog(a.current))
 			live := h.snapshot()
 			h.publishCatalog(live.shell, live.catalog)
-			put(path, runtimeModelBody, 503)
+			put(path+"?confirm_price_removal=true", runtimeModelBody, 503)
 			require.Contains(t, a.unconfirmed, "model@beta")
 			check := func(extra string, visible bool, tags string) {
 				t.Helper()
@@ -335,7 +335,7 @@ func TestUnconfirmedLastTagRemoval(t *testing.T) {
 			}
 			check(`,"tags":"cache:5"`, true, "cache:5")
 			fail = false
-			put(path, runtimeModelBody, 200)
+			put(path+"?confirm_price_removal=true", runtimeModelBody, 200)
 			require.Empty(t, a.unconfirmed)
 			check(`,"tags":"cache:5"`, true, "")
 		})
@@ -375,7 +375,7 @@ func TestRuntimeHourlyWriteOnly(t *testing.T) {
 	put(path, next, 200)
 	require.Empty(t, a.unconfirmed)
 	require.Equal(t, "3/1", a.current.Models["model@beta"].Pricing.CacheWrite1h)
-	put(path, base, 200)
+	put(path+"?confirm_price_removal=true", base, 200)
 	require.Equal(t, []string{"3/1", "3/1", ""}, attempts)
 	require.Empty(t, a.current.Models["model@beta"].Pricing.CacheWrite1h)
 }

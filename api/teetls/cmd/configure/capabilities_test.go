@@ -58,3 +58,17 @@ func TestCapabilityProvisionAndReadback(t *testing.T) {
 		require.ErrorContains(t, a.catalog(p, true), "unexpected model metadata")
 	}
 }
+
+func TestChatCapabilityErrorNamesModel(t *testing.T) {
+	cfg, err := teetls.Load("../../deploy/line.example.json")
+	require.NoError(t, err)
+	const alias = "embed@beta"
+	cfg.Vendors = map[string]teetls.Vendor{"beta": {
+		Auth:       &teetls.UpstreamAuth{Type: "bearer", KeyEnv: "TEETLS_UPSTREAM_BETA_KEY"},
+		Operations: map[string]string{"/embeddings": "/embeddings"},
+		Models:     map[string]string{alias: "embed"},
+	}}
+	rate := 1.0
+	_, err = buildPlan(cfg, map[string]modelPlan{alias: {Ratio: &rate, Completion: &rate, Capabilities: []string{"tools"}}})
+	require.ErrorContains(t, err, "chat capabilities require Chat Completions for "+alias)
+}

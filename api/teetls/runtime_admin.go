@@ -83,7 +83,7 @@ type runtimeAdmin struct {
 	grants             map[string]allowlist.Vendor
 	height             uint64
 	access             atomic.Pointer[channelAccess]
-	unconfirmed        map[string]RuntimePrice
+	unconfirmed        map[string]*pendingPrice
 	unverifiedBaseline map[string]bool // Baseline has never passed public price verification.
 }
 
@@ -95,18 +95,16 @@ type RelayUpdate struct {
 
 // Only startup resets the private relay. Live additions never delete resources.
 func (a *runtimeAdmin) resetCatalog(c RuntimeConfig) error {
-	var confirmed bool
+	var confirmed map[string]bool
 	if err := a.call(configureSocket, "reset", RelayUpdate{RuntimeConfig: c}, &confirmed); err != nil {
 		return err
 	}
-	if !confirmed {
-		a.unconfirmed = make(map[string]RuntimePrice)
-		a.unverifiedBaseline = make(map[string]bool)
-		for name, m := range c.Models {
-			a.unconfirmed[name] = m.Pricing
+	a.unverifiedBaseline = make(map[string]bool)
+	for name := range c.Models {
+		if !confirmed[name] {
 			a.unverifiedBaseline[name] = true
+			log.Printf("TeeTLS baseline price unconfirmed model=%q", name)
 		}
-		log.Print("TeeTLS baseline prices unconfirmed, retry via model PUT")
 	}
 	return nil
 }
@@ -196,35 +194,52 @@ func (l *Line) publishCatalog(shell *Shell, catalog map[string]lineRoute) {
 
 // A price never changes the proof route. Keep its administrative ETag
 // independent of the Egress revision and never wait on a stream to change it.
-func (l *Line) reprice(w http.ResponseWriter, next RuntimeConfig, alias string, dry bool) {
+func (l *Line) reprice(w http.ResponseWriter, next RuntimeConfig, alias string, dry, confirm bool) {
 	a := l.operator
-	if !dry {
-		live := l.snapshot()
-		m := next.Models[alias]
-		old := a.current.Models[alias].Pricing
-		one := RuntimeConfig{Models: map[string]RuntimeModel{alias: m}, Vendors: map[string]RuntimeVendor{m.Channel: next.Vendors[m.Channel]}}
-		err := a.call(configureSocket, "price", one, nil)
-		oldJSON, _ := json.Marshal(old)
-		newJSON, _ := json.Marshal(m.Pricing)
-		log.Printf("TeeTLS price model=%q previous_configured=%s previous_verified=%t requested=%s confirmed=%t version=%s", alias, oldJSON, !a.unverifiedBaseline[alias], newJSON, err == nil, next.Version)
-		if err != nil {
-			if a.unconfirmed == nil {
-				a.unconfirmed = make(map[string]RuntimePrice)
-			}
-			a.unconfirmed[alias] = m.Pricing
-			a.current.Version = next.Version
-			l.publishCatalog(live.shell, live.catalog)
-			w.Header().Set("ETag", `"`+next.Version+`"`)
+	m := next.Models[alias]
+	old := a.current.Models[alias].Pricing
+	prior := a.unconfirmed[alias]
+	removed := priceRemovals(old, m.Pricing, prior)
+	if dry || len(removed) > 0 && !confirm {
+		from, _ := old.Tariff(m.Capabilities)
+		to, _ := m.Pricing.Tariff(m.Capabilities)
+		preview := map[string]any{"version": a.current.Version, "dry_run": dry, "old_tags": from.Tags, "new_tags": to.Tags, "removed_fields": removed}
+		w.Header().Set("ETag", `"`+a.current.Version+`"`)
+		if !dry {
+			preview["error"] = "price_removal_confirmation_required"
 			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(503)
-			lineJSON(w, map[string]string{"error": "price_unconfirmed", "version": next.Version})
-			return
+			w.WriteHeader(409)
 		}
-		delete(a.unconfirmed, alias)
-		delete(a.unverifiedBaseline, alias)
-		a.current = next
-		l.publishCatalog(live.shell, live.catalog)
+		lineJSON(w, preview)
+		return
 	}
+	live := l.snapshot()
+	one := RuntimeConfig{Models: map[string]RuntimeModel{alias: m}, Vendors: map[string]RuntimeVendor{m.Channel: next.Vendors[m.Channel]}}
+	err := a.call(configureSocket, "price", one, nil)
+	oldJSON, _ := json.Marshal(old)
+	newJSON, _ := json.Marshal(m.Pricing)
+	log.Printf("TeeTLS price model=%q previous_configured=%s previous_verified=%t requested=%s confirmed=%t version=%s", alias, oldJSON, !a.unverifiedBaseline[alias], newJSON, err == nil, next.Version)
+	if err != nil {
+		if a.unconfirmed == nil {
+			a.unconfirmed = make(map[string]*pendingPrice)
+		}
+		target := &pendingPrice{RuntimePrice: m.Pricing, removed: removed}
+		if prior != nil {
+			target.observed.Store(prior.observed.Load())
+		}
+		a.unconfirmed[alias] = target
+		a.current.Version = next.Version
+		l.publishCatalog(live.shell, live.catalog)
+		w.Header().Set("ETag", `"`+next.Version+`"`)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(503)
+		lineJSON(w, map[string]string{"error": "price_unconfirmed", "version": next.Version})
+		return
+	}
+	delete(a.unconfirmed, alias)
+	delete(a.unverifiedBaseline, alias)
+	a.current = next
+	l.publishCatalog(live.shell, live.catalog)
 	w.Header().Set("ETag", `"`+a.current.Version+`"`)
 	lineJSON(w, map[string]any{"version": a.current.Version, "dry_run": dry})
 }
@@ -239,19 +254,22 @@ func (c *RuntimeConfig) loadBaseline(cfg *Config, path string) error {
 		for alias, wire := range v.Models {
 			p, ok := prices[alias]
 			if !ok {
-				return errInvalidRuntime
+				return fmt.Errorf("%w: missing pricing for %q", errInvalidRuntime, alias)
 			}
 			if cfg.ChatModels == nil && !p.Configured() {
 				continue // Legacy flat and non-chat prices remain relay-owned.
 			}
 			if p.Ratio == nil {
-				return errInvalidRuntime
+				return fmt.Errorf("%w: missing ratio for %q", errInvalidRuntime, alias)
 			}
 			slices.Sort(p.Capabilities)
 			price := RuntimePrice{ChatPricing: p.ChatPricing, Ratio: *p.Ratio, Completion: p.Completion}
 			m := RuntimeModel{channel, wire, true, price, p.Capabilities}
-			if !m.validPrice() {
-				return errInvalidRuntime
+			if _, err := price.Tariff(m.Capabilities); err != nil {
+				return fmt.Errorf("%w: invalid tariff for %q: %w", errInvalidRuntime, alias, err)
+			}
+			if price.Completion == nil || !ValidChatPrice(price.Ratio, *price.Completion) {
+				return fmt.Errorf("%w: invalid token price for %q", errInvalidRuntime, alias)
 			}
 			c.Models[alias] = m
 		}
@@ -275,7 +293,7 @@ func BootRuntime(cfg *Config) error {
 		return err
 	}
 	if err := c.loadBaseline(cfg, managedPricingPath); err != nil {
-		return errInvalidRuntime
+		return fmt.Errorf("load runtime baseline: %w", err)
 	}
 	routes, err := c.RuntimeRoutes()
 	if err != nil {
@@ -339,7 +357,7 @@ func (l *Line) manage(w http.ResponseWriter, r *http.Request) {
 			Authorized         map[string]bool         `json:"authorized"`
 			Unconfirmed        map[string]RuntimePrice `json:"unconfirmed_prices,omitempty"`
 			UnverifiedBaseline map[string]bool         `json:"unverified_baseline,omitempty"`
-		}{a.current, grants, grants.authorized(), a.unconfirmed, a.unverifiedBaseline})
+		}{a.current, grants, grants.authorized(), a.pendingPrices(), a.unverifiedBaseline})
 		return
 	}
 	if r.Method != "PUT" {
@@ -347,7 +365,8 @@ func (l *Line) manage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	dry := r.URL.RawQuery == "dry_run=true"
-	if !dry && r.URL.RawQuery != "" {
+	confirm := r.URL.RawQuery == "confirm_price_removal=true" && strings.HasPrefix(r.URL.Path, "/internal/models/")
+	if !dry && !confirm && r.URL.RawQuery != "" {
 		rejectEdit(w, 400, "invalid_query")
 		return
 	}
@@ -422,16 +441,20 @@ func (l *Line) manage(w http.ResponseWriter, r *http.Request) {
 				rejectEdit(w, 409, "immutable_model")
 				return
 			}
-			_, uncertain := a.unconfirmed[alias]
+			uncertain := a.unconfirmed[alias] != nil || a.unverifiedBaseline[alias]
 			if !old.Pricing.Equal(m.Pricing) || uncertain && old.Enabled == m.Enabled {
 				if old.Enabled != m.Enabled {
 					rejectEdit(w, 409, "separate_price_update_required")
 					return
 				}
-				l.reprice(w, next, alias, dry)
+				l.reprice(w, next, alias, dry, confirm)
 				return
 			}
 		}
+	}
+	if confirm {
+		rejectEdit(w, 400, "invalid_query")
+		return
 	}
 	vendors, err := next.RuntimeRoutes()
 	if errors.Is(err, errMappingConflict) {

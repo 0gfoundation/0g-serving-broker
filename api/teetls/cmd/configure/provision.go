@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -41,7 +42,7 @@ func (a *adminClient) provision(p *plan) (err error) {
 	}
 	// A persisted metadata row alone does not establish what Router sees.
 	if len(p.staticQuotes) > 0 {
-		if err = a.verifyPrices(&plan{Metadata: p.staticQuotes, Options: p.Options}); err != nil {
+		if _, err = a.startupPrices(context.Background(), &plan{Metadata: p.staticQuotes, Options: p.Options}); err != nil {
 			return err
 		}
 	}

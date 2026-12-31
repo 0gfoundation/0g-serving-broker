@@ -52,17 +52,31 @@ func startupRelay(t *testing.T, p *plan, public string) *adminClient {
 		case "GET /api/option/":
 			resp["data"] = opts
 		case "GET /api/pricing":
-			reads.Add(1)
-			if public == "offline" {
+			n := reads.Add(1)
+			tags := public
+			if public == "transient" {
+				tags = "cache:5"
+				if n == 1 {
+					tags = "offline"
+				} else if n == 2 {
+					tags = ""
+				}
+			}
+			if tags == "offline" {
 				w.WriteHeader(503)
 				return
 			}
 			row := object{"model_name": "x@beta", "model_ratio": 1, "completion_ratio": 3, "quota_type": 0, "enable_groups": []string{"teetls"}, "supported_endpoint_types": []string{"openai"}}
-			if public != "" {
-				row["tags"] = public
+			if tags != "" {
+				row["tags"] = tags
 			}
 			resp["group_ratio"] = object{"teetls": 1}
-			resp["data"] = []object{row}
+			rows := []object{row}
+			if public == "mixed" {
+				row["tags"] = "cache:5"
+				rows = append(rows, object{"model_name": "y@beta", "model_ratio": "malformed"})
+			}
+			resp["data"] = rows
 		case "GET /api/token/":
 			resp["data"] = object{"total": 1, "items": []object{{"id": 1, "name": "teetls", "group": "teetls", "status": 1, "unlimited_quota": true, "expired_time": -1}}}
 		case "POST /api/token/1/key":
@@ -79,7 +93,11 @@ func startupRelay(t *testing.T, p *plan, public string) *adminClient {
 	}))
 	t.Cleanup(func() {
 		srv.Close()
-		require.EqualValues(t, 1, reads.Load())
+		want := 3
+		if public == "cache:5" {
+			want = 1
+		}
+		require.EqualValues(t, want, reads.Load())
 	})
 	a := newAdmin(srv.URL)
 	a.rootDir = t.TempDir()
@@ -128,6 +146,7 @@ func TestStartupPriceConfirmation(t *testing.T) {
 		ok         bool
 	}{
 		{"exact", "cache:5", true}, {"missing", "", false}, {"stale", "cache:10", false}, {"unavailable", "offline", false},
+		{"transient", "transient", true},
 	} {
 		for name, p := range map[string]*plan{"chat": chat, "legacy": legacy} {
 			t.Run(name+"/"+tc.name, func(t *testing.T) {
@@ -148,8 +167,40 @@ func TestStartupPriceConfirmation(t *testing.T) {
 			w := httptest.NewRecorder()
 			a.runtimeHandler().ServeHTTP(w, httptest.NewRequest("POST", "/reset", strings.NewReader(body)))
 			require.Equal(t, 200, w.Code)
-			require.JSONEq(t, encode(tc.ok), w.Body.String())
+			expected := map[string]bool{}
+			if tc.ok {
+				expected["x@beta"] = true
+			}
+			require.JSONEq(t, encode(expected), w.Body.String())
 			require.FileExists(t, filepath.Join(a.rootDir, "tokens/NEWAPI_LINE_TOKEN"))
 		})
 	}
+	t.Run("reset/partial", func(t *testing.T) {
+		sibling := input.Models["x@beta"]
+		sibling.Upstream = "y"
+		input.Models["y@beta"] = sibling
+		plan, err := runtimePlan(input, "/reset")
+		require.NoError(t, err)
+		a := startupRelay(t, plan, "mixed")
+		w := httptest.NewRecorder()
+		a.runtimeHandler().ServeHTTP(w, httptest.NewRequest("POST", "/reset", strings.NewReader(encode(input))))
+		require.Equal(t, 200, w.Code)
+		require.JSONEq(t, `{"x@beta":true}`, w.Body.String())
+	})
+}
+
+func TestPriceVerificationDiagnostics(t *testing.T) {
+	p := &plan{Metadata: map[string]modelMetadata{"bad@beta": {Tags: "cache:5"}, "missing@beta": {}, "duplicate@beta": {}}}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"success":true,"group_ratio":{"teetls":1},"data":[
+  {"model_name":"bad@beta","tags":"not-for-logs","enable_groups":["teetls"],"supported_endpoint_types":["openai"]},
+  {"model_name":"duplicate@beta"},{"model_name":"duplicate@beta"}]}`))
+	}))
+	defer srv.Close()
+	a := newAdmin(srv.URL)
+	err := a.verifyPrices(p)
+	require.ErrorContains(t, err, `metadata mismatch for "bad@beta"`)
+	require.ErrorContains(t, err, `missing model for "missing@beta"`)
+	require.ErrorContains(t, err, `duplicate model for "duplicate@beta"`)
+	require.NotContains(t, err.Error(), "not-for-logs")
 }

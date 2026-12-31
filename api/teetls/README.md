@@ -135,11 +135,12 @@ Router 的 server 和 worker 使用相同的 TeeTLS 线路名和 HTTPS 地址，
 {"channel":"example-chat","upstream_model":"chat","enabled":true,"pricing":{"ratio":1.2,"completion":3},"capabilities":["tools"]}
 ```
 
+- 调价预检 `?dry_run=true` 返回 `old_tags`、`new_tags` 和 `removed_fields`。删除已有缓存或阶梯规则时，普通 PUT 返回 409 和 `price_removal_confirmation_required`。请核对删除字段，确需删除时在正式 PUT 上单独加 `?confirm_price_removal=true`。详见[调价步骤](ADMIN.md#调价下架或恢复模型)。
 - 调价独立提交，不用下架或等待冷却。仅更新该别名在 New API 中的价格选项和价格标签，回读一次公开的价格接口，不切换 Egress 路由，也不等待在途推理。Router 下一次成功同步后使用新价格。同步前以及跨越调价的请求可能出现价差，故障时延迟可能更长。
-- Shell 按完整报价发布基础倍率和标签，调价过程中保留原配置价。若写入失败或回读不一致，管理请求返回 503 和 `price_unconfirmed`，不自动回滚、不暂停推理。**New API 内部可能只写入部分选项。** 若 New API 的公开倍率和标签已经完整匹配待确认目标，Shell 可展示目标价，否则仍展示原配置价。
-- 删除最后一个标签时，公开报价缺少标签不能证明删除成功。调价成功前，Shell 继续发布已确认的价格。没有已确认价格时，只接受与启动基准价完整匹配的报价。
+- Shell 按完整报价发布基础倍率和标签，调价过程中保留原配置价。若写入失败或回读不一致，管理请求返回 503 和 `price_unconfirmed`，不自动回滚、不暂停推理。**New API 内部可能只写入部分选项。** 若 New API 的公开倍率和标签已经完整匹配待确认目标，Shell 可展示目标价。连续失败时，若公开报价仍完整匹配上一次已观察到的目标价，Shell 继续展示该价格。其余情况回退到已确认的配置价。报价回退、跳过和恢复只在状态变化时按别名记录。
+- 删除最后一个标签时，公开报价缺少标签不能证明删除成功。调价成功前，Shell 继续发布已确认的价格。没有已确认价格时，缺失标签不能作为取消折扣的证据。
 - 日志记录模型、原配置价、原配置价是否已验证、目标价、版本和结果。重新 GET 配置获取新 ETag，`models[alias].pricing` 通常是上次确认值，若 `unverified_baseline[alias]` 为 true，则是尚未验证的启动基准价，`unconfirmed_prices[alias]` 是本次目标值。对照 `/api/pricing` 获取当前公开报价（仅已上架模型），再用期望值重新 PUT，确认成功后标记清除。公开报价可能存在缓存，不能替代实际消费记录。
-- 启动时必须成功配置目录、价格选项和内部凭证。如果仅公开价格回读失败，服务继续启动，基准价格作为目标值列入 `unconfirmed_prices`，同时标记 `unverified_baseline`。此时没有已确认的回退价，Shell 只发布完整匹配基准价或待确认目标价的报价，跳过不匹配的模型。后续调价失败时只更新目标值，价格验证成功后清除标记。可逐个 PUT 同一价格重新确认。确认条件包括分组倍率、模型价格、能力与价格标签和在 teetls 或 all 分组下的 OpenAI 接口可见性。
+- 启动时必须成功配置目录、价格选项和内部凭证。Configure 最多读取 3 次公开报价，按模型记录验证结果。静态模式要求全部验证成功。在线管理模式只把未通过的别名记入 `unconfirmed_prices` 和 `unverified_baseline`。后续读取公开报价时，Shell 自动确认同一配置版本中完整匹配且没有待处理调价的启动基准价。确认条件包括分组倍率、价格、能力与价格标签和在 teetls 或 all 分组下的 OpenAI 接口可见性。
 
 ### 路由更新和失败重试
 
@@ -151,6 +152,6 @@ Router 的 server 和 worker 使用相同的 TeeTLS 线路名和 HTTPS 地址，
 - Configure 在管理会话的访问令牌临近过期时使用内存中的 Cookie 续期，续期被拒绝后重新登录。调价和目录更新共用会话。遇到 401 会标记会话失效，下次管理操作再续期，不自动重放写请求。正常停止 Configure 时先等待正在处理的操作结束，再限时注销。强制终止、请求未及时结束或 New API 已离线时，旧会话可能保留至过期。
 - 写请求可加 `?dry_run=true` 做参数和版本检查。厂商准入检查会查询链上授权，模型使用 Shell 的授权缓存。不会更新 New API、验证厂商 Key 有效性或发起推理。最多 100 个渠道、100 个模型，含禁用项。
 - 模型路径中直接使用 `@`。编码为 `%40`、路径含 `..` 或重复发送 Content-Type 都会返回 400 和 `invalid_request`。
-- 管理接口失败时返回 JSON 的 `error` 字段。400 包括 `invalid_model_or_price`、`model_mapping_conflict` 和 `model_alias_too_long`，401 表示令牌错误，412 表示版本不匹配，405 表示不支持的操作，409 表示更改不可变字段或混合提交启停与换 Key、调价，422 包括 `invalid_api_key_format` 和 `route_not_admitted`。503 包括 `registry_unavailable`、`catalog_update_failed`、`key_update_unconfirmed` 和 `price_unconfirmed`。超时后先重新 GET。
+- 管理接口失败时返回 JSON 的 `error` 字段。400 包括 `invalid_model_or_price`、`model_mapping_conflict` 和 `model_alias_too_long`，401 表示令牌错误，412 表示版本不匹配，405 表示不支持的操作，409 表示未确认删除价格规则、更改不可变字段或混合提交启停与换 Key、调价，422 包括 `invalid_api_key_format` 和 `route_not_admitted`。503 包括 `registry_unavailable`、`catalog_update_failed`、`key_update_unconfirmed` 和 `price_unconfirmed`。超时后先重新 GET。
 - 重启 Shell 会从环境变量和镜像配置恢复。Egress 单独重启丢失内存状态后 Shell 检测到启动会话丢失也会退出，由 Compose 重启。运行时 Key 不落盘。New API 在自己的数据库保存渠道映射、价格和历史用量，启动时重新同步生效目录。需要永久保留的配置必须同步更新部署源。
 - 本地验证使用 `go test -race ./...`、`contracts/script/test-local.sh` 和 `tests/local/runtime.sh`。最后一项需要 Docker Compose、Python 3 与 PyYAML，工作区上级目录要能被 Docker 挂载。只使用隔离网络、临时数据库和模拟上游。

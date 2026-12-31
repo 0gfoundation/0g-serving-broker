@@ -95,8 +95,8 @@ func (a *adminClient) runtimeHandler() http.Handler {
 			w.WriteHeader(422)
 			return
 		}
-		var confirmed bool
-		if err := a.applyRuntime(input, r.URL.Path, &confirmed); err != nil {
+		var confirmed map[string]bool
+		if err := a.applyRuntime(r.Context(), input, r.URL.Path, &confirmed); err != nil {
 			log.Printf("TeeTLS catalog update refused: %v", err)
 			w.WriteHeader(503)
 			return
@@ -156,11 +156,11 @@ func runtimePlan(input teetls.RelayUpdate, op string) (*plan, error) {
 	return p, nil
 }
 
-func (a *adminClient) applyRuntime(input teetls.RelayUpdate, op string, confirmed *bool) error {
+func (a *adminClient) applyRuntime(ctx context.Context, input teetls.RelayUpdate, op string, confirmed *map[string]bool) error {
 	reset := op == "/reset"
 	if reset {
 		if _, err := readPlan(os.Getenv(teetls.ConfigEnv), filepath.Join(a.rootDir, "etc/teetls"), true); err != nil {
-			return errors.New("invalid baseline pricing or capabilities")
+			return fmt.Errorf("invalid baseline pricing or capabilities: %w", err)
 		}
 	}
 	p, err := runtimePlan(input, op)
@@ -188,7 +188,10 @@ func (a *adminClient) applyRuntime(input teetls.RelayUpdate, op string, confirme
 	}
 	// The options and catalog have already been verified. A stale public cache
 	// must not prevent Shell from serving the measured baseline.
-	*confirmed = a.verifyPrices(p) == nil
+	*confirmed, err = a.startupPrices(ctx, p)
+	if err != nil {
+		log.Printf("TeeTLS startup pricing verification incomplete confirmed=%d total=%d error=%v", len(*confirmed), len(p.Metadata), err)
+	}
 	return nil
 }
 

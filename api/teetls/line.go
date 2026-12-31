@@ -48,7 +48,7 @@ type lineSnapshot struct {
 	shell      *Shell
 	catalog    map[string]lineRoute
 	models     map[string]RuntimeModel
-	pending    map[string]RuntimePrice
+	pending    map[string]*pendingPrice
 	unverified map[string]bool
 }
 
@@ -62,6 +62,7 @@ func (l *Line) snapshot() lineSnapshot {
 }
 
 type Line struct {
+	quotes   quoteLog
 	operator *runtimeAdmin
 	drain    drainState
 	*pluginHandler

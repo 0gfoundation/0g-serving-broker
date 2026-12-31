@@ -95,7 +95,7 @@ func buildPlan(cfg *teetls.Config, models map[string]modelPlan) (*plan, error) {
 			}
 			chat := endpoints["openai"] == "/v1/chat/completions"
 			if len(m.Capabilities) > 0 && !chat {
-				return nil, errors.New("chat capabilities require Chat Completions")
+				return nil, fmt.Errorf("chat capabilities require Chat Completions for %s", model)
 			}
 			tokenChat := chat && m.Ratio != nil && m.Plugin == ""
 			if m.Configured() && !tokenChat {
