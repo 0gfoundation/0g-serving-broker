@@ -196,7 +196,7 @@ func TestRuntimeBaselinePricePending(t *testing.T) {
 			return errors.New("no readback")
 		}
 		if op == "reset" {
-			*out.(*bool) = false
+			*out.(*map[string]bool) = map[string]bool{}
 		}
 		return nil
 	})
@@ -206,7 +206,7 @@ func TestRuntimeBaselinePricePending(t *testing.T) {
 	require.NoError(t, json.Unmarshal([]byte(runtimeModelBody), &model))
 	a.current.Models["model@beta"] = model
 	require.NoError(t, a.resetCatalog(a.current))
-	require.Contains(t, a.unconfirmed, "model@beta")
+	require.Contains(t, a.pendingPrices(), "model@beta")
 	changed := strings.Replace(runtimeModelBody, `"ratio":2`, `"ratio":4`, 1)
 	require.Equal(t, 503, runtimeRequest(h, "PUT", "/internal/models/model@beta", "v1", runtimeSecret, changed).Code)
 	get := func() string {

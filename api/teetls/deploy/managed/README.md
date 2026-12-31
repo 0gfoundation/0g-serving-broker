@@ -34,7 +34,7 @@
 
 ### 选择模型
 
-[Staging 配置](../profiles/staging/line.json) 为 8 个渠道各选一个文本模型，[pricing.json](../profiles/staging/pricing.json) 只提供基础倍率，不含缓存和阶梯价。全部禁用时模型、价格均返回空列表，推理被拒绝。启用时，按以下示例修改 line.json 的对应部分。
+[Staging 配置](../profiles/staging/line.json) 列出候选模型，[pricing.json](../profiles/staging/pricing.json) 由 TeeTLS 独立维护。初始价格按同模型、同厂商对齐 [Standard 配置](https://github.com/0gfoundation/0g-router/blob/ead47a3ce792a485809a2311748c271b3332ffb4/supply-lines/newapi/config/pricing.toml)，不会自动跟随调价。腾讯的 hy3 和 deepseek-v4-flash 已无在售 Standard 行，沿用该配置最后记录的倍率。全部禁用时模型、价格均返回空列表，推理被拒绝。启用时，按以下示例修改 line.json 的对应部分。
 
 ```json
 {
@@ -50,16 +50,27 @@
 
 ```json
 {
-  "chat@vendor": {"Ratio": 1, "Completion": 2, "Capabilities": ["tools", "response_format"]},
+  "chat@vendor": {
+    "Ratio": 1,
+    "Completion": 2,
+    "cache_divisor": 10,
+    "tiers": [
+      {"max_in": 32000, "in": "1", "out": "1"},
+      {"max_in": 0, "in": "2", "out": "3/2"}
+    ],
+    "Capabilities": ["tools", "response_format"]
+  },
   "other@vendor": {"Ratio": 2, "Completion": 3}
 }
 ```
 
 所有本地模型都要配置价格，包括暂未启用的模型。受管 Chat 的 Ratio 和 Completion 都必须大于 0。公开模型名、identity 和完整别名的长度上限分别为 100、50 和 128 字节。模型、渠道名和价格会随镜像公开，修改后重新构建发布。仅使用已验证兼容的文本渠道。不要同时声明 Vendors。
 
+静态配置把 `cache_divisor`、`cache_read`、`cache_write`、`cache_write_1h` 和 `tiers` 直接放在模型条目内，与 `Ratio` 同级。省略可选字段按基础输入、输出价计费。字段含义和校验与[在线调价](../../ADMIN.md#缓存和阶梯价格)一致。
+
 聊天模型可在 pricing.json 的 `Capabilities` 中声明 `tools`、`tool_choice` 和 `response_format`。省略时不声明额外能力。`tool_choice` 需同时声明 `tools`。Router 通过 New API 的 `cap:` 标签筛选模型，JSON Mode 与 JSON Schema 共用 `response_format`。按具体渠道的实际支持情况配置，标签不会改变厂商能力或计费倍率。
 
-默认模式下 configure provision 检查已有模型的标签，发现不一致时拒绝启动。修改标签后请使用独立数据库进行蓝绿部署。启用 --enable-admin 后，configure manage 在 Shell 启动时按基准配置重新同步目录和标签。运行时仅能在新增模型时设置标签，重启恢复部署配置。
+默认模式下 configure provision 检查已有模型的标签，发现不一致时拒绝启动。受管 Chat 的 Shell 使用镜像中已校验的完整报价，即使 New API 后续漏返回标签，也能保留缓存和阶梯价格。分组倍率必须为 1，单个模型计费模式异常时只跳过该模型。修改标签后请使用独立数据库进行蓝绿部署。启用 --enable-admin 后，configure manage 在 Shell 启动时按基准配置重新同步目录和标签。运行时新增模型可设置能力与价格，已有模型可单独调价，能力保持不变。重启恢复部署配置。
 
 ### 部署门槛
 

@@ -6,23 +6,22 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/0glabs/0g-serving-broker/teetls"
 	"github.com/stretchr/testify/require"
 )
 
 func TestChatCapabilityTags(t *testing.T) {
-	chat := map[string]string{"openai": "/v1/chat/completions"}
+	var price teetls.ChatPricing
 	for _, caps := range [][]string{
 		{""}, {"tools", "tools"}, {"tool_choice"}, {"json_mode"},
 		{"cap:tools"}, {"tools,cache:2"}, {"tools", "responses_tools"},
 	} {
-		_, err := capabilityTags(caps, chat)
+		_, err := price.Tariff(caps)
 		require.Error(t, err, caps)
 	}
-	_, err := capabilityTags([]string{"tools"}, map[string]string{"embedding": "/v1/embeddings"})
-	require.Error(t, err)
-	tags, err := capabilityTags([]string{"tools", "response_format", "tool_choice"}, chat)
+	tags, err := price.Tariff([]string{"tools", "response_format", "tool_choice"})
 	require.NoError(t, err)
-	require.Equal(t, "cap:response_format,cap:tool_choice,cap:tools", tags)
+	require.Equal(t, "cap:response_format,cap:tool_choice,cap:tools", tags.Tags)
 }
 
 func TestCapabilityProvisionAndReadback(t *testing.T) {
@@ -58,4 +57,18 @@ func TestCapabilityProvisionAndReadback(t *testing.T) {
 		p.Metadata[alias] = modelMetadata{Endpoints: meta.Endpoints, Tags: tags}
 		require.ErrorContains(t, a.catalog(p, true), "unexpected model metadata")
 	}
+}
+
+func TestChatCapabilityErrorNamesModel(t *testing.T) {
+	cfg, err := teetls.Load("../../deploy/line.example.json")
+	require.NoError(t, err)
+	const alias = "embed@beta"
+	cfg.Vendors = map[string]teetls.Vendor{"beta": {
+		Auth:       &teetls.UpstreamAuth{Type: "bearer", KeyEnv: "TEETLS_UPSTREAM_BETA_KEY"},
+		Operations: map[string]string{"/embeddings": "/embeddings"},
+		Models:     map[string]string{alias: "embed"},
+	}}
+	rate := 1.0
+	_, err = buildPlan(cfg, map[string]modelPlan{alias: {Ratio: &rate, Completion: &rate, Capabilities: []string{"tools"}}})
+	require.ErrorContains(t, err, "chat capabilities require Chat Completions for "+alias)
 }

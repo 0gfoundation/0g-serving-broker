@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -94,8 +95,8 @@ func (a *adminClient) runtimeHandler() http.Handler {
 			w.WriteHeader(422)
 			return
 		}
-		var confirmed bool
-		if err := a.applyRuntime(input, r.URL.Path, &confirmed); err != nil {
+		var confirmed map[string]bool
+		if err := a.applyRuntime(r.Context(), input, r.URL.Path, &confirmed); err != nil {
 			log.Printf("TeeTLS catalog update refused: %v", err)
 			w.WriteHeader(503)
 			return
@@ -109,50 +110,37 @@ func (a *adminClient) runtimeHandler() http.Handler {
 	})
 }
 
-func (a *adminClient) applyRuntime(input teetls.RelayUpdate, op string, confirmed *bool) error {
-	reset := op == "/reset"
-	if reset {
-		if _, err := readPlan(os.Getenv(teetls.ConfigEnv), "/etc/teetls", true); err != nil {
-			return errors.New("invalid baseline pricing or capabilities")
-		}
-	}
+func runtimePlan(input teetls.RelayUpdate, op string) (*plan, error) {
 	cfg, err := teetls.CheckProfile(os.Getenv(teetls.ConfigEnv))
 	if err != nil || cfg.ChatModels == nil {
-		return errors.New("expected managed chat profile")
+		return nil, errors.New("expected managed chat profile")
 	}
 	cfg.Vendors, err = input.RelayRoutes()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	models := map[string]modelPlan{}
 	for _, v := range cfg.Vendors {
 		for alias := range v.Models {
 			m := input.Models[alias]
-			models[alias] = modelPlan{Ratio: &m.Pricing.Ratio, Completion: m.Pricing.Completion, Capabilities: m.Capabilities}
+			models[alias] = modelPlan{ChatPricing: m.Pricing.ChatPricing, Ratio: &m.Pricing.Ratio, Completion: m.Pricing.Completion, Capabilities: m.Capabilities}
 		}
 	}
 	p, err := buildPlan(cfg, models)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
-	password, err := credentials.Read("/admin/root")
-	if err != nil {
-		return err
-	}
-	if err = a.ensureSession(password); err != nil {
-		return err
-	}
 	if op == "/price" {
 		if len(p.Metadata) != 1 {
-			return errors.New("expected one price")
+			return nil, errors.New("expected one price")
 		}
-		return a.updatePrice(p)
+		return p, nil
 	}
-	if !reset {
+	if op != "/reset" {
 		m, ok := input.Models[input.NewAlias]
 		if !ok || op != "/add" {
-			return errors.New("expected a single new alias")
+			return nil, errors.New("expected a single new alias")
 		}
 		// Restrict runtime writes to one channel, one alias and its prices.
 		name := "line-" + m.Channel
@@ -160,10 +148,34 @@ func (a *adminClient) applyRuntime(input teetls.RelayUpdate, op string, confirme
 		p.Metadata = map[string]modelMetadata{input.NewAlias: p.Metadata[input.NewAlias]}
 		p.adding = input.NewAlias
 		opts := make(map[string]object)
-		for _, key := range []string{"ModelRatio", "CompletionRatio", "ModelPrice"} {
+		for _, key := range []string{"ModelRatio", "CompletionRatio", "ModelPrice", "CacheRatio", "CreateCacheRatio"} {
 			opts[key] = object{input.NewAlias: p.Options[key][input.NewAlias]}
 		}
 		p.Options = opts
+	}
+	return p, nil
+}
+
+func (a *adminClient) applyRuntime(ctx context.Context, input teetls.RelayUpdate, op string, confirmed *map[string]bool) error {
+	reset := op == "/reset"
+	if reset {
+		if _, err := readPlan(os.Getenv(teetls.ConfigEnv), filepath.Join(a.rootDir, "etc/teetls"), true); err != nil {
+			return fmt.Errorf("invalid baseline pricing or capabilities: %w", err)
+		}
+	}
+	p, err := runtimePlan(input, op)
+	if err != nil {
+		return err
+	}
+	password, err := credentials.Read(filepath.Join(a.rootDir, "admin/root"))
+	if err != nil {
+		return err
+	}
+	if err = a.ensureSession(password); err != nil {
+		return err
+	}
+	if op == "/price" {
+		return a.updatePrice(p)
 	}
 	if err = a.reconcile(p); err != nil {
 		return err
@@ -171,19 +183,15 @@ func (a *adminClient) applyRuntime(input teetls.RelayUpdate, op string, confirme
 	if !reset {
 		return nil
 	}
-	token, err := a.lineToken("teetls")
-	if err != nil {
-		return err
-	}
-	if err = a.readToken(password, "/tokens/NEWAPI_READ_TOKEN"); err != nil {
-		return err
-	}
-	if err = credentials.Write("/tokens/NEWAPI_LINE_TOKEN", token); err != nil {
+	if err = a.writeLineTokens(password); err != nil {
 		return err
 	}
 	// The options and catalog have already been verified. A stale public cache
 	// must not prevent Shell from serving the measured baseline.
-	*confirmed = a.verifyPrices(p) == nil
+	*confirmed, err = a.startupPrices(ctx, p)
+	if err != nil {
+		log.Printf("TeeTLS startup pricing verification incomplete confirmed=%d total=%d error=%v", len(*confirmed), len(p.Metadata), err)
+	}
 	return nil
 }
 
@@ -220,24 +228,13 @@ func (a *adminClient) reconcile(p *plan) error {
 	if len(channels.Items) != channels.Total {
 		return errors.New("incomplete channel list")
 	}
-	var meta struct {
-		Total int
-		Items []struct {
-			ID              int
-			Name            string `json:"model_name"`
-			Tags, Endpoints string
-			Status          int
-		}
-	}
-	if err := a.call("GET", "models/?p=1&page_size=100", nil, &meta); err != nil {
+	meta, err := a.modelPage()
+	if err != nil {
 		return err
-	}
-	if len(meta.Items) != meta.Total {
-		return errors.New("incomplete metadata")
 	}
 	// Count unconfirmed rows too. Do not grow a partial write past the
 	// single page that can be verified or cleaned up at the next startup.
-	channelSpace, modelSpace := channels.Total < 100, meta.Total < 100
+	channelSpace, modelSpace := channels.Total < 100, len(meta) < 100
 	for _, c := range channels.Items {
 		if !reset {
 			want, target := p.Channels[c.Name]
@@ -258,7 +255,7 @@ func (a *adminClient) reconcile(p *plan) error {
 			return errors.New("unexpected existing channel")
 		}
 	}
-	for _, m := range meta.Items {
+	for _, m := range meta {
 		if m.Name == p.adding {
 			modelSpace = true
 		}
@@ -294,7 +291,7 @@ func (a *adminClient) reconcile(p *plan) error {
 	if err := a.catalogChannels(p, true); err != nil {
 		return err
 	}
-	for _, m := range meta.Items {
+	for _, m := range meta {
 		if _, ok := p.Metadata[m.Name]; reset && !ok {
 			if err := a.call("DELETE", fmt.Sprintf("models/%d", m.ID), nil, nil); err != nil {
 				return err
@@ -302,14 +299,13 @@ func (a *adminClient) reconcile(p *plan) error {
 		}
 	}
 
-	for _, m := range meta.Items {
+	for _, m := range meta {
 		target, ok := p.Metadata[m.Name]
 		if !ok || !reset {
 			continue
 		}
 		if m.Tags != target.Tags || !sameJSON(m.Endpoints, target.Endpoints) || m.Status != 1 {
-			body := object{"id": m.ID, "model_name": m.Name, "status": 1, "sync_official": 0, "endpoints": target.Endpoints, "tags": target.Tags}
-			if err := a.call("PUT", "models/", body, nil); err != nil {
+			if err := a.putMetadata(m, target); err != nil {
 				return err
 			}
 		}
@@ -326,11 +322,63 @@ func (a *adminClient) reconcile(p *plan) error {
 	return nil
 }
 
-// Update just one alias in New API's shared option maps. A partial write
-// must be reported to the operator, never compensated with a stale snapshot.
+func (a *adminClient) putMetadata(m relayModel, target modelMetadata) error {
+	body := object{"id": m.ID, "model_name": m.Name, "status": 1, "sync_official": 0, "endpoints": target.Endpoints, "tags": target.Tags}
+	return a.call("PUT", "models/", body, nil)
+}
+
+func (a *adminClient) priceModel(p *plan) (*relayModel, error) {
+	rows, err := a.modelPage()
+	if err != nil {
+		return nil, err
+	}
+	var found *relayModel
+	for i, m := range rows {
+		target, ok := p.Metadata[m.Name]
+		if !ok {
+			continue
+		}
+		if found != nil || m.ID <= 0 || m.Status != 1 || !sameJSON(m.Endpoints, target.Endpoints) {
+			return nil, errors.New("unexpected model metadata")
+		}
+		found = &rows[i]
+	}
+	if found == nil {
+		return nil, errors.New("missing model metadata")
+	}
+	return found, nil
+}
+
+// A partial write must be reported to the operator, never compensated with
+// a stale snapshot. A retry rereads both the shared maps and the metadata.
 func (a *adminClient) updatePrice(p *plan) error {
-	if err := a.syncOptions(&plan{Options: map[string]object{"ModelRatio": p.Options["ModelRatio"], "CompletionRatio": p.Options["CompletionRatio"]}}, false); err != nil {
+	found, err := a.priceModel(p)
+	if err != nil {
 		return err
+	}
+	opts := make(map[string]object)
+	for _, key := range []string{"ModelRatio", "CompletionRatio", "CacheRatio", "CreateCacheRatio"} {
+		opts[key] = p.Options[key]
+	}
+	if err := a.syncOptions(&plan{Options: opts}, false); err != nil {
+		return err
+	}
+	target := p.Metadata[found.Name]
+	if found.Tags != target.Tags {
+		if err := a.putMetadata(*found, target); err != nil {
+			return err
+		}
+		// Public pricing can drop all tags even when the old discount
+		// remains persisted. Check the same managed row before publishing.
+		if target.Tags == "" {
+			current, err := a.priceModel(p)
+			if err != nil {
+				return err
+			}
+			if current.ID != found.ID || current.Tags != "" {
+				return errors.New("model tag removal unconfirmed")
+			}
+		}
 	}
 	return a.verifyPrices(p)
 }

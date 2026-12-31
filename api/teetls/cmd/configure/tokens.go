@@ -4,12 +4,24 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/0glabs/0g-serving-broker/teetls/internal/credentials"
 )
+
+func (a *adminClient) writeLineTokens(password string) error {
+	token, err := a.lineToken("teetls")
+	if err != nil {
+		return err
+	}
+	if err = a.readToken(password, filepath.Join(a.rootDir, "tokens/NEWAPI_READ_TOKEN")); err != nil {
+		return err
+	}
+	return credentials.Write(filepath.Join(a.rootDir, "tokens/NEWAPI_LINE_TOKEN"), token)
+}
 
 func (a *adminClient) lineToken(group string) (string, error) {
 	const path = "token/?p=1&size=100"

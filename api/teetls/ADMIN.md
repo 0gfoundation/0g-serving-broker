@@ -115,7 +115,7 @@ read_config && jq . <<<"$CFG"
 
 - 只提交对应的一条完整记录，不要提交整个 GET 响应。使用 JSON，显式指定布尔型 `enabled`，不传未知或重复字段。请求体上限 64 KiB。路径直接写 `@` 和合法的 `/`，不要写 `%40`、`..` 或 `//`。
 - 只发一个 `If-Match`，值为 GET 的 ETag，**保留双引号**。示例使用响应体中的 `version` 构造等价值。两个操作员同时写，先提交者成功后，旧版本会收到 412。
-- 预检只允许追加 `?dry_run=true`。实写时去掉整个查询串，不能写 `?dry_run=false`。GET 不带参数。预检检查版本和输入，必要时查链，不向 New API 写入、不测试 Key、不调用模型，也不锁定版本或保证实写成功。
+- 预检只允许追加 `?dry_run=true`。正常实写去掉查询串，删除已有价格规则时单独使用 `?confirm_price_removal=true`。不能写 `?dry_run=false`。GET 不带参数。预检检查版本和输入，必要时查链，不向 New API 写入、不测试 Key、不调用模型，也不锁定版本或保证实写成功。
 - 两种成功响应均为 HTTP 200，响应头 ETag 与返回版本对应。预检返回当前版本，实写返回新版本。**下个操作前重新执行 `read_config`**，示例函数不会自动更新本地快照。
 
 ```json
@@ -209,9 +209,36 @@ jq '.enabled = false' <<<"$VENDOR" | put_config "/internal/vendors/$CHANNEL"
 | `enabled` | 必填。停用时仍须提交原价格和映射 | 可以，启停与调价分两次提交 |
 | `pricing.ratio` | 必填数字，输入倍率 | 可以 |
 | `pricing.completion` | 必填数字，输出相对输入的倍率。`ratio` 和 `ratio × completion` 都须有限且至少为 `2.5e-10` | 可以 |
+| `pricing.cache_divisor` | 可选。整数 0 表示无折扣，N ≥ 2 表示命中价为输入价的 1/N。与 `cache_read` 二选一 | 可以 |
+| `pricing.cache_read` | 可选。分数字符串，介于 0 和 1 之间，例如 `"299/2995"` | 可以 |
+| `pricing.cache_write` | 可选。默认缓存写入倍率，大于 1 且小于 100，例如 `"5/4"` | 可以 |
+| `pricing.cache_write_1h` | 可选。1 小时缓存写入倍率，范围同上，例如 `"2/1"`。需同时配置 `cache_write` | 可以 |
+| `pricing.tiers` | 可选。按整次请求的输入 token 数选档，详见下例 | 可以 |
 | `capabilities` | 可选字符串数组。仅可用 `tools`、`tool_choice`、`response_format`，不可重复。声明 `tool_choice` 也要声明 `tools` | 否，原来有就要原样带上，顺序不限 |
 
 受管 `teetls` 分组倍率为 1。每百万 token 的基础美元报价为输入 `2 × ratio`、输出 `2 × ratio × completion`。例如 `ratio=1`、`completion=3` 表示输入 $2、输出 $6。不要直接填每百万 token 的美元单价。用户实际扣费还受 Router 侧价格策略影响。
+
+### 缓存和阶梯价格
+
+以下是完整的 `pricing` 示例。旧配置只包含 `ratio` 和 `completion` 时仍按基础价计费。**PUT 会替换整个 pricing**，请求删除已有价格规则需要显式确认。单改基础价时请保留其余字段。缓存和阶梯字段不接受 `null`、空字符串或重复字段（含大小写变体）。取消规则时省略对应字段，按下文步骤预检并确认。
+
+```json
+{
+  "ratio": 1,
+  "completion": 3,
+  "cache_divisor": 10,
+  "tiers": [
+    {"max_in": 32000, "in": "1", "out": "1"},
+    {"max_in": 0, "in": "2", "out": "3/2"}
+  ]
+}
+```
+
+- `max_in` 包含上界，前面的正整数上界严格递增且最多 100,000,000，最后一档必须显式填 0 表示无上限。共 2–8 档。`in` 和 `out` 用整数字符串或分数字符串，倍率至少 1 且小于 100。分数用正整数分子和分母。写入与阶梯倍率的分子和分母各最多 3 位。全部能力和价格标签合计上限为 255 字节。
+- Router 先按含缓存的总输入选一档，再对命中部分应用该档输入价的折扣。上例在 32,000 token 时每百万输入、输出、缓存读取为 $2、$6、$0.20，32,001 token 时整次请求为 $4、$9、$0.40。
+- 极小的缓存单价可能在 Router 公开目录中舍入为 0，实际仍会扣费。例如 `ratio=1`、`cache_divisor=9007199254740993` 时，1,000 个全部命中的输入 token 仍可能收取 1 微美元。请核对价格标签和账单，不能据此判断免费。
+- Router 从 `/api/pricing` 的 `tags` 读取 `cache:`、`cacher:`、`cachew:`、`cachew1h:` 和 `tiers:`。若同时出现整数兼容值和精确分数，优先使用 `cacher:`。写入加价还需 Router 开启 `features.cache_write_premium`。New API 本地账本只同步基础倍率、缓存读取和默认写入倍率，阶梯与分时写入价以 Router 账单为准。
+- 检查普通和流式响应中的 `usage.prompt_tokens_details.cached_tokens`。价格配置不会让厂商自动命中缓存，也不会补出缺失的用量。核对阈值前后、命中和未命中的 Router 账单。
 
 ### 新增模型
 
@@ -238,7 +265,7 @@ put_config "/internal/models/$ALIAS" <<<"$MODEL"
 将 `ALIAS` 设为 GET 返回的完整别名。从最新配置生成完整请求体，避免漏掉能力字段。下面默认调价到每百万 token 输入 2.40 美元、输出 7.20 美元。若只需下架，把 `EDIT` 改为 `'.enabled = false'`，恢复则用 `'.enabled = true'`。
 
 ```bash
-EDIT='.pricing = {"ratio":1.2,"completion":3}'
+EDIT='.pricing.ratio = 1.2 | .pricing.completion = 3'
 read_config &&
   MODEL=$(jq -ce --arg a "$ALIAS" '.models[$a] // error("unknown alias")' <<<"$CFG") &&
   TARGET=$(jq -ce "$EDIT" <<<"$MODEL") &&
@@ -253,7 +280,25 @@ put_config "/internal/models/$ALIAS?dry_run=true" <<<"$TARGET"
 put_config "/internal/models/$ALIAS" <<<"$TARGET"
 ```
 
-**调价无需先下架。** Configure 更新这一别名的输入和输出倍率，回读 New API 的公开价格。调价不等在途请求，也不会因验证失败自动停服。Router 按其已同步的价格扣费，在途请求和同步窗口内可能与 New API 的消费记录不一致。建议避开高峰，记录变更时间、旧价、新价和版本，核对窗口内的实际账单。
+调价预检返回原配置标签 `old_tags`、目标标签 `new_tags` 和待删除的规则字段 `removed_fields`。例如只提交基础倍率，可能看到以下结果。
+
+```json
+{"dry_run":true,"version":"68c48e64-1435-4e17-9b8f-109a197b895c","old_tags":"cache:50","new_tags":"","removed_fields":["cache_divisor"]}
+```
+
+**只有明确要取消这些规则时**，才用下面的命令代替普通实写。未确认时会收到 HTTP 409，配置版本和 New API 均不变。不要让脚本遇到 409 后自动补确认参数。
+
+```bash
+put_config "/internal/models/$ALIAS?confirm_price_removal=true" <<<"$TARGET"
+```
+
+把有效的 `cache_divisor` 改为 0、删除缓存读价、任一写价或整份阶梯都需要确认。检查范围包括待确认目标和最近观察到的有效报价。在 `cache_read` 与有效的 `cache_divisor` 间切换、替换倍率或调整阶梯内容不需要删除确认，仍要核对新旧标签。
+
+**调价无需先下架。** Configure 更新这一别名的倍率和价格标签，回读 New API 的公开报价并校验标签。调价不等在途请求，也不会因验证失败自动停服。Router 按其已同步的价格扣费，在途请求和同步窗口内可能与 New API 的消费记录不一致。建议避开高峰，记录变更时间、旧价、新价和版本，核对窗口内的实际账单。
+
+Shell 的 `/api/pricing` 按完整报价发布基础倍率和标签。正常调价期间保留原配置价，确认后一起切换。若返回 `price_unconfirmed`，Shell 只在输入倍率、输出倍率和标签完整匹配时展示待确认目标价。如果连续调价失败，New API 仍完整返回上一次已观察到的目标价，Shell 继续展示它。其余情况回退到已确认的配置价。即使看到完整目标价，也需重新 PUT 确认。New API 内部的选项仍可能只写入了一部分。
+
+**删除最后一个标签时必须等调价成功。** New API 偶尔会漏返回全部标签，空值无法证明删除成功。Configure 会核对管理端记录和公开报价。若操作失败，Shell 保留已确认的价格。若启动基准价也未确认且公开报价与基准价不符，Shell 暂时跳过该模型。
 
 ## 如何验证生效
 
@@ -299,7 +344,7 @@ curl -q -fsSG "$ROUTER_URL/v1/providers" --data-urlencode "model=$ROUTER_MODEL" 
        pricing_usd,supported_parameters}]'
 ```
 
-核对 `canonical_id`、健康状态、能力和 `pricing_usd.prompt`、`pricing_usd.completion`（美元 **每 token**）。下架只要求目标线路上对应记录消失，其他厂商可以继续提供同名模型。查不到预期记录时，依次检查线路 URL、`tee_enabled`、模型注册表、分组和 Worker 日志中的 `supply_line_fetch_failed`、`supply_line_model_unpriced`、`supply_line_model_unregistered`。
+核对 `canonical_id`、健康状态、能力和 `pricing_usd.prompt`、`pricing_usd.completion`、适用的 `pricing_usd.cached_prompt`（美元 **每 token**）及阶梯信息。下架只要求目标线路上对应记录消失，其他厂商可以继续提供同名模型。查不到预期记录时，依次检查线路 URL、`tee_enabled`、模型注册表、分组和 Worker 日志中的 `supply_line_fetch_failed`、`supply_line_model_unpriced`、`supply_line_model_unregistered`。
 
 ### 第三步，做一次最小验证
 
@@ -328,6 +373,7 @@ jq -n --arg m "$ALIAS" '{model:$m,stream:false,max_tokens:8,
 | 405 | `method_not_allowed` | 检查方法，GET 配置不能带查询参数 |
 | 409 | `immutable_vendor`、`immutable_model` | 改用新渠道或新别名，或通过部署变更原映射。先下架也不能解锁 |
 | 409 | `separate_key_update_required`、`separate_price_update_required` | 把启停与换 Key 或调价分开，每步重读版本 |
+| 409 | `price_removal_confirmation_required` | 核对 `removed_fields`。保留规则时补回缺失字段，确需删除时按[调价步骤](#调价下架或恢复模型)显式确认 |
 | 412 | `version_mismatch` | 缺少、重复、格式错误或过期的 If-Match。重新 GET，比较最新记录，重新生成请求体并预检 |
 | 422 | `invalid_api_key_format`、`route_not_admitted` | 检查 Key 格式或准入条件，核对链、最终确认状态及授权快照 |
 | 503 | `shell_unavailable`、`registry_unavailable` | 本次更新未获准，检查 Shell 或 RPC、区块高度和合约配置，恢复后重读再试 |
@@ -339,7 +385,7 @@ jq -n --arg m "$ALIAS" '{model:$m,stream:false,max_tokens:8,
 | --- | --- | --- |
 | `catalog_update_failed` | Shell 没发布新别名，版本未推进，New API 可能已有部分记录 | 先 GET，再用**同一别名和完整目标配置**重试。未解决前不要向同一渠道追加其他模型。重复失败时查 Configure 日志 |
 | `key_update_unconfirmed` | Egress 可能已换 Key。正式写会更新 ETag，GET 看不到实际 Key | 重读版本，用相同目标 Key 和原配置重试，确认后做一次小请求。需要回退时重新提交保管好的旧 Key |
-| `price_unconfirmed` | 不自动回滚或暂停推理。价格可能部分或全部生效，版本已推进 | 重读配置，对照已上架报价，保持启停状态不变，重新 PUT 完整模型和期望价格。确认待处理标记消失，再核对 Router |
+| `price_unconfirmed` | 不自动回滚或暂停推理。New API 写入可能部分或全部生效，版本已推进 | 重读配置，对照已上架报价，保持启停状态不变，重新 PUT 完整模型和期望价格。确认待处理标记消失，再核对 Router |
 | 客户端超时或断连 | 调用方不知道写入是否完成 | 等管理接口恢复，GET 比较版本和目标记录。若已生效则继续验证，未确认则按上面对应步骤处理 |
 
 例如调价失败时，响应还带新的 ETag。
@@ -348,7 +394,11 @@ jq -n --arg m "$ALIAS" '{model:$m,stream:false,max_tokens:8,
 {"error":"price_unconfirmed","version":"25dc22dc-9238-48e0-9ee8-cbfadf37d179"}
 ```
 
-此时 `models[alias].pricing` 保留原配置价，`unconfirmed_prices[alias]` 记录本次目标价。若启动时仅公开报价回读失败，服务仍可启动，`unverified_baseline[alias]` 为 true，原配置价也没有得到确认。可按别名重新 PUT 相同目标价进行确认。不要用一次 GET 的旧值推断实际扣费。
+此时 `models[alias].pricing` 保留原配置价，`unconfirmed_prices[alias]` 记录本次目标价。若启动时仅公开报价回读失败，服务仍可启动，`unverified_baseline[alias]` 为 true，原配置价也没有得到确认。**此时没有可回退的已确认价格。** Shell 只发布完整匹配基准价、待确认目标价或最近一次已观察到的目标价的 New API 报价。没有匹配或计费模式异常时，`/api/pricing` 跳过该模型，其他正常模型仍可同步。可按别名重新 PUT 相同目标价进行确认。不要用一次 GET 的旧值推断实际扣费。
+
+启动时 Configure 最多读取 3 次公开报价，重试间隔依次为 250 和 500 毫秒，单次超时 4 秒。只重试读取。静态部署仍要求所有受管价格通过校验。在线管理模式只标记未通过的模型。后续读取 `/api/pricing` 时，若该别名可见且报价完整匹配，Shell 自动清除启动标记，配置版本保持不变。跨版本的旧响应不能触发确认。管理操作占用写锁时等下次读取。调价失败留下的目标仍须人工 PUT 确认。
+
+排查时先按别名查 Configure 的 `TeeTLS startup pricing` 和 Shell 的 `TeeTLS quote`。Shell 只记录状态变化。`configured_fallback` 表示回退配置价，`pending_match` 和 `previous_match` 分别表示当前或上一次观察到的待确认报价，`skipped_*` 表示跳过模型，恢复匹配时记录 `matched`。
 
 ## 持久化与回退
 

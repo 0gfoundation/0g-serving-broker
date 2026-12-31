@@ -45,8 +45,11 @@ type lineRoute struct {
 // A request keeps its Shell and catalog together, including during an edit.
 // The signer, proof cache, drain counters and New API line token live on Line.
 type lineSnapshot struct {
-	shell   *Shell
-	catalog map[string]lineRoute
+	shell      *Shell
+	catalog    map[string]lineRoute
+	models     map[string]RuntimeModel
+	pending    map[string]*pendingPrice
+	unverified map[string]bool
 }
 
 func (l *Line) snapshot() lineSnapshot {
@@ -55,15 +58,17 @@ func (l *Line) snapshot() lineSnapshot {
 			return *live
 		}
 	}
-	return lineSnapshot{l.shell, l.catalog}
+	return lineSnapshot{shell: l.shell, catalog: l.catalog, models: l.staticModels}
 }
 
 type Line struct {
+	quotes   quoteLog
 	operator *runtimeAdmin
 	drain    drainState
 	*pluginHandler
 	ctx            context.Context
 	catalog        map[string]lineRoute
+	staticModels   map[string]RuntimeModel
 	readKey, admin string
 	tokenVendor    string
 	jobs           *lineJobs
@@ -127,10 +132,10 @@ func NewLine(ctx context.Context, c *Config, t *tee.TeeService) (*Line, error) {
 	if err := validateSyncLine(c); err != nil {
 		return nil, err
 	}
-	return buildLine(ctx, c, t)
+	return buildLine(ctx, c, t, managedPricingPath)
 }
 
-func buildLine(ctx context.Context, c *Config, t *tee.TeeService) (*Line, error) {
+func buildLine(ctx context.Context, c *Config, t *tee.TeeService, pricingPath string) (*Line, error) {
 	routes, err := lineCatalog(c)
 	if err != nil {
 		return nil, err
@@ -154,6 +159,17 @@ func buildLine(ctx context.Context, c *Config, t *tee.TeeService) (*Line, error)
 			return nil, errors.New("runtime requires independent admin token")
 		}
 		l.operator = c.operator
+		l.publishCatalog(s, routes)
+	} else if os.Getenv("TEETLS_INTERNAL_DIR") != "" {
+		// Static managed Shell starts after provision verifies the image's
+		// tariffs. New API can later return 200 with missing metadata tags.
+		var baseline RuntimeConfig
+		if err := baseline.loadBaseline(c, pricingPath); err != nil {
+			return nil, err
+		}
+		if c.ChatModels != nil || len(baseline.Models) > 0 {
+			l.staticModels = baseline.Models
+		}
 	}
 	for vendor := range c.Vendors {
 		l.tokenVendor = vendor

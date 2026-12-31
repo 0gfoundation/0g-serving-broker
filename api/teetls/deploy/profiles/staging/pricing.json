@@ -1,19 +1,41 @@
 {
   "glm-5@anonymous2": {
-    "Ratio": 0.63,
-    "Completion": 3.2
+    "Ratio": 0.5,
+    "Completion": 3.2,
+    "cache_divisor": 5
   },
   "deepseek-v4.1-flash@aliyun": {
-    "Ratio": 0.2083335,
-    "Completion": 3.99999760000192,
+    "Ratio": 0.14995,
+    "Completion": 4,
+    "cache_divisor": 50,
     "Capabilities": [
       "tools",
       "response_format"
     ]
   },
-  "ernie-5.5-flash-preview@baidu": {
-    "Ratio": 0.16505,
+  "qwen-max@aliyun": {
+    "Ratio": 0.175,
     "Completion": 4,
+    "Capabilities": ["tools", "response_format"]
+  },
+  "qwen3.6-27b@aliyun": {
+    "Ratio": 0.33,
+    "Completion": 6,
+    "Capabilities": ["tools", "response_format"]
+  },
+  "qwen3.6-35b-a3b@aliyun": {
+    "Ratio": 0.20625,
+    "Completion": 6,
+    "Capabilities": ["tools", "response_format"]
+  },
+  "qwen-flash-character@aliyun": {
+    "Ratio": 0.018229,
+    "Completion": 6.00005485764441
+  },
+  "ernie-5.5-flash-preview@baidu": {
+    "Ratio": 0.14975,
+    "Completion": 3.99933222037,
+    "cache_read": "299/2995",
     "Capabilities": [
       "tools",
       "response_format",
@@ -21,39 +43,44 @@
     ]
   },
   "hy3@tencent": {
-    "Ratio": 0.099,
+    "Ratio": 0.0726,
     "Completion": 4,
+    "cache_divisor": 4,
     "Capabilities": [
       "tools",
       "response_format"
     ]
   },
   "deepseek-v4-flash@tencent": {
-    "Ratio": 0.132,
-    "Completion": 3,
+    "Ratio": 0.07,
+    "Completion": 2,
+    "cache_divisor": 5,
     "Capabilities": [
       "tools",
       "response_format"
     ]
   },
   "deepseek-v4-pro@bytedance": {
-    "Ratio": 0.594,
+    "Ratio": 0.6601,
     "Completion": 3,
+    "cache_divisor": 30,
     "Capabilities": [
       "tools",
       "response_format"
     ]
   },
   "minimax-m2.5@minimax": {
-    "Ratio": 0.225,
+    "Ratio": 0.165,
     "Completion": 4,
+    "cache_divisor": 10,
     "Capabilities": [
       "tools"
     ]
   },
   "kimi-k2.6@anonymous1": {
-    "Ratio": 0.534375,
-    "Completion": 4.21052631579,
+    "Ratio": 0.47505,
+    "Completion": 4.210526,
+    "cache_read": "16/95",
     "Capabilities": [
       "tools",
       "response_format"

@@ -33,7 +33,7 @@ func setupLine(t *testing.T, real bool) (*Line, *lab) {
 
 // The persistent job engine is retained solely for isolated regression tests.
 func newJobFixture(ctx context.Context, cfg *Config, signer *tee.TeeService) (*Line, error) {
-	line, err := buildLine(ctx, cfg, signer)
+	line, err := buildLine(ctx, cfg, signer, managedPricingPath)
 	if err != nil {
 		return nil, err
 	}
@@ -209,6 +209,8 @@ func TestStandaloneLine(t *testing.T) {
 func TestSealedLine(t *testing.T) {
 	h, lab := setupLine(t, false)
 	testSealRoundtrip(t, h, lab, "gpt-4o", "alpha")
+	lab.mode.Store(mockCacheHit)
+	testSealRoundtrip(t, h, lab, "gpt-4o", "alpha")
 }
 func testSealRoundtrip(t *testing.T, h *Line, lab *lab, model, vendor string) {
 	modelJSON, err := json.Marshal(model)
@@ -247,6 +249,10 @@ func testSealRoundtrip(t *testing.T, h *Line, lab *lab, model, vendor string) {
 			frames = append(frames, frame)
 		}
 		require.NotEmpty(t, frames)
+		if lab.mode.Load() == mockCacheHit {
+			// Router must be able to read the cache count without decrypting choices.
+			require.Contains(t, w.Body.String(), `"cached_tokens":8`)
+		}
 		text, route := signedText(t, h, w.Header().Get("ZG-Res-Key"))
 		var want string
 		if stream {
@@ -315,6 +321,7 @@ func TestLineNewAPI(t *testing.T) {
 	}
 	managed := os.Getenv("TEETLS_MANAGED_TEST") == "1"
 	if managed {
+		t.Setenv("TEETLS_INTERNAL_DIR", "/tokens")
 		t.Setenv("TEETLS_DRAIN_DIR", t.TempDir())
 		t.Setenv("TEETLS_DRAIN_TOKEN", drainToken)
 	}
@@ -323,6 +330,10 @@ func TestLineNewAPI(t *testing.T) {
 		w := invoke(h, path, "", lineSecret, "")
 		require.Equal(t, 200, w.Code, path)
 		if path == "/api/pricing" {
+			if managed {
+				require.NotNil(t, h.staticModels)
+				require.Contains(t, w.Body.String(), "cache:5,tiers:32000=1:1;0=2:2")
+			}
 			for _, kind := range []string{"audio-speech", "audio-transcription", "embedding", "image-generation", "image-edit"} {
 				require.Contains(t, w.Body.String(), kind)
 			}

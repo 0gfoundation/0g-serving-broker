@@ -5,6 +5,7 @@ import (
 	"errors"
 	"maps"
 	"math"
+	"reflect"
 	"regexp"
 	"strings"
 
@@ -25,6 +26,7 @@ type RuntimeVendor struct {
 	Enabled  bool   `json:"enabled"`
 }
 type RuntimePrice struct {
+	ChatPricing
 	Ratio      float64  `json:"ratio"`
 	Completion *float64 `json:"completion"`
 }
@@ -81,11 +83,23 @@ func ValidChatPrice(ratio, completion float64) bool {
 	return ratio >= minRatio && output >= minRatio && !math.IsInf(output, 0)
 }
 
-func (p RuntimePrice) valid() bool {
-	return p.Completion != nil && ValidChatPrice(p.Ratio, *p.Completion)
+func (m RuntimeModel) validPrice() bool {
+	p := m.Pricing
+	_, err := p.Tariff(m.Capabilities)
+	return err == nil && p.Completion != nil && ValidChatPrice(p.Ratio, *p.Completion)
 }
-func (p RuntimePrice) equal(other RuntimePrice) bool {
-	return p.valid() && other.valid() && p.Ratio == other.Ratio && *p.Completion == *other.Completion
+
+// Equal compares the configured prices by value, including tier boundaries.
+func (p RuntimePrice) Equal(other RuntimePrice) bool {
+	// An explicit Standard "no discount" and legacy omission are equivalent,
+	// including on an enable/disable PUT from an older client.
+	if p.CacheDivisor != nil && *p.CacheDivisor == 0 {
+		p.CacheDivisor = nil
+	}
+	if other.CacheDivisor != nil && *other.CacheDivisor == 0 {
+		other.CacheDivisor = nil
+	}
+	return reflect.DeepEqual(p, other)
 }
 
 func (c RuntimeConfig) active(m RuntimeModel) bool { return m.Enabled && c.Vendors[m.Channel].Enabled }
@@ -113,7 +127,7 @@ func (c RuntimeConfig) routes(includeDisabled bool) (map[string]Vendor, error) {
 		vendor, ok := c.Vendors[m.Channel]
 		id := vendor.Identity
 		folded := strings.ToLower(alias)
-		if !ok || seen[folded] || !validChatMapping(alias, id, m.Upstream) || !m.Pricing.valid() {
+		if !ok || seen[folded] || !validChatMapping(alias, id, m.Upstream) || !m.validPrice() {
 			return nil, errInvalidRuntime
 		}
 		// New API follows mappings recursively, including provisioned but
@@ -122,16 +136,6 @@ func (c RuntimeConfig) routes(includeDisabled bool) (map[string]Vendor, error) {
 			return nil, errMappingConflict
 		}
 		seen[folded] = true
-		tags := map[string]bool{}
-		for _, cap := range m.Capabilities {
-			if tags[cap] || (cap != "tools" && cap != "tool_choice" && cap != "response_format") {
-				return nil, errInvalidRuntime
-			}
-			tags[cap] = true
-		}
-		if tags["tool_choice"] && !tags["tools"] {
-			return nil, errInvalidRuntime
-		}
 		if !includeDisabled && !c.active(m) {
 			continue
 		}
@@ -163,6 +167,9 @@ func validEdit(raw []byte, dst any) bool {
 		return false
 	}
 	for k, v := range fields {
+		if strings.EqualFold(k, "pricing") && !validPriceFields(v) {
+			return false
+		}
 		if strings.EqualFold(k, "api_key") && string(v) == "null" {
 			return false
 		}

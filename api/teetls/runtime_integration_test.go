@@ -175,11 +175,21 @@ func TestRuntimeNewAPI(t *testing.T) {
 	w := invoke(h, "/api/pricing", "", "", "")
 	require.Contains(t, w.Body.String(), "gpt-4o@beta")
 	require.Contains(t, w.Body.String(), "cap:tools")
+	// Keep base rates fixed while changing cache options and tier tags.
+	// Check removal and coexistence with capabilities through Shell.
+	const tiered = `"ratio":3,"completion":3,"cache_read":"299/2995","cache_write":"5/4","cache_write_1h":"2/1","tiers":[{"max_in":32000,"in":"1","out":"1"},{"max_in":0,"in":"2","out":"3/2"}]`
+	edit("PUT", "models/gpt-4o@beta", strings.Replace(model, `"ratio":2,"completion":3`, tiered, 1), 200)
+	require.Contains(t, invoke(h, "/api/pricing", "", "", "").Body.String(), "cap:tools,cache:10,cacher:299/2995,cachew:5/4,cachew1h:2/1,tiers:32000=1:1;0=2:3/2")
+	edit("PUT", "models/gpt-4o@beta?confirm_price_removal=true", strings.Replace(model, `"ratio":2`, `"ratio":3`, 1), 200)
+	require.NotContains(t, invoke(h, "/api/pricing", "", "", "").Body.String(), "cache:10")
 	chat := func(alias string, stream bool) string {
 		vendor := strings.Split(alias, "@")[1]
 		result := invoke(h, "/v1/chat/completions", fmt.Sprintf(`{"model":%q,"stream":%t,"messages":[{"role":"user","content":"ok"}]}`, alias, stream), lineSecret, vendor)
 		require.Equal(t, 200, result.Code, result.Body.String())
 		require.Contains(t, result.Body.String(), vendor+"-ok")
+		if lab.mode.Load() == mockCacheHit {
+			require.Contains(t, result.Body.String(), `"cached_tokens":8`)
+		}
 		signedText(t, h, result.Header().Get("ZG-Res-Key"))
 		requestID := result.Header().Get("X-Oneapi-Request-Id")
 		require.NotEmpty(t, requestID)
@@ -191,6 +201,28 @@ func TestRuntimeNewAPI(t *testing.T) {
 			return r.Code == 200 && billed(r.Body.Bytes(), id, quota)
 		}, 5*time.Second, 200*time.Millisecond)
 	}
+	// The static profile discounts eight of ten prompt tokens. Check both
+	// response formats and the actual New API quota: 2 + 8/4 + 2 = 6.
+	lab.mode.Store(mockCacheHit)
+	testSealRoundtrip(t, h, lab, "gpt-4o@alpha", "alpha")
+	for _, stream := range []bool{false, true} {
+		checkBill(chat("gpt-4o@alpha", stream), 6)
+	}
+	const alpha = `{"channel":"alpha","upstream_model":"gpt-4o","pricing":{"ratio":1,"completion":1},"enabled":true}`
+	edit("PUT", "models/gpt-4o@alpha", alpha, 409)
+	checkBill(chat("gpt-4o@alpha", false), 6)
+	edit("PUT", "models/gpt-4o@alpha?confirm_price_removal=true", alpha, 200)
+	require.NotContains(t, invoke(h, "/api/pricing", "", "", "").Body.String(), "cache:4")
+	checkBill(chat("gpt-4o@alpha", false), 12)
+	// Adding a sibling must preserve existing aliases. A price-only edit
+	// changes the read rate while leaving base prices unchanged.
+	discounted := strings.Replace(model, `"ratio":2`, `"ratio":2,"cache_divisor":2`, 1)
+	edit("PUT", "models/cached@beta", discounted, 200)
+	checkBill(chat("cached@beta", false), 24)
+	edit("PUT", "models/cached@beta", strings.Replace(discounted, `"cache_divisor":2`, `"cache_divisor":4`, 1), 200)
+	checkBill(chat("cached@beta", true), 20)
+	checkBill(chat("gpt-4o@beta", false), 48)
+	lab.mode.Store(0)
 	noKey := strings.Replace(vendor, `"api_key":"runtime-vendor-beta",`, "", 1)
 	off := strings.Replace(noKey, "true", "false", 1)
 	edit("PUT", "vendors/beta", strings.Replace(strings.Replace(vendor, "true", "false", 1), "runtime-vendor-beta", "json", 1), 422)
@@ -399,6 +431,14 @@ func TestRuntimeNewAPI(t *testing.T) {
 	require.Contains(t, h.operator.unconfirmed, "gpt-4o@beta")
 	require.Contains(t, invoke(h, "/api/pricing", "", "", "").Body.String(), `"completion_ratio":5`)
 	checkBill(chat("gpt-4o@beta", false), 40)
+	h.operator.call = func(socket, op string, in, out any) error {
+		require.Equal(t, "price", op)
+		return fmt.Errorf("unavailable before write")
+	}
+	edit("PUT", "models/gpt-4o@beta", strings.Replace(model, `"completion":3`, `"completion":7`, 1), 503)
+	h.operator.call = original
+	require.Contains(t, invoke(h, "/api/pricing", "", "", "").Body.String(), `"completion_ratio":5`)
+	checkBill(chat("gpt-4o@beta", false), 40)
 	chat("gpt-4o@alpha", false)
 	edit("PUT", "models/gpt-4o@beta", changed, 200)
 	require.Empty(t, h.operator.unconfirmed)
@@ -426,6 +466,7 @@ func TestRuntimeNewAPI(t *testing.T) {
 	// reservations from the previous process unusable.
 	oldSession := cfg.revision
 	h = boot()
+	require.Contains(t, invoke(h, "/api/pricing", "", "", "").Body.String(), "cache:4")
 	require.NotEqual(t, oldSession, cfg.revision)
 	_, ok = lab.e.runtime.lookup("beta", cfg.revision)
 	require.False(t, ok)

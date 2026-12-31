@@ -1,18 +1,20 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"reflect"
 
 	"github.com/0glabs/0g-serving-broker/teetls/internal/credentials"
 )
 
 func (a *adminClient) provision(p *plan) (err error) {
-	password, err := credentials.Read("/admin/root")
+	password, err := credentials.Read(filepath.Join(a.rootDir, "admin/root"))
 	if err != nil {
 		return err
 	}
@@ -38,14 +40,13 @@ func (a *adminClient) provision(p *plan) (err error) {
 	if err = a.catalog(p, false); err != nil {
 		return err
 	}
-	token, err := a.lineToken("teetls")
-	if err != nil {
-		return err
+	// A persisted metadata row alone does not establish what Router sees.
+	if len(p.staticQuotes) > 0 {
+		if _, err = a.startupPrices(context.Background(), &plan{Metadata: p.staticQuotes, Options: p.Options}); err != nil {
+			return err
+		}
 	}
-	if err = a.readToken(password, "/tokens/NEWAPI_READ_TOKEN"); err != nil {
-		return err
-	}
-	return credentials.Write("/tokens/NEWAPI_LINE_TOKEN", token)
+	return a.writeLineTokens(password)
 }
 
 func (a *adminClient) syncOptions(p *plan, enforceRetries bool) error {
@@ -113,7 +114,7 @@ func (a *adminClient) syncOptions(p *plan, enforceRetries bool) error {
 }
 
 func (a *adminClient) install(key string) error {
-	source, err := os.ReadFile("/etc/teetls/plugins/" + key + ".js")
+	source, err := os.ReadFile(filepath.Join(a.rootDir, "etc/teetls/plugins", key+".js"))
 	if err != nil {
 		return err
 	}
@@ -205,24 +206,35 @@ func (a *adminClient) createChannel(c channel) error {
 	return a.call("POST", "channel/", object{"mode": "single", "channel": c}, nil)
 }
 
-func (a *adminClient) catalogModels(p *plan, create bool) error {
+type relayModel struct {
+	ID        int
+	Name      string `json:"model_name"`
+	Endpoints string
+	Tags      string
+	Status    int
+}
+
+func (a *adminClient) modelPage() ([]relayModel, error) {
 	var models struct {
 		Total int
-		Items []struct {
-			Name      string `json:"model_name"`
-			Endpoints string
-			Tags      string
-			Status    int
-		}
+		Items []relayModel
 	}
 	if err := a.call("GET", "models/?p=1&page_size=100", nil, &models); err != nil {
-		return err
+		return nil, err
 	}
 	if models.Total != len(models.Items) {
-		return errors.New("partial model catalog")
+		return nil, errors.New("partial model catalog")
+	}
+	return models.Items, nil
+}
+
+func (a *adminClient) catalogModels(p *plan, create bool) error {
+	rows, err := a.modelPage()
+	if err != nil {
+		return err
 	}
 	known := map[string]bool{}
-	for _, m := range models.Items {
+	for _, m := range rows {
 		target, ok := p.Metadata[m.Name]
 		if !ok && p.adding != "" {
 			continue
