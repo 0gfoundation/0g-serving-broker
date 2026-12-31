@@ -130,6 +130,11 @@ func (m ModelInfo) MarshalYAML() (interface{}, error) {
 }
 
 type Service struct {
+	PriceDenomination              string       `yaml:"priceDenomination,omitempty"`
+	InputPriceUSDPerMillionTokens  string       `yaml:"inputPriceUSDPerMillionTokens,omitempty"`
+	OutputPriceUSDPerMillionTokens string       `yaml:"outputPriceUSDPerMillionTokens,omitempty"`
+	ModelPricing                   []modelPrice `yaml:"modelPricing,omitempty"`
+
 	ServingURL       string                 `yaml:"servingUrl,omitempty"`
 	TargetURL        string                 `yaml:"targetUrl,omitempty"`
 	InputPrice       interface{}            `yaml:"inputPrice,omitempty"`
@@ -146,6 +151,57 @@ type Service struct {
 	ModelInfo        *ModelInfo             `yaml:"modelInfo,omitempty"`
 	ProviderType     string                 `yaml:"providerType,omitempty"`
 	ProviderIdentity string                 `yaml:"providerIdentity,omitempty"`
+}
+
+// Keep model-specific prices, tiers and routing settings intact. The wizard
+// only needs to interpret the cache block, which overrides the service default.
+type modelPrice struct {
+	CacheTokenBilling *cacheBilling        `yaml:"cacheTokenBilling,omitempty"`
+	Fields            map[string]yaml.Node `yaml:",inline"`
+}
+
+type cacheBilling struct {
+	Enabled                      bool   `yaml:"enabled"`
+	Divisor                      *int64 `yaml:"divisor,omitempty"`
+	ReadMultiplierNumerator      int64  `yaml:"readMultiplierNumerator,omitempty"`
+	ReadMultiplierDenominator    int64  `yaml:"readMultiplierDenominator,omitempty"`
+	WriteMultiplierNumerator     int64  `yaml:"writeMultiplierNumerator,omitempty"`
+	WriteMultiplierDenominator   int64  `yaml:"writeMultiplierDenominator,omitempty"`
+	Write1hMultiplierNumerator   int64  `yaml:"write1hMultiplierNumerator,omitempty"`
+	Write1hMultiplierDenominator int64  `yaml:"write1hMultiplierDenominator,omitempty"`
+}
+
+// yaml.v3 truncates floating-point scalars when decoding into int64. Check
+// the original values first, including the zero that guards older brokers.
+func (c *cacheBilling) UnmarshalYAML(node *yaml.Node) error {
+	var raw map[string]interface{}
+	if err := node.Decode(&raw); err != nil {
+		return err
+	}
+	for key, value := range raw {
+		switch key {
+		case "divisor", "readMultiplierNumerator", "readMultiplierDenominator",
+			"writeMultiplierNumerator", "writeMultiplierDenominator",
+			"write1hMultiplierNumerator", "write1hMultiplierDenominator":
+			if _, ok := value.(int); !ok {
+				return fmt.Errorf("cacheTokenBilling.%s must be an integer (line %d)", key, node.Line)
+			}
+		}
+	}
+	type plain cacheBilling
+	if err := node.Decode((*plain)(c)); err != nil {
+		return err
+	}
+	_, hasNum := raw["readMultiplierNumerator"]
+	_, hasDen := raw["readMultiplierDenominator"]
+	if hasNum || hasDen {
+		if !c.Enabled || c.Divisor == nil || *c.Divisor != 0 || c.ReadMultiplierNumerator <= 0 || c.ReadMultiplierNumerator >= c.ReadMultiplierDenominator {
+			return fmt.Errorf("cacheTokenBilling requires enabled: true, divisor: 0 and 0 < readMultiplierNumerator < readMultiplierDenominator (line %d)", node.Line)
+		}
+	} else if c.Enabled && c.Divisor != nil && *c.Divisor < 1 {
+		return fmt.Errorf("cacheTokenBilling.divisor must be positive without a read fraction (line %d)", node.Line)
+	}
+	return nil
 }
 
 // The local chain the hardhat TEE option brings up. The compose template starts
@@ -294,17 +350,9 @@ type Config struct {
 		EventLogDir  string `yaml:"eventLogDir,omitempty"`
 	} `yaml:"logPaths,omitempty"`
 	Controller        ControllerConfig `yaml:"controller,omitempty"`
-	CacheTokenBilling struct {
-		Enabled                      bool   `yaml:"enabled,omitempty"`
-		Divisor                      *int64 `yaml:"divisor,omitempty"`
-		ReadMultiplierNumerator      int64  `yaml:"readMultiplierNumerator,omitempty"`
-		ReadMultiplierDenominator    int64  `yaml:"readMultiplierDenominator,omitempty"`
-		WriteMultiplierNumerator     int64  `yaml:"writeMultiplierNumerator,omitempty"`
-		WriteMultiplierDenominator   int64  `yaml:"writeMultiplierDenominator,omitempty"`
-		Write1hMultiplierNumerator   int64  `yaml:"write1hMultiplierNumerator,omitempty"`
-		Write1hMultiplierDenominator int64  `yaml:"write1hMultiplierDenominator,omitempty"`
-	} `yaml:"cacheTokenBilling,omitempty"`
-	ModalityPricing *struct {
+	CacheTokenBilling *cacheBilling    `yaml:"cacheTokenBilling,omitempty"`
+	PriceFeed         yaml.Node        `yaml:"priceFeed,omitempty"`
+	ModalityPricing   *struct {
 		Input  map[string]string `yaml:"input,omitempty"`
 		Output map[string]string `yaml:"output,omitempty"`
 	} `yaml:"modalityPricing,omitempty"`
@@ -2195,8 +2243,13 @@ func normalizePriceFields(config *Config) {
 }
 
 func mergeConfigs(base, user *Config) {
-	if user.CacheTokenBilling.ReadMultiplierNumerator != 0 || user.CacheTokenBilling.ReadMultiplierDenominator != 0 {
+	// Replace the entire block, including explicit enabled: false. Merging
+	// individual fields can leave a stale fraction alongside a new divisor.
+	if user.CacheTokenBilling != nil {
 		base.CacheTokenBilling = user.CacheTokenBilling
+	}
+	if !user.PriceFeed.IsZero() {
+		base.PriceFeed = user.PriceFeed
 	}
 	// Merge with user config taking precedence
 	if user.AllowOrigins != nil {
@@ -2249,6 +2302,25 @@ func mergeConfigs(base, user *Config) {
 	}
 
 	// Merge service
+	// The model list is a complete replacement, just like the cache block.
+	// An explicit [] clears the list; an absent key inherits the base.
+	if user.Service.ModelPricing != nil {
+		base.Service.ModelPricing = user.Service.ModelPricing
+	}
+	if user.Service.PriceDenomination != "" {
+		base.Service.PriceDenomination = user.Service.PriceDenomination
+		if user.Service.PriceDenomination == "USD" {
+			base.Service.InputPrice, base.Service.OutputPrice = nil, nil
+		} else {
+			base.Service.InputPriceUSDPerMillionTokens, base.Service.OutputPriceUSDPerMillionTokens = "", ""
+		}
+	}
+	if user.Service.InputPriceUSDPerMillionTokens != "" {
+		base.Service.InputPriceUSDPerMillionTokens = user.Service.InputPriceUSDPerMillionTokens
+	}
+	if user.Service.OutputPriceUSDPerMillionTokens != "" {
+		base.Service.OutputPriceUSDPerMillionTokens = user.Service.OutputPriceUSDPerMillionTokens
+	}
 	if user.Service.ServingURL != "" {
 		base.Service.ServingURL = user.Service.ServingURL
 	}
@@ -2370,6 +2442,10 @@ func checkAndPromptRequiredFields(config *Config, deployLLM bool) error {
 	}
 
 	for _, fieldPath := range orderedFields {
+		if (fieldPath == "service.inputPrice" || fieldPath == "service.outputPrice") &&
+			(config.Service.PriceDenomination == "USD" || len(config.Service.ModelPricing) > 0) {
+			continue
+		}
 		field, exists := fieldMap[fieldPath]
 		if !exists {
 			continue
@@ -2524,6 +2600,12 @@ func isPlaceholder(value string) bool {
 }
 
 func cleanupPlaceholderFields(config *Config) {
+	if isPlaceholderInterface(config.Service.InputPrice) {
+		config.Service.InputPrice = nil
+	}
+	if isPlaceholderInterface(config.Service.OutputPrice) {
+		config.Service.OutputPrice = nil
+	}
 	// Remove placeholder values for optional fields
 	if isPlaceholderInterface(config.GasPrice) {
 		config.GasPrice = nil
