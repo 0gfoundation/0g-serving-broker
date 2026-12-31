@@ -35,8 +35,22 @@ func TestReleaseProfiles(t *testing.T) {
 				require.NoError(t, checkRelease(filepath.Join(profile, "line.json"), profile))
 				require.Equal(t, p.Metadata, p.staticQuotes)
 				require.Len(t, p.Channels, 8)
-				require.Len(t, p.Metadata, 8)
-				for _, c := range p.Channels {
+				require.Len(t, p.Metadata, 12)
+				aliyun := p.Channels["line-aliyun-dashscope"]
+				aliases := []string{
+					"deepseek-v4.1-flash@aliyun", "qwen-max@aliyun", "qwen3.6-27b@aliyun",
+					"qwen3.6-35b-a3b@aliyun", "qwen-flash-character@aliyun",
+				}
+				require.ElementsMatch(t, aliases, strings.Split(aliyun.Models, ","))
+				var mapping map[string]string
+				require.NoError(t, json.Unmarshal([]byte(aliyun.Mapping), &mapping))
+				for _, alias := range aliases {
+					require.Equal(t, strings.TrimSuffix(alias, "@aliyun"), mapping[alias])
+				}
+				for name, c := range p.Channels {
+					if name == "line-aliyun-dashscope" {
+						continue
+					}
 					require.NotContains(t, c.Models, ",")
 				}
 			}
@@ -242,34 +256,35 @@ func TestStagingTariffs(t *testing.T) {
 	const profile = "../../deploy/profiles/staging"
 	p, err := readPlan(profile+"/line.json", profile, true)
 	require.NoError(t, err)
+	const chatCaps = "cap:response_format,cap:tools"
 	want := map[string]struct {
-		ratio, completion, read float64
-		tags                    string
+		ratio, completion float64
+		read              any // nil explicitly clears any previously configured cache discount.
+		tags              string
 	}{
 		"glm-5@anonymous2":              {0.5, 3.2, 1.0 / 5, "cache:5"},
-		"deepseek-v4.1-flash@aliyun":    {0.14995, 4, 1.0 / 50, "cache:50"},
-		"ernie-5.5-flash-preview@baidu": {0.14975, 3.99933222037, 299.0 / 2995, "cache:10,cacher:299/2995"},
-		"hy3@tencent":                   {0.0726, 4, 1.0 / 4, "cache:4"},
-		"deepseek-v4-flash@tencent":     {0.07, 2, 1.0 / 5, "cache:5"},
-		"deepseek-v4-pro@bytedance":     {0.6601, 3, 1.0 / 30, "cache:30"},
-		"minimax-m2.5@minimax":          {0.165, 4, 1.0 / 10, "cache:10"},
-		"kimi-k2.6@anonymous1":          {0.47505, 4.210526, 16.0 / 95, "cache:5,cacher:16/95"},
+		"deepseek-v4.1-flash@aliyun":    {0.14995, 4, 1.0 / 50, chatCaps + ",cache:50"},
+		"qwen-max@aliyun":               {0.175, 4, nil, chatCaps},
+		"qwen3.6-27b@aliyun":            {0.33, 6, nil, chatCaps},
+		"qwen3.6-35b-a3b@aliyun":        {0.20625, 6, nil, chatCaps},
+		"qwen-flash-character@aliyun":   {0.018229, 6.00005485764441, nil, ""},
+		"ernie-5.5-flash-preview@baidu": {0.14975, 3.99933222037, 299.0 / 2995, "cap:response_format,cap:tool_choice,cap:tools,cache:10,cacher:299/2995"},
+		"hy3@tencent":                   {0.0726, 4, 1.0 / 4, chatCaps + ",cache:4"},
+		"deepseek-v4-flash@tencent":     {0.07, 2, 1.0 / 5, chatCaps + ",cache:5"},
+		"deepseek-v4-pro@bytedance":     {0.6601, 3, 1.0 / 30, chatCaps + ",cache:30"},
+		"minimax-m2.5@minimax":          {0.165, 4, 1.0 / 10, "cap:tools,cache:10"},
+		"kimi-k2.6@anonymous1":          {0.47505, 4.210526, 16.0 / 95, chatCaps + ",cache:5,cacher:16/95"},
 	}
 	require.Len(t, p.Metadata, len(want))
 	for alias, price := range want {
 		t.Run(alias, func(t *testing.T) {
 			require.Equal(t, price.ratio, p.Options["ModelRatio"][alias])
 			require.Equal(t, price.completion, p.Options["CompletionRatio"][alias])
+			require.Contains(t, p.Options["CacheRatio"], alias)
 			require.Equal(t, price.read, p.Options["CacheRatio"][alias])
 			require.Contains(t, p.Options["CreateCacheRatio"], alias)
 			require.Nil(t, p.Options["CreateCacheRatio"][alias])
-			var tags []string
-			for _, tag := range strings.Split(p.Metadata[alias].Tags, ",") {
-				if !strings.HasPrefix(tag, "cap:") {
-					tags = append(tags, tag)
-				}
-			}
-			require.Equal(t, price.tags, strings.Join(tags, ","))
+			require.Equal(t, price.tags, p.Metadata[alias].Tags)
 		})
 	}
 }
