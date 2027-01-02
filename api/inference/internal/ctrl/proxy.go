@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -1611,6 +1612,11 @@ func (c *Ctrl) renameForUpstream(body []byte, contentType, userAddr, identity st
 		})
 	}
 
+	// The model decides the price, and which of two names the upstream reads is up
+	// to its parser.
+	if err := requireOneModelName(body, contentType); err != nil {
+		return nil, err
+	}
 	named := ExtractModelName(body, contentType)
 	if !c.Service.IsCanonicalID(named) {
 		return nil, nil
@@ -1623,13 +1629,93 @@ func (c *Ctrl) renameForUpstream(body []byte, contentType, userAddr, identity st
 	if forwarded == named {
 		return nil, nil
 	}
-	// The request was priced by the first name it gives, so it may not give another.
-	return renameRequestModel(body, contentType, forwarded, func(name string) error {
-		if name != named {
-			return errors.New("the request names more than one model")
+	return renameRequestModel(body, contentType, forwarded, func(string) error { return nil })
+}
+
+// requireOneModelName refuses a body that gives its model more than once, or cannot
+// be read to its end to tell: an upstream may read what Go does not (Python's json
+// takes NaN), and the price would be the default model's.
+func requireOneModelName(body []byte, contentType string) error {
+	if !isMultipart(contentType) {
+		members, err := jsonModelMembers(body)
+		if err != nil {
+			return fmt.Errorf("request body is not a JSON object: %w", err)
+		}
+		if len(members) > 1 {
+			return errManyModels
 		}
 		return nil
-	})
+	}
+	_, params, err := mime.ParseMediaType(contentType)
+	if err != nil {
+		return fmt.Errorf("multipart: parse content-type %q: %w", contentType, err)
+	}
+	if params["boundary"] == "" {
+		return fmt.Errorf("multipart: content-type %q has no boundary", contentType)
+	}
+	reader := multipart.NewReader(bytes.NewReader(body), params["boundary"])
+	found := false
+	for {
+		part, err := reader.NextPart()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("multipart: read part: %w", err)
+		}
+		if part.FormName() != "model" {
+			continue
+		}
+		if found {
+			return errManyModels
+		}
+		if part.FileName() != "" {
+			return errors.New("the request gives its model as a file")
+		}
+		found = true
+	}
+}
+
+var errManyModels = errors.New("the request names more than one model")
+
+// jsonModelMember is a top-level "model" of a JSON object, in any case.
+type jsonModelMember struct {
+	key        string
+	start, end int // of its value
+}
+
+// jsonModelMembers returns the members of a JSON object that a reader may take for
+// its model: Go matches keys regardless of case. Like ExtractModelName it does not
+// look past the object.
+func jsonModelMembers(body []byte) ([]jsonModelMember, error) {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	open, err := dec.Token()
+	if err != nil {
+		return nil, err
+	}
+	if open != json.Delim('{') {
+		return nil, errors.New("it is another JSON value")
+	}
+	var members []jsonModelMember
+	for dec.More() {
+		key, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		afterKey := body[dec.InputOffset():]
+		var value json.RawMessage
+		if err := dec.Decode(&value); err != nil {
+			return nil, err
+		}
+		if name, ok := key.(string); ok && strings.EqualFold(name, "model") {
+			start := len(body) - len(bytes.TrimLeft(afterKey, " \t\r\n:"))
+			members = append(members, jsonModelMember{key: name, start: start, end: start + len(value)})
+		}
+	}
+	if _, err := dec.Token(); err != nil {
+		return nil, err
+	}
+	return members, nil
 }
 
 // renameRequestModel sets the model of a JSON or multipart body to forwarded, after
@@ -1664,14 +1750,45 @@ func renameRequestModel(body []byte, contentType, forwarded string, accept func(
 			return nil, err
 		}
 	}
-	// Encoded anew even when the name stays: that drops a repeated "model" and puts
-	// a differently-cased one first, so every reader finds the name checked here.
-	modified, err := withModel(fields, forwarded)
+	modified, err := setJSONModel(body, forwarded)
 	if err != nil {
 		return nil, errors.Wrap(err, "rename the request model")
 	}
 	renamed.body = modified
 	return renamed, nil
+}
+
+// setJSONModel sets the model of a JSON object to name, and every repeated or
+// differently-cased one with it, so every reader finds that name. All other bytes
+// stay, order included: a key that is repeated reads the same before and after.
+func setJSONModel(body []byte, name string) ([]byte, error) {
+	quoted, err := json.Marshal(name)
+	if err != nil {
+		return nil, err
+	}
+	members, err := jsonModelMembers(body)
+	if err != nil {
+		return nil, err
+	}
+	var buf bytes.Buffer
+	buf.Grow(len(body) + len(quoted) + len(`"model":,`))
+	copied := 0
+	if !slices.ContainsFunc(members, func(m jsonModelMember) bool { return m.key == "model" }) {
+		copied = bytes.IndexByte(body, '{') + 1
+		buf.Write(body[:copied])
+		buf.WriteString(`"model":`)
+		buf.Write(quoted)
+		if rest := bytes.TrimLeft(body[copied:], " \t\r\n"); rest[0] != '}' {
+			buf.WriteByte(',')
+		}
+	}
+	for _, m := range members {
+		buf.Write(body[copied:m.start])
+		buf.Write(quoted)
+		copied = m.end
+	}
+	buf.Write(body[copied:])
+	return buf.Bytes(), nil
 }
 
 // withModel encodes a JSON object with its top-level "model" set to name. The

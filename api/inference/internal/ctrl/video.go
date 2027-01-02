@@ -819,7 +819,7 @@ func (c *Ctrl) deferVideoBillingToPoll(ctx *gin.Context, providerJobID, chatKey,
 		// a "?" or "../" would otherwise reach this URL. Pre-existing on main; the
 		// check that would have caught it now sits directly above.
 		PollURL:            c.Service.TargetURL + "/videos/" + escapeVendorJobID(providerJobID),
-		RequestBody:        clientRequestBody(ctx, reqBody), // the poll signs it; never sent again
+		RequestBody:        clientRequestBody(ctx, reqBody), // signed, and read for size and seconds: renameRequestModel changes neither
 		RequestContentType: contentType,
 		OutputPrice:        outputPrice,
 		ChatKey:            chatKey,

@@ -28,7 +28,7 @@ service:
   # every service type; the response then names the model as the request did.
   # Setting it on a service other than chatbot also makes that service refuse
   # every other model name. With `modelPricing`, set it on each entry instead:
-  # two models may not share one.
+  # one that two models share is published, but requests cannot use it.
   # Not written on-chain, so changing it does NOT invalidate user
   # acknowledgements. Leave unset to let the router fall back to its own
   # registry-based mapping from `model`.

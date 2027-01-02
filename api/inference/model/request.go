@@ -49,9 +49,9 @@ type Request struct {
 	// Settling indicates the request is currently being settled on-chain
 	// and should not be included in another settlement batch
 	Settling bool `gorm:"type:tinyint(1);not null;default:0" json:"settling"`
-	// ModelName stores the actual model requested for this inference (e.g., "qwen3-max").
-	// For multi-model providers, this is the user's requested model.
-	// For single-model providers, this is the configured ModelType.
+	// ModelName is the model this inference was for (e.g., "qwen3-max"), under its
+	// configured name also when the request used an alias or canonicalId of it. See
+	// ctrl.RecordedModelName.
 	ModelName string `gorm:"type:varchar(255);not null;default:''" json:"modelName"`
 	// Node is the GPU backend that served this request, from the verifier's
 	// ZG-Node response header (the spml's node registry id). Payout

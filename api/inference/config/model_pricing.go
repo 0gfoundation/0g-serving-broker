@@ -106,8 +106,9 @@ type ModelPricingEntry struct {
 	// Optional; empty means the router resolves the canonical from its registry
 	// by Model id instead. Surfaced per-model in GET /v1/models, and accepted on
 	// incoming requests of every service type: such a request is served as Model,
-	// and the response names the model as the request did. So it must name one
-	// Model only (see BuildModelPricingMap). Ignored on the "*" entry.
+	// and the response names the model as the request did. One that also names
+	// another Model is published but not accepted for this one (see
+	// BuildModelPricingMap). Ignored on the "*" entry.
 	CanonicalID string `yaml:"canonicalId"`
 
 	// Type optionally overrides the service modality for this model. Reserved for
@@ -983,28 +984,37 @@ func (s *Service) BuildModelPricingMap() error {
 			aliases[alias] = entry
 		}
 	}
-	// A published canonical id is a name clients send, so like an alias it may not
-	// also name another model. Entries of one model at several upstreams share
-	// theirs.
+	// A published canonical id is a name clients send. One that also names another
+	// model could mean either, so it is not accepted in requests as this model; it
+	// stays published, and a config that has one still loads. Entries of one model at
+	// several upstreams share theirs.
 	canonicals := make(map[string]string)
+	ambiguous := make(map[string]bool)
 	for i := range s.ModelPricing {
 		entry := &s.ModelPricing[i]
 		id := s.CanonicalIDOf(entry)
 		if id == "" || entry.Model == ModelWildcard {
 			continue
 		}
-		owner := entry.Model
+		var owner string
 		if other, ok := m[id]; ok {
 			owner = other.Model
 		} else if other, ok := aliases[id]; ok {
 			owner = other.Model
-		} else if other, ok := canonicals[id]; ok {
+		} else if other, ok := canonicals[id]; ok && other != entry.Model {
 			owner = other
+			ambiguous[id] = true // it is neither's own name, so it goes to neither
+		} else {
+			owner = entry.Model
 		}
 		if owner != entry.Model {
-			return fmt.Errorf("canonicalId %q of modelPricing model %q also names model %q; a request for it could mean either, so give each model its own canonicalId (a model without one takes service.canonicalId)", id, entry.Model, owner)
+			log.Printf("[CONFIG] canonicalId %q names two modelPricing models, %q and %q: a request can use it only where it is a model's own name or alias. Give each model its own canonicalId (one without takes service.canonicalId)", id, owner, entry.Model)
+			continue
 		}
 		canonicals[id] = entry.Model
+	}
+	for id := range ambiguous {
+		delete(canonicals, id)
 	}
 	s.modelPricingMap = m
 	s.modelPricingByIdentity = byIdentity
