@@ -241,3 +241,43 @@ func TestWhitelistMetricLabels(t *testing.T) {
 		})
 	}
 }
+
+// The rows of one model add up against the vendor's bill, whatever name its
+// requests used.
+func TestRecordedModelName(t *testing.T) {
+	single := &Ctrl{logger: testLogger(), Service: config.Service{ModelType: "Org/GLM-5", CanonicalID: "glm-5", ModelAliases: []string{"old/GLM-5"}}}
+	multi := &Ctrl{logger: testLogger(), Service: newMultiModelService(t, "NATIVE", []config.ModelPricingEntry{
+		{Model: "glm-5.2", ProviderIdentity: "zhipu", InputPrice: "1", OutputPrice: "2"},
+		{Model: "Org/Vega-1", CanonicalID: "vega-1", ModelAliases: []string{"vega-latest"}, ProviderIdentity: "aliyun", InputPrice: "1", OutputPrice: "2"},
+	}, "glm-5.2")}
+	wild := &Ctrl{logger: testLogger(), Service: newMultiModelService(t, "NATIVE", []config.ModelPricingEntry{
+		{Model: "glm-5.2", InputPrice: "1", OutputPrice: "2"}, {Model: "*", InputPrice: "1", OutputPrice: "2"},
+	}, "glm-5.2")}
+	for _, tc := range []struct {
+		name            string
+		c               *Ctrl
+		named, identity string
+		want            string
+	}{
+		{"single, by model", single, "Org/GLM-5", "", "Org/GLM-5"},
+		{"single, by canonicalId", single, "glm-5", "", "Org/GLM-5"},
+		{"single, by alias", single, "old/GLM-5", "", "Org/GLM-5"},
+		{"single, none", single, "", "", "Org/GLM-5"},
+		{"single, an adapter", single, "ft-1", "", "ft-1"},
+		{"multi, by model", multi, "Org/Vega-1", "", "Org/Vega-1"},
+		{"multi, by canonicalId", multi, "vega-1", "", "Org/Vega-1"},
+		{"multi, by canonicalId at its upstream", multi, "vega-1", "aliyun", "Org/Vega-1"},
+		{"multi, by alias", multi, "vega-latest", "", "Org/Vega-1"},
+		{"multi, none", multi, "", "", "glm-5.2"},
+		{"multi, unlisted", multi, "other", "", "other"},
+		{"wildcard", wild, "anything", "", "anything"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, _ := newRenameCtx("/chat/completions", "application/json")
+			ctx.Request.Header.Set(config.UpstreamIdentityHeader, tc.identity)
+			if got := tc.c.RecordedModelName(ctx, []byte(`{"model":"`+tc.named+`"}`), "application/json"); got != tc.want {
+				t.Errorf("RecordedModelName(%q) = %q, want %q", tc.named, got, tc.want)
+			}
+		})
+	}
+}

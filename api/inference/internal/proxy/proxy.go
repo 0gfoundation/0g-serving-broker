@@ -917,12 +917,9 @@ func (p *Proxy) proxyHTTPRequest(ctx *gin.Context) {
 		// raw user strings as label values are an unbounded-cardinality vector.
 		wlModel, wlUpstream := p.ctrl.WhitelistMetricLabels(ctx, reqBody, ctx.Request.Header.Get("Content-Type"))
 		p.metrics.RecordWhitelistRequest(svcType, wlModel, wlUpstream)
-		// Raw on purpose: the DB row records the user-requested id verbatim;
-		// only the metric label above goes through the bounded fold.
-		modelName := ctrl.ExtractModelName(reqBody, ctx.Request.Header.Get("Content-Type"))
-		if modelName == "" {
-			modelName = p.ctrl.Service.ModelType
-		}
+		// Unbounded on purpose: the row keeps the id a wildcard served; only the
+		// metric label above goes through the bounded fold.
+		modelName := p.ctrl.RecordedModelName(ctx, reqBody, ctx.Request.Header.Get("Content-Type"))
 
 		// Create a minimal request model for whitelist user
 		// IsWhitelisted flag will skip billing but preserve response processing (stream handling, signing, etc.)
@@ -1059,10 +1056,7 @@ func (p *Proxy) proxyHTTPRequest(ctx *gin.Context) {
 	// Unit is the default billing unit for the service type; the STT token-billed
 	// path corrects it to tokens where counts are finalized.
 	req.Unit = constant.DefaultBillingUnitForService(svcType)
-	req.ModelName = ctrl.ExtractModelName(reqBody, ctx.Request.Header.Get("Content-Type"))
-	if req.ModelName == "" {
-		req.ModelName = p.ctrl.Service.ModelType
-	}
+	req.ModelName = p.ctrl.RecordedModelName(ctx, reqBody, ctx.Request.Header.Get("Content-Type"))
 	// Upstream is the billing counterparty that served this request; for a single
 	// centralized upstream it is providerIdentity, and "self" for decentralized. A
 	// multi-upstream provider attributes each request to the upstream it actually

@@ -367,8 +367,9 @@ mutates billing state.
 - **Reconcile on the upstream model id, not `canonical_id` or the user-requested model.** A
   vendor statement itemizes by *its own* model name (OpenRouter bills `zai-org/GLM-5-FP8`,
   Aliyun bills `glm-5`), whereas `canonical_id` collapses distinct upstream models into one
-  (`glm-5`) and `Request.ModelName` holds the client-requested id (possibly an alias, and
-  rewritten by `UpstreamModel` before dispatch). The rollup's `model` dimension must therefore
+  (`glm-5`) and `Request.ModelName` holds the broker's configured id (an alias or
+  `canonicalId` in the request is resolved to it, but `UpstreamModel` may rewrite it before
+  dispatch). The rollup's `model` dimension must therefore
   be the identifier actually sent upstream, or per-model lineup against the statement fails and
   same-canonical/different-upstream models collide.
 - **Tiered and cache pricing make cost non-linear in tokens.** Many models price by

@@ -712,17 +712,34 @@ func TestResolveRequestedModel_CanonicalID(t *testing.T) {
 	}
 }
 
-// One name for two models would be served, and priced, as either.
-func TestBuildModelPricingMap_RefusesAmbiguousCanonicalID(t *testing.T) {
-	for name, s := range map[string]*Service{
-		"another entry's canonicalId": {ModelPricing: []ModelPricingEntry{{Model: "a", CanonicalID: "x"}, {Model: "b", CanonicalID: "x"}}},
-		"another entry's model":       {ModelPricing: []ModelPricingEntry{{Model: "a", CanonicalID: "b"}, {Model: "b"}}},
-		"another entry's alias":       {ModelPricing: []ModelPricingEntry{{Model: "a", CanonicalID: "x"}, {Model: "b", ModelAliases: []string{"x"}}}},
-		"the service's, for two":      {CanonicalID: "x", ModelPricing: []ModelPricingEntry{{Model: "a"}, {Model: "b"}}},
+// A canonicalId that also names another model could be served, and priced, as
+// either. The config loads, and the id means what it meant before canonical ids
+// were accepted: the model or alias of that name, or nothing.
+func TestBuildModelPricingMap_AmbiguousCanonicalIDIsNotAccepted(t *testing.T) {
+	for name, tc := range map[string]struct {
+		s    *Service
+		want string // what a request for x resolves to
+	}{
+		"another entry's canonicalId": {&Service{ModelPricing: []ModelPricingEntry{{Model: "a", CanonicalID: "x"}, {Model: "b", CanonicalID: "x"}, {Model: "a", CanonicalID: "x", ProviderIdentity: "other"}}}, ""},
+		"another entry's model":       {&Service{ModelPricing: []ModelPricingEntry{{Model: "a", CanonicalID: "x"}, {Model: "x"}}}, "x"},
+		"both of these":               {&Service{ModelPricing: []ModelPricingEntry{{Model: "x", CanonicalID: "x"}, {Model: "b", CanonicalID: "x"}}}, "x"},
+		"another entry's alias":       {&Service{ModelPricing: []ModelPricingEntry{{Model: "a", CanonicalID: "x"}, {Model: "b", ModelAliases: []string{"x"}}}}, "b"},
+		"the service's, for two":      {&Service{CanonicalID: "x", ModelPricing: []ModelPricingEntry{{Model: "a"}, {Model: "b"}}}, ""},
 	} {
 		t.Run(name, func(t *testing.T) {
-			if err := s.BuildModelPricingMap(); err == nil || !strings.Contains(err.Error(), "canonicalId") {
-				t.Fatalf("expected the ambiguous canonicalId to be refused, got: %v", err)
+			if err := tc.s.BuildModelPricingMap(); err != nil {
+				t.Fatalf("BuildModelPricingMap: %v", err)
+			}
+			_, resolved, err := tc.s.ResolveRequestedModel("x", "")
+			if tc.want == "" {
+				if err == nil || tc.s.IsCanonicalID("x") {
+					t.Fatalf("x resolves to %q; want it refused", resolved)
+				}
+			} else if err != nil || resolved != tc.want {
+				t.Fatalf("x resolves to %q, %v; want %q", resolved, err, tc.want)
+			}
+			if got := tc.s.CanonicalIDOf(&tc.s.ModelPricing[0]); got != "x" {
+				t.Errorf("published canonicalId = %q; want x", got)
 			}
 		})
 	}

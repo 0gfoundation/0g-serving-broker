@@ -543,6 +543,25 @@ func (c *Ctrl) WhitelistMetricLabels(ctx *gin.Context, reqBody []byte, contentTy
 	return folded, c.UpstreamForModel(folded, UpstreamIdentity(ctx))
 }
 
+// RecordedModelName is the model a request is recorded under (requests.model_name,
+// and from it hourly_usage_stat and user_daily_stat). An alias or canonicalId goes
+// under the model it names, so that the rows of one model add up against the
+// vendor's bill. A name that resolves to nothing is kept as given: the request is
+// refused, or is for a LoRA adapter.
+func (c *Ctrl) RecordedModelName(ctx *gin.Context, reqBody []byte, contentType string) string {
+	name := ExtractModelName(reqBody, contentType)
+	if name == "" {
+		return c.Service.ModelType
+	}
+	if !c.Service.HasMultiModelPricing() && (name == c.Service.CanonicalID || isModelAlias(name, c.Service.ModelAliases)) {
+		return c.Service.ModelType
+	}
+	if _, resolved, err := c.Service.ResolveRequestedModel(name, UpstreamIdentity(ctx)); err == nil {
+		return resolved
+	}
+	return name
+}
+
 // GetBillingPrices resolves the correct input and output prices for billing.
 // For multi-model providers, reads the resolved model id from the
 // gin.Context and returns model-specific prices (converting USD→wei at the live

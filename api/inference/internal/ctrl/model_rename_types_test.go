@@ -171,10 +171,7 @@ func TestTypedRequest_CanonicalIDReachesTheEngineAsTheModel(t *testing.T) {
 			require.Equal(t, []string{"a<b & c>d"}, fields["prompt"])
 			return
 		}
-		var fields map[string]json.RawMessage
-		require.NoError(t, json.Unmarshal(forwarded, &fields))
-		require.Equal(t, "9007199254740993", string(fields["seed"]))
-		require.JSONEq(t, `"a<b & c>d"`, string(fields["prompt"]))
+		require.Equal(t, strings.Replace(string(body), typedCanonical, typedModel, 1), string(forwarded))
 	})
 }
 
@@ -223,20 +220,87 @@ func TestTypedRequest_OtherwiseForwardedVerbatim(t *testing.T) {
 	}
 }
 
-// The price was read off the first name, so a form may not hide another behind it.
-func TestTypedRequest_MultiModelFormNamingTwoModelsIsRefused(t *testing.T) {
+// The price is read off one name, so a request may not hide another behind it. That
+// holds whichever names it uses.
+func TestTypedRequest_MultiModelNamingTwoModelsIsRefused(t *testing.T) {
 	for _, r := range typedRequests() {
-		if !r.form || !r.servesSeveral() {
+		if !r.servesSeveral() {
 			continue
 		}
-		t.Run(r.name(), func(t *testing.T) {
-			body, contentType := r.body(t, typedCanonical, defaultModel)
-			c := newChatbotTestCtrl(t, typedService(t, r.svcType, true))
-			ctx, _ := newRenameCtx(r.path, contentType)
-			_, err := prepare(t, c, ctx, body)
-			require.ErrorContains(t, err, "more than one model")
+		for _, first := range []string{typedCanonical, typedModel, defaultModel} {
+			t.Run(r.name()+" "+first, func(t *testing.T) {
+				body, contentType := r.body(t, first, defaultModel)
+				bodies := [][]byte{body}
+				if !r.form {
+					bodies = append(bodies,
+						[]byte(`{"model":"`+first+`","input":"s","Model":"`+defaultModel+`"}`),
+						[]byte(`{"MODEL" : "`+first+`" , "input":{"model":"x"}, "model" : null}`))
+				}
+				for _, body := range bodies {
+					c := newChatbotTestCtrl(t, typedService(t, r.svcType, true))
+					ctx, _ := newRenameCtx(r.path, contentType)
+					_, err := prepare(t, c, ctx, body)
+					require.ErrorContains(t, err, "more than one model", "%s", body)
+					require.True(t, ctx.GetBool("ignoreError"))
+				}
+			})
+		}
+	}
+}
+
+// Nor may a form hide its model where the broker does not read it, and be billed
+// as the default one.
+func TestTypedRequest_MultiModelFormWithAnUnreadableModelIsRefused(t *testing.T) {
+	const head = "--b\r\nContent-Disposition: form-data; name=\"model\""
+	for name, tc := range map[string]struct{ contentType, body string }{
+		"as a file":      {"multipart/form-data; boundary=b", head + "; filename=\"m\"\r\n\r\n" + typedModel + "\r\n--b--\r\n"},
+		"no end":         {"multipart/form-data; boundary=b", head + "\r\n\r\n" + typedModel},
+		"two boundaries": {"multipart/form-data; boundary=b; boundary=c", head + "\r\n\r\n" + typedModel + "\r\n--b--\r\n"},
+		"no boundary":    {"multipart/form-data", head + "\r\n\r\n" + typedModel + "\r\n--b--\r\n"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := newChatbotTestCtrl(t, typedService(t, constant.ServiceTypeSpeechToText, true))
+			ctx, _ := newRenameCtx("/audio/transcriptions", tc.contentType)
+			_, err := prepare(t, c, ctx, []byte(tc.body))
+			require.Error(t, err)
 			require.True(t, ctx.GetBool("ignoreError"))
 		})
+	}
+}
+
+// What Go cannot decode an upstream may: Python's json takes NaN. Billed as the
+// default model, it would be served as the one it names.
+func TestTypedRequest_MultiModelUnreadableJSONIsRefused(t *testing.T) {
+	for _, body := range []string{
+		`{"model":"` + typedModel + `","x":NaN}`,
+		`{"model":"` + typedModel + `"`,
+		`[{"model":"` + typedModel + `"}]`,
+		`model=` + typedModel,
+	} {
+		c := newChatbotTestCtrl(t, typedService(t, constant.ServiceTypeEmbedding, true))
+		ctx, _ := newRenameCtx("/embeddings", "application/json")
+		_, err := prepare(t, c, ctx, []byte(body))
+		require.ErrorContains(t, err, "not a JSON object", "%s", body)
+		require.True(t, ctx.GetBool("ignoreError"))
+	}
+}
+
+// Only the model changes, so a reader that resolves a repeated key its own way finds
+// the same value in both bodies.
+func TestSetJSONModel(t *testing.T) {
+	for body, want := range map[string]string{
+		`{"model":"a"}`: `{"model":"n\"<"}`,
+		" {\n \"x\" : 1 ,\t\"model\" :\t\"a\" } ":                       " {\n \"x\" : 1 ,\t\"model\" :\t\"n\\\"<\" } ",
+		`{"model":null,"size":"2","Size":"1"}`:                          `{"model":"n\"<","size":"2","Size":"1"}`,
+		`{"m":{"model":"a"},"model":"b","Model":{"x":[1]},"model":"c"}`: `{"m":{"model":"a"},"model":"n\"<","Model":"n\"<","model":"n\"<"}`,
+		`{ }`:                `{"model":"n\"<" }`,
+		`{"x":1.50}`:         `{"model":"n\"<","x":1.50}`,
+		`{"Model":"a"}`:      `{"model":"n\"<","Model":"n\"<"}`,
+		`{"\u006dodel":"a"}`: `{"\u006dodel":"n\"<"}`,
+	} {
+		got, err := setJSONModel([]byte(body), `n"<`)
+		require.NoError(t, err)
+		require.Equal(t, strings.ReplaceAll(want, "<", `\u003c`), string(got), "%s", body)
 	}
 }
 
@@ -367,6 +431,26 @@ func TestVideoRequest_PollerSignsTheRequestAsSent(t *testing.T) {
 				require.Equal(t, typedModel, job.ResolvedModel)
 			}
 		})
+	}
+}
+
+// What the poller bills when the vendor reports no size is the size the vendor was
+// asked for, also when the request gives two.
+func TestVideoRequest_PollerReadsTheSizeTheUpstreamReads(t *testing.T) {
+	body := []byte(`{"model":"` + typedCanonical + `","size":"1080P","seconds":5,"Size":"720P"}`)
+	c := newChatbotTestCtrl(t, typedService(t, constant.ServiceTypeVideoGeneration, true))
+	polls := newMockVideoPollDB()
+	c.videoPollDB, c.videoJobOwnerDB = polls, newMockVideoJobOwnerDB()
+	ctx, _ := newRenameCtx("/videos", "application/json")
+	forwarded, err := prepare(t, c, ctx, body)
+	require.NoError(t, err)
+	require.NoError(t, handleVideo(c, ctx, upstreamResponse("application/json", `{"id":"job-1","status":"queued"}`), forwarded))
+
+	_, upstreamReads := videoSecondsSizeFromRequest(forwarded, "application/json")
+	require.Len(t, polls.jobs, 1)
+	for _, job := range polls.jobs {
+		_, billed, _ := resolveVideoBilling([]byte(`{"status":"completed"}`), job.RequestBody, job.RequestContentType)
+		require.Equal(t, upstreamReads, billed)
 	}
 }
 
