@@ -508,6 +508,11 @@ func (c *Ctrl) handleVideoGenerationResponse(ctx *gin.Context, resp *http.Respon
 		body = c.sanitizeForwarderResponseBody(ctx, body, resp.Header.Get("Content-Encoding"))
 	}
 
+	// Name the model as the request did, before the body is signed. Only the create
+	// response can: GET /videos/{id} carries no name to go by, so there the model
+	// stays the upstream's.
+	body = c.rewriteResponseModel(ctx, body)
+
 	var respFields videoResponseFields
 	_ = json.Unmarshal(body, &respFields)
 	billingAction := classifyVideoStatus(respFields.Status)
@@ -592,7 +597,7 @@ func (c *Ctrl) handleVideoGenerationResponse(ctx *gin.Context, resp *http.Respon
 	// advertised the header while only the !TargetSeparated branch ever signed, and
 	// centralized forces TargetSeparated, so the key could only 404.
 	if signs {
-		if err := c.signVideoResponse(ctx, reqBody, body, chatKey); err != nil {
+		if err := c.signVideoResponse(ctx, clientRequestBody(ctx, reqBody), body, chatKey); err != nil {
 			c.logger.Errorf("Failed to sign video-generation response (TEE verification unavailable for it): %v", err)
 		}
 	}
@@ -814,7 +819,7 @@ func (c *Ctrl) deferVideoBillingToPoll(ctx *gin.Context, providerJobID, chatKey,
 		// a "?" or "../" would otherwise reach this URL. Pre-existing on main; the
 		// check that would have caught it now sits directly above.
 		PollURL:            c.Service.TargetURL + "/videos/" + escapeVendorJobID(providerJobID),
-		RequestBody:        reqBody,
+		RequestBody:        clientRequestBody(ctx, reqBody), // the poll signs it; never sent again
 		RequestContentType: contentType,
 		OutputPrice:        outputPrice,
 		ChatKey:            chatKey,

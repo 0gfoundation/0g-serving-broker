@@ -165,6 +165,9 @@ func (c *Ctrl) handleImageEditingResponse(ctx *gin.Context, resp *http.Response,
 		body = c.sanitizeForwarderResponseBody(ctx, body, resp.Header.Get("Content-Encoding"))
 	}
 
+	// Name the model as the request did, before the body is sealed or signed.
+	body = c.rewriteResponseModel(ctx, body)
+
 	responseSizeMB := float64(len(body)) / (1024 * 1024)
 	c.logger.Infof("Image editing response: size=%.2f MB, user=%s, imageCount=%d",
 		responseSizeMB, reqModel.UserAddress, reqModel.OutputCount)

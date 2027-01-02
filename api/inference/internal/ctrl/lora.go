@@ -148,8 +148,8 @@ func ExtractModelName(body []byte, contentType string) string {
 	// pre-flight reserve and the bill both price the DEFAULT tier while the upstream
 	// renders the premium one, and ResolveRequestedModel's per-model allowlist is bypassed
 	// along with the price. Nothing downstream catches it: the video path forwards the body
-	// verbatim (PrepareHTTPRequest rewrites only chatbot), so the request the vendor reads
-	// still names the premium model.
+	// verbatim (renameForUpstream replaces only a canonicalId), so the request the vendor
+	// reads still names the premium model.
 	//
 	// This is the same correction videoSecondsSizeFromRequest already carries for the
 	// DURATION reader, on the axis that decides the PRICE instead. See its note for the
@@ -212,11 +212,16 @@ func multipartFormField(body []byte, contentType, name string) string {
 // of the one the engine goes by.
 // Uses JSON unmarshal/marshal to handle any JSON whitespace formatting.
 func (c *Ctrl) rewriteResponseModel(ctx *gin.Context, body []byte) []byte {
-	originalModel, exists := ctx.Get(CtxKeyResponseModel)
-	if !exists {
+	target := ctx.GetString(CtxKeyResponseModel)
+	if target == "" {
 		return body
 	}
+	return renameResponseModel(body, target, c.vllmModelNames(ctx))
+}
 
+// renameResponseModel sets the top-level "model" of a JSON body to target when it is
+// one of candidates. Any other body comes back unchanged.
+func renameResponseModel(body []byte, target string, candidates []string) []byte {
 	var resp map[string]json.RawMessage
 	if err := json.Unmarshal(body, &resp); err != nil {
 		return body
@@ -232,11 +237,7 @@ func (c *Ctrl) rewriteResponseModel(ctx *gin.Context, body []byte) []byte {
 		return body
 	}
 
-	target, ok := originalModel.(string)
-	if !ok {
-		return body
-	}
-	for _, candidate := range c.vllmModelNames() {
+	for _, candidate := range candidates {
 		if modelVal == candidate {
 			out, err := withModel(resp, target)
 			if err != nil {
@@ -259,7 +260,7 @@ func (c *Ctrl) rewriteResponseModelLine(ctx *gin.Context, line string) string {
 	if !ok {
 		return line
 	}
-	for _, candidate := range c.vllmModelNames() {
+	for _, candidate := range c.vllmModelNames(ctx) {
 		// Try both compact and spaced JSON formats
 		for _, pattern := range []string{
 			fmt.Sprintf(`"model":"%s"`, candidate),
@@ -276,17 +277,24 @@ func (c *Ctrl) rewriteResponseModelLine(ctx *gin.Context, line string) string {
 // vllmModelNames returns candidate model names that vLLM may use in responses.
 // vLLM returns the model path it was started with (e.g., "/models/Qwen2.5-0.5B-Instruct"),
 // which may differ from service.model config. We try the lora baseModel, the service model
-// and the name the request was forwarded under.
-func (c *Ctrl) vllmModelNames() []string {
+// and the name the request was forwarded under. On a multi-model service the last two are
+// those of the model the request resolved to: a response naming another one means it.
+func (c *Ctrl) vllmModelNames(ctx *gin.Context) []string {
 	candidates := []string{c.Service.ModelType}
+	if c.Service.UpstreamModel != "" {
+		candidates = append(candidates, c.Service.UpstreamModel)
+	}
+	if c.Service.HasMultiModelPricing() {
+		candidates = nil
+		if entry := c.resolveModelPricing(ctx); entry != nil {
+			candidates = []string{entry.Model, entry.UpstreamModelFor()}
+		}
+	}
 	if c.loraManager != nil {
 		base := c.loraManager.GetBaseModel()
 		if base != "" && base != c.Service.ModelType {
 			candidates = append([]string{base}, candidates...)
 		}
-	}
-	if c.Service.UpstreamModel != "" {
-		candidates = append(candidates, c.Service.UpstreamModel)
 	}
 	return candidates
 }

@@ -484,7 +484,7 @@ func TestSetResponseModel_KeepsTheAdapterName(t *testing.T) {
 	c := newChatbotTestCtrl(t, chatService())
 	ctx, _ := newRenameCtx("/chat/completions", "application/json")
 	ctx.Set(CtxKeyResponseModel, "ft-adapter")
-	c.setResponseModel(ctx, onChainName)
+	c.setResponseModel(ctx, onChainName, engineName)
 	require.Equal(t, "ft-adapter", ctx.GetString(CtxKeyResponseModel))
 }
 

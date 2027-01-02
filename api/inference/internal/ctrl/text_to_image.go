@@ -196,6 +196,9 @@ func (c *Ctrl) handleTextToImageResponse(ctx *gin.Context, resp *http.Response, 
 		body = c.sanitizeForwarderResponseBody(ctx, body, resp.Header.Get("Content-Encoding"))
 	}
 
+	// Name the model as the request did, before the body is sealed or signed.
+	body = c.rewriteResponseModel(ctx, body)
+
 	// Resolve the original client request body (pre-b64 rewrite) for signing.
 	sigReqBody := clientRequestBody(ctx, reqBody)
 

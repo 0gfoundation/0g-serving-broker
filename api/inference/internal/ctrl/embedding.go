@@ -155,6 +155,13 @@ func (c *Ctrl) handleEmbeddingResponse(ctx *gin.Context, resp *http.Response, _ 
 		}
 	}
 
+	// Name the model as the request did, before anything signs or seals the body. A
+	// rewritten body is plaintext, whatever encoding the upstream used.
+	if renamed := c.rewriteResponseModel(ctx, decompressedBody); !bytes.Equal(renamed, decompressedBody) {
+		body, decompressedBody = renamed, renamed
+		ctx.Writer.Header().Del("Content-Encoding")
+	}
+
 	var parsed EmbeddingResponse
 	if err := json.Unmarshal(decompressedBody, &parsed); err != nil {
 		c.logger.Warnf("failed to parse embedding response for usage extraction: %v", err)
@@ -279,11 +286,11 @@ func (c *Ctrl) handleEmbeddingResponse(ctx *gin.Context, resp *http.Response, _ 
 			fingerprint := ctx.GetString(CtxKeyUpstreamCertFingerprint)
 			// reqModel.Upstream is the providerIdentity of the upstream that served the
 			// model (UpstreamForModel), as chatbot/STT pass it.
-			if err := c.signCentralizedRoutingProof(reqBody, body, chatKey, fingerprint, reqModel.Upstream); err != nil {
+			if err := c.signCentralizedRoutingProof(clientRequestBody(ctx, reqBody), body, chatKey, fingerprint, reqModel.Upstream); err != nil {
 				c.logger.Errorf("routing proof not created for embedding %s: %v", chatKey, err)
 			}
 		case !c.Service.TargetSeparated:
-			if err := c.signChatWithKey(reqBody, body, chatKey); err != nil {
+			if err := c.signChatWithKey(clientRequestBody(ctx, reqBody), body, chatKey); err != nil {
 				c.handleBrokerError(ctx, errors.Internal(err), "sign embedding response")
 				return err
 			}
