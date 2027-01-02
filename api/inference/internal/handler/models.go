@@ -609,12 +609,6 @@ func (h *Handler) GetModels(ctx *gin.Context) {
 			if mp.Model == config.ModelWildcard {
 				continue
 			}
-			// Per-model canonical wins; fall back to the service-level canonical so
-			// an operator who set only service.canonicalId still gets it applied.
-			canonicalID := mp.CanonicalID
-			if canonicalID == "" {
-				canonicalID = cfg.CanonicalID
-			}
 			// Per-model cache discount: the entry's override wins; else the
 			// service-level default — same resolution billing uses.
 			effCache := cacheCfg
@@ -669,7 +663,7 @@ func (h *Handler) GetModels(ctx *gin.Context) {
 			}
 			obj := ModelObject{
 				ID:               mp.Model,
-				CanonicalID:      canonicalID,
+				CanonicalID:      cfg.CanonicalIDOf(mp),
 				Object:           "model",
 				Created:          created,
 				OwnedBy:          cfg.OwnedBy,

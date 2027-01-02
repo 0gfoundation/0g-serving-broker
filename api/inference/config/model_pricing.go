@@ -104,7 +104,10 @@ type ModelPricingEntry struct {
 	// the router catalog (same contract as Service.CanonicalID, but per-model so
 	// a multi-model provider can map each served model to its own canonical).
 	// Optional; empty means the router resolves the canonical from its registry
-	// by Model id instead. Surfaced per-model in GET /v1/models.
+	// by Model id instead. Surfaced per-model in GET /v1/models, and accepted on
+	// incoming requests of every service type: such a request is served as Model,
+	// and the response names the model as the request did. So it must name one
+	// Model only (see BuildModelPricingMap). Ignored on the "*" entry.
 	CanonicalID string `yaml:"canonicalId"`
 
 	// Type optionally overrides the service modality for this model. Reserved for
@@ -886,6 +889,31 @@ func (s *Service) GetModelPricingFor(model, identity string) *ModelPricingEntry 
 	return s.GetModelPricing(model)
 }
 
+// CanonicalIDOf is the canonical id GET /v1/models publishes for entry: its own,
+// else the service's.
+func (s *Service) CanonicalIDOf(entry *ModelPricingEntry) string {
+	if entry.CanonicalID != "" {
+		return entry.CanonicalID
+	}
+	return s.CanonicalID
+}
+
+// IsCanonicalID reports whether name is a canonical id published for one of the
+// ModelPricing entries.
+func (s *Service) IsCanonicalID(name string) bool {
+	_, ok := s.modelCanonicalMap[name]
+	return ok
+}
+
+// modelNamed returns the Model that an alias or a canonical id stands for.
+func (s *Service) modelNamed(name string) (string, bool) {
+	if entry, ok := s.modelAliasMap[name]; ok {
+		return entry.Model, true
+	}
+	model, ok := s.modelCanonicalMap[name]
+	return model, ok
+}
+
 // BuildModelPricingMap rebuilds the derived per-model lookup map from the
 // ModelPricing slice and stores it on the Service, returning an error on
 // duplicate model ids. It is the single source of truth for the lookup map:
@@ -955,9 +983,33 @@ func (s *Service) BuildModelPricingMap() error {
 			aliases[alias] = entry
 		}
 	}
+	// A published canonical id is a name clients send, so like an alias it may not
+	// also name another model. Entries of one model at several upstreams share
+	// theirs.
+	canonicals := make(map[string]string)
+	for i := range s.ModelPricing {
+		entry := &s.ModelPricing[i]
+		id := s.CanonicalIDOf(entry)
+		if id == "" || entry.Model == ModelWildcard {
+			continue
+		}
+		owner := entry.Model
+		if other, ok := m[id]; ok {
+			owner = other.Model
+		} else if other, ok := aliases[id]; ok {
+			owner = other.Model
+		} else if other, ok := canonicals[id]; ok {
+			owner = other
+		}
+		if owner != entry.Model {
+			return fmt.Errorf("canonicalId %q of modelPricing model %q also names model %q; a request for it could mean either, so give each model its own canonicalId (a model without one takes service.canonicalId)", id, entry.Model, owner)
+		}
+		canonicals[id] = entry.Model
+	}
 	s.modelPricingMap = m
 	s.modelPricingByIdentity = byIdentity
 	s.modelAliasMap = aliases
+	s.modelCanonicalMap = canonicals
 	return nil
 }
 
@@ -1113,11 +1165,11 @@ func (s *Service) entryPriceRats(e *ModelPricingEntry) (out, in *big.Rat) {
 }
 
 // ResolveRequestedModel maps a client-supplied model id to its pricing entry.
-// Resolution order: exact Model id, then a configured alias, then the wildcard
-// ("*") catch-all. It returns the matched entry, the canonical model id to
-// record for billing and metrics (entry.Model for an exact/alias match; the
-// requested id for a wildcard match so wildcard attribution is preserved), and
-// whether the model is allowed.
+// Resolution order: exact Model id, then a configured alias or canonicalId, then
+// the wildcard ("*") catch-all. It returns the matched entry, the model id to
+// record for billing and metrics (the requested id for a wildcard match so wildcard
+// attribution is preserved; entry.Model for any other), and whether the model is
+// allowed.
 //
 // When multi-model pricing is not configured the service serves a single model;
 // the request id is allowed as-is and returned unchanged (entry nil).
@@ -1140,11 +1192,11 @@ func (s *Service) ResolveRequestedModel(requested, identity string) (entry *Mode
 	// composite (model, identity) entry. A miss is not-found — no alias/wildcard
 	// fallback, because the caller named a specific upstream.
 	if identity != "" {
-		canonical := requested
-		if a, hit := s.modelAliasMap[requested]; hit {
-			canonical = a.Model
+		name := requested
+		if model, hit := s.modelNamed(requested); hit {
+			name = model
 		}
-		if e, hit := s.modelPricingByIdentity[canonical+"\x00"+identity]; hit {
+		if e, hit := s.modelPricingByIdentity[name+"\x00"+identity]; hit {
 			return e, e.Model, nil
 		}
 		return nil, requested, ErrModelNotFound
@@ -1154,21 +1206,21 @@ func (s *Service) ResolveRequestedModel(requested, identity string) (entry *Mode
 	if e, hit := s.modelPricingMap[requested]; hit {
 		return e, e.Model, nil
 	}
-	// An alias resolves to its canonical id and then through the SAME map — the
-	// shape the identity branch above already uses — NOT to the entry that
+	// An alias or canonicalId resolves to its Model and then through the SAME map —
+	// the shape the identity branch above already uses — NOT to the entry that
 	// declared it. Returning the declaring entry would break the one invariant
 	// this whole mechanism rests on: every identity-agnostic accessor
 	// (GetModelPricingFor, EffectiveTargetURLFor, EffectiveAdditionalSecretFor,
 	// EffectiveProviderIdentityFor, EffectiveModelInfoFor, ModelExpirationFor)
-	// re-resolves from the canonical id via this map, so a declaring entry that is
+	// re-resolves from the Model via this map, so a declaring entry that is
 	// not the cheapest sibling would be admitted and have its upstreamModel
 	// forwarded, while the route, the credential and the price came from the other
 	// host. For a single-entry model — every alias config that exists today — the
 	// two are the same entry and this is byte-identical.
-	// BuildModelPricingMap inserts every entry's Model, and an alias is only
+	// BuildModelPricingMap inserts every entry's Model, and both names are only
 	// indexed from an entry in the slice, so this lookup always hits.
-	if a, hit := s.modelAliasMap[requested]; hit {
-		e := s.modelPricingMap[a.Model]
+	if model, hit := s.modelNamed(requested); hit {
+		e := s.modelPricingMap[model]
 		return e, e.Model, nil
 	}
 	if e, hit := s.modelPricingMap[ModelWildcard]; hit {
@@ -1743,8 +1795,9 @@ func validateModelPricingEntry(i int, entry *ModelPricingEntry, serviceType stri
 
 	// Per-entry upstream rewrite / aliasing is wired only on the chatbot JSON
 	// request path (ValidateModelAllowlist rewrites the body before forwarding).
-	// On other modalities the body is not rewritten, so an upstreamModel/alias
-	// would silently forward the wrong id — reject at load rather than mis-route.
+	// On other modalities only a canonicalId is rewritten, to the entry's Model, so
+	// an upstreamModel/alias would silently forward the wrong id — reject at load
+	// rather than mis-route.
 	if serviceType != constant.ServiceTypeChatbot {
 		if entry.UpstreamModel != "" {
 			return fmt.Errorf("invalid config: service.modelPricing[%d].upstreamModel is only supported for service type '%s' (the body rewrite runs only on the JSON chatbot path), got '%s' for model '%s'", i, constant.ServiceTypeChatbot, serviceType, entry.Model)

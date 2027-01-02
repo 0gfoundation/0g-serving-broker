@@ -533,7 +533,13 @@ func (c *Ctrl) WhitelistMetricLabels(ctx *gin.Context, reqBody []byte, contentTy
 	// service-level identity). Deriving both halves from one value is what keeps
 	// this counter on the same series as the post-resolution token counters for
 	// the same request.
-	folded := c.boundedModelLabel(ExtractModelName(reqBody, contentType), false)
+	name := ExtractModelName(reqBody, contentType)
+	// An alias or canonicalId counts under the model it names, as the post-resolution
+	// counters have it. A name that resolves to nothing is left to the fold.
+	if _, resolved, err := c.Service.ResolveRequestedModel(name, ""); err == nil {
+		name = resolved
+	}
+	folded := c.boundedModelLabel(name, false)
 	return folded, c.UpstreamForModel(folded, UpstreamIdentity(ctx))
 }
 

@@ -3985,11 +3985,17 @@ service:
 	}
 }
 
-// canonicalId is the one rename knob decisions has; speech-to-text has it too.
-func TestLoadConfig_CanonicalIDAcceptedForDecisionsAndSpeechToText(t *testing.T) {
+// Every type accepts canonicalId, including the ones that refuse the other names a
+// chatbot can go by.
+func TestLoadConfig_CanonicalIDAcceptedForEveryType(t *testing.T) {
 	for svcType, model := range map[string]string{
-		"decisions":      "vllm-sr/Vela-2.0-9B",
-		"speech-to-text": "openai/whisper-large-v3",
+		"chatbot":          "zai-org/GLM-5.1-FP8",
+		"decisions":        "vllm-sr/Vela-2.0-9B",
+		"speech-to-text":   "openai/whisper-large-v3",
+		"embedding":        "Qwen/Qwen3-Embedding-8B",
+		"text-to-image":    "Tongyi/Z-Image",
+		"image-editing":    "Qwen/Qwen-Image-Edit",
+		"video-generation": "Wan-AI/Wan2.2",
 	} {
 		t.Run(svcType, func(t *testing.T) {
 			canonical := strings.ToLower(model[strings.Index(model, "/")+1:])
@@ -4070,24 +4076,6 @@ service:
 	t.Setenv("CONFIG_FILE", configPath)
 	if err := loadConfig(&Config{}); err == nil || !strings.Contains(err.Error(), "modelAliases is only supported") {
 		t.Fatalf("expected service-level modelAliases rejection for embedding, got: %v", err)
-	}
-}
-
-// TestLoadConfig_EmbeddingRejectsServiceLevelCanonicalID mirrors the two
-// tests above for service.canonicalId.
-func TestLoadConfig_EmbeddingRejectsServiceLevelCanonicalID(t *testing.T) {
-	configPath := writeTestConfig(t, `
-service:
-  servingUrl: "http://example.com"
-  targetUrl: "https://backend:8000"
-  type: "embedding"
-  model: "qwen3.7-text-embedding"
-  verifiability: "TeeML"
-  canonicalId: "qwen3.7-text-embedding"
-`)
-	t.Setenv("CONFIG_FILE", configPath)
-	if err := loadConfig(&Config{}); err == nil || !strings.Contains(err.Error(), "canonicalId is only supported") {
-		t.Fatalf("expected service-level canonicalId rejection for embedding, got: %v", err)
 	}
 }
 

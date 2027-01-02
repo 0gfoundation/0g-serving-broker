@@ -63,7 +63,7 @@ func (c *Ctrl) PrepareHTTPRequest(ctx *gin.Context, targetURL string, reqBody []
 				return nil, errors.Wrap(err, "rewrite LoRA request")
 			}
 			reqBody = rewritten
-			c.setResponseModel(ctx, originalModel)
+			c.setResponseModel(ctx, originalModel, c.forwardedModel())
 		}
 
 		// Model validation: multi-model allowlist first; otherwise single-model
@@ -89,7 +89,7 @@ func (c *Ctrl) PrepareHTTPRequest(ctx *gin.Context, targetURL string, reqBody []
 				return nil, errors.Wrap(err, "enforce configured model")
 			}
 			reqBody = modifiedBody
-			c.setResponseModel(ctx, requestedModel)
+			c.setResponseModel(ctx, requestedModel, c.forwardedModel())
 			// Set resolvedModel for unified billing
 			ctx.Set(CtxKeyResolvedModel, c.Service.ModelType)
 		}
@@ -181,10 +181,8 @@ func (c *Ctrl) PrepareHTTPRequest(ctx *gin.Context, targetURL string, reqBody []
 
 	// Multi-model speech-to-text / video-generation / embedding: resolve the
 	// requested model for per-model billing and routing. STT and video post
-	// multipart/form-data (or sometimes JSON) and embedding posts JSON; none of
-	// them rewrites the body here (config refuses upstreamModel/aliases in
-	// modelPricing off the chatbot path), so only the resolved model is
-	// recorded — GetBillingPrices
+	// multipart/form-data (or sometimes JSON) and embedding posts JSON. Only the
+	// resolved model is recorded here — GetBillingPrices
 	// (and, for video, the per-model billing shape) prices it, and the
 	// per-model targetUrl swap below routes it. Single-model providers keep
 	// billing at the configured on-chain price (resolvedModel unset).
@@ -202,22 +200,21 @@ func (c *Ctrl) PrepareHTTPRequest(ctx *gin.Context, targetURL string, reqBody []
 		}
 	}
 
-	// Single-model decisions / speech-to-text with a canonicalId: accept the names
-	// the chatbot path accepts and forward the engine's own. canonicalId is the only
-	// trigger, so a service without one keeps forwarding the body verbatim.
-	if (svcType == constant.ServiceTypeDecisions || svcType == constant.ServiceTypeSpeechToText) &&
-		c.Service.CanonicalID != "" && c.Service.ModelType != "" && !c.Service.HasMultiModelPricing() && len(reqBody) > 0 {
-		userAddr, _ := ctx.Get("userAddress")
-		userAddrStr, _ := userAddr.(string)
-		renamed, requestedModel, err := c.renameRequestModel(reqBody, ctx.Request.Header.Get("Content-Type"), userAddrStr)
+	// Every type but chatbot, which did this above: a request may name the model by
+	// its canonicalId, and goes upstream under the engine's own name. canonicalId is
+	// the only trigger, so a service without one keeps forwarding the body verbatim.
+	if svcType != constant.ServiceTypeChatbot && len(reqBody) > 0 {
+		renamed, err := c.renameForUpstream(reqBody, ctx.Request.Header.Get("Content-Type"), ctx.GetString("userAddress"), UpstreamIdentity(ctx))
 		if err != nil {
 			ctx.Set("ignoreError", true)
 			return nil, errors.Wrap(err, "enforce configured model")
 		}
-		// The response signature covers the request the client sent, not the renamed one.
-		ctx.Set("clientReqBody", reqBody)
-		reqBody = renamed
-		c.setResponseModel(ctx, requestedModel)
+		if renamed != nil {
+			// The response signature covers the request the client sent, not the renamed one.
+			ctx.Set("clientReqBody", reqBody)
+			reqBody = renamed.body
+			c.setResponseModel(ctx, renamed.requested, renamed.forwarded)
+		}
 	}
 
 	// Default the resolved model for paths that don't set one (plain
@@ -287,7 +284,7 @@ func (c *Ctrl) PrepareHTTPRequest(ctx *gin.Context, targetURL string, reqBody []
 	// image-editing clients posting multipart with response_format=url still trigger
 	// broker-side URL rewriting.
 	if (svcType == "text-to-image" || svcType == "image-editing") && len(reqBody) > 0 {
-		ctx.Set("clientReqBody", reqBody)
+		ctx.Set("clientReqBody", clientRequestBody(ctx, reqBody))
 		// Keep the original-case Content-Type: mime.ParseMediaType lowercases
 		// only the media-type and parameter names, but the boundary VALUE is
 		// case-sensitive when matched against the body.
@@ -1592,45 +1589,89 @@ func (c *Ctrl) checkRequestedModel(requested, userAddr string) error {
 	return fmt.Errorf("model not supported: requested %q, accepted: %q", requested, accepted)
 }
 
-// renameRequestModel is EnforceConfiguredModel for decisions (JSON) and
-// speech-to-text (multipart): same names accepted, same name forwarded. It
-// changes nothing but the model, because everything else in these bodies is the
-// caller's own data: a decisions `state` can hold integers a float64 cannot, and
-// a transcription carries the audio.
+// renamedRequest is a request body whose model was swapped for the one its upstream
+// goes by. requested is the name it carried, or "" when it named none.
+type renamedRequest struct {
+	body                 []byte
+	requested, forwarded string
+}
+
+// renameForUpstream is EnforceConfiguredModel / ValidateModelAllowlist for the types
+// other than chatbot, on a service that publishes a canonicalId: it accepts that
+// name and returns the body to forward. nil means the body goes out as it came:
+// there is no canonicalId, or a multi-model request names its model directly
+// (ResolveModelForBilling has checked that one).
+func (c *Ctrl) renameForUpstream(body []byte, contentType, userAddr, identity string) (*renamedRequest, error) {
+	if !c.Service.HasMultiModelPricing() {
+		if c.Service.CanonicalID == "" || c.Service.ModelType == "" {
+			return nil, nil
+		}
+		return renameRequestModel(body, contentType, c.forwardedModel(), func(name string) error {
+			return c.checkRequestedModel(name, userAddr)
+		})
+	}
+
+	named := ExtractModelName(body, contentType)
+	if !c.Service.IsCanonicalID(named) {
+		return nil, nil
+	}
+	entry, _, err := c.Service.ResolveRequestedModel(named, identity)
+	if err != nil {
+		return nil, c.refuseUnlistedModel(userAddr, named)
+	}
+	forwarded := entry.UpstreamModelFor()
+	if forwarded == named {
+		return nil, nil
+	}
+	// The request was priced by the first name it gives, so it may not give another.
+	return renameRequestModel(body, contentType, forwarded, func(name string) error {
+		if name != named {
+			return errors.New("the request names more than one model")
+		}
+		return nil
+	})
+}
+
+// renameRequestModel sets the model of a JSON or multipart body to forwarded, after
+// accept has passed every name the body gives. It changes nothing else, because the
+// rest is the caller's own data: a decisions `state` can hold integers a float64
+// cannot, and a transcription carries the audio.
 //
 // Unlike EnforceConfiguredModel it refuses a body it cannot read the name from.
-func (c *Ctrl) renameRequestModel(body []byte, contentType, userAddr string) (modified []byte, requested string, err error) {
-	forwarded := c.forwardedModel()
+func renameRequestModel(body []byte, contentType, forwarded string, accept func(name string) error) (*renamedRequest, error) {
+	renamed := &renamedRequest{forwarded: forwarded}
 	if isMultipart(contentType) {
-		modified, err = rewriteMultipartField(body, contentType, "model", forwarded, func(value string) (string, error) {
-			requested = strings.TrimSpace(value)
-			return forwarded, c.checkRequestedModel(requested, userAddr)
+		modified, err := rewriteMultipartField(body, contentType, "model", forwarded, func(value string) (string, error) {
+			renamed.requested = strings.TrimSpace(value)
+			return forwarded, accept(renamed.requested)
 		})
 		if err != nil {
-			return nil, "", err
+			return nil, err
 		}
-		return modified, requested, nil
+		renamed.body = modified
+		return renamed, nil
 	}
 
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(body, &fields); err != nil || fields == nil {
-		return nil, "", errors.New("request body is not a JSON object")
+		return nil, errors.New("request body is not a JSON object")
 	}
 	if raw, ok := fields["model"]; ok {
-		if err := json.Unmarshal(raw, &requested); err != nil {
-			return nil, "", fmt.Errorf("invalid model type in request (expected string), configured model is: %s", c.Service.ModelType)
+		if err := json.Unmarshal(raw, &renamed.requested); err != nil {
+			return nil, errors.New("invalid model type in request (expected string)")
 		}
-		if err := c.checkRequestedModel(requested, userAddr); err != nil {
-			return nil, "", err
+		if err := accept(renamed.requested); err != nil {
+			return nil, err
 		}
 	}
 	// Encoded anew even when the name stays: that drops a repeated "model" and puts
 	// a differently-cased one first, so every reader finds the name checked here.
-	modified, err = withModel(fields, forwarded)
+	modified, err := withModel(fields, forwarded)
 	if err != nil {
-		return nil, "", errors.Wrap(err, "rename the request model")
+		return nil, errors.Wrap(err, "rename the request model")
 	}
-	return modified, requested, nil
+	renamed.body = modified
+	return renamed, nil
 }
 
 // withModel encodes a JSON object with its top-level "model" set to name. The
@@ -1650,14 +1691,14 @@ func withModel(fields map[string]json.RawMessage, name string) ([]byte, error) {
 	return bytes.TrimRight(buf.Bytes(), "\n"), nil
 }
 
-// setResponseModel makes the response name the model as the request did, when the
-// request goes upstream under another name. A LoRA adapter's name, set before the
-// adapter was swapped for its base model, stays.
+// setResponseModel makes the response name the model as the request did (requested),
+// when the request goes upstream under another name (forwarded). A LoRA adapter's
+// name, set before the adapter was swapped for its base model, stays.
 //
 // Not when the remote TEE signs the response: the client checks that signature
 // against the body, so the body has to stay as signed.
-func (c *Ctrl) setResponseModel(ctx *gin.Context, requested string) {
-	if requested == "" || requested == c.forwardedModel() {
+func (c *Ctrl) setResponseModel(ctx *gin.Context, requested, forwarded string) {
+	if requested == "" || requested == forwarded {
 		return
 	}
 	if _, isSet := ctx.Get(CtxKeyResponseModel); isSet {
@@ -1902,7 +1943,8 @@ func (c *Ctrl) ValidateModelAllowlist(ctx *gin.Context, body []byte, userAddr st
 		return nil, fmt.Errorf("invalid request body: %w", err)
 	}
 
-	requestModel, _ := bodyMap["model"].(string)
+	named, _ := bodyMap["model"].(string)
+	requestModel := named
 	if requestModel == "" {
 		// No model specified — bill and forward the configured default model.
 		requestModel = c.Service.ModelType
@@ -1924,7 +1966,7 @@ func (c *Ctrl) ValidateModelAllowlist(ctx *gin.Context, body []byte, userAddr st
 		c.logger.Debugf("Model served via wildcard catch-all pricing: requested=%s", requestModel)
 	}
 
-	if cur, _ := bodyMap["model"].(string); cur != forwardModel {
+	if named != forwardModel {
 		bodyMap["model"] = forwardModel
 		modifiedBody, err := json.Marshal(bodyMap)
 		if err != nil {
@@ -1939,6 +1981,11 @@ func (c *Ctrl) ValidateModelAllowlist(ctx *gin.Context, body []byte, userAddr st
 	// downstream — the resolved model string alone is ambiguous when one model is
 	// served by several upstreams. Empty on a single-entry model (unchanged path).
 	ctx.Set(CtxKeyResolvedIdentity, UpstreamIdentity(ctx))
+	// A canonicalId comes back in the response. Under any other name the response
+	// keeps the one the upstream gave, as it always has.
+	if c.Service.IsCanonicalID(named) {
+		c.setResponseModel(ctx, named, forwardModel)
+	}
 	c.logger.Debugf("Model allowlist passed: requested=%s resolved=%s forwarded=%s", requestModel, resolved, forwardModel)
 	return body, nil
 }

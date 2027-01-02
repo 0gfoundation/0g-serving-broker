@@ -168,6 +168,13 @@ func (c *Ctrl) SubmitAsyncJob(ctx *gin.Context, userAddress, svcType string, req
 		plainBody = sealed.Forward
 	}
 
+	// Refuse a model this service does not go by now, rather than in a job that can
+	// only fail. The worker does the renaming, so the queue holds each body once.
+	if _, err := c.renameForUpstream(plainBody, extractContentType(reqHeaders), userAddress, ""); err != nil {
+		ctx.Set("ignoreError", true)
+		return "", errors.Wrap(err, "enforce configured model")
+	}
+
 	// Extract output count and input fee based on service type
 	var expectedInputFee string
 	var outputCount int64
@@ -304,6 +311,17 @@ func (c *Ctrl) processAsyncJob(params asyncJobParams) {
 		// Try to mark as failed so user knows
 		fail(sealedAsyncErrBroker, "failed to update status: "+err.Error())
 		return
+	}
+
+	// Forward the engine's own model name, as the sync path does. reqBody alone
+	// changes: the signature binds params.RequestBody, what the client sent.
+	renamed, err := c.renameForUpstream(reqBody, extractContentType(params.RequestHeaders), params.BillingReq.UserAddress, "")
+	if err != nil {
+		fail(sealedAsyncErrBroker, "enforce configured model: "+err.Error())
+		return
+	}
+	if renamed != nil {
+		reqBody = renamed.body
 	}
 
 	// response_format=url handling, mirroring the sync path in PrepareHTTPRequest:
@@ -461,6 +479,11 @@ func (c *Ctrl) processAsyncJob(params asyncJobParams) {
 		if sanitized, changed := c.sanitizeResponseBody(providerRespBody, ""); changed {
 			providerRespBody = sanitized
 		}
+	}
+	// Name the model as the request did, before the body is sealed or signed, on the
+	// same terms as setResponseModel.
+	if renamed != nil && renamed.requested != "" && renamed.requested != renamed.forwarded && !c.remoteSigns(params.Sealed != nil) {
+		providerRespBody = renameResponseModel(providerRespBody, renamed.requested, []string{c.Service.ModelType, renamed.forwarded})
 	}
 	respBody := providerRespBody
 

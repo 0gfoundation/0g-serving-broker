@@ -509,7 +509,7 @@ func TestVllmModelNames(t *testing.T) {
 	m, _ := lora.NewManager(cfg, nil, nil, testLogger())
 	c.loraManager = m
 
-	names := c.vllmModelNames()
+	names := c.vllmModelNames(nil)
 	if len(names) != 2 {
 		t.Fatalf("expected 2 candidates, got %d: %v", len(names), names)
 	}
@@ -531,7 +531,7 @@ func TestVllmModelNames_SameBaseAndService(t *testing.T) {
 	m, _ := lora.NewManager(cfg, nil, nil, testLogger())
 	c.loraManager = m
 
-	names := c.vllmModelNames()
+	names := c.vllmModelNames(nil)
 	if len(names) != 1 {
 		t.Fatalf("expected 1 candidate when base == service, got %d: %v", len(names), names)
 	}

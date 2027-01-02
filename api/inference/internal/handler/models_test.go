@@ -762,10 +762,9 @@ func TestGetModels_PerModelProviderName(t *testing.T) {
 		ModelPricing: []config.ModelPricingEntry{
 			// Anchor (aliyun) entry: no per-model providerName -> falls back to "Aliyun".
 			{Model: "glm-5", InputPrice: "100", OutputPrice: "200"},
-			// OpenRouter upstream of the same canonical: its own providerName wins.
+			// Served by OpenRouter: its own providerName wins.
 			{
 				Model:            "zai-org/GLM-5-FP8",
-				CanonicalID:      "glm-5",
 				InputPrice:       "100",
 				OutputPrice:      "200",
 				TargetURL:        "https://openrouter.ai/api/v1",

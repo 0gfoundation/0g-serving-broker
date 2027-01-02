@@ -202,6 +202,7 @@ func TestWhitelistMetricLabels(t *testing.T) {
 		logger: testLogger(),
 		Service: newMultiModelService(t, "NATIVE", []config.ModelPricingEntry{
 			{Model: "glm-5.2", ProviderIdentity: "zhipu", InputPrice: "1", OutputPrice: "2"},
+			{Model: "Org/Vega-1", CanonicalID: "vega-1", ModelAliases: []string{"vega-latest"}, ProviderIdentity: "aliyun", InputPrice: "1", OutputPrice: "2"},
 		}, "glm-5.2"),
 	}
 
@@ -219,6 +220,8 @@ func TestWhitelistMetricLabels(t *testing.T) {
 		{"single-model always configured model", single, `{"model":"whatever"}`, "glm-5", "self"},
 		{"wildcard literal in body never passes verbatim... it is the sentinel anyway", wild, `{"model":"*"}`, "*", "self"},
 		{"per-model identity reaches the label", identified, `{"model":"glm-5.2"}`, "glm-5.2", "zhipu"},
+		{"canonicalId counts under its model", identified, `{"model":"vega-1"}`, "Org/Vega-1", "aliyun"},
+		{"alias counts under its model", identified, `{"model":"vega-latest"}`, "Org/Vega-1", "aliyun"},
 		// The split this pairing exists to prevent: a body naming no model folds
 		// to ModelType, so the upstream must be ModelType's — resolving the raw ""
 		// instead short-circuits to the service-level identity and the whitelist

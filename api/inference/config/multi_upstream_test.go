@@ -664,6 +664,70 @@ func TestIdentitylessAliasResolvesLikeTheCanonicalID(t *testing.T) {
 	}
 }
 
+// A request may name a model by the canonicalId GET /v1/models publishes for it.
+func TestResolveRequestedModel_CanonicalID(t *testing.T) {
+	s := &Service{
+		CanonicalID: "glm-5.2",
+		ModelPricing: []ModelPricingEntry{
+			{Model: "org/GLM-5.2", ProviderIdentity: "zhipu", InputPrice: "3", OutputPrice: "4"},
+			{Model: "org/GLM-5.2", ProviderIdentity: "aliyun", InputPrice: "1", OutputPrice: "2"},
+			{Model: "org/Vega", CanonicalID: "vega", ModelAliases: []string{"vega"}, ProviderIdentity: "aliyun", InputPrice: "9", OutputPrice: "9"},
+			{Model: "same", CanonicalID: "same", InputPrice: "9", OutputPrice: "9"},
+			{Model: ModelWildcard, InputPrice: "9", OutputPrice: "9"},
+		},
+	}
+	if err := s.BuildModelPricingMap(); err != nil {
+		t.Fatalf("BuildModelPricingMap: %v", err)
+	}
+	for _, tc := range []struct {
+		requested, identity     string
+		wantModel, wantIdentity string
+		wantErr                 bool
+	}{
+		{requested: "glm-5.2", wantModel: "org/GLM-5.2", wantIdentity: "aliyun"}, // the service's, at its cheapest upstream
+		{requested: "glm-5.2", identity: "zhipu", wantModel: "org/GLM-5.2", wantIdentity: "zhipu"},
+		{requested: "glm-5.2", identity: "other", wantErr: true},
+		{requested: "vega", wantModel: "org/Vega", wantIdentity: "aliyun"},
+		{requested: "vega", identity: "aliyun", wantModel: "org/Vega", wantIdentity: "aliyun"},
+		{requested: "same", wantModel: "same"},
+	} {
+		entry, resolved, err := s.ResolveRequestedModel(tc.requested, tc.identity)
+		if tc.wantErr {
+			if err == nil {
+				t.Errorf("resolve(%s, %s) = %+v; want an error", tc.requested, tc.identity, entry)
+			}
+			continue
+		}
+		if err != nil || entry.Model != tc.wantModel || resolved != tc.wantModel || entry.ProviderIdentity != tc.wantIdentity {
+			t.Errorf("resolve(%s, %s) = %+v, %q, %v; want %s at %s", tc.requested, tc.identity, entry, resolved, err, tc.wantModel, tc.wantIdentity)
+		}
+		if !s.IsCanonicalID(tc.requested) {
+			t.Errorf("IsCanonicalID(%s) = false", tc.requested)
+		}
+	}
+	for _, name := range []string{"", "org/Vega", ModelWildcard, "unlisted"} {
+		if s.IsCanonicalID(name) {
+			t.Errorf("IsCanonicalID(%q) = true", name)
+		}
+	}
+}
+
+// One name for two models would be served, and priced, as either.
+func TestBuildModelPricingMap_RefusesAmbiguousCanonicalID(t *testing.T) {
+	for name, s := range map[string]*Service{
+		"another entry's canonicalId": {ModelPricing: []ModelPricingEntry{{Model: "a", CanonicalID: "x"}, {Model: "b", CanonicalID: "x"}}},
+		"another entry's model":       {ModelPricing: []ModelPricingEntry{{Model: "a", CanonicalID: "b"}, {Model: "b"}}},
+		"another entry's alias":       {ModelPricing: []ModelPricingEntry{{Model: "a", CanonicalID: "x"}, {Model: "b", ModelAliases: []string{"x"}}}},
+		"the service's, for two":      {CanonicalID: "x", ModelPricing: []ModelPricingEntry{{Model: "a"}, {Model: "b"}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := s.BuildModelPricingMap(); err == nil || !strings.Contains(err.Error(), "canonicalId") {
+				t.Fatalf("expected the ambiguous canonicalId to be refused, got: %v", err)
+			}
+		})
+	}
+}
+
 // TestEqualPriceSiblingsPickIsOrderIndependent pins the tie-break. Two hosts of
 // one vendor at ONE price is the natural capacity fan-out config, and it is
 // exactly where an operator reorders the yaml; without a stable final key that
